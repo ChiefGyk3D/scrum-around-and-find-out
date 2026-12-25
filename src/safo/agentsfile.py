@@ -8,6 +8,7 @@ generated from it by `scripts/gen_routing.py`, and `safo route` reads it with th
 from __future__ import annotations
 
 import datetime as dt
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -40,6 +41,12 @@ CLOUD_DATA_CLASSES = frozenset({"public", "internal"})
 DEFAULT_GATE = "CI green"  # the check run the lead merge requires, unless a repo names another
 REPO_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 PROMOTION_BOUNDS = {"min_outcomes": (3, 1000), "min_distinct_dates": (1, 30), "window_days": (30, 730)}
+DEFAULT_PROBE_RETRIES = 5
+MAX_PROBE_RETRIES = 5
+DEFAULT_PROBE_RETRY_DELAY_SECONDS = 2.5
+MAX_PROBE_RETRY_DELAY_SECONDS = 5.0
+DEFAULT_PROBE_FAILURE_THRESHOLD = 1
+MAX_PROBE_FAILURE_THRESHOLD = 5
 
 
 @dataclass(frozen=True)
@@ -248,6 +255,9 @@ class Hooks:
     read_only_issue_marker: str = tracking.DEFAULT_READ_ONLY_ISSUE_MARKER
     lead_wait: LeadWait = field(default_factory=LeadWait)
     research: Research = field(default_factory=Research)
+    probe_retries: int = DEFAULT_PROBE_RETRIES
+    probe_retry_delay_seconds: float = DEFAULT_PROBE_RETRY_DELAY_SECONDS
+    probe_failure_threshold: int = DEFAULT_PROBE_FAILURE_THRESHOLD
 
 
 @dataclass(frozen=True)
@@ -443,6 +453,9 @@ def _hooks(r: Reader, value: object) -> Hooks:
             "read_only_issue_marker",
             "lead_wait",
             "research",
+            "probe_retries",
+            "probe_retry_delay_seconds",
+            "probe_failure_threshold",
         },
     )
     token = r.string(m.get("approval_token", default.approval_token), "hooks.approval_token")
@@ -494,6 +507,31 @@ def _hooks(r: Reader, value: object) -> Hooks:
             "expected a single-line ASCII marker starting with `issue:` (e.g. `issue: n/a -`)",
         )
     ro_marker = " ".join(ro_marker_raw.split()).lower()
+    probe_retries = r.integer(m.get("probe_retries", default.probe_retries), "hooks.probe_retries", minimum=0)
+    if probe_retries > MAX_PROBE_RETRIES:
+        raise r.fail("hooks.probe_retries", f"expected an integer from 0 to {MAX_PROBE_RETRIES}")
+    raw_delay = m.get("probe_retry_delay_seconds", default.probe_retry_delay_seconds)
+    if (
+        isinstance(raw_delay, bool)
+        or not isinstance(raw_delay, int | float)
+        or not math.isfinite(raw_delay)
+        or not 0.0 <= float(raw_delay) <= MAX_PROBE_RETRY_DELAY_SECONDS
+    ):
+        raise r.fail(
+            "hooks.probe_retry_delay_seconds",
+            f"expected a finite number from 0 to {MAX_PROBE_RETRY_DELAY_SECONDS}",
+        )
+    probe_retry_delay = float(raw_delay)
+    probe_failure_threshold = r.integer(
+        m.get("probe_failure_threshold", default.probe_failure_threshold),
+        "hooks.probe_failure_threshold",
+        minimum=1,
+    )
+    if probe_failure_threshold > MAX_PROBE_FAILURE_THRESHOLD:
+        raise r.fail(
+            "hooks.probe_failure_threshold",
+            f"expected an integer from 1 to {MAX_PROBE_FAILURE_THRESHOLD}",
+        )
     return Hooks(
         token,
         method,
@@ -507,6 +545,9 @@ def _hooks(r: Reader, value: object) -> Hooks:
         ro_marker,
         _lead_wait(r, m.get("lead_wait")),
         _research(r, m.get("research")),
+        probe_retries,
+        probe_retry_delay,
+        probe_failure_threshold,
     )
 
 

@@ -78,12 +78,13 @@ def agents_file(
     path: Path, a_url: str = "http://127.0.0.1:9", b_url: str = "http://127.0.0.1:9", **hooks_over: Any
 ) -> Path:
     data = agents_dict(a_url, b_url)
-    data["hooks"] = {**data.get("hooks", {}), **hooks_over}
+    # Default probe_retries=0 in test fixtures so unrelated tests probing closed loopback ports fail fast.
+    data["hooks"] = {"probe_retries": 0, **data.get("hooks", {}), **hooks_over}
     repos = dict(data.get("repos") or {})
     repos.setdefault(DEFAULT_PUBLIC_REPO, {"stage": "development", "data_class": "public"})
     data["repos"] = repos
     path.write_text(yaml.safe_dump(data))
-    path.chmod(0o600)  # a private file that carries profiles must not be group or world writable
+    path.chmod(0o600)  # a user's private file: a profile-bearing agents file must not be group or world writable
     return path
 
 
@@ -137,6 +138,7 @@ def probe_file(home: Path, agents: Path | None = None, session: str = "session-a
         doc = load_agents(agents)
     else:
         data = agents_dict()
+        data["hooks"] = {"probe_retries": 0, **data.get("hooks", {})}
         repos = dict(data.get("repos") or {})
         repos.setdefault(DEFAULT_PUBLIC_REPO, {"stage": "development", "data_class": "public"})
         data["repos"] = repos

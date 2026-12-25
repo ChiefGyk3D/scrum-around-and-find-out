@@ -29,7 +29,6 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,7 +53,15 @@ from safo.guardlog import (
 from safo.guardlog import (
     write_text as write_text,
 )
-from safo.ollama import Probe, probe
+from safo.ollama import (
+    MAX_PROBE_RETRIES,
+    MAX_PROBE_RETRY_DELAY,
+    MIN_RETRY_REMAINING_SECONDS,
+    Probe,
+    jittered_delay,
+    probe,
+)
+from safo.ollama import probe as _ollama_probe
 
 AGENT_TOOLS = ("Agent", "Task")  # the tool is Agent today and was called Task before
 BASH_TOOL = "Bash"  # the lead-never-waits rule watches this tool
@@ -63,6 +70,16 @@ LEGACY_GUARD_MATCHERS = ("Agent|Task",)  # what earlier installs wrote; a rerun 
 FORK_TYPES = ("fork",)  # a fork inherits its parent's model, so it has none to name
 LOG_LIMIT_BYTES = 4 * 1024 * 1024  # past this the log moves to log.jsonl.1 and starts again
 PROBE_TIMEOUT_SECONDS = 15
+# Headroom reserved inside PROBE_TIMEOUT_SECONDS so run_probe always finishes state persistence, repository binding,
+# pruning, and SessionStart JSON output before the host hook timeout fires. run_probe executes the Ollama probe and
+# any configured SAFO_RUNNER_STATUS command concurrently inside this same PROBE_WALL_SECONDS (12 s) wall ceiling
+# (with runner timeout plus cleanup grace capped inside PROBE_WALL_SECONDS, at most 8 s + 2 s = 10 s). A single fresh
+# SessionStart probe therefore absorbs transient switchovers up to PROBE_WALL_SECONDS (12 s); longer switchovers
+# (e.g. 15 s) fail closed on a fresh startup rather than risking host termination without saved state, while
+# established sessions can opt into `hooks.probe_failure_threshold >= 2` to bridge a single failed probe until the
+# next probe or lazy reprobe recovers.
+PROBE_WALL_MARGIN_SECONDS = 3.0
+PROBE_WALL_SECONDS = float(PROBE_TIMEOUT_SECONDS) - PROBE_WALL_MARGIN_SECONDS
 GUARD_MARGIN_SECONDS = 2  # the guard's own deadline falls this much before the host's, so its decision is written
 # The host gives the guard hook this long (the installed settings.json hook `timeout` must be this value). Room for
 # one lazy re-probe (two requests per endpoint at REPROBE_TIMEOUT_SECONDS) and, for a one-shot exemption, a key
@@ -138,45 +155,206 @@ LADDER_TEXT = (
 # -- the probe -------------------------------------------------------------------------------------
 
 
+def _probe_endpoint_with_retry(
+    endpoint: Endpoint,
+    probe_one: Callable[[Endpoint], Probe],
+    *,
+    retries: int,
+    retry_delay: float,
+    deadline: float,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> Probe:
+    """Run one endpoint probe with bounded transient retries strictly inside `deadline`."""
+    if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= MAX_PROBE_RETRIES:
+        raise ValueError(f"retries must be an integer from 0 to {MAX_PROBE_RETRIES}")
+    if (
+        isinstance(retry_delay, bool)
+        or not isinstance(retry_delay, int | float)
+        or not finite_time(retry_delay)
+        or not 0.0 <= float(retry_delay) <= MAX_PROBE_RETRY_DELAY
+    ):
+        raise ValueError(f"retry_delay must be a finite number from 0 to {MAX_PROBE_RETRY_DELAY}")
+    if probe_one is _ollama_probe:
+        return _ollama_probe(
+            endpoint,
+            retries=retries,
+            retry_delay=float(retry_delay),
+            deadline=deadline,
+            sleep=sleep,
+            clock=clock,
+        )
+    last = Probe(endpoint.id, endpoint.url, False, error="TimeoutError", attempts=1, transient=True)
+    for attempt in range(1, retries + 2):
+        if attempt > 1 and deadline - clock() <= 0.0:
+            return last
+        result = probe_one(endpoint)
+        attempts = max(result.attempts, attempt)
+        if result.reachable or not result.transient or attempt > retries:
+            return dataclasses.replace(result, attempts=attempts) if attempts != result.attempts else result
+        last = dataclasses.replace(result, attempts=attempts) if attempts != result.attempts else result
+        delay = jittered_delay(float(retry_delay), attempt - 1)
+        left = deadline - clock()
+        if left <= MIN_RETRY_REMAINING_SECONDS:
+            return last
+        delay = min(delay, max(0.0, left - MIN_RETRY_REMAINING_SECONDS))
+        if delay > 0.0:
+            sleep(delay)
+    return last
+
+
 def probe_all(
-    doc: AgentsFile, probe_one: Callable[[Endpoint], Probe] = probe, wait: float | None = None
+    doc: AgentsFile,
+    probe_one: Callable[[Endpoint], Probe] = probe,
+    wait: float | None = None,
+    *,
+    retries: int | None = None,
+    retry_delay: float | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> list[tuple[Endpoint, Probe]]:
     """Every endpoint asked at once, so a session start waits for the slowest one and not for the sum.
 
-    With `wait`, the call returns after that many seconds in all: an endpoint still unanswered then counts as
-    unreachable, and its worker (a daemon thread, which a socket timeout per read cannot bound in total) is left behind.
+    Each endpoint gets bounded transient retries (`doc.hooks.probe_retries` with jittered delay) under a hard outer
+    wall limit (`wait`, or `PROBE_WALL_SECONDS` when `wait` is None). Any worker still unanswered when the outer
+    deadline arrives is left behind as a daemon thread and counts as a transient timeout, so a slow-drip endpoint
+    cannot push SessionStart past its hook timeout.
     """
     endpoints = [e for a in doc.agents for e in a.endpoints]
     if not endpoints:
         return []
-    if wait is None:
-        with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
-            return list(zip(endpoints, pool.map(probe_one, endpoints), strict=True))
+    outer_wait = PROBE_WALL_SECONDS if wait is None else wait
+    if (
+        isinstance(outer_wait, bool)
+        or not isinstance(outer_wait, int | float)
+        or not finite_time(outer_wait)
+        or outer_wait <= 0.0
+    ):
+        raise ValueError("wait must be a positive finite number")
+    max_retries = doc.hooks.probe_retries if retries is None else retries
+    base_delay = doc.hooks.probe_retry_delay_seconds if retry_delay is None else retry_delay
+    retry_deadline = clock() + float(outer_wait)
+
+    def run_one(endpoint: Endpoint) -> Probe:
+        return _probe_endpoint_with_retry(
+            endpoint,
+            probe_one,
+            retries=max_retries,
+            retry_delay=base_delay,
+            deadline=retry_deadline,
+            sleep=sleep,
+            clock=clock,
+        )
+
     answers: list[Probe | None] = [None] * len(endpoints)
 
     def work(index: int) -> None:
         try:
-            answers[index] = probe_one(endpoints[index])
+            answers[index] = run_one(endpoints[index])
         except Exception:
             answers[index] = Probe(endpoints[index].id, endpoints[index].url, False, error="error")
 
     workers = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(len(endpoints))]
     for worker in workers:
         worker.start()
-    end = time.monotonic() + wait
     for worker in workers:
-        worker.join(max(0.0, end - time.monotonic()))
-    return [(e, a or Probe(e.id, e.url, False, error="timeout")) for e, a in zip(endpoints, answers, strict=True)]
+        worker.join(max(0.0, retry_deadline - clock()))
+    return [
+        (e, a or Probe(e.id, e.url, False, error="timeout", transient=True))
+        for e, a in zip(endpoints, answers, strict=True)
+    ]
 
 
-def probe_state(results: list[tuple[Endpoint, Probe]], when: float) -> dict[str, Any]:
-    """What the guard needs later. Reachable means a general endpoint answered; a guard-only server is not routed to."""
+def _previous_last_seen(previous: Mapping[str, Any] | None) -> float | None:
+    if not isinstance(previous, Mapping):
+        return None
+    cand = previous.get("last_seen")
+    if isinstance(cand, int | float) and not isinstance(cand, bool) and finite_time(cand):
+        return float(cand)
+    ts = previous.get("ts")
+    if (
+        previous.get("reachable") is True
+        and isinstance(ts, int | float)
+        and not isinstance(ts, bool)
+        and finite_time(ts)
+    ):
+        return float(ts)
+    return None
+
+
+def _previous_failures(previous: Mapping[str, Any] | None) -> int:
+    if not isinstance(previous, Mapping):
+        return 0
+    raw = previous.get("consecutive_failures")
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else 0
+
+
+def probe_state(
+    results: list[tuple[Endpoint, Probe]],
+    when: float,
+    *,
+    previous: Mapping[str, Any] | None = None,
+    failure_threshold: int = 1,
+    max_state_age: int | None = None,
+) -> dict[str, Any]:
+    """What the guard needs later. Reachable means a general endpoint answered; a guard-only server is not routed to.
+
+    Records `last_seen`, `retries`, and `consecutive_failures` without endpoint labels or hostnames. When
+    `failure_threshold > 1`, an already-reachable fresh state absorbs transient failed probes until consecutive
+    failures reach the threshold or `last_seen` ages past `max_state_age`.
+    """
     rows = [{"general": "general" in e.roles, "reachable": p.reachable} for e, p in results]
-    return {"ts": when, "reachable": any(r["general"] and r["reachable"] for r in rows), "endpoints": rows}
+    raw_reachable = any(r["general"] and r["reachable"] for r in rows)
+    retries = sum(max(0, p.attempts - 1) for _, p in results)
+    prev_last_seen = _previous_last_seen(previous)
+    prev_failures = _previous_failures(previous)
+    prev_reachable = isinstance(previous, Mapping) and previous.get("reachable") is True
+
+    if raw_reachable:
+        reachable = True
+        last_seen: float | None = when
+        consecutive_failures = 0
+    else:
+        consecutive_failures = prev_failures + 1
+        last_seen = prev_last_seen
+        general_probes = [p for e, p in results if "general" in e.roles]
+        transient_failure = bool(general_probes) and all(p.transient for p in general_probes)
+        threshold_ok = (
+            isinstance(failure_threshold, int) and not isinstance(failure_threshold, bool) and failure_threshold > 1
+        )
+        within_age = (
+            finite_time(when)
+            and prev_last_seen is not None
+            and when >= prev_last_seen
+            and (max_state_age is None or (when - prev_last_seen) <= max_state_age)
+        )
+        reachable = (
+            transient_failure
+            and threshold_ok
+            and prev_reachable
+            and consecutive_failures < failure_threshold
+            and within_age
+        )
+
+    return {
+        "ts": when,
+        "reachable": reachable,
+        "last_seen": last_seen,
+        "retries": retries,
+        "consecutive_failures": consecutive_failures,
+        "endpoints": rows,
+    }
 
 
 def unprobed_state(when: float) -> dict[str, Any]:
-    return {"ts": when, "reachable": False, "endpoints": []}
+    return {
+        "ts": when,
+        "reachable": False,
+        "last_seen": None,
+        "retries": 0,
+        "consecutive_failures": 0,
+        "endpoints": [],
+    }
 
 
 # The runner's read-only status command (e.g. `ssh <host> status`); unset means not applicable, never an error.
@@ -218,16 +396,26 @@ def _group_alive(pgid: int) -> bool:
     return True
 
 
-def _wait_group_gone(pgid: int) -> None:
-    deadline = time.monotonic() + RUNNER_GRACE_SECONDS
+def _wait_group_gone(pgid: int, grace: float | None = None) -> None:
+    wait_grace = float(RUNNER_GRACE_SECONDS) if grace is None else float(grace)
+    deadline = time.monotonic() + wait_grace
     while _group_alive(pgid) and time.monotonic() < deadline:
         time.sleep(0.01)
 
 
-def _probe_exit(argv: list[str], env: Mapping[str, str], *, capture_out: bool = False) -> tuple[int | None, bytes]:
+def _probe_exit(
+    argv: list[str],
+    env: Mapping[str, str],
+    *,
+    capture_out: bool = False,
+    timeout: float | None = None,
+    grace: float | None = None,
+) -> tuple[int | None, bytes]:
     """Run the status command in its own session and return (exit_code, bounded_stdout). None exit code means no clean
     answer: it timed out, exceeded RUNNER_PROBE_MAX_BYTES, or left processes running in its group after it exited.
     Nothing it started survives."""
+    wait_timeout = float(RUNNER_TIMEOUT_SECONDS) if timeout is None else float(timeout)
+    wait_grace = float(RUNNER_GRACE_SECONDS) if grace is None else float(grace)
     proc = subprocess.Popen(  # noqa: S603 - argument vector only, no shell, operator-configured status command
         argv,
         stdin=subprocess.DEVNULL,
@@ -240,7 +428,7 @@ def _probe_exit(argv: list[str], env: Mapping[str, str], *, capture_out: bool = 
     oversize = False
     chunks: list[bytes] = []
     total = 0
-    deadline = time.monotonic() + RUNNER_TIMEOUT_SECONDS
+    deadline = time.monotonic() + wait_timeout
     try:
         if capture_out and proc.stdout is not None:
             fd = proc.stdout.fileno()
@@ -277,7 +465,7 @@ def _probe_exit(argv: list[str], env: Mapping[str, str], *, capture_out: bool = 
         if oversize:
             _signal_group(proc.pid, signal.SIGTERM)
             with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=RUNNER_GRACE_SECONDS)
+                proc.wait(timeout=wait_grace)
         else:
             remaining = deadline - time.monotonic()
             if remaining > 0:
@@ -286,11 +474,11 @@ def _probe_exit(argv: list[str], env: Mapping[str, str], *, capture_out: bool = 
                 except subprocess.TimeoutExpired:
                     _signal_group(proc.pid, signal.SIGTERM)
                     with contextlib.suppress(subprocess.TimeoutExpired):
-                        proc.wait(timeout=RUNNER_GRACE_SECONDS)
+                        proc.wait(timeout=wait_grace)
             else:
                 _signal_group(proc.pid, signal.SIGTERM)
                 with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=RUNNER_GRACE_SECONDS)
+                    proc.wait(timeout=wait_grace)
     finally:
         if proc.stdout is not None:
             with contextlib.suppress(OSError):
@@ -298,7 +486,7 @@ def _probe_exit(argv: list[str], env: Mapping[str, str], *, capture_out: bool = 
         left_running = _group_alive(proc.pid)  # the leader is gone; anything it left in the group is still there
         _signal_group(proc.pid, signal.SIGKILL)
         proc.wait()  # reap the leader
-        _wait_group_gone(proc.pid)  # SIGKILL lands asynchronously: wait, bounded, for the group to empty
+        _wait_group_gone(proc.pid, wait_grace)  # SIGKILL lands asynchronously: wait, bounded, for the group to empty
     if code is None or left_running or oversize:
         return None, b""
     return code, b"".join(chunks)
@@ -369,15 +557,21 @@ def _resolve_on_path(binary: str, env: Mapping[str, str]) -> str | None:
     return None
 
 
-def probe_runner_detail(env: Mapping[str, str]) -> tuple[str, list[str]]:
+def probe_runner_detail(env: Mapping[str, str], *, max_wall: float | None = None) -> tuple[str, list[str]]:
     """Probe the configured runner (via SAFO_RUNNER_STATUS, else auto-detected ra-remote --probe when
-    ~/.config/ra-remote/backends/order exists) and return (status, [backend=state, ...])."""
+    ~/.config/ra-remote/backends/order exists) and return (status, [backend=state, ...]). When `max_wall` is given,
+    both command timeout and SIGTERM/SIGKILL cleanup grace are bounded so the full call completes inside `max_wall`."""
     raw_cmd = env.get(RUNNER_ENV, "")
     try:
         argv = shlex.split(raw_cmd)
     except ValueError:
         return RUNNER_DOWN, []  # configured, but not a command we can run
     auto_probe = False
+    wall_end: float | None = None
+    if max_wall is not None:
+        if isinstance(max_wall, bool) or not isinstance(max_wall, int | float) or not finite_time(max_wall):
+            raise ValueError("max_wall must be a non-negative finite number")
+        wall_end = time.monotonic() + float(max_wall)
     if not argv:
         if not configured_runner_backends(env):
             return RUNNER_NA, []
@@ -390,8 +584,27 @@ def probe_runner_detail(env: Mapping[str, str]) -> tuple[str, list[str]]:
         found = _resolve_on_path(argv[0], env)
         if found is not None:
             argv[0] = found
+    cmd_timeout = float(RUNNER_TIMEOUT_SECONDS)
+    grace = float(RUNNER_GRACE_SECONDS)
+    if wall_end is not None:
+        if max_wall is not None and max_wall <= 0.0:
+            return RUNNER_DOWN, []
+        remaining = wall_end - time.monotonic()
+        if remaining <= 0.0:
+            return RUNNER_DOWN, []
+        grace = min(grace, remaining / 4.0)
+        headroom = min(0.1, remaining / 8.0)
+        cmd_timeout = min(cmd_timeout, remaining - 2.0 * grace - headroom)
+        if cmd_timeout <= 0.0:
+            return RUNNER_DOWN, []
     try:
-        code, stdout = _probe_exit(argv, env, capture_out=auto_probe or "--probe" in argv)
+        code, stdout = _probe_exit(
+            argv,
+            env,
+            capture_out=auto_probe or "--probe" in argv,
+            timeout=cmd_timeout,
+            grace=grace,
+        )
     except (OSError, ValueError, subprocess.SubprocessError):
         return RUNNER_DOWN, []
     details = _parse_probe_backends(stdout) if stdout else []
@@ -402,11 +615,12 @@ def probe_runner_detail(env: Mapping[str, str]) -> tuple[str, list[str]]:
     return (RUNNER_BUSY if code == RUNNER_BUSY_EXIT else RUNNER_DOWN), details
 
 
-def runner_status(env: Mapping[str, str]) -> str:
+def runner_status(env: Mapping[str, str], *, max_wall: float | None = None) -> str:
     """Ask the configured runner status command (read-only, no shell, bounded) and classify the answer: ok, busy
     (exit 75), down (any other exit, a command that cannot start, a timeout, or processes left running) or n/a (nothing
-    configured: no error)."""
-    return probe_runner_detail(env)[0]
+    configured: no error). When `max_wall` is given, both command timeout and SIGTERM/SIGKILL cleanup grace are
+    bounded so the full call completes inside `max_wall`."""
+    return probe_runner_detail(env, max_wall=max_wall)[0]
 
 
 def latest_runner_job(env: Mapping[str, str]) -> str | None:
@@ -483,7 +697,7 @@ def runner_message(runner: str, backends: Sequence[str] = ()) -> str:
 
 def session_message(
     doc: AgentsFile | None,
-    state: dict[str, Any],
+    state: dict[str, Any] | None,
     runner: str = RUNNER_NA,
     runner_backends: Sequence[str] = (),
 ) -> str:
@@ -491,6 +705,11 @@ def session_message(
     then say. A thing not seen is reported to the owner with four choices; a hook line never approves a workaround."""
     if doc is None:
         local = "Local LLM: not checked (agents.yaml could not be read); treat it as not seen. " + NOT_SEEN_CHOICES
+    elif state is None:
+        local = (
+            "Local LLM: reachability UNKNOWN (the probe state was not updated because a newer timestamp is already "
+            "recorded); treat it as not seen. " + NOT_SEEN_CHOICES
+        )
     elif not state["reachable"]:
         local = (
             "Local LLM: UNREACHABLE from this session (off the network it lives on, or the server is down; "
@@ -621,13 +840,59 @@ def refresh_bound_repo(path: Path | None) -> None:
         touch(repo_path(path))
 
 
-def save_state(path: Path, state: dict[str, Any]) -> bool:
+def probe_state_updater(
+    results: list[tuple[Endpoint, Probe]],
+    when: float,
+    *,
+    failure_threshold: int = 1,
+    max_state_age: int | None = None,
+) -> Callable[[dict[str, Any] | None], dict[str, Any]]:
+    """Build a locked state transition callback for `save_state`.
+
+    Computes `probe_state` from the authoritative state read under the state file's lock so overlapping probes cannot
+    lose failure counts. If a slightly newer overlapping failed probe already wrote after the same `last_seen`, the
+    monotonic timestamp is preserved so this failure is still counted toward `failure_threshold` instead of dropped.
+    """
+    raw_reachable = any("general" in e.roles and p.reachable for e, p in results)
+
+    def update(previous: dict[str, Any] | None) -> dict[str, Any]:
+        effective_when = when
+        if not raw_reachable and isinstance(previous, Mapping):
+            prev_ts = previous.get("ts")
+            prev_failures = _previous_failures(previous)
+            prev_last_seen = _previous_last_seen(previous)
+            if (
+                prev_failures > 0
+                and isinstance(prev_ts, int | float)
+                and not isinstance(prev_ts, bool)
+                and finite_time(prev_ts)
+                and finite_time(when)
+                and float(prev_ts) > when
+                and (prev_last_seen is None or when >= prev_last_seen)
+            ):
+                effective_when = float(prev_ts)
+        return probe_state(
+            results,
+            effective_when,
+            previous=previous,
+            failure_threshold=failure_threshold,
+            max_state_age=max_state_age,
+        )
+
+    return update
+
+
+def save_state(
+    path: Path,
+    state: dict[str, Any] | Callable[[dict[str, Any] | None], dict[str, Any]],
+) -> bool:
     with file_lock(path.with_name(path.name + ".lock")):
         previous = read_state(path)
-        if previous and previous["ts"] > state["ts"]:
+        resolved = state(previous) if callable(state) else state
+        if previous and previous["ts"] > resolved["ts"]:
             return False
         try:
-            write_text(path, json.dumps(state, sort_keys=True))
+            write_text(path, json.dumps(resolved, sort_keys=True))
         except (OSError, ValueError):
             # Never leave a formerly reachable result active after a failed refresh.
             path.unlink(missing_ok=True)
@@ -697,8 +962,21 @@ def reprobe(
             return None
         started = time.monotonic()
         results = probe_all(doc, lambda endpoint: probe(endpoint, timeout), wait=2 * timeout + REPROBE_SLACK_SECONDS)
-        state = probe_state(results, now + time.monotonic() - started)  # completion time, as at SessionStart
-        return state if save_state(path, state) else None
+        completed = now + time.monotonic() - started  # completion time, as at SessionStart
+        updater = probe_state_updater(
+            results,
+            completed,
+            failure_threshold=doc.hooks.probe_failure_threshold,
+            max_state_age=doc.hooks.max_state_age_seconds,
+        )
+        written: dict[str, Any] | None = None
+
+        def capture(previous: dict[str, Any] | None) -> dict[str, Any]:
+            nonlocal written
+            written = updater(previous)
+            return written
+
+        return written if save_state(path, capture) else None
     except Exception:
         return None
 
