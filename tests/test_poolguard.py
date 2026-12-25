@@ -236,7 +236,7 @@ def test_strict_primary_requires_valid_reset(env: Env, seconds: object) -> None:
 
 
 def test_strict_first_hour_spills_at_real_pace(env: Env) -> None:
-    env.write_config(fail_closed_on_missing=True)
+    env.write_config(fail_closed_on_missing=True, primary_pace_min_elapsed_seconds=0)
     doc = snapshot(gemini=1)
     doc["quota"]["antigravity"]["gemini_weekly"]["resets_in_s"] = 7 * DAY - 1800
     env.write_snapshot(doc)
@@ -245,6 +245,119 @@ def test_strict_first_hour_spills_at_real_pace(env: Env) -> None:
     assert data["recommended"] == "agy-sonnet-3p"
     code, _, err = env.run(agent("inherit"))
     assert code == 2 and "3.36x" in err and "implementer-sonnet" in err
+
+
+def _damp_usage(weekly: float, elapsed_s: float, *, five: float = 5.0, sonnet: float = 5.0) -> poolguard.Usage:
+    return {
+        "agy-gemini": {"weekly": weekly, "five_hour": five, "resets_in_s": float(7 * DAY) - elapsed_s},
+        "agy-sonnet-3p": {"weekly": sonnet, "five_hour": 0.0},
+    }
+
+
+def test_damped_pace_numbers() -> None:
+    week = {"weekly": 9.0, "resets_in_s": float(7 * DAY) - 15 * 3600}
+    assert poolguard.weekly_pace(week, min_elapsed_seconds=DAY) == pytest.approx(0.63)
+    assert poolguard.weekly_pace(week) == pytest.approx(9 * 168 / (100 * 15))
+    reset = {"weekly": 1.0, "resets_in_s": float(7 * DAY)}
+    assert poolguard.weekly_pace(reset, min_elapsed_seconds=DAY) == pytest.approx(0.07)
+    assert poolguard.weekly_pace(reset) == float("inf")
+    runaway = {"weekly": 15.0, "resets_in_s": float(7 * DAY) - 3600}
+    assert poolguard.weekly_pace(runaway, min_elapsed_seconds=DAY) == pytest.approx(1.05)
+    mid = {"weekly": 40.0, "resets_in_s": 3.5 * DAY}
+    assert poolguard.weekly_pace(mid, min_elapsed_seconds=DAY) == poolguard.weekly_pace(mid) == pytest.approx(0.8)
+
+
+def test_post_reset_early_window_is_not_spilled() -> None:
+    cfg = poolguard.Config()
+    usage = _damp_usage(9.0, 15 * 3600, five=21.0, sonnet=18.0)
+    assert poolguard.recommend(cfg, usage) == "agy-gemini"
+    assert poolguard.judge_pool(cfg, usage, "agy-gemini") == poolguard.ALLOW
+    raw = poolguard.Config(primary_pace_min_elapsed_seconds=0)
+    assert poolguard.judge_pool(raw, usage, "agy-gemini").kind == "deny"
+
+
+def test_reset_boundary_is_finite_and_allowed() -> None:
+    cfg = poolguard.Config()
+    usage = _damp_usage(1.0, 0.0)
+    pace = poolguard.weekly_pace(usage["agy-gemini"], min_elapsed_seconds=cfg.primary_pace_min_elapsed_seconds)
+    assert pace is not None and pace < 1.0
+    assert poolguard.judge_pool(cfg, usage, "agy-gemini") == poolguard.ALLOW
+    out = poolguard.status_json(cfg, usage)
+    assert json.loads(out)["pools"]["agy-gemini"]["pace"] == 0.07
+    assert "0.07x" in poolguard.status_text(cfg, usage)
+
+
+def test_status_damping_applies_only_to_primary_pool() -> None:
+    cfg = poolguard.Config()
+    window = {"weekly": 9.0, "five_hour": 10.0, "resets_in_s": float(7 * DAY - 15 * 3600)}
+    usage: Any = {"agy-gemini": dict(window), "agy-sonnet-3p": dict(window)}
+    pools = json.loads(poolguard.status_json(cfg, usage))["pools"]
+    assert pools["agy-gemini"]["pace"] == 0.63
+    assert pools["agy-sonnet-3p"]["pace"] == 1.01
+    text = poolguard.status_text(cfg, usage)
+    gemini = next(line for line in text.splitlines() if line.startswith("agy-gemini"))
+    sonnet = next(line for line in text.splitlines() if line.startswith("agy-sonnet-3p"))
+    assert "0.63x" in gemini
+    assert "1.01x" in sonnet
+
+
+def test_day_one_runaway_burn_still_spills() -> None:
+    cfg = poolguard.Config()
+    usage = _damp_usage(15.0, 3600)
+    assert poolguard.recommend(cfg, usage) == "agy-sonnet-3p"
+    verdict = poolguard.judge_pool(cfg, usage, "agy-gemini")
+    assert verdict.kind == "deny" and "1.05x" in verdict.message
+
+
+def test_zero_min_elapsed_restores_raw_pace() -> None:
+    cfg = poolguard.parse_config({"primary_pace_min_elapsed_seconds": 0})
+    usage = _damp_usage(1.0, 0.0)
+    assert poolguard.judge_pool(cfg, usage, "agy-gemini").kind == "deny"
+
+
+def test_min_weekly_pct_floor_applies_to_pace_only() -> None:
+    base: dict[str, Any] = {"primary_pace_min_elapsed_seconds": 0}
+    usage = _damp_usage(10.0, 3600)
+    assert poolguard.judge_pool(poolguard.parse_config(base), usage, "agy-gemini").kind == "deny"
+    floored = poolguard.parse_config({**base, "primary_pace_min_weekly_pct": 15.0})
+    assert poolguard.judge_pool(floored, usage, "agy-gemini") == poolguard.ALLOW
+    assert poolguard.recommend(floored, usage) == "agy-gemini"
+    hot = _damp_usage(10.0, 3600, five=85.0, sonnet=20.0)
+    assert poolguard.judge_pool(floored, hot, "agy-gemini").kind == "deny"
+    locked = _damp_usage(96.0, 3600, five=1.0, sonnet=20.0)
+    pinned = poolguard.parse_config({**base, "primary_pace_min_weekly_pct": 100.0})
+    assert poolguard.judge_pool(pinned, locked, "agy-gemini").kind == "deny"
+
+
+def test_pace_damping_config_defaults() -> None:
+    cfg = poolguard.parse_config({})
+    assert cfg.primary_pace_min_elapsed_seconds == DAY and cfg.primary_pace_min_weekly_pct == 0.0
+    cfg = poolguard.parse_config({"primary_pace_min_elapsed_seconds": 7 * DAY, "primary_pace_min_weekly_pct": 100})
+    assert cfg.primary_pace_min_elapsed_seconds == 7 * DAY and cfg.primary_pace_min_weekly_pct == 100.0
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("primary_pace_min_elapsed_seconds", True),
+        ("primary_pace_min_elapsed_seconds", -1),
+        ("primary_pace_min_elapsed_seconds", 7 * DAY + 1),
+        ("primary_pace_min_elapsed_seconds", 1.5),
+        ("primary_pace_min_elapsed_seconds", float("nan")),
+        ("primary_pace_min_elapsed_seconds", "60"),
+        ("primary_pace_min_weekly_pct", True),
+        ("primary_pace_min_weekly_pct", -0.1),
+        ("primary_pace_min_weekly_pct", 100.1),
+        ("primary_pace_min_weekly_pct", float("nan")),
+    ],
+)
+def test_invalid_pace_damping_config_fails_closed(env: Env, key: str, value: object) -> None:
+    with pytest.raises(poolguard.ConfigError):
+        poolguard.parse_config({key: value})
+    env.cfg_path.write_text(json.dumps({"mode": "off", key: value}))
+    env.cfg_path.chmod(0o600)
+    assert env.run(bash("pytest"))[0] == 2
+    assert env.run(b"", "--status")[0] == 2
 
 
 def test_pace_at_reset() -> None:
@@ -272,7 +385,7 @@ def test_antigravity_returns_to_gemini_while_codex_runs_in_parallel() -> None:
 
 @pytest.mark.parametrize(("weekly", "remaining"), [(50.0, 3.5 * DAY), (7.0, 562464)])
 def test_ranked_spillover_overrides_spread_at_pace_limit(weekly: float, remaining: float) -> None:
-    cfg = poolguard.Config()
+    cfg = poolguard.Config(primary_pace_min_elapsed_seconds=0)
     usage = {
         "agy-gemini": {"weekly": weekly, "resets_in_s": remaining, "five_hour": 5.0},
         "agy-sonnet-3p": {"weekly": 30.0, "five_hour": 5.0},
@@ -283,7 +396,10 @@ def test_ranked_spillover_overrides_spread_at_pace_limit(weekly: float, remainin
     verdict = poolguard.judge_pool(cfg, usage, "agy-gemini")
     assert verdict.kind == "deny" and "implementer-sonnet" in verdict.message
     assert poolguard.judge_pool(cfg, usage, "agy-sonnet-3p") == poolguard.ALLOW
-    reordered = poolguard.Config(worker_pools=("agy-gemini", "codex-general", "agy-sonnet-3p"))
+    reordered = poolguard.Config(
+        worker_pools=("agy-gemini", "codex-general", "agy-sonnet-3p"),
+        primary_pace_min_elapsed_seconds=0,
+    )
     assert poolguard.recommend(reordered, usage) == "codex-general"
     usage["agy-sonnet-3p"]["weekly"] = cfg.weekly_high_pct
     assert poolguard.recommend(cfg, usage) == "codex-general"
@@ -363,7 +479,7 @@ def test_hot_below_lockdown_with_no_cool_pool() -> None:
 
 
 def test_hot_spillover_returns_to_primary_but_never_to_an_over_pace_pool() -> None:
-    cfg = poolguard.Config()
+    cfg = poolguard.Config(primary_pace_min_elapsed_seconds=0)
     usage = {
         "agy-gemini": {"weekly": 11.0, "five_hour": 10.0, "resets_in_s": 5.1 * DAY},
         "agy-sonnet-3p": {"weekly": 46.0, "five_hour": 85.0},

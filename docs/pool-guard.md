@@ -74,9 +74,14 @@ Halfway through the week, 40% used gives a pace of 0.80 and 50% gives 1.00.
   If none qualify, the existing allow and missing-data rules apply.
 
 The guard reads the weekly reset from `resets_in_s` (seconds remaining), `reset_time` (ISO 8601), or
-`resets_at` (Unix epoch seconds). Pace applies immediately. Using 1% in the first 30 minutes gives 3.36x
-and triggers spillover at the default limit. At the exact reset, zero usage gives 0.0x and positive usage
-counts as over pace. JSON omits an infinite pace.
+`resets_at` (Unix epoch seconds). Right after a weekly reset, usage over a tiny elapsed time makes the raw pace
+spike, so the guard floors elapsed time at `primary_pace_min_elapsed_seconds` (default 86400, one day). With
+the default, 9% used 15 hours in is 0.63x (not over pace), 1% at the exact reset is 0.07x (not infinite), and
+15% used one hour in is 1.05x and still spills over. From 24 hours on, the pace is the exact linear pace.
+Set `primary_pace_min_elapsed_seconds` to 0 for the raw behavior, where 1% in the first 30 minutes is 3.36x
+and positive usage at the exact reset is infinite (JSON omits an infinite pace). The optional
+`primary_pace_min_weekly_pct` (default 0) keeps weekly pace alone from marking the primary over pace while its
+weekly usage is below that percentage. Hot 5h windows and lockdown ignore both settings.
 Missing or invalid reset data and `primary_pool` set to `null` leave launch decisions to raw usage rules
 unless strict telemetry checks block the launch. Recommendations use the coolest eligible worker that would pass the weekly check.
 
@@ -122,7 +127,8 @@ environment override. An absent file means the defaults. A present file must be 
 no group or other bits (0600), at most 32 KiB, strict JSON, with only these keys: `mode` (`block`, `warn`, `off`),
 `spread_pct`, `five_hour_hot_pct`, `five_hour_cool_pct`, `weekly_high_pct`, `stale_seconds`, `snapshot_path`,
 `fail_closed_on_missing`, `exempt_subagents`, `worker_pools`, `disabled_pools`, `primary_pool`,
-and `primary_pace_limit`. Anything else fails closed (exit 2) in every mode,
+`primary_pace_limit`, `primary_pace_min_elapsed_seconds` (integer, 0 to 604800) and
+`primary_pace_min_weekly_pct` (0 to 100). Anything else fails closed (exit 2) in every mode,
 as does an unreadable hook event.
 
 The default routing settings are shown below. Choose a configured worker as `primary_pool` or use JSON `null`
@@ -132,7 +138,9 @@ to disable the preference. The pace limit must be a finite number greater than z
 {
   "worker_pools": ["agy-gemini", "agy-sonnet-3p", "codex-general"],
   "primary_pool": "agy-gemini",
-  "primary_pace_limit": 1.0
+  "primary_pace_limit": 1.0,
+  "primary_pace_min_elapsed_seconds": 86400,
+  "primary_pace_min_weekly_pct": 0.0
 }
 ```
 
