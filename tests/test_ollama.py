@@ -3,6 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import socket
+import threading
+import time
+from collections.abc import Callable, Iterator
+
 import pytest
 
 from agentsdata import A_MODELS, agents_with
@@ -90,6 +96,25 @@ def test_a_probe_answer_that_is_huge_or_not_json_is_unreachable_not_a_crash(raw:
         assert not result.reachable and result.available == ()
 
 
+@pytest.mark.parametrize("raw", [b'{"models": 1}', b'{"models": "not-a-list"}', b'{"models": {"name": "m"}}'])
+def test_a_probe_answer_with_non_list_models_returns_empty_without_crashing(raw: bytes) -> None:
+    with FakeOllama(A_MODELS, A_MODELS).serve() as server:
+        server.raw_reply = raw
+        result = probe(endpoint(server.url))
+        assert result.reachable
+        assert result.available == ()
+        assert result.loaded == ()
+        assert result.loaded_contexts == ()
+
+
+def test_malformed_bracketed_endpoint_url_is_refused_in_request() -> None:
+    malformed = Endpoint("x", "http://[::1:11434", ("general",), ("m",), 4096, False)
+    result = probe(malformed)
+    assert not result.reachable and result.error == "BlockedDestinationError"
+    with pytest.raises(EndpointUnreachableError, match="destination"):
+        generate(malformed, A_MODELS[0], "x", think=False, num_ctx=8192, timeout=2)
+
+
 def test_a_generate_answer_that_is_not_json_is_an_api_error_not_a_bare_exception() -> None:
     with FakeOllama(A_MODELS, A_MODELS).serve() as server:
         server.raw_reply = b"<html>proxy error</html>"
@@ -115,3 +140,138 @@ def test_a_proxy_in_the_environment_is_not_used(monkeypatch: pytest.MonkeyPatch)
     with FakeOllama(A_MODELS, A_MODELS).serve() as server:
         assert probe(endpoint(server.url)).reachable
         assert len(server.requests) == 2
+
+
+@contextlib.contextmanager
+def _raw_loopback_server(serve_conn: Callable[[socket.socket, threading.Event], None]) -> Iterator[str]:
+    """Minimal loopback TCP server that runs `serve_conn` on each accepted socket and stops cleanly on exit."""
+    stop = threading.Event()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    listener.settimeout(0.05)
+    port = listener.getsockname()[1]
+    workers: list[threading.Thread] = []
+
+    def accept_loop() -> None:
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+
+            def run(sock: socket.socket = conn) -> None:
+                try:
+                    with sock:
+                        sock.settimeout(0.5)
+                        with contextlib.suppress(OSError):
+                            sock.recv(4096)
+                        serve_conn(sock, stop)
+                except OSError:
+                    pass
+
+            t = threading.Thread(target=run, daemon=True)
+            workers.append(t)
+            t.start()
+
+    thread = threading.Thread(target=accept_loop, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        stop.set()
+        listener.close()
+        thread.join(timeout=2.0)
+        for t in workers:
+            t.join(timeout=1.0)
+
+
+def test_slow_drip_content_length_body_is_bounded_by_single_monotonic_deadline() -> None:
+    payload = b'{"models": [], "response": "' + b"a" * 40 + b'"}'
+
+    def drip_body(sock: socket.socket, stop: threading.Event) -> None:
+        headers = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n" + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+        )
+        sock.sendall(headers)
+        for byte in payload:
+            if stop.wait(0.04):
+                return
+            sock.sendall(bytes([byte]))
+
+    with _raw_loopback_server(drip_body) as url:
+        started = time.monotonic()
+        result = probe(endpoint(url), timeout=0.25)
+        elapsed = time.monotonic() - started
+        assert not result.reachable and result.error == "TimeoutError"
+        assert elapsed < 1.0, f"slow-drip probe took {elapsed:.2f}s past 0.25s deadline"
+
+        started = time.monotonic()
+        with pytest.raises(EndpointUnreachableError, match="TimeoutError"):
+            generate(endpoint(url), A_MODELS[0], "x", think=False, num_ctx=8192, timeout=0.25)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0, f"slow-drip generate took {elapsed:.2f}s past 0.25s deadline"
+
+
+def test_slow_drip_chunked_response_is_bounded_by_single_monotonic_deadline() -> None:
+    def drip_chunked(sock: socket.socket, stop: threading.Event) -> None:
+        sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
+        for _ in range(40):
+            if stop.wait(0.04):
+                return
+            sock.sendall(b"1\r\na\r\n")
+        sock.sendall(b"0\r\n\r\n")
+
+    with _raw_loopback_server(drip_chunked) as url:
+        started = time.monotonic()
+        result = probe(endpoint(url), timeout=0.25)
+        elapsed = time.monotonic() - started
+        assert not result.reachable and result.error == "TimeoutError"
+        assert elapsed < 1.0, f"slow-drip chunked probe took {elapsed:.2f}s past 0.25s deadline"
+
+        started = time.monotonic()
+        with pytest.raises(EndpointUnreachableError, match="TimeoutError"):
+            generate(endpoint(url), A_MODELS[0], "x", think=False, num_ctx=8192, timeout=0.25)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0, f"slow-drip chunked generate took {elapsed:.2f}s past 0.25s deadline"
+
+
+def test_slow_drip_response_headers_are_bounded_by_single_monotonic_deadline() -> None:
+    def drip_headers(sock: socket.socket, stop: threading.Event) -> None:
+        sock.sendall(b"HTTP/1.1 200 OK\r\n")
+        for i in range(40):
+            if stop.wait(0.04):
+                return
+            sock.sendall(f"X-Pad-{i}: value\r\n".encode("ascii"))
+        sock.sendall(b"Content-Length: 2\r\n\r\n{}")
+
+    with _raw_loopback_server(drip_headers) as url:
+        started = time.monotonic()
+        result = probe(endpoint(url), timeout=0.25)
+        elapsed = time.monotonic() - started
+        assert not result.reachable and result.error == "TimeoutError"
+        assert elapsed < 1.0, f"slow-drip headers probe took {elapsed:.2f}s past 0.25s deadline"
+
+
+def test_probe_shares_one_deadline_across_both_get_requests() -> None:
+    with FakeOllama(A_MODELS, A_MODELS).serve() as server:
+        server.stall_seconds = 0.22
+        started = time.monotonic()
+        result = probe(endpoint(server.url), timeout=0.30)
+        elapsed = time.monotonic() - started
+        assert not result.reachable and result.error == "TimeoutError"
+        assert elapsed < 1.0, f"shared probe deadline took {elapsed:.2f}s past 0.30s"
+
+
+@pytest.mark.parametrize("bad_timeout", [0.0, -1.0, float("nan"), float("inf")])
+def test_non_positive_or_non_finite_timeout_fails_closed_without_connecting(bad_timeout: float) -> None:
+    with FakeOllama(A_MODELS, A_MODELS).serve() as server:
+        result = probe(endpoint(server.url), timeout=bad_timeout)
+        assert not result.reachable and result.error == "TimeoutError"
+        with pytest.raises(EndpointUnreachableError, match="TimeoutError"):
+            generate(endpoint(server.url), A_MODELS[0], "x", think=False, num_ctx=8192, timeout=bad_timeout)
+        assert server.requests == []
