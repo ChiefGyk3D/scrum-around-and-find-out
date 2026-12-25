@@ -35,12 +35,19 @@ def would_block(home: Path) -> str:
 @pytest.mark.parametrize(
     ("command", "cwd", "expected"),
     [
-        ("git clean -fdx", "/home/u/.local/share/reach-around-dev", True),
-        ("git clean -fdx", "/home/u/.local/share/reach-around-dev/agents/a/work", True),
-        ("git clean -fdx", "/tmp/claude-1000/p/s/scratchpad", True),
-        ("git clean -fdx", "/home/u/src/repo", False),
-        ("git clean -fdx", "/home/u", True),  # the parent of a zone: a relative path reaches one without naming it
-        ("git clean -fdx", None, False),
+        ("mv a b", "/home/u/.local/share/reach-around-dev", True),
+        ("mv a b", "/home/u/.local/share/reach-around-dev/agents/a/work", True),
+        ("mv a b", "/tmp/claude-1000/p/s/scratchpad", True),
+        ("mv a b", "/home/u/src/repo", False),
+        ("mv a b", "/home/u", True),  # the parent of a zone: a relative path reaches one without naming it
+        ("mv a b", None, False),
+        # Destructive Git commands open the gate even outside zones so `.git/config` `core.worktree` is checked (R8-2),
+        # while read-only Git builtins still widen only when cwd is in or above a zone.
+        ("git clean -fdx", "/home/u/src/repo", True),
+        ("git clean -fdx", None, True),
+        ("git status", "/home/u/.local/share/reach-around-dev", True),
+        ("git status", "/home/u/src/repo", False),
+        ("git status", None, False),
     ],
 )
 def test_the_gate_widens_when_the_cwd_is_inside_a_zone(command: str, cwd: str | None, expected: bool) -> None:

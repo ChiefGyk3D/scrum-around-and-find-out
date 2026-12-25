@@ -16,8 +16,9 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from safo import bounded, gemini, geminisign
+from safo import bounded, gemini, geminisign, trust
 from safo.broker.records import parse_stamp
+from safo.errors import ConfigError
 
 CHALLENGE_LIFE_MINUTES = 15
 USED_LOG = "used-nonces"
@@ -102,10 +103,9 @@ class Store:
 
     def __init__(self, directory: Path, signers: Path, revoked: Path) -> None:
         self.last_replay_skipped = False
-        self.directory = Path(directory)
+        self.directory = Path(directory).absolute()
         self.trust = geminisign.Trust(signers, revoked)
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with self._directory() as fd:
+        with self._directory(create=True) as fd:
             for name in ("consumed", "pending"):
                 with suppress(FileExistsError):
                     os.mkdir(name, 0o700, dir_fd=fd)
@@ -119,11 +119,39 @@ class Store:
         if not kind or info.st_uid != os.getuid() or info.st_mode & 0o077 or (not directory and info.st_nlink != 1):
             raise ValueError("unsafe approval state")
 
-    @contextmanager
-    def _directory(self) -> Iterator[int]:
-        fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    def _open_directory(self, *, create: bool) -> int:
+        """Only descend or create beneath a checked, pinned parent."""
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        parts = self.directory.parts
+        if ".." in parts:
+            raise StoreUnavailable("unsafe approval state")
+        fd = None
         try:
+            fd = os.open("/", flags)
+            for name in parts[1:]:
+                trust._check_directory(fd, allow_private_group=True)
+                try:
+                    child = os.open(name, flags, dir_fd=fd)
+                except FileNotFoundError:
+                    if not create:
+                        raise
+                    with suppress(FileExistsError):
+                        os.mkdir(name, 0o700, dir_fd=fd)
+                    child = os.open(name, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            trust._check_directory(fd, allow_private_group=True)
             self._check(fd, True)
+        except (ConfigError, OSError, ValueError) as exc:
+            if fd is not None:
+                os.close(fd)
+            raise StoreUnavailable("unsafe approval state") from exc
+        return fd
+
+    @contextmanager
+    def _directory(self, *, create: bool = False) -> Iterator[int]:
+        fd = self._open_directory(create=create)
+        try:
             deadline = time.monotonic() + 0.5
             while True:
                 try:
@@ -292,7 +320,7 @@ class Store:
     def _used_read(fd: int) -> frozenset[str]:
         try:
             try:
-                file = os.open(USED_LOG, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                file = os.open(USED_LOG, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
             except FileNotFoundError:
                 return frozenset()
             try:
@@ -303,7 +331,7 @@ class Store:
                 if data and not data.endswith("\n"):
                     raise ValueError
                 lines = data.split("\n")
-                if any(line and re.fullmatch(r"[0-9a-f]{32}", line) is None for line in lines):
+                if any(line and _NONCE.fullmatch(line) is None for line in lines):
                     raise ValueError
                 return frozenset(line for line in lines if line)
             finally:
@@ -313,7 +341,9 @@ class Store:
 
     @staticmethod
     def _used_append(fd: int, nonce: str) -> None:
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        if _NONCE.fullmatch(nonce) is None:
+            raise ValueError("invalid approval nonce")
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
         file = os.open(USED_LOG, flags, 0o600, dir_fd=fd)
         try:
             Store._check(file)

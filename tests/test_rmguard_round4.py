@@ -89,7 +89,7 @@ GIT_ALLOWED = [
     ("git diff", DEV),
     ("git add -A", DEV),
     ("git commit -qm x", DEV),
-    ("git push -q origin main", DEV),
+    ("git push -q origin main", f"{DEV}/repo"),
     ("git fetch -q", DEV),
     ("git branch -a", DEV),
     ("git clean -n", DEV),
@@ -113,6 +113,7 @@ def test_git_allowed(command: str, cwd: str, tmp_path: Path, monkeypatch: pytest
     home = str(tmp_path.resolve())
     dev = tmp_path.resolve() / ".local/share/reach-around-dev"
     (dev / "repo" / ".git").mkdir(parents=True)
+    (dev / "repo" / ".git" / "config").write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n')
     for name in list(os.environ):
         if name.startswith(("GIT_", "LD_")) or name in {"EDITOR", "VISUAL", "PAGER", "SSH_ASKPASS"}:
             monkeypatch.delenv(name, raising=False)
@@ -256,23 +257,20 @@ def test_thousands_of_assignment_words_are_scanned_in_linear_time() -> None:
         assert rmguard.check(command, HOME, "/work") is None
 
 
-def test_an_oversized_command_is_decided_by_its_head() -> None:
-    big = rmguard.MAX_SCAN_CHARS
-    filler = "echo " + "x" * (big * 2)
-    assert (
-        rmguard.check(f"{filler}; rm -rf {DEV}/a", HOME, "/work") is None
-    )  # the delete word is past the head: allowed
-    assert rmguard.check(f"rm -rf {DEV}/a; {filler}", HOME, "/work") is not None  # in the head: denied
-    assert rmguard.check(f"ls {DEV}; {filler}", HOME, "/work") is not None  # a zone word in the head: denied
-    assert rmguard.check(filler, HOME, "/work") is None  # nothing in the head: allowed
-    assert rmguard.check(filler, HOME, DEV) is not None  # the cwd is in a zone: denied
+def test_oversized_commands_are_denied_when_evaluated() -> None:
+    filler = "echo " + "x" * (rmguard.MAX_SCAN_CHARS * 2)
+    assert deny(f"{filler}; rm -rf {DEV}/a", "/work")
+    assert deny(f"rm -rf {DEV}/a; {filler}", "/work")
+    assert deny(f"ls {DEV}; {filler}", "/work")
+    assert not deny(filler, "/work")
+    assert deny(filler, DEV)
 
 
-def test_an_oversized_allow_is_logged(tmp_path: Path) -> None:
+def test_an_oversized_denial_is_logged_in_warn_mode(tmp_path: Path) -> None:
     filler = "echo " + "x" * (rmguard.MAX_SCAN_CHARS * 2)
     event = json.dumps({"tool_name": "Bash", "cwd": "/work", "tool_input": {"command": filler + "; rm -rf /x/y"}})
-    assert rmguard.main([], io.StringIO(event), str(tmp_path)) == 0
-    assert "too large" in tmp_path.joinpath(*LEAD, "rmguard-error.log").read_text()
+    assert rmguard.main(["--mode", "warn"], io.StringIO(event), str(tmp_path)) == 0
+    assert "too large" in tmp_path.joinpath(*LEAD, "rmguard-warn.log").read_text()
 
 
 # -- 7: the integrity self-check in warn mode ----------------------------------------------------------------------
@@ -391,13 +389,14 @@ def test_truncating_redirects_below_an_agent_root_and_in_the_scratchpad_are_allo
     assert rmguard.check(f"echo x > {dev}/a.log", home, "/") is not None
 
 
-def test_a_redirect_target_with_an_unknown_tail_below_the_agent_folder_or_scratchpad_is_allowed() -> None:
+def test_a_redirect_target_with_an_unknown_tail_near_a_zone_fails_closed() -> None:
     pad = "/tmp/claude-1000/-home-u/abc/scratchpad"
-    assert not deny(f"ls {DEV}/x; echo y > {pad}/$NAME", "/work")
-    assert not deny(f"ls {DEV}/x; echo y > {AGENT}/work/$NAME", "/work")
+    assert deny(f"ls {DEV}/x; echo y > {pad}/$NAME", "/work")
+    assert deny(f"ls {DEV}/x; echo y > {AGENT}/work/$NAME", "/work")
     assert deny(f"ls {DEV}/x; echo y > {DEV}/$NAME", "/work")
     assert deny(f"ls {DEV}/x; echo y > $LOG", "/work")
     assert deny(f"ls {DEV}/x; echo y > {AGENT}/../$NAME", "/work")  # a `..` in the written part is never trusted
+    assert not deny(f"NAME=out.log; ls {DEV}/x; echo y > {AGENT}/work/$NAME", "/work")
 
 
 def test_the_attached_short_forms_of_git_dash_c_and_tar_dash_c_are_followed() -> None:

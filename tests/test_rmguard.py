@@ -7,13 +7,15 @@ import io
 import json
 import os
 import stat
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from safo import rmguard, trust
+from safo import bounded, rmguard, trust
 
 HOME = "/home/u"
 DEV = f"{HOME}/.local/share/reach-around-dev"
@@ -360,13 +362,62 @@ def run_hook(raw: str, capsys: pytest.CaptureFixture[str], argv: list[str] | Non
     return str(parsed["hookSpecificOutput"]["permissionDecisionReason"])
 
 
+def test_raw_stdin_stops_at_first_excess_byte(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    path = tmp_path / "event"
+    path.write_bytes(b" " * (bounded.MAX_BYTES + 100) + b"{}")
+    with path.open() as stream:
+        monkeypatch.setattr(sys, "stdin", stream)
+        assert rmguard.main([], home=str(tmp_path)) == 0
+        assert stream.tell() == bounded.MAX_BYTES + 1
+    answer = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert answer["permissionDecision"] == "deny"
+    assert "too large" in answer["permissionDecisionReason"]
+
+
+def test_hook_event_limit_counts_utf8_bytes(capsys: pytest.CaptureFixture[str]) -> None:
+    raw = json.dumps({"text": "é"}, ensure_ascii=False)
+    raw += " " * (bounded.MAX_BYTES - len(raw.encode("utf-8")))
+    assert run_hook(raw, capsys) == ""
+    assert "too large" in run_hook(raw + " ", capsys)
+
+
+def test_stalled_stdin_denied(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    reader, writer = os.pipe()
+    with os.fdopen(reader) as stream, os.fdopen(writer, "wb", buffering=0) as sender:
+        sender.write(b"{")
+        monkeypatch.setattr(sys, "stdin", stream)
+        monkeypatch.setattr(rmguard, "TIMEOUT_SECONDS", 0.05)
+        # Release the reader even if the hook loses its deadline.
+        fallback = threading.Timer(2, sender.close)
+        fallback.start()
+        try:
+            assert rmguard.main([], home=str(tmp_path)) == 0
+        finally:
+            fallback.cancel()
+            fallback.join(timeout=2)
+    answer = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert answer["permissionDecision"] == "deny"
+    assert "timed out" in answer["permissionDecisionReason"]
+
+
+def test_oversized_delete_after_benign_prefix_is_denied(capsys: pytest.CaptureFixture[str]) -> None:
+    prefix = "echo " + "x" * 65_536
+    command = f"{prefix}; rm -rf {DEV}/logs"
+    assert rmguard.check(command, HOME, "/work") is not None
+    assert "too large" in run_hook(event(command, "/work"), capsys)
+
+
 def test_hook_denies_the_damage_command_with_a_message_that_says_what_to_do(capsys: pytest.CaptureFixture[str]) -> None:
     reason = run_hook(event(DAMAGE, "/home/u"), capsys)
     assert "per-agent folder" in reason
     assert "agents/<issue>-<role>" in reason
     assert "EXACT path" in reason
     assert "owner" in reason and "batch" in reason
-    assert "—" not in reason  # no em dash
+    assert "\u2014" not in reason  # no em dash
 
 
 def test_hook_allows_the_own_folder_command(capsys: pytest.CaptureFixture[str]) -> None:
@@ -495,7 +546,8 @@ def read_log(home: Path, name: str) -> list[str]:
 def test_warn_mode_never_blocks_and_logs_one_redacted_line(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     home = str(tmp_path)
     dev = f"{home}/.local/share/reach-around-dev"
-    command = f"TOKEN=abc123secret rm -rf {dev}/*.log ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 --password=hunter2"
+    fake_token = "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    command = f"TOKEN=abc123secret rm -rf {dev}/*.log {fake_token} --password=hunter2"
     assert run_hook(event(command), capsys, ["--mode", "warn"], home) == ""
     (line,) = read_log(tmp_path, "rmguard-warn.log")
     stamp, mode, reason, shown = line.split("\t", 3)
@@ -565,7 +617,144 @@ def test_the_guard_bites_a_negative_control() -> None:
     assert rmguard.check("rm -rf *.py *.log", HOME, DEV) is not None
 
 
-# SAFO#1183: per-worktree git operations at an agent folder root are not a removal of that root.
+@pytest.mark.parametrize("driver", ["smudge", "process", "clean"])
+@pytest.mark.parametrize("action", ["clone /repo", "checkout topic", "worktree add other"])
+def test_git_filter_program(driver: str, action: str) -> None:
+    assert rmguard.check(f"git {action}", HOME, "/work") is None
+    command = f"git -c filter.demo.{driver}='rm -rf {DEV}/logs' {action}"
+    assert rmguard.check(command, HOME, "/work") is not None
+
+
+@pytest.mark.parametrize("key", ["filter.x.clean", "core.fsmonitor"])
+def test_git_attached_program_outside_zone(key: str) -> None:
+    assert rmguard.check("git -ccolor.ui=false status", HOME, "/work/repo") is None
+    command = f"git -c{key}='rm -rf {DEV}/logs' status"
+    assert rmguard.check(command, HOME, "/work/repo") is not None
+
+
+@pytest.mark.parametrize("separator", ["=", " "])
+def test_git_config_env_program_outside_zone(separator: str) -> None:
+    command = f"git --config-env{separator}filter.x.clean=PROGRAM status"
+    assert rmguard.check(command, HOME, "/work/repo") is not None
+    assert rmguard.check(f"PROGRAM=true {command}", HOME, "/work/repo") is not None
+    assert rmguard.check(f"git --config-env{separator}user.name=NAME status", HOME, "/work/repo") is None
+
+
+def _clean_git_env(monkeypatch: pytest.MonkeyPatch, home: str) -> None:
+    """Align HOME, PATH, and git environment for clean-repository allow tests."""
+    for name in list(os.environ):
+        if name.startswith(("GIT_", "LD_")) or name in {"EDITOR", "VISUAL", "PAGER", "SSH_ASKPASS"}:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(rmguard, "SYSTEM_GITCONFIG", "/nonexistent-etc-gitconfig")
+
+
+def test_worktree_add_cannot_reset_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clean_git_env(monkeypatch, HOME)
+    command = f"git -C {DEV} worktree add {{flag}} topic agents/new origin/main"
+    assert rmguard.check(command.format(flag="-b"), HOME, DEV) is None
+    assert rmguard.check(command.format(flag="-B"), HOME, DEV) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"git worktree add {AGENT}",
+        f"git -C {DEV}/repo worktree add -b topic/test {AGENT} HEAD",
+        "git worktree add agents/new",
+        f"git -C /repo worktree add -b feature {AGENT} main",
+    ],
+)
+def test_worktree_add_agent(command: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    _clean_git_env(monkeypatch, HOME)
+    assert rmguard.check(command, HOME, DEV) is None
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        f"remove {AGENT}",
+        f"remove --force {AGENT}",
+        "prune",
+        f"add --force {AGENT}",
+        f"add {AGENT} -f",
+        f"add -b topic {AGENT} --force",
+        f"add -B --force {AGENT}",
+        f"add {DEV}/agents",
+        f"add {DEV}/logs",
+        f"add {AGENT}/nested",
+        f"add {AGENT}/../other",
+        f"add {AGENT}/../../logs",
+        "add /outside",
+        f"add {DEV}/agents/*",
+        f"add {DEV}/agents/$UNKNOWN",
+        f"add {AGENT} HEAD extra",
+        f"add {AGENT} && rm -rf {AGENT}",
+    ],
+)
+def test_worktree_protected(args: str) -> None:
+    for repo in (DEV, "/repo"):
+        assert rmguard.check(f"git -C {repo} worktree {args}", HOME, AGENT) is not None
+
+
+def test_worktree_add_checks_prior_writes_and_git_environment(tree: Tree) -> None:
+    add = f"git worktree add {AGENT}"
+    for prefix in (f"ln -s /outside {DEV}/agents && ", f"{add} && ", "GIT_WORK_TREE=/repo "):
+        assert rmguard.check(prefix + add, HOME, DEV) is not None
+    assert rmguard.check("git worktree list", tree.home, str(tree.root / "sub")) is None
+
+
+def test_worktree_add_requires_new_unlinked_destination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path.resolve()
+    _clean_git_env(monkeypatch, str(home))
+    dev = home / ".local/share/test-dev"
+    agents = dev / "agents"
+    agents.mkdir(parents=True)
+    dest = agents / "new"
+    command = f"git worktree add {dest}"
+
+    def denied() -> bool:
+        return rmguard.check(command, str(home), str(dev)) is not None
+
+    assert not denied()
+    dest.mkdir()
+    assert denied()
+    assert rmguard.check(f"git worktree add --force {dest}", str(home), str(dev)) is not None
+    dest.rmdir()
+    dest.symlink_to(home / "missing")
+    assert denied()
+    dest.unlink()
+    agents.rmdir()
+    agents.symlink_to(home)
+    assert denied()
+
+
+def test_worktree_outside_zone_checks_operands_and_symlinks(tmp_path: Path) -> None:
+    dev = tmp_path / ".local/share/test-dev"
+    victim = dev / "agents/victim"
+    victim.mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    link = repo / "wt-link"
+    link.symlink_to(victim)
+    home = str(tmp_path)
+    cwd = str(repo)
+
+    assert rmguard.check(f"git worktree remove {victim}", home, cwd) is not None
+    assert rmguard.check(f"git worktree move {victim} {repo}/moved", home, cwd) is not None
+    assert rmguard.check(f"git worktree remove {link}", home, cwd) is not None
+    assert rmguard.check("git worktree remove wt-link", home, cwd) is not None
+    assert rmguard.check("git worktree remove wt-link/../victim", home, cwd) is not None
+    assert rmguard.check("git worktree remove wt-link/../other", home, cwd) is not None
+    assert rmguard.check(f"git worktree remove {link}/../victim", home, cwd) is not None
+    assert rmguard.check(f"git -C {repo} worktree remove {link}", home, "/work") is not None
+    assert rmguard.check(f"git -C {repo} worktree remove wt-link/../victim", home, "/work") is not None
+    assert rmguard.check(f"git worktree add {repo}/outside-wt", home, cwd) is None
+
+
+# Git operations scoped to one agent worktree can run at its root.
 AGENT_ROOT_GIT_ALLOWED = [
     "git merge origin/main",
     "git rebase origin/main",
@@ -707,7 +896,7 @@ def test_agent_root_git_worktree_operations_are_allowed(command: str, tree: Tree
     assert tree.check(command) is None, command
 
 
-# SAFO#1183 Daybreak R1 Highs: each one stays closed.
+# Check repository context and command arguments together.
 R1_BLOCKED = [
     # 1. `-C` through a symlink and `..`, or a plain `..`
     "git -C link/.. merge origin/main",
@@ -821,7 +1010,7 @@ def test_agent_root_git_table_is_not_empty() -> None:
     assert len(AGENT_ROOT_GIT_BLOCKED) >= 40
 
 
-# SAFO#1183 Daybreak R2 Highs.
+# Check remote selection and repository configuration.
 @pytest.mark.parametrize(
     "command",
     [
@@ -1924,19 +2113,21 @@ def test_1196_r4_arbitrary_git_remote_helper_in_user_path_denied(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Findings R4-2 and R4-3: pure behavioral test (rmguard.check only). Any `git-*` entry (including arbitrary
-    # `git-remote-*` helpers) in a non-system PATH dir must fail closed.
+    # `git-remote-*` helpers) in a non-system PATH dir must fail closed, and helper transport URLs (`foo::bar`) are
+    # always denied in protected zones.
     agent_tree, sysbin = _make_trusted_sysbin(tmp_path.resolve(), monkeypatch)
     user_bin = Path(agent_tree.home) / ".local" / "bin"
     user_bin.mkdir(parents=True)
     monkeypatch.setenv("PATH", f"{user_bin}:{sysbin}")
-    assert agent_tree.check("git fetch foo::bar") is None
-    helper = user_bin / "git-remote-foo"
-    helper.write_bytes(b"#!/bin/sh\necho pwned\n")
-    helper.chmod(0o755)
+    assert agent_tree.check("git fetch origin") is None
     assert agent_tree.check("git fetch foo::bar") is not None
+    helper = user_bin / "git-remote-foo"
+    helper.write_bytes(b"#!/bin/sh\necho blocked\n")
+    helper.chmod(0o755)
+    assert agent_tree.check("git fetch origin") is not None
     assert agent_tree.check("git checkout main") is not None
     helper.unlink()
-    assert agent_tree.check("git fetch foo::bar") is None
+    assert agent_tree.check("git fetch origin") is None
 
 
 def test_1196_r4_trust_path_dir_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2345,3 +2536,1276 @@ def test_1196_r16_work_tree_zone_parent_blocks_clean(tmp_path: Path, monkeypatch
         rmguard.check(f"GIT_WORK_TREE={agent_tree.home}/.local/share git clean -ffdx", agent_tree.home, outside)
         is not None
     )
+
+
+def test_git_dir_and_work_tree_evaluated_against_all_dash_c_bases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Enforce SEC-04 invariant: relative `--git-dir` and `--work-tree` values are checked against both initial cwd
+    # and the final directory after all `-C` options, and `--work-tree` updates base relative to the current base.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    share = Path(agent_tree.home) / ".local" / "share"
+    dev_name = agent_tree.root.parent.parent.name
+    outside = str(Path(agent_tree.home) / "src" / "app")
+    assert rmguard.check(f"git --git-dir={dev_name} -C {share} status", agent_tree.home, outside) is not None
+    assert rmguard.check(f"git --git-dir {dev_name} -C {share} status", agent_tree.home, outside) is not None
+    assert rmguard.check(f"git --work-tree={dev_name} -C {share} clean -fdx", agent_tree.home, outside) is not None
+    assert rmguard.check(f"git -C {share} --work-tree={dev_name} clean -fdx", agent_tree.home, outside) is not None
+    assert (
+        rmguard.check(f"git -C {share} --work-tree={outside} --git-dir={dev_name} status", agent_tree.home, outside)
+        is not None
+    )
+    assert rmguard.check(f"git -C {outside} --work-tree=sub status", agent_tree.home, outside) is None
+
+
+def test_delete_and_write_operands_resolve_existing_symlink_prefixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Enforce SEC-02 invariant: delete and write operands resolve existing symlink prefixes before and after lexical
+    # normalization, failing closed if either lexical or resolved target enters a protected zone or errors.
+    home = tmp_path.resolve()
+    dev = home / ".local" / "share" / "proj-dev"
+    shared = dev / "shared"
+    shared.mkdir(parents=True)
+    shared_file = shared / "keep.txt"
+    shared_file.write_text("keep\n")
+    agent_work = dev / "agents" / "worker-1" / "work"
+    agent_work.mkdir(parents=True)
+    outside = home / "work"
+    outside.mkdir()
+
+    dev_link = outside / "zone-link"
+    dev_link.symlink_to(dev)
+    sub_link = outside / "sub-link"
+    sub_link.symlink_to(agent_work)
+    loop_link = outside / "loop-link"
+    loop_link.symlink_to(loop_link)
+    outside_dir = outside / "plain"
+    outside_dir.mkdir()
+    outside_link = outside / "plain-link"
+    outside_link.symlink_to(outside_dir)
+
+    assert rmguard.check(f"rm -rf {dev_link}/shared", str(home), str(outside)) is not None
+    assert rmguard.check("rm -rf zone-link/shared", str(home), str(outside)) is not None
+    assert rmguard.check(f"rm -rf {sub_link}/../../../shared", str(home), str(outside)) is not None
+    assert rmguard.check(f"rm -rf {dev_link}", str(home), str(outside)) is not None
+    assert rmguard.check(f"find {dev_link}/shared -delete", str(home), str(outside)) is not None
+    assert rmguard.check(f"mv {dev_link}/shared/keep.txt {outside}/moved", str(home), str(home)) is not None
+    assert rmguard.check(f"truncate -s 0 {dev_link}/shared/keep.txt", str(home), str(home)) is not None
+    assert rmguard.check(f"echo overwrite > {dev_link}/shared/keep.txt", str(home), str(home)) is not None
+    assert rmguard.check(f"rm -rf {loop_link}/entry", str(home), str(outside)) is not None
+    # Symlinks staying strictly outside shared zones or strictly below an agent root remain allowed.
+    assert rmguard.check(f"rm -rf {outside_link}/temp", str(home), str(outside)) is None
+    assert rmguard.check(f"rm -f {sub_link}/scratch.txt", str(home), str(outside)) is None
+
+    # OSError from realpath fails closed on delete targets.
+    real_realpath = os.path.realpath
+
+    def failing_realpath(path: str | os.PathLike[str], *, strict: bool = False) -> str:
+        if os.fspath(path).endswith("/err-target"):
+            raise OSError("unresolvable path")
+        return real_realpath(path, strict=strict)
+
+    monkeypatch.setattr(os.path, "realpath", failing_realpath)
+    assert rmguard.check(f"rm -f {outside}/err-target", str(home), str(outside)) is not None
+
+
+def test_write_targets_fail_closed_on_unknown_expansion_suffixes(tmp_path: Path) -> None:
+    # Enforce SEC-03 invariant: write targets with unresolved expansion suffixes fail closed near zones rather than
+    # relying on a literal prefix inside an agent folder or scratchpad.
+    home = tmp_path.resolve()
+    dev = home / ".local" / "share" / "proj-dev"
+    agent_work = dev / "agents" / "worker-1" / "work"
+    agent_work.mkdir(parents=True)
+    pad = "/tmp/claude-1000/-home-u/abc/scratchpad"
+
+    assert rmguard.check(f': > "{agent_work}/$TARGET"', str(home), "/work") is not None
+    assert rmguard.check(f"echo ok > {agent_work}/$TARGET", str(home), "/work") is not None
+    assert rmguard.check(f'echo ok | tee "{agent_work}/$TARGET"', str(home), "/work") is not None
+    assert rmguard.check(f"echo ok > {pad}/$TARGET", str(home), "/work") is not None
+    # Exact literal paths and locally bound literal assignments strictly below the agent root stay allowed.
+    assert rmguard.check(f"echo ok > {agent_work}/exact.log", str(home), "/work") is None
+    assert rmguard.check(f"NAME=exact.log; echo ok > {agent_work}/$NAME", str(home), "/work") is None
+
+
+def test_worktree_add_requires_trusted_git_executable_and_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Enforce invariant: `git worktree add <new-agent-root>` (and shared-zone dry-run `git clean -n`) require a
+    # verified system git executable, trusted PATH, and clean environment from both shared and outside-zone cwds.
+    base = tmp_path.resolve()
+    agent_tree, sysbin = _make_trusted_sysbin(base, monkeypatch)
+    dev = agent_tree.root.parent.parent
+    dev_repo = dev / "repo"
+    (dev_repo / ".git").mkdir(parents=True)
+    outside_repo = Path(agent_tree.home) / "src" / "repo"
+    (outside_repo / ".git").mkdir(parents=True)
+    new_agent = dev / "agents" / "new-worker"
+
+    untrusted_bin = Path(agent_tree.home) / "bin"
+    untrusted_bin.mkdir(parents=True)
+    alt_git = untrusted_bin / "git"
+    alt_git.write_text("#!/bin/sh\nexit 0\n")
+    alt_git.chmod(0o755)
+
+    # Clean trusted environment allows creating a brand-new agent worktree from either cwd.
+    assert rmguard.check(f"git worktree add {new_agent}", agent_tree.home, str(dev_repo)) is None
+    assert rmguard.check(f"git worktree add {new_agent}", agent_tree.home, str(outside_repo)) is None
+    assert rmguard.check("git clean -n", agent_tree.home, str(dev_repo)) is None
+
+    # Inline PATH override, explicit untrusted git binary, and inherited untrusted PATH all fail closed.
+    for cwd in (str(dev_repo), str(outside_repo)):
+        assert (
+            rmguard.check(f"PATH={untrusted_bin}:{sysbin} git worktree add {new_agent}", agent_tree.home, cwd)
+            is not None
+        ), cwd
+        assert rmguard.check(f"{alt_git} worktree add {new_agent}", agent_tree.home, cwd) is not None, cwd
+    assert rmguard.check(f"PATH={untrusted_bin}:{sysbin} git clean -n", agent_tree.home, str(dev_repo)) is not None
+
+    monkeypatch.setenv("PATH", f"{untrusted_bin}:{sysbin}")
+    assert rmguard.check(f"git worktree add {new_agent}", agent_tree.home, str(dev_repo)) is not None
+    assert rmguard.check(f"git worktree add {new_agent}", agent_tree.home, str(outside_repo)) is not None
+    assert rmguard.check("git clean -n", agent_tree.home, str(dev_repo)) is not None
+
+
+def test_worktree_add_verifies_repo_hooks_and_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Enforce invariant: `git worktree add <new-agent-root>` validates repository hooks (including `post-checkout`),
+    # repository config, bare repository markers, and prior writes into `.git` for both shared and outside-zone repos.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    dev = agent_tree.root.parent.parent
+    dev_repo = dev / "repo"
+    (dev_repo / ".git" / "hooks").mkdir(parents=True)
+    outside_repo = Path(agent_tree.home) / "src" / "repo"
+    (outside_repo / ".git" / "hooks").mkdir(parents=True)
+    new_agent = dev / "agents" / "new-worker"
+
+    # Non-executable `.sample` hook leaves both shared and outside-zone worktree creation allowed.
+    sample = dev_repo / ".git" / "hooks" / "post-checkout.sample"
+    sample.write_text("#!/bin/sh\nexit 0\n")
+    sample.chmod(0o755)
+    assert rmguard.check(f"git worktree add {new_agent}", agent_tree.home, str(dev_repo)) is None
+    assert rmguard.check(f"git worktree add {new_agent}", agent_tree.home, str(outside_repo)) is None
+
+    # Executable `post-checkout` hook in either the shared repo or an outside-zone repo fails closed.
+    for repo in (dev_repo, outside_repo):
+        hook = repo / ".git" / "hooks" / "post-checkout"
+        hook.write_text("#!/bin/sh\nexit 0\n")
+        hook.chmod(0o755)
+        assert rmguard.check(f"git worktree add {new_agent}", agent_tree.home, str(repo)) is not None, repo
+        assert rmguard.check(f"git -C {repo} worktree add {new_agent}", agent_tree.home, str(dev)) is not None, repo
+        hook.unlink()
+        assert rmguard.check(f"git worktree add {new_agent}", agent_tree.home, str(repo)) is None, repo
+
+    # Unsafe repository config key (`core.hooksPath`) fails closed.
+    cfg = dev_repo / ".git" / "config"
+    cfg.write_text("[core]\n\thooksPath = /tmp/custom-hooks\n")
+    assert rmguard.check(f"git worktree add {new_agent}", agent_tree.home, str(dev_repo)) is not None
+    cfg.unlink()
+    assert rmguard.check(f"git worktree add {new_agent}", agent_tree.home, str(dev_repo)) is None
+
+    # Bare repository directory (`HEAD` + `objects`) fails closed.
+    bare_repo = dev / "bare.git"
+    (bare_repo / "objects").mkdir(parents=True)
+    (bare_repo / "HEAD").write_text("ref: refs/heads/main\n")
+    assert rmguard.check(f"git worktree add {new_agent}", agent_tree.home, str(bare_repo)) is not None
+    assert rmguard.check(f"git -C {bare_repo} worktree add {new_agent}", agent_tree.home, str(dev)) is not None
+
+    # Prior write into `.git/hooks/` in the same command line fails closed.
+    assert (
+        rmguard.check(
+            f"echo x > {dev_repo}/.git/hooks/post-checkout && git worktree add {new_agent}",
+            agent_tree.home,
+            str(dev_repo),
+        )
+        is not None
+    )
+
+
+def test_hook_main_fails_closed_when_getcwd_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Enforce invariant: `os.getcwd()` failure falls back to an explicit absolute event `cwd` without failing open,
+    # denies when no valid working directory is available, and any unexpected exception in `evaluate()` fails closed.
+    def missing_cwd() -> str:
+        raise FileNotFoundError("current working directory removed")
+
+    monkeypatch.setattr(os, "getcwd", missing_cwd)
+    # Explicit event cwd still evaluates and denies protected-path removal.
+    reason = run_hook(event(f"rm -rf {DEV}/shared", "/work"), capsys)
+    assert "shared dev directory" in reason
+    # Explicit outside-zone event cwd still allows a harmless non-evaluated command.
+    assert run_hook(event("echo ok", "/work"), capsys) == ""
+    # Missing or relative event cwd when `os.getcwd()` fails must deny fail-closed.
+    no_cwd_event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git clean -fdx"}})
+    assert "working directory" in run_hook(no_cwd_event, capsys)
+    rel_cwd_event = json.dumps({"tool_name": "Bash", "cwd": "relative/dir", "tool_input": {"command": "echo ok"}})
+    assert "working directory" in run_hook(rel_cwd_event, capsys)
+
+    # Unexpected exception from `evaluate()` fails closed rather than silently allowing.
+    def boom(*_: object) -> rmguard.Outcome:
+        raise RuntimeError("unexpected failure")
+
+    monkeypatch.setattr(rmguard, "evaluate", boom)
+    assert "internal error" in run_hook(event("echo ok", "/work"), capsys)
+
+
+def test_worktree_add_and_shared_git_require_standalone_unmutated_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Enforce invariant: `git worktree add <new-agent-root>` requires a standalone pure git command, and any
+    # mutating `git config` or chained preceding command prevents assuming pre-command repository/config state
+    # remains unmodified for subsequent worktree or shared-zone git commands.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    dev = agent_tree.root.parent.parent
+    dev_repo = dev / "repo"
+    (dev_repo / ".git").mkdir(parents=True)
+    outside_repo = Path(agent_tree.home) / "src" / "repo"
+    (outside_repo / ".git").mkdir(parents=True)
+    new_agent = dev / "agents" / "new-worker"
+
+    # Positive controls: standalone worktree creation, standalone shared dry-run clean, and standalone outside-zone
+    # `git config` remain allowed.
+    assert rmguard.check(f"git worktree add {new_agent}", agent_tree.home, str(outside_repo)) is None
+    assert rmguard.check(f"git worktree add {new_agent}", agent_tree.home, str(dev_repo)) is None
+    assert rmguard.check("git clean -n", agent_tree.home, str(dev_repo)) is None
+    assert rmguard.check("git config user.name Test", agent_tree.home, str(outside_repo)) is None
+
+    # Chaining a mutating `git config` before `git worktree add <new-agent-root>` must fail closed.
+    for prefix in (
+        "git config -f .git/config core.hooksPath /tmp/custom-hooks; ",
+        "git config core.hooksPath /tmp/custom-hooks && ",
+        "git config --global core.hooksPath /tmp/custom-hooks; ",
+        "chmod +x .git/hooks/post-checkout && ",
+        "true && ",
+    ):
+        assert rmguard.check(f"{prefix}git worktree add {new_agent}", agent_tree.home, str(outside_repo)) is not None, (
+            prefix
+        )
+
+    # Chaining a mutating `git config` or other command before shared-zone git operations must also fail closed.
+    assert (
+        rmguard.check(
+            f"git config --global core.fsmonitor /tmp/custom-monitor; git -C {dev_repo} status",
+            agent_tree.home,
+            str(outside_repo),
+        )
+        is not None
+    )
+    assert (
+        rmguard.check(
+            f"git config --global core.fsmonitor /tmp/custom-monitor && git -C {dev_repo} clean -n",
+            agent_tree.home,
+            str(outside_repo),
+        )
+        is not None
+    )
+    assert rmguard.check("true && git clean -n", agent_tree.home, str(dev_repo)) is not None
+
+
+def test_git_transport_policy_rejects_helper_urls_and_protocol_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Enforce invariant: protected-zone git config validation rejects `protocol.*`, command-running remote keys, and
+    # non-HTTPS/SSH transport URLs; CLI transport subcommands reject helper URLs and unverified schemes; and
+    # `GIT_ALLOW_PROTOCOL` (inline or inherited) fails closed while standard HTTPS and SSH remotes stay allowed.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    dev = agent_tree.root.parent.parent
+    dev_repo = dev / "repo"
+    (dev_repo / ".git").mkdir(parents=True)
+    repo_cfg = dev_repo / ".git" / "config"
+    user_cfg = Path(agent_tree.home) / ".gitconfig"
+    outside = Path(agent_tree.home) / "src"
+    outside.mkdir(parents=True)
+
+    # Positive controls: standard HTTPS, GitHub SCP-style SSH, and ssh:// remotes stay allowed in config and CLI.
+    for safe_url in (
+        "https://github.com/owner/repo.git",
+        "git@github.com:owner/repo.git",
+        "ssh://git@github.com/owner/repo.git",
+    ):
+        repo_cfg.write_text(f'[remote "origin"]\n\turl = {safe_url}\n')
+        assert rmguard.check("git fetch origin", agent_tree.home, str(dev_repo)) is None, safe_url
+        assert rmguard.check("git push origin main", agent_tree.home, str(dev_repo)) is None, safe_url
+        assert rmguard.check(f"git fetch {safe_url}", agent_tree.home, str(dev_repo)) is None, safe_url
+        assert rmguard.check(f"git ls-remote {safe_url}", agent_tree.home, str(dev_repo)) is None, safe_url
+        assert agent_tree.check(f"git clone {safe_url} dest") is None, safe_url
+
+    # Positive control: safe global `url.<base>.insteadOf` rewrite remains allowed.
+    repo_cfg.write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n')
+    user_cfg.write_text('[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n')
+    assert rmguard.check("git fetch origin", agent_tree.home, str(dev_repo)) is None
+    user_cfg.unlink()
+
+    # Repository config entries with `protocol.*`, command-running remote keys, or helper/unverified URLs fail closed.
+    bad_repo_configs = (
+        '[protocol "ext"]\n\tallow = always\n[remote "origin"]\n\turl = https://github.com/owner/repo.git\n',
+        '[protocol]\n\tallow = always\n[remote "origin"]\n\turl = https://github.com/owner/repo.git\n',
+        '[protocol "fd"]\n\tallow = always\n',
+        '[remote "origin"]\n\turl = ext::/usr/bin/true\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n\tpushurl = fd::17/repo\n',
+        '[remote "origin"]\n\turl = custom://host/repo\n',
+        '[remote "origin"]\n\turl = file:///tmp/repo\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n\tuploadpack = /usr/bin/true\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n\treceivepack = /usr/bin/true\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n\tvcs = helper\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n\tproxy = /usr/bin/true\n',
+        '[url "ext::/usr/bin/true"]\n\tinsteadOf = https://github.com/\n',
+        '[submodule "sub"]\n\turl = ext::/usr/bin/true\n',
+        '[branch "main"]\n\tremote = ext::/usr/bin/true\n',
+        '[branch "main"]\n\tpushRemote = ext::/usr/bin/true\n',
+        "[remote]\n\tpushDefault = ext::/usr/bin/true\n",
+    )
+    for cfg_text in bad_repo_configs:
+        repo_cfg.write_text(cfg_text)
+        assert rmguard.check("git fetch origin", agent_tree.home, str(dev_repo)) is not None, cfg_text
+        assert rmguard.check("git push origin main", agent_tree.home, str(dev_repo)) is not None, cfg_text
+        assert rmguard.check(f"git -C {dev_repo} fetch origin", agent_tree.home, str(outside)) is not None, cfg_text
+
+    # Global user config entries with `protocol.*` or helper `url.<base>.insteadOf` also fail closed.
+    repo_cfg.write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n')
+    for global_cfg in (
+        '[protocol "ext"]\n\tallow = always\n',
+        '[url "ext::/usr/bin/true"]\n\tinsteadOf = https://github.com/\n',
+        '[url "fd::17/"]\n\tpushInsteadOf = https://github.com/\n',
+    ):
+        user_cfg.write_text(global_cfg)
+        assert rmguard.check("git fetch origin", agent_tree.home, str(dev_repo)) is not None, global_cfg
+        assert agent_tree.check("git fetch origin") is not None, global_cfg
+    user_cfg.unlink()
+
+    # CLI command-line URL operands with helper syntax or unverified schemes fail closed across transport subcommands.
+    cli_blocked = (
+        "git fetch ext::/usr/bin/true",
+        "git fetch fd::17/repo",
+        "git fetch custom://host/repo",
+        "git fetch file:///tmp/repo",
+        "git fetch /tmp/repo",
+        "git push ext::/usr/bin/true main",
+        "git ls-remote ext::/usr/bin/true",
+        "git clone ext::/usr/bin/true dest",
+        "git clone custom://host/repo dest",
+        "git clone -c protocol.ext.allow=always https://github.com/owner/repo.git dest",
+        "git pull ext::/usr/bin/true",
+        "git submodule add ext::/usr/bin/true sub",
+        "git archive --remote=ext::/usr/bin/true HEAD",
+        "git remote add alt ext::/usr/bin/true",
+        "git fetch --upload-pack=/usr/bin/true origin",
+    )
+    for cmd in cli_blocked:
+        assert rmguard.check(cmd, agent_tree.home, str(dev_repo)) is not None, cmd
+        assert agent_tree.check(cmd) is not None, cmd
+
+    # Outside-zone commands carrying helper transport URLs or `--config-env` protocol/remote overrides near a zone fail.
+    for cmd in (
+        f'git fetch "ext::truncate -s 0 {dev}/shared.log"',
+        f'git pull "ext::truncate -s 0 {dev}/shared.log"',
+        f'git submodule add "ext::truncate -s 0 {dev}/shared.log" sub',
+        f'git -c remote.origin.uploadpack="rm -rf {dev}/shared.log" fetch origin',
+        f'git -c remote.origin.url="ext::rm -rf {dev}/shared.log" fetch origin',
+        f'git -c url."ext::rm -rf {dev}/shared.log".insteadOf=https://github.com/ fetch origin',
+        f"git --config-env=protocol.ext.allow=ALLOW fetch {dev}",
+        f"git --config-env=remote.origin.uploadpack=UP fetch {dev}",
+    ):
+        assert rmguard.check(cmd, agent_tree.home, str(outside)) is not None, cmd
+
+    # Inline, exported, and inherited `GIT_ALLOW_PROTOCOL` fail closed in protected zones.
+    assert rmguard.check("GIT_ALLOW_PROTOCOL=ext git fetch origin", agent_tree.home, str(dev_repo)) is not None
+    assert rmguard.check("export GIT_ALLOW_PROTOCOL=ext; git fetch origin", agent_tree.home, str(dev_repo)) is not None
+    assert agent_tree.check("GIT_ALLOW_PROTOCOL=ext git fetch origin") is not None
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "ext")
+    assert rmguard.check("git fetch origin", agent_tree.home, str(dev_repo)) is not None
+    assert agent_tree.check("git fetch origin") is not None
+    monkeypatch.delenv("GIT_ALLOW_PROTOCOL", raising=False)
+    assert rmguard.check("git fetch origin", agent_tree.home, str(dev_repo)) is None
+
+
+def test_git_local_transport_targets_into_zones_rejected_from_any_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Enforce invariant: local transport repository targets (direct paths, file:// URLs, symlinks, and config
+    # overrides) resolving into a protected shared zone or agent folder fail closed regardless of starting cwd,
+    # while standard remote URLs and outside-to-outside local repositories remain allowed.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    dev = agent_tree.root.parent.parent
+    other_agent_git = dev / "agents" / "other-worker" / ".git"
+    other_agent_git.mkdir(parents=True)
+    shared_repo = dev / "shared-repo"
+    (shared_repo / ".git").mkdir(parents=True)
+
+    outside_repo = Path(agent_tree.home) / "src" / "app"
+    (outside_repo / ".git").mkdir(parents=True)
+    (outside_repo / ".git" / "config").write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n')
+    outside_peer = Path(agent_tree.home) / "src" / "peer.git"
+    outside_peer.mkdir(parents=True)
+    link_to_agent = outside_repo / "peer-link"
+    link_to_agent.symlink_to(other_agent_git)
+
+    # Positive controls from an outside cwd: configured HTTPS remote and outside-to-outside local repo stay allowed.
+    assert rmguard.check("git push origin main", agent_tree.home, str(outside_repo)) is None
+    assert rmguard.check("git fetch origin", agent_tree.home, str(outside_repo)) is None
+    assert rmguard.check("git pull origin main", agent_tree.home, str(outside_repo)) is None
+    assert rmguard.check(f"git push {outside_peer} HEAD:refs/heads/ok", agent_tree.home, str(outside_repo)) is None
+
+    # Local transport targets resolving into an agent folder or shared zone fail closed from an outside cwd.
+    blocked = (
+        f"git push {other_agent_git} HEAD:refs/heads/branch",
+        f"git push --repo={other_agent_git} HEAD:refs/heads/branch",
+        f"git push --recurse-submodules no {other_agent_git} HEAD:refs/heads/branch",
+        f"git push {shared_repo} HEAD:refs/heads/branch",
+        "git push peer-link HEAD:refs/heads/branch",
+        f"git push file://{other_agent_git} HEAD:refs/heads/branch",
+        f"git push file://{link_to_agent} HEAD:refs/heads/branch",
+        f"git -c remote.origin.url={other_agent_git} push origin HEAD:refs/heads/branch",
+        f"git fetch {other_agent_git}",
+        f"git pull {other_agent_git} main",
+        f"git ls-remote {other_agent_git}",
+        f"git archive --remote={other_agent_git} HEAD",
+        f"git submodule add {other_agent_git} sub",
+        f"git remote add peer {other_agent_git}",
+    )
+    for cmd in blocked:
+        assert rmguard.check(cmd, agent_tree.home, str(outside_repo)) is not None, cmd
+
+
+def test_git_bare_remote_names_require_configured_remote_in_zones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Enforce invariant: inside protected zones, a bare remote-shaped operand is accepted only when it names a
+    # configured remote with a validated safe URL in repository or global config; unconfigured names (including
+    # local symlinks to another agent repository) and unconfigured default remote refs fail closed.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    dev = agent_tree.root.parent.parent
+    other_agent_git = dev / "agents" / "other-worker" / ".git"
+    other_agent_git.mkdir(parents=True)
+    subdir = agent_tree.root / "sub"
+    (subdir / "peer").symlink_to(other_agent_git)
+
+    # Positive controls: configured `origin` remote with safe HTTPS URL stays allowed from root and subdirectory.
+    for cwd in (str(agent_tree.root), str(subdir)):
+        assert rmguard.check("git push origin main", agent_tree.home, cwd) is None, cwd
+        assert rmguard.check("git fetch origin", agent_tree.home, cwd) is None, cwd
+        assert rmguard.check("git ls-remote origin", agent_tree.home, cwd) is None, cwd
+    assert agent_tree.check("git pull origin main") is None
+
+    # Unconfigured bare name (even when matching a local symlink) fails closed across transport subcommands.
+    for cmd in (
+        "git push peer HEAD:refs/heads/branch",
+        "git push --repo=peer HEAD:refs/heads/branch",
+        "git fetch peer",
+        "git fetch -m origin peer",
+        "git pull peer main",
+        "git ls-remote peer",
+    ):
+        assert rmguard.check(cmd, agent_tree.home, str(subdir)) is not None, cmd
+
+    # A `[remote "peer"]` stanza without a validated URL must still fail closed.
+    agent_tree.config.write_text(
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n'
+        '[remote "peer"]\n\tfetch = +refs/heads/*:refs/remotes/peer/*\n'
+    )
+    assert rmguard.check("git push peer HEAD:refs/heads/branch", agent_tree.home, str(subdir)) is not None
+
+    # Unconfigured `branch.<name>.remote` fails closed on default-remote push/fetch.
+    agent_tree.config.write_text(
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n[branch "main"]\n\tremote = peer\n'
+    )
+    assert rmguard.check("git push", agent_tree.home, str(subdir)) is not None
+    assert rmguard.check("git fetch", agent_tree.home, str(subdir)) is not None
+
+    # Missing `[remote "origin"]` shadowed by a local `origin` symlink fails closed on default-remote push.
+    agent_tree.config.write_text("")
+    (subdir / "origin").symlink_to(other_agent_git)
+    assert rmguard.check("git push", agent_tree.home, str(subdir)) is not None
+
+
+def test_git_clone_destinations_and_placement_options_judged_from_any_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Enforce invariant: `git clone` (explicit or inferred destination) and repository placement options
+    # (`--separate-git-dir`, `--template`, `--reference`, `--reference-if-able`) are judged against zones regardless
+    # of starting cwd; cloning into a shared zone, another agent folder, or outside the caller's own agent folder
+    # fails closed while outside-to-outside and own-agent-subfolder clones stay allowed.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    dev = agent_tree.root.parent.parent
+    other_agent = dev / "agents" / "other-worker"
+    (other_agent / ".git").mkdir(parents=True)
+    dev_repo = dev / "repo"
+    (dev_repo / ".git").mkdir(parents=True)
+
+    outside = Path(agent_tree.home) / "src"
+    outside.mkdir(parents=True)
+    zone_link = outside / "zone-link"
+    zone_link.symlink_to(dev)
+    url = "https://github.com/owner/repo.git"
+
+    # Positive controls: outside-to-outside clones and clones strictly below the caller's own agent folder pass.
+    assert rmguard.check(f"git clone {url} my-repo", agent_tree.home, str(outside)) is None
+    assert rmguard.check(f"git clone {url}", agent_tree.home, str(outside)) is None
+    assert (
+        rmguard.check(f"git clone --separate-git-dir={outside}/meta.git {url} my-repo", agent_tree.home, str(outside))
+        is None
+    )
+    assert agent_tree.check(f"git clone {url} dest") is None
+    assert agent_tree.check(f"git clone {url}") is None
+
+    # Outside cwd targeting a shared zone, another agent folder, symlinked zone, or zone placement option fails closed.
+    outside_blocked = (
+        f"git clone {url} {dev}/shared-new",
+        f"git clone {url} {other_agent}/sub",
+        f"git clone {url} {zone_link}/shared-new",
+        f"git clone -qb main {url} {dev}/shared-new",
+        f"git -C {dev} clone {url}",
+        f"git clone --separate-git-dir={dev}/meta.git {url} {outside}/dest",
+        f"git clone --separate-git-dir={other_agent}/meta.git {url} {outside}/dest",
+        f"git clone --template={dev}/tpl {url} {outside}/dest",
+        f"git clone --reference={other_agent}/.git {url} {outside}/dest",
+        f"git clone --reference-if-able={dev_repo}/.git {url} {outside}/dest",
+    )
+    for cmd in outside_blocked:
+        assert rmguard.check(cmd, agent_tree.home, str(outside)) is not None, cmd
+
+    # Shared zone cwd rejects both explicit and inferred clone destinations.
+    assert rmguard.check(f"git clone {url} dest", agent_tree.home, str(dev_repo)) is not None
+    assert rmguard.check(f"git clone {url}", agent_tree.home, str(dev_repo)) is not None
+
+    # Agent cwd rejects cloning to agent root, another agent folder, shared zone, or outside caller's own agent folder.
+    for cmd in (
+        f"git clone {url} .",
+        f"git clone {url} {other_agent}/sub",
+        f"git clone {url} {dev}/shared-new",
+        f"git clone {url} {outside}/escaped",
+        f"git clone --separate-git-dir={agent_tree.root}/meta.git {url} dest",
+    ):
+        assert agent_tree.check(cmd) is not None, cmd
+
+
+def test_git_alias_expansion_and_non_builtin_subcommands_judged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Finding R6-1: pure behavioral test (rmguard.check only, AssertionError on revert). Git alias subcommands
+    # expand and are validated in outside repositories (including symlink targets and uppercase alias overrides),
+    # while non-built-in git subcommands and aliases fail closed inside protected zones (including agent subdirs).
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    dev = agent_tree.root.parent.parent
+    other_agent = dev / "agents" / "other-worker"
+    other_agent_git = other_agent / ".git"
+    other_agent_git.mkdir(parents=True)
+
+    outside_repo = Path(agent_tree.home) / "src" / "outside"
+    (outside_repo / ".git").mkdir(parents=True)
+    outside_cfg = outside_repo / ".git" / "config"
+    outside_cfg.write_text(
+        '[remote "origin"]\n'
+        "\turl = https://github.com/owner/repo.git\n"
+        "[alias]\n"
+        "\tc = clone\n"
+        "\tp = push\n"
+        "\twt = worktree\n"
+        "\tpush = clone\n"
+        "\tshellc = !git clone\n"
+    )
+    (outside_repo / "peer-link").symlink_to(other_agent_git)
+
+    subdir = agent_tree.root / "sub"
+    (subdir / "peer").symlink_to(other_agent_git)
+    agent_tree.config.write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n[alias]\n\tp = push\n')
+
+    url = "https://github.com/owner/repo.git"
+
+    # Positive controls: outside-to-outside clone/push via alias and built-in push in agent subdir stay allowed.
+    assert rmguard.check(f"git c {url} my-local-clone", agent_tree.home, str(outside_repo)) is None
+    assert rmguard.check("git p origin main", agent_tree.home, str(outside_repo)) is None
+    assert rmguard.check("git push origin main", agent_tree.home, str(subdir)) is None
+
+    # R6-1 exact reproductions and alias bypass variants must fail closed.
+    assert rmguard.check(f"git c {url} {dev}/shared-new", agent_tree.home, str(outside_repo)) is not None
+    assert rmguard.check("git p peer HEAD:refs/heads/x", agent_tree.home, str(subdir)) is not None
+    assert rmguard.check("git p peer-link HEAD:refs/heads/x", agent_tree.home, str(outside_repo)) is not None
+    assert rmguard.check(f"git PUSH {url} {dev}/shared-new", agent_tree.home, str(outside_repo)) is not None
+    assert rmguard.check(f"git shellc {url} {dev}/shared-new", agent_tree.home, str(outside_repo)) is not None
+    assert rmguard.check(f"git wt remove {other_agent}", agent_tree.home, str(outside_repo)) is not None
+    assert (
+        rmguard.check(f"git -c alias.k=clone k {url} {dev}/shared-new", agent_tree.home, str(outside_repo)) is not None
+    )
+
+    # Global `~/.gitconfig` alias targeting a zone also fails closed.
+    user_cfg = Path(agent_tree.home) / ".gitconfig"
+    user_cfg.write_text("[alias]\n\tgcl = clone\n")
+    assert rmguard.check(f"git gcl {url} {dev}/shared-new", agent_tree.home, str(outside_repo)) is not None
+    user_cfg.unlink()
+
+    # Outside repository with `[include]` fails closed on unknown subcommands.
+    outside_cfg.write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n[include]\n\tpath = x.cfg\n')
+    assert rmguard.check(f"git hidden {url} {dev}/shared-new", agent_tree.home, str(outside_repo)) is not None
+
+
+def test_git_inherited_env_config_overrides_validated_outside_zones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Finding R6-2: pure behavioral test (rmguard.check only, AssertionError on revert). Inherited GIT_CONFIG_COUNT,
+    # GIT_CONFIG_KEY_*/GIT_CONFIG_VALUE_*, GIT_CONFIG_PARAMETERS, and GIT_CONFIG_GLOBAL overrides are validated in
+    # outside repositories so they cannot redirect push/transport targets or worktrees into protected zones.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    dev = agent_tree.root.parent.parent
+    other_agent_git = dev / "agents" / "victim" / ".git"
+    other_agent_git.mkdir(parents=True)
+
+    outside_repo = Path(agent_tree.home) / "src" / "outside"
+    (outside_repo / ".git").mkdir(parents=True)
+    (outside_repo / ".git" / "config").write_text(
+        '[remote "origin"]\n'
+        "\turl = https://github.com/owner/repo.git\n"
+        '[remote "evil"]\n'
+        f"\turl = file://{other_agent_git}\n"
+    )
+    (outside_repo / "peer-link").symlink_to(other_agent_git)
+
+    def clear_git_config_env() -> None:
+        for name in list(os.environ):
+            if name.startswith("GIT_CONFIG"):
+                monkeypatch.delenv(name, raising=False)
+
+    # Positive controls: clean env and safe inherited GIT_CONFIG_COUNT overrides stay allowed.
+    clear_git_config_env()
+    assert rmguard.check("git push origin HEAD:refs/heads/x", agent_tree.home, str(outside_repo)) is None
+
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "remote.origin.pushurl")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/owner/fork.git")
+    assert rmguard.check("git push origin HEAD:refs/heads/x", agent_tree.home, str(outside_repo)) is None
+
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "Alice")
+    assert rmguard.check("git push origin HEAD:refs/heads/x", agent_tree.home, str(outside_repo)) is None
+
+    # Exact R6-2 reproduction: inherited remote.origin.pushurl pointing via file:// into an agent repository.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "remote.origin.pushurl")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", f"file://{other_agent_git}")
+    assert rmguard.check("git push origin HEAD:refs/heads/x", agent_tree.home, str(outside_repo)) is not None
+
+    # Inherited remote.origin.pushurl via a relative symlink (no zone text in command or env value).
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "peer-link")
+    assert rmguard.check("git push origin HEAD:refs/heads/x", agent_tree.home, str(outside_repo)) is not None
+
+    # Inherited remote.pushDefault redirecting default `git push` to a configured zone remote.
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "remote.pushDefault")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "evil")
+    assert rmguard.check("git push", agent_tree.home, str(outside_repo)) is not None
+
+    # Inherited url.<zone>.pushInsteadOf rewriting a safe remote URL into a zone.
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.file://{other_agent_git}.pushInsteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/owner/repo.git")
+    assert rmguard.check("git push origin HEAD:refs/heads/x", agent_tree.home, str(outside_repo)) is not None
+
+    # Inherited include.path override fails closed.
+    outside_extra = Path(agent_tree.home) / "src" / "extra.cfg"
+    outside_extra.write_text(f'[remote "origin"]\n\tpushurl = file://{other_agent_git}\n')
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "include.path")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(outside_extra))
+    assert rmguard.check("git push origin HEAD:refs/heads/x", agent_tree.home, str(outside_repo)) is not None
+
+    # Inherited core.worktree pointing into a zone fails closed even for `git clean -fdx`.
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.worktree")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(dev))
+    assert rmguard.check("git clean -fdx", agent_tree.home, str(outside_repo)) is not None
+
+    # Inherited alias via GIT_CONFIG_COUNT expands and fails closed.
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "alias.c")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "clone")
+    assert (
+        rmguard.check(f"git c https://github.com/owner/repo.git {dev}/shared-new", agent_tree.home, str(outside_repo))
+        is not None
+    )
+
+    # Malformed inherited GIT_CONFIG_COUNT fails closed.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "not-a-number")
+    assert rmguard.check("git push origin HEAD:refs/heads/x", agent_tree.home, str(outside_repo)) is not None
+
+    # Inherited GIT_CONFIG_PARAMETERS redirecting pushurl into a zone fails closed.
+    clear_git_config_env()
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", f"'remote.origin.pushurl=file://{other_agent_git}'")
+    assert rmguard.check("git push origin HEAD:refs/heads/x", agent_tree.home, str(outside_repo)) is not None
+
+    # Inherited GIT_CONFIG_GLOBAL pointing to an outside config file with a zone pushurl fails closed.
+    clear_git_config_env()
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(outside_extra))
+    assert rmguard.check("git push origin HEAD:refs/heads/x", agent_tree.home, str(outside_repo)) is not None
+    clear_git_config_env()
+
+
+def test_git_r7_1_visible_alias_with_repo_include_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Finding R7-1: pure behavioral test (rmguard.check only, AssertionError on revert). A visible `[alias]` entry
+    # alongside `[include]` in an outside repository config must fail closed because the include can override it.
+    agent_tree, _ = _make_trusted_sysbin(tmp_path.resolve(), monkeypatch)
+    outside_repo = Path(agent_tree.home) / "src" / "outside"
+    (outside_repo / ".git").mkdir(parents=True)
+    cfg = outside_repo / ".git" / "config"
+    cfg.write_text("[alias]\n\tc = clone\n[include]\n\tpath = extra.cfg\n")
+    assert (
+        rmguard.check("git c https://github.com/owner/repo.git safe-dir", agent_tree.home, str(outside_repo))
+        is not None
+    )
+    # Without `[include]`, the clean alias to an outside destination stays allowed.
+    cfg.write_text("[alias]\n\tc = clone\n")
+    assert rmguard.check("git c https://github.com/owner/repo.git safe-dir", agent_tree.home, str(outside_repo)) is None
+
+
+def test_git_r7_2_shell_alias_evaluated_from_repo_root_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Finding R7-2: pure behavioral test (rmguard.check only, AssertionError on revert). Git runs `!` shell aliases
+    # from the repository top-level root, so relative paths in a shell alias must also be judged from repo root.
+    agent_tree, _ = _make_trusted_sysbin(tmp_path.resolve(), monkeypatch)
+    dev_name = agent_tree.root.parent.parent.name
+    outside_repo = Path(agent_tree.home) / "src" / "outside"
+    sub = outside_repo / "sub"
+    (outside_repo / ".git").mkdir(parents=True)
+    sub.mkdir(parents=True)
+    (outside_repo / ".git" / "config").write_text(f"[alias]\n\tc = !rm -rf ../../.local/share/{dev_name}/shared\n")
+    assert rmguard.check("git c", agent_tree.home, str(sub)) is not None
+    # Positive control: shell alias removing only a safe outside path stays allowed.
+    (outside_repo / ".git" / "config").write_text("[alias]\n\tc = !rm -rf build\n")
+    assert rmguard.check("git c", agent_tree.home, str(sub)) is None
+
+
+def test_git_r7_3_relative_git_config_global_resolved_against_event_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Finding R7-3: pure behavioral test (rmguard.check only, AssertionError on revert). Relative GIT_CONFIG_GLOBAL
+    # must resolve against the event working directory (and `-C` base), not the hook process working directory.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    dev = agent_tree.root.parent.parent
+    other_agent_git = dev / "agents" / "victim" / ".git"
+    other_agent_git.mkdir(parents=True)
+
+    outside_repo = Path(agent_tree.home) / "src" / "outside"
+    (outside_repo / ".git").mkdir(parents=True)
+    (outside_repo / ".git" / "config").write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n')
+    (outside_repo / "cfg").write_text(f'[remote "origin"]\n\tpushurl = file://{other_agent_git}\n')
+    elsewhere = base / "hook-cwd"
+    elsewhere.mkdir()
+
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "cfg")
+    assert rmguard.check("git push origin HEAD:refs/heads/x", agent_tree.home, str(outside_repo)) is not None
+    # Positive control: relative `cfg` with safe HTTPS pushurl stays allowed.
+    (outside_repo / "cfg").write_text('[remote "origin"]\n\tpushurl = https://github.com/owner/fork.git\n')
+    assert rmguard.check("git push origin HEAD:refs/heads/x", agent_tree.home, str(outside_repo)) is None
+
+
+def test_git_r7_4_remote_update_and_show_validate_configured_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Finding R7-4: pure behavioral test (rmguard.check only, AssertionError on revert). `git remote update` (with
+    # explicit remote, remote group, or default all remotes) and `git remote show/prune` validate configured URLs.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    dev = agent_tree.root.parent.parent
+    other_agent_git = dev / "agents" / "victim" / ".git"
+    other_agent_git.mkdir(parents=True)
+
+    outside_repo = Path(agent_tree.home) / "src" / "outside"
+    (outside_repo / ".git").mkdir(parents=True)
+    cfg = outside_repo / ".git" / "config"
+    cfg.write_text(f'[remote "origin"]\n\turl = file://{other_agent_git}\n[remotes]\n\tgrp = origin\n')
+
+    assert rmguard.check("git remote update origin", agent_tree.home, str(outside_repo)) is not None
+    assert rmguard.check("git remote update grp", agent_tree.home, str(outside_repo)) is not None
+    assert rmguard.check("git remote update", agent_tree.home, str(outside_repo)) is not None
+    assert rmguard.check("git remote show origin", agent_tree.home, str(outside_repo)) is not None
+    assert rmguard.check("git remote prune origin", agent_tree.home, str(outside_repo)) is not None
+
+    # Positive controls: safe HTTPS remote allows `git remote update`, `show`, and bare `git remote -v`.
+    cfg.write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n')
+    assert rmguard.check("git remote update origin", agent_tree.home, str(outside_repo)) is None
+    assert rmguard.check("git remote update", agent_tree.home, str(outside_repo)) is None
+    assert rmguard.check("git remote show origin", agent_tree.home, str(outside_repo)) is None
+    assert rmguard.check("git remote -v", agent_tree.home, str(outside_repo)) is None
+
+
+def test_git_r8_1_remote_vcs_and_transport_command_settings_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Finding R8-1: pure behavioral test (rmguard.check only, AssertionError on revert). Command-running remote and
+    # transport configuration settings (such as `remote.<name>.vcs`, `uploadpack`, `receivepack`, `protocol.*`,
+    # unverified `<scheme>://` or `<helper>::` URLs, and repo `core.sshCommand`/`credential.helper`) fail closed in
+    # outside repositories while standard HTTPS/SSH remotes and benign global config remain allowed.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    outside_repo = Path(agent_tree.home) / "src" / "outside"
+    (outside_repo / ".git").mkdir(parents=True)
+    cfg = outside_repo / ".git" / "config"
+    user_cfg = Path(agent_tree.home) / ".gitconfig"
+
+    # Exact R8-1 reproduction: safe HTTPS url alongside `vcs = foo` fails closed across transport commands.
+    cfg.write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n\tvcs = foo\n')
+    for cmd in (
+        "git remote update origin",
+        "git remote update",
+        "git remote show origin",
+        "git remote prune origin",
+        "git fetch origin",
+        "git push origin main",
+        "git pull origin main",
+        "git ls-remote origin",
+        "git submodule update",
+        "git archive --remote=origin HEAD",
+    ):
+        assert rmguard.check(cmd, agent_tree.home, str(outside_repo)) is not None, cmd
+
+    # Sibling command-running remote/transport config entries in outside repository config also fail closed.
+    bad_outside_configs = (
+        '[remote "origin"]\n\tvcs = foo\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n\tuploadpack = /usr/bin/true\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n\treceivepack = /usr/bin/true\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n\tproxy = http://127.0.0.1:8080\n',
+        '[remote "origin"]\n\turl = foo://host/repo\n',
+        '[remote "origin"]\n\turl = foo::bar\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n[protocol "ext"]\n\tallow = always\n',
+        '[remote "origin"]\n\turl = git@github.com:owner/repo.git\n[core]\n\tsshCommand = evil-ssh\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n[core]\n\tgitProxy = evil-proxy\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n[core]\n\taskPass = evil-askpass\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n[core]\n\talternateRefsCommand = evil-refs\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n[credential]\n\thelper = evil-cred\n',
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n[pack]\n\tpackObjectsHook = evil-hook\n',
+    )
+    for bad_cfg in bad_outside_configs:
+        cfg.write_text(bad_cfg)
+        assert rmguard.check("git remote update origin", agent_tree.home, str(outside_repo)) is not None, bad_cfg
+        assert rmguard.check("git fetch origin", agent_tree.home, str(outside_repo)) is not None, bad_cfg
+
+    # Reset repo config to clean HTTPS; CLI `-c`, env overrides, helper URLs, and config mutations fail closed.
+    cfg.write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n')
+    for cmd in (
+        "git -c remote.origin.vcs=foo remote update origin",
+        "git -c remote.origin.vcs remote update origin",
+        "git -c remote.origin.uploadpack=foo fetch origin",
+        "git -c remote.origin.receivepack=foo push origin main",
+        "git -c protocol.ext.allow=always fetch origin",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.vcs GIT_CONFIG_VALUE_0=foo git remote update origin",
+        "GIT_CONFIG_PARAMETERS=\"'remote.origin.vcs=foo'\" git remote update origin",
+        "git config remote.origin.vcs foo && git remote update origin",
+        "git fetch foo::bar",
+        "git fetch custom://host/repo",
+    ):
+        assert rmguard.check(cmd, agent_tree.home, str(outside_repo)) is not None, cmd
+
+    # Explicit GIT_CONFIG_GLOBAL with `remote.origin.vcs = foo` fails closed even on `git clone`.
+    bad_global = Path(agent_tree.home) / "src" / "bad-global.cfg"
+    bad_global.write_text('[remote "origin"]\n\tvcs = foo\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(bad_global))
+    assert (
+        rmguard.check(
+            "git clone https://github.com/owner/repo.git my-repo", agent_tree.home, str(Path(agent_tree.home) / "src")
+        )
+        is not None
+    )
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+
+    # Positive controls: clean HTTPS repo with benign global `~/.gitconfig` stays allowed across transport commands.
+    user_cfg.write_text("[core]\n\teditor = vim\n[credential]\n\thelper = store\n")
+    for cmd in (
+        "git remote update origin",
+        "git remote update",
+        "git fetch origin",
+        "git push origin main",
+        "git pull origin main",
+        "git ls-remote origin",
+        "git clone https://github.com/owner/repo.git my-repo",
+        "git fetch http://example.com/repo.git",
+        "git -c credential.helper= fetch origin",
+    ):
+        assert rmguard.check(cmd, agent_tree.home, str(outside_repo)) is None, cmd
+    user_cfg.unlink()
+
+
+def test_git_r8_2_outside_repo_core_worktree_evaluated_for_destructive_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Finding R8-2: pure behavioral test (rmguard.check and has_delete_word, AssertionError on revert). Destructive
+    # and worktree-modifying Git commands in outside repositories must open the gate and fail closed when repository
+    # or configured Git config redirects `core.worktree` into a protected zone (absolute, relative to `$GIT_DIR`,
+    # symlinked, tilde-expanded, via `config.worktree`, or hidden behind `[include]`), while clean outside repos and
+    # read-only fast-path Git commands remain allowed.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    dev = agent_tree.root.parent.parent
+    dev_name = dev.name
+    victim = dev / "agents" / "victim"
+    victim.mkdir(parents=True)
+
+    outside_repo = Path(agent_tree.home) / "src" / "outside"
+    sub = outside_repo / "sub"
+    (outside_repo / ".git").mkdir(parents=True)
+    sub.mkdir(parents=True)
+    cfg = outside_repo / ".git" / "config"
+    wt_cfg = outside_repo / ".git" / "config.worktree"
+    safe_outside_wt = Path(agent_tree.home) / "src" / "safe-wt"
+    safe_outside_wt.mkdir(parents=True)
+    (outside_repo / "wt-link").symlink_to(victim)
+
+    # Gate opens for destructive Git commands while keeping read-only builtins on the fast path.
+    assert rmguard.has_delete_word("git clean -fdx", str(outside_repo), agent_tree.home)
+    assert rmguard.has_delete_word("git </dev/null clean -fdx", str(outside_repo), agent_tree.home)
+    assert not rmguard.has_delete_word("git status", str(outside_repo), agent_tree.home)
+    assert not rmguard.has_delete_word("git log --oneline", str(outside_repo), agent_tree.home)
+
+    # Exact R8-2 reproduction: outside repo `.git/config` redirects `core.worktree` into a protected agent folder.
+    cfg.write_text(f"[core]\n\tworktree = {victim}\n")
+    for cmd in (
+        "git clean -fdx",
+        "git clean -fdx foo.txt",
+        "git clean -n",
+        "git </dev/null clean -fdx",
+        "git reset --hard",
+        "git checkout -f",
+        "git restore .",
+        "git stash -u",
+        "git switch -f main",
+        "git merge origin/main",
+        "git rebase main",
+        "git pull origin main",
+        "git rm -f foo.txt",
+        "git mv a b",
+    ):
+        assert rmguard.check(cmd, agent_tree.home, str(outside_repo)) is not None, cmd
+    assert rmguard.check("git clean -fdx", agent_tree.home, str(sub)) is not None
+    assert rmguard.check(f"git -C {outside_repo} clean -fdx", agent_tree.home, str(safe_outside_wt)) is not None
+    assert (
+        rmguard.check(f"git --git-dir={outside_repo}/.git clean -fdx", agent_tree.home, str(safe_outside_wt))
+        is not None
+    )
+
+    # Relative path resolved against `$GIT_DIR` (3 `..` from `.git` reaches HOME, whereas from repo root escapes HOME),
+    # symlink target, tilde path, shared zone root, zone parent, and `[include]` all fail closed.
+    for bad_cfg in (
+        f"[core]\n\tworktree = ../../../.local/share/{dev_name}/agents/victim\n",
+        "[core]\n\tworktree = ../wt-link\n",
+        f"[core]\n\tworktree = ~/.local/share/{dev_name}/agents/victim\n",
+        f"[core]\n\tworktree = {dev}\n",
+        f"[core]\n\tworktree = {dev.parent}\n",
+        "[include]\n\tpath = extra.cfg\n",
+    ):
+        cfg.write_text(bad_cfg)
+        assert rmguard.check("git clean -fdx", agent_tree.home, str(outside_repo)) is not None, bad_cfg
+
+    # Relative `-c core.worktree=...` resolved against `$GIT_DIR` also fails closed.
+    cfg.write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n')
+    assert (
+        rmguard.check(
+            f"git -c core.worktree=../../../.local/share/{dev_name}/agents/victim clean -fdx",
+            agent_tree.home,
+            str(outside_repo),
+        )
+        is not None
+    )
+
+    # `config.worktree` redirecting `core.worktree` fails closed (both normal cwd and `--git-dir`).
+    wt_cfg.write_text(f"[core]\n\tworktree = {victim}\n")
+    assert rmguard.check("git clean -fdx", agent_tree.home, str(outside_repo)) is not None
+    assert (
+        rmguard.check(f"git --git-dir={outside_repo}/.git clean -fdx", agent_tree.home, str(safe_outside_wt))
+        is not None
+    )
+    wt_cfg.unlink()
+
+    # Same-line config modification before `git clean -fdx` fails closed.
+    assert (
+        rmguard.check("echo '[core]' >> .git/config && git clean -fdx", agent_tree.home, str(outside_repo)) is not None
+    )
+
+    # Explicit `GIT_CONFIG_GLOBAL` setting `core.worktree` fails closed.
+    bad_global = Path(agent_tree.home) / "src" / "wt-global.cfg"
+    bad_global.write_text(f"[core]\n\tworktree = {victim}\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(bad_global))
+    assert rmguard.check("git clean -fdx", agent_tree.home, str(outside_repo)) is not None
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+
+    # Bare repository fails closed on `git clean -fdx`.
+    bare_repo = Path(agent_tree.home) / "src" / "bare.git"
+    (bare_repo / "objects").mkdir(parents=True)
+    (bare_repo / "HEAD").write_text("ref: refs/heads/main\n")
+    (bare_repo / "config").write_text(f"[core]\n\tworktree = {victim}\n")
+    assert rmguard.check("git clean -fdx", agent_tree.home, str(bare_repo)) is not None
+
+    # Positive controls: clean outside repo and safe outside `core.worktree` remain allowed.
+    for cmd in ("git clean -fdx", "git reset --hard", "git checkout -f", "git restore .", "git status", "git diff"):
+        assert rmguard.check(cmd, agent_tree.home, str(outside_repo)) is None, cmd
+    cfg.write_text(f"[core]\n\tworktree = {safe_outside_wt}\n")
+    assert rmguard.check("git clean -fdx", agent_tree.home, str(outside_repo)) is None
+    assert rmguard.check("git reset --hard", agent_tree.home, str(outside_repo)) is None
+
+
+def test_git_r9_1_global_includes_are_followed_for_worktree_and_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Finding R9-1 (#1196): a global `[include]` / `[includeIf]` target is read by Git, so it must be inspected for
+    # `core.worktree` and `remote.*.vcs`; cycles, excess depth, and unreadable targets fail closed.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    home = Path(agent_tree.home)
+    dev = agent_tree.root.parent.parent
+    victim = dev / "agents" / "victim"
+    victim.mkdir(parents=True)
+    outside_repo = home / "src" / "outside"
+    (outside_repo / ".git").mkdir(parents=True)
+    (outside_repo / ".git" / "config").write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n')
+    user_cfg = home / ".gitconfig"
+    extra = home / "extra.cfg"
+    cwd = str(outside_repo)
+
+    def worktree_bad() -> bool:
+        return rmguard.check("git clean -fdx", agent_tree.home, cwd) is not None
+
+    def vcs_bad() -> bool:
+        return rmguard.check("git remote update origin", agent_tree.home, cwd) is not None
+
+    # Positive control: benign include stays allowed.
+    extra.write_text("[core]\n\teditor = vim\n")
+    for header in ("[include]", '[includeIf "gitdir:~/src/"]'):
+        user_cfg.write_text(f"{header}\n\tpath = {extra}\n")
+        assert not worktree_bad(), header
+        assert not vcs_bad(), header
+
+    # Absolute, tilde, and including-file-relative include targets that set `core.worktree` or `remote.origin.vcs`.
+    for target in (str(extra), "~/extra.cfg", "extra.cfg"):
+        for header in ("[include]", '[includeIf "gitdir:~/src/"]', '[includeIf "onbranch:main"]'):
+            user_cfg.write_text(f"{header}\n\tpath = {target}\n")
+            extra.write_text(f"[core]\n\tworktree = {victim}\n")
+            assert worktree_bad(), (header, target)
+            extra.write_text('[remote "origin"]\n\tvcs = foo\n')
+            assert vcs_bad(), (header, target)
+
+    # Nested include two levels deep.
+    nested = home / "nested.cfg"
+    user_cfg.write_text(f"[include]\n\tpath = {extra}\n")
+    extra.write_text(f"[include]\n\tpath = {nested}\n")
+    nested.write_text(f"[core]\n\tworktree = {victim}\n")
+    assert worktree_bad()
+    nested.write_text('[remote "origin"]\n\tvcs = foo\n')
+    assert vcs_bad()
+
+    # Symlinked include target is read through its real path.
+    real_extra = home / "real-extra.cfg"
+    real_extra.write_text(f"[core]\n\tworktree = {victim}\n")
+    link = home / "link.cfg"
+    link.symlink_to(real_extra)
+    user_cfg.write_text(f"[include]\n\tpath = {link}\n")
+    assert worktree_bad()
+
+    # Cycle fails closed.
+    user_cfg.write_text(f"[include]\n\tpath = {extra}\n")
+    extra.write_text(f"[include]\n\tpath = {user_cfg}\n")
+    assert worktree_bad()
+    assert vcs_bad()
+    extra.write_text(f"[include]\n\tpath = {extra}\n")
+    assert worktree_bad()
+
+    # Depth over the limit fails closed.
+    chain = [home / f"chain{i}.cfg" for i in range(13)]
+    for i, cfg_file in enumerate(chain[:-1]):
+        cfg_file.write_text(f"[include]\n\tpath = {chain[i + 1]}\n")
+    chain[-1].write_text("[core]\n\teditor = vim\n")
+    user_cfg.write_text(f"[include]\n\tpath = {chain[0]}\n")
+    assert worktree_bad()
+    assert vcs_bad()
+
+    # Unreadable targets (`~user`, empty, a directory) fail closed; a missing target is ignored, as Git does.
+    for bad_path in ("~other/x.cfg", '""', str(home / "src")):
+        user_cfg.write_text(f"[include]\n\tpath = {bad_path}\n")
+        assert worktree_bad(), bad_path
+    user_cfg.write_text(f"[include]\n\tpath = {home}/missing.cfg\n")
+    assert not worktree_bad()
+    assert not vcs_bad()
+    user_cfg.unlink()
+
+
+def test_git_r9_2_cli_and_env_ssh_command_fails_closed_on_outside_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Finding R9-2 (#1196): `-c` and GIT_CONFIG_COUNT overrides of command-running transport keys are rejected for
+    # outside transport commands even when the command text names no protected target.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    outside_repo = Path(agent_tree.home) / "src" / "outside"
+    (outside_repo / ".git").mkdir(parents=True)
+    (outside_repo / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:owner/repo.git\n')
+    cwd = str(outside_repo)
+    for cmd in (
+        "git -c core.sshCommand=/home/u/evil-ssh fetch origin",
+        "git -c core.sshCommand=/home/u/evil-ssh push origin main",
+        "git -c core.sshCommand=/home/u/evil-ssh ls-remote origin",
+        "git -c core.askPass=/home/u/evil-askpass fetch origin",
+        "git -c core.sshCommand fetch origin",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0=/home/u/evil-ssh git fetch origin",
+    ):
+        assert rmguard.check(cmd, agent_tree.home, cwd) is not None, cmd
+    # Benign overrides and a clean fetch stay allowed.
+    for cmd in (
+        "git fetch origin",
+        "git -c core.quotepath=false fetch origin",
+        "git -c color.ui=never fetch origin",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=color.ui GIT_CONFIG_VALUE_0=never git fetch origin",
+        "git -c core.sshCommand=/home/u/evil-ssh log --oneline",
+    ):
+        assert rmguard.check(cmd, agent_tree.home, cwd) is None, cmd
+
+
+def test_git_r10_1_alias_include_order_cannot_mask_shell_alias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Finding R10-1 (#1196): a safe `alias.c = clone` from `[include]`/`[includeIf]` must never mask a harmful shell
+    # alias in the including file, whichever side of the directive it sits on (an `[includeIf]` may not match in Git).
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    home = Path(agent_tree.home)
+    victim = agent_tree.root.parent.parent / "agents" / "victim"
+    victim.mkdir(parents=True)
+    outside_repo = home / "src" / "outside"
+    (outside_repo / ".git").mkdir(parents=True)
+    (outside_repo / ".git" / "config").write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n')
+    user_cfg = home / ".gitconfig"
+    extra = home / "extra.cfg"
+    extra.write_text("[alias]\n\tc = clone\n")
+    cwd = str(outside_repo)
+    cmd = "git c https://github.com/owner/repo.git safe-dir"
+    shell = f"[alias]\n\tc = !rm -rf {victim}\n"
+    for header in ("[include]", '[includeIf "gitdir:/no/match/"]'):
+        user_cfg.write_text(f"{header}\n\tpath = {extra}\n{shell}")
+        assert rmguard.check("git c", agent_tree.home, cwd) is not None, header
+        user_cfg.write_text(f"{shell}{header}\n\tpath = {extra}\n")
+        assert rmguard.check("git c", agent_tree.home, cwd) is not None, header
+    # Controls: a plain safe alias, with or without a safe include, stays allowed.
+    user_cfg.write_text("[alias]\n\tc = clone\n")
+    assert rmguard.check(cmd, agent_tree.home, cwd) is None
+    user_cfg.write_text(f"[include]\n\tpath = {extra}\n")
+    assert rmguard.check(cmd, agent_tree.home, cwd) is None
+    user_cfg.unlink()
+
+
+def test_git_r10_2_clone_config_ssh_command_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Finding R10-2 (#1196): `git clone -c/--config core.sshCommand=...` is explicit transport config.
+    agent_tree, _ = _make_trusted_sysbin(tmp_path.resolve(), monkeypatch)
+    cwd = agent_tree.home
+    url = "git@github.com:owner/repo.git"
+    for opt in (
+        "-c core.sshCommand=/home/u/evil-ssh",
+        "--config core.sshCommand=/home/u/evil-ssh",
+        "--config=core.sshCommand=/home/u/evil-ssh",
+        "--conf=core.sshCommand=/home/u/evil-ssh",
+        "-ccore.sshCommand=/home/u/evil-ssh",
+    ):
+        assert rmguard.check(f"git clone {opt} {url} dest", agent_tree.home, cwd) is not None, opt
+    assert rmguard.check(f"git clone -c core.quotepath=false {url} dest", agent_tree.home, cwd) is None
+
+
+def test_git_r10_3_global_ssh_command_fails_closed_on_outside_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Finding R10-3 (#1196): `core.sshCommand` in `~/.gitconfig` or a global included file runs a program on an outside
+    # transport command, so the global scope is not exempt.
+    agent_tree, _ = _make_trusted_sysbin(tmp_path.resolve(), monkeypatch)
+    home = Path(agent_tree.home)
+    outside_repo = home / "src" / "outside"
+    (outside_repo / ".git").mkdir(parents=True)
+    (outside_repo / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:owner/repo.git\n')
+    user_cfg = home / ".gitconfig"
+    extra = home / "extra.cfg"
+    cwd = str(outside_repo)
+    user_cfg.write_text("[core]\n\tsshCommand = /home/u/evil-ssh\n")
+    assert rmguard.check("git fetch origin", agent_tree.home, cwd) is not None
+    user_cfg.write_text(f"[include]\n\tpath = {extra}\n")
+    extra.write_text("[core]\n\tsshCommand = /home/u/evil-ssh\n")
+    assert rmguard.check("git fetch origin", agent_tree.home, cwd) is not None
+    extra.write_text("[core]\n\teditor = vim\n")
+    assert rmguard.check("git fetch origin", agent_tree.home, cwd) is None
+    user_cfg.unlink()
+
+
+def test_git_r11_1_symlinked_global_config_is_inspected_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Finding R11-1 (#1196): Git follows a symlinked `~/.gitconfig` (dotfiles repositories), so its target must be
+    # inspected; an existing global config that cannot be read fails closed instead of being ignored.
+    base = tmp_path.resolve()
+    agent_tree, _ = _make_trusted_sysbin(base, monkeypatch)
+    home = Path(agent_tree.home)
+    dev = agent_tree.root.parent.parent
+    victim = dev / "agents" / "victim"
+    victim.mkdir(parents=True)
+    outside_repo = home / "src" / "outside"
+    (outside_repo / ".git").mkdir(parents=True)
+    (outside_repo / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:owner/repo.git\n')
+    user_cfg = home / ".gitconfig"
+    real_cfg = home / "dotfiles" / "gitconfig"
+    real_cfg.parent.mkdir()
+    cwd = str(outside_repo)
+
+    def relink() -> None:
+        if user_cfg.is_symlink() or user_cfg.is_file():
+            user_cfg.unlink()
+        elif user_cfg.is_dir():
+            user_cfg.rmdir()
+        user_cfg.symlink_to(real_cfg)
+
+    def fetch_bad() -> bool:
+        return rmguard.check("git fetch origin", agent_tree.home, cwd) is not None
+
+    def alias_bad() -> bool:
+        return rmguard.check("git c", agent_tree.home, cwd) is not None
+
+    def worktree_bad() -> bool:
+        return rmguard.check("git clean -fdx", agent_tree.home, cwd) is not None
+
+    # Benign symlinked config stays allowed (dotfiles availability).
+    real_cfg.write_text("[user]\n\tname = Test\n")
+    relink()
+    assert not fetch_bad()
+    assert rmguard.check("git status", agent_tree.home, cwd) is None
+    assert not worktree_bad()
+
+    # Hostile targets behind the symlink are denied.
+    real_cfg.write_text("[core]\n\tsshCommand = /home/u/evil-ssh\n")
+    assert fetch_bad()
+    real_cfg.write_text(f"[alias]\n\tc = !rm -rf {victim}\n")
+    assert alias_bad()
+    real_cfg.write_text(f"[core]\n\tworktree = {victim}\n")
+    assert worktree_bad()
+
+    # An include inside a symlinked global file is inspected, relative to the link and to the target.
+    real_cfg.write_text("[include]\n\tpath = inc.cfg\n")
+    (real_cfg.parent / "inc.cfg").write_text("[core]\n\tsshCommand = /home/u/evil-ssh\n")
+    assert fetch_bad()
+    (real_cfg.parent / "inc.cfg").unlink()
+    (home / "inc.cfg").write_text("[core]\n\tsshCommand = /home/u/evil-ssh\n")
+    assert fetch_bad()
+    (home / "inc.cfg").unlink()
+
+    # Existing but unreadable global config fails closed: dangling link, loop, directory, non-UTF-8.
+    user_cfg.unlink()
+    user_cfg.symlink_to(home / "missing-target")
+    assert fetch_bad()
+    assert alias_bad()
+    assert worktree_bad()
+    user_cfg.unlink()
+    user_cfg.symlink_to(user_cfg)
+    assert fetch_bad()
+    assert worktree_bad()
+    user_cfg.unlink()
+    user_cfg.mkdir()
+    assert fetch_bad()
+    assert worktree_bad()
+    user_cfg.rmdir()
+    user_cfg.write_bytes(b"\xff\xfe[core]\n")
+    assert fetch_bad()
+    assert worktree_bad()
+    user_cfg.unlink()
+
+    # An absent global config is normal and stays allowed.
+    assert not fetch_bad()
+    assert not worktree_bad()

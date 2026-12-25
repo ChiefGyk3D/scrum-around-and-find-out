@@ -23,10 +23,17 @@ exit code is 0 only when every **required** item is present at its minimum, and 
 skill packs are reported and never change the code.
 
 It is read-only. The only thing it runs is `<tool> --version`, with stdin closed, a five-second timeout and a clean
-environment (`PATH` and `HOME` only), so no token or account setting reaches the child. It prints the digits of the version and
-nothing else the tool said. A relative or empty `PATH` entry is never searched. `llm-local` is a maintainer's wrapper with
+environment (system default `PATH`, `HOME` when set, and `LC_ALL=C`), so no token or account setting reaches the child. It prints the digits of the version and
+nothing else the tool said. Doctor skips relative and empty `PATH` entries and tools inside the working directory.
+It probes the resolved regular executable only when the file and all directories on both paths are owned
+by root or the current user. Other users cannot have write access. Group write is accepted only for the
+current user's own files or directories in their verified private group. `llm-local` is a maintainer's wrapper with
 no version flag we may call, so it is checked for presence only and never run. Plugins and packs are read from
 `~/.claude/plugins/installed_plugins.json` and `~/.claude/skills/`; nothing there is executed.
+
+A configured `safo local` route also satisfies the `llm-local` check. Doctor does not contact the model.
+
+When a sandbox hides the SAFO configuration directory, doctor flags missing or outdated Claude and Codex versions as unverified on the host. Required tool checks still apply.
 
 ## Python
 
@@ -73,7 +80,7 @@ All optional. SAFO works without them and nothing in the Action uses them; they 
 the playbook. Sources are public GitHub repositories. "Pin" is the commit the maintainer's install recorded on
 2026-10-29; "version" is the plugin's own number.
 
-| Item | Source | Version / pin | Licence | Notes |
+| Item | Source | Version / pin | License | Notes |
 |---|---|---|---|---|
 | Superpowers set | `anthropics/claude-plugins-official`, plugin `superpowers` | 7.0.0 / `bb92a7774141` | MIT (read in the plugin's `LICENSE`) | process skills: plans, TDD, worktrees, review, verification |
 | Codex plugin | `openai/codex-plugin-cc`, plugin `codex@openai-codex` | 1.0.6 / `db52e28f4d9d` | Apache-2.0 (read in its `LICENSE`) | see [Claude Code plugins](plugins.md) |

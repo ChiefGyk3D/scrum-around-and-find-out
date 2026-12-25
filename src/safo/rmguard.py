@@ -10,23 +10,22 @@ more PreToolUse entry for Bash (docs/rmguard.md); nothing installs it for you.
 
 PROGRAM FAMILIES JUDGED (and only these; docs/rmguard.md has the table): `rm`, `rmdir`, `unlink`, `shred`; `find` with
 `-delete` or an `-exec` of anything not read-only (after the GNU global options); `git` (a short list of read-mostly
-subcommands passes, every other subcommand is judged by its work tree); `truncate`; `rsync` and `tar` with delete or
+subcommands passes, worktree add also checks the destination); `truncate`; `rsync` and `tar` with delete or
 remove options or an unknown long option (abbreviations included); `mv`; `cp` onto /dev/null sources or an existing
 file; `dd of=`; `tee`; `sed -i`, `perl -i`, `awk -i inplace`, `ed`, `install`, `ln -f` on existing files; an inline
 `python -c`, `perl -e`, `ruby -e`, `node -e`, `php -r`; and truncating redirections. Not covered: any other program, a
-script, a container bind mount, an alias or a function, or generic non-git symlinks into a zone (`cwd` and git
-repository/config targets are symlink-resolved via `realpath()`).
+script, a container bind mount, an alias or a function. Path checks for `cwd`, delete/write operands, worktree
+destinations, and git repository/config targets resolve existing symlink prefixes via `realpath()`.
 
 WHAT IS EVALUATED: when the working directory (lexical or `realpath()`) is inside a shared zone or is the parent of
 one, every command. Elsewhere, a command whose text
 (backslash-newline pairs removed) holds a delete word (`rm`, `rmdir`, `unlink`, `shred`, a whole-word `-delete`, `find`
 with `-exec`/`-execdir`/`-ok`/`-okdir`; quotes and backslashes removed first, so `r''m` counts), a character that can
 build one (`$`, a backtick, `?`, `*`, `[`, `{`), a shared zone name (`-dev`, `/tmp/claude`, `.local`; also with its
-quotes or backslashes removed, so `reach-around-d''ev` counts), or a `git` command with target-selecting flags
-(`--git-dir`, `--work-tree`, `-C`, `-f`, `--file`, `config`) or inherited `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR`/
-`GIT_CONFIG*` environment variables. Every other command returns allow at once, unparsed. A command over MAX_SCAN_CHARS
-is decided by its first MAX_SCAN_CHARS characters (a delete word, zone name, zone/parent `cwd`, or inherited git
-path environment variable with `git` there is a deny, otherwise an allow that is logged).
+quotes or backslashes removed, so `reach-around-d''ev` counts), `--config-env`, `worktree`, or a `git` command with
+target-selecting flags (`--git-dir`, `--work-tree`, `-C`, `-c`, `config`), transport or non-safe/destructive/alias
+subcommands, or inherited `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR`/`GIT_CONFIG*` environment variables. Every other
+command returns allow at once, unparsed. An evaluated command over MAX_SCAN_CHARS is always denied.
 
 MODE: `safo-rmguard --mode enforce` (the default, and what any other value means) or `--mode warn`. The mode lives in
 the hook command in the settings entry the owner controls, never in an environment variable an agent could set. In warn
@@ -53,16 +52,18 @@ timeout after TIMEOUT_SECONDS, an internal error) is a deny; so is an unreadable
 For a command that was never evaluated a crash is an allow, logged to `rmguard-error.log`. Not Bash, or no command:
 allowed.
 
-It is a tokenizer for the common shapes, not a shell parser. NOT covered: generic non-git path arguments are compared
-as text without walking arbitrary outside-zone symlinks (whereas `cwd` and git repository/config targets resolve
-symlinks via `realpath()` and fail closed on symlinks resolving into zones), `xargs` input the command does not show, a
+It is a tokenizer for the common shapes, not a shell parser. Path checks for `cwd`, delete and write operands, git
+agent folder and worktree destination checks, and git repository/config targets inspect symlinks via `realpath()` and
+fail closed when a resolved path enters a shared zone. Outside this tokenizer's scope are hidden `xargs` input, a
 command word built from an expansion whose own arguments name no zone, HOME changed by means the text scan does not
-see, and which agent is running (the hook has no session identity).
+see, same-user TOCTOU filesystem swaps after PreToolUse inspection, and which agent is running (the hook has no session
+identity).
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import fnmatch
 import hashlib
 import json
@@ -74,18 +75,19 @@ import signal
 import stat
 import sys
 import unicodedata
+import urllib.parse
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NamedTuple
 
 from safo import output, trust
-from safo.bounded import loads
+from safo.bounded import MAX_BYTES, loads
 from safo.leadwait import WRAPPERS, _ansi_c
 
 # The shared scratch parent. Built, not written as a literal: this module only compares paths against it and never
 # creates anything there, so the temp-file lint (S108) does not apply.
 TMP = os.sep + "tmp"
 MAX_DEPTH = 3
-MAX_SCAN_CHARS = 64 * 1024  # a command longer than this is decided by its first MAX_SCAN_CHARS characters
+MAX_SCAN_CHARS = 64 * 1024
 TIMEOUT_SECONDS = 3.0
 LEAD_FOLDER = (".local", "share", "reach-around-lead")
 MAX_LOGGED_CHARS = 500
@@ -142,11 +144,54 @@ GIT_LFS_FILTERS = frozenset(
 )
 # Remote URLs a pull from an agent root may use: an HTTPS URL or a GitHub SSH URL. Never a helper, a path or a file.
 GIT_SAFE_URL_PREFIXES = ("https://", "git@github.com:")
+# Allowed remote URL shapes (and `url.<base>.insteadOf` prefixes): only HTTPS, SSH, or scp-like `user@host:path` with
+# no transport helper syntax (`<helper>::...`), unverified `<scheme>://` helper, local repository path, or option flag.
+_GIT_SAFE_URL_FORMS = (
+    re.compile(r"^https://[A-Za-z0-9][A-Za-z0-9.-]*(?::\d+)?(?:/[A-Za-z0-9._~%+@/-]*)?\Z"),
+    re.compile(r"^ssh://(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*(?::\d+)?/[A-Za-z0-9._~%+/-]*\Z"),
+    re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9.-]*:(?![:-])[A-Za-z0-9._~/-]+\Z"),
+)
+_GIT_SAFE_URL_PREFIX_FORMS = (
+    *_GIT_SAFE_URL_FORMS,
+    re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9.-]*:(?:(?![:-])[A-Za-z0-9._~/-]*)?\Z"),
+)
+_GIT_URL_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
+_GIT_SAFE_URL_SCHEMES = frozenset({"https", "ssh"})
+_GIT_OUTSIDE_URL_SCHEMES = frozenset({"https", "ssh", "http", "git"})
+_GIT_TRANSPORT_SUBS = frozenset({"fetch", "push", "ls-remote", "clone", "pull", "submodule", "archive", "remote"})
+# Core installed Git commands (all lowercase) that Git never expands via `[alias]`. Non-built-in subcommands and
+# aliases fail closed in protected zones and are expanded before classification in outside repositories.
+_GIT_KNOWN_BUILTINS = (
+    GIT_SAFE
+    | GIT_AGENT_ROOT_OK
+    | _GIT_TRANSPORT_SUBS
+    | _names(
+        "clean worktree rm mv cherry-pick revert bisect am apply annotate stage sparse-checkout gc repack prune "
+        "maintenance rerere"
+    )
+)
+_GIT_SAFE_FASTPATH_BUILTINS = GIT_SAFE - _GIT_TRANSPORT_SUBS - frozenset({"config"})
+_GIT_FASTPATH_SKIP_OPTS = frozenset(
+    {
+        "-p",
+        "-P",
+        "-h",
+        "-v",
+        "--no-pager",
+        "--no-optional-locks",
+        "--no-advice",
+        "--paginate",
+        "--bare",
+        "--help",
+        "--version",
+    }
+)
+_GIT_GATE_TOKEN = re.compile(r"[^\s;|&()<>]+")
 # Configuration keys (any section) that run a program, move the repository or add a transport behind a name.
 GIT_CONFIG_BAD_KEYS = _names(
     """
     sshcommand fsmonitor hookspath gitproxy uploadpack receivepack vcs proxy worktree twohead octopus driver
-    askpass recurse pager editor
+    askpass recurse pager editor alternaterefscommand packobjectshook cmd
     """
 )
 # (section, key) pairs that run a program or a driver: a diff or merge driver, a signing program.
@@ -157,6 +202,17 @@ GIT_CONFIG_BAD_PAIRS = frozenset(
         ("extensions", "partialclone"),
         ("remote", "promisor"),
         ("remote", "partialclonefilter"),
+        ("diff", "textconv"),
+        ("diff", "command"),
+        ("diff", "external"),
+        ("merge", "driver"),
+        ("gpg", "program"),
+        ("gpg", "defaultkeycommand"),
+    }
+)
+_OUTSIDE_TRANSPORT_BAD_PAIRS = frozenset(
+    {
+        ("interactive", "difffilter"),
         ("diff", "textconv"),
         ("diff", "command"),
         ("diff", "external"),
@@ -239,8 +295,19 @@ SHELL_KNOWN_LONG = frozenset(
 )  # fmt: skip
 SHELL_KNOWN_SHORT = frozenset("abefhilmnprstuvxBCDEHILOPTcokCNPV+")
 STDIN_PATHS = frozenset({"/dev/stdin", "/proc/self/fd/0", "/dev/fd/0"})
-# Program-running settings of git: a configuration key that names a command, and the environment names that do.
-_GIT_EXEC_KEY = re.compile(r"(?i)(?:pager|fsmonitor|command|editor|external|helper|program|textconv|askpass|cmd|exec)")
+# Program-running settings of git: a configuration key that names a command or protocol policy, and the environment
+# names that do.
+_GIT_EXEC_KEY = re.compile(
+    r"(?i)(?:pager|fsmonitor|command|editor|external|helper|program|textconv|askpass|cmd|exec"
+    r"|hookspath|gitproxy|uploadpack|receivepack|alternaterefscommand|packobjectshook"
+    r"|^protocol(?:\.|\Z)"
+    r"|^remote\..+\.(?:vcs|proxy)\Z"
+    r"|(?:^|\.)proxy\Z"
+    r"|^filter\..+\.(?:smudge|process|clean)\Z)"
+)
+_GIT_URL_CONFIG_KEY = re.compile(
+    r"(?i)^(?:(?:remote|submodule)\..+\.(?:push)?url|branch\..+\.(?:push)?remote|remote\.pushdefault|bundle\..+\.uri)\Z"
+)
 _GIT_EXEC_ENV = frozenset(
     {
         "GIT_PAGER",
@@ -251,6 +318,7 @@ _GIT_EXEC_ENV = frozenset(
         "GIT_EDITOR",
         "GIT_SEQUENCE_EDITOR",
         "GIT_PROXY_COMMAND",
+        "GIT_ALLOW_PROTOCOL",
         "SSH_ASKPASS",
         "PAGER",
         "EDITOR",
@@ -291,10 +359,12 @@ _GIT_CONFIG_GET_EXTRA_FLAGS = frozenset({"--all", "--regexp"})
 _GIT_PATH_ENV_VARS = frozenset(
     {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"}
 )
+_GIT_GATE_ENV_VARS = _GIT_PATH_ENV_VARS | frozenset({"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"})
 _GIT_WORD = re.compile(r"(?<![A-Za-z0-9_])git(?![A-Za-z0-9_])")
 _GIT_TARGET_OPT = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:--git-dir|--work-tree|--fil|-C|-f)|\bconfig\b"
-    r"|(?<![A-Za-z0-9_])GIT_(?:DIR|WORK_TREE|COMMON_DIR|CONFIG(?:_GLOBAL|_SYSTEM)?)(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_-])(?:--git-dir|--work-tree|-C|-c)"
+    r"|\b(?:config|push|fetch|pull|clone|ls-remote|archive|submodule|remote)\b"
+    r"|(?<![A-Za-z0-9_])GIT_(?:DIR|WORK_TREE|COMMON_DIR|CONFIG(?:_GLOBAL|_SYSTEM|_COUNT|_PARAMETERS)?)(?![A-Za-z0-9_])"
 )
 # Identity-only `-c key=value` options allowed on the agent worktree path (exact lowercase key).
 GIT_SAFE_CONFIG_KEYS = frozenset({"user.name", "user.email"})
@@ -333,7 +403,7 @@ _GIT_ENV = re.compile(r"GIT_(?:WORK_TREE|DIR|COMMON_DIR|INDEX_FILE|NAMESPACE|CON
 # GIT_EXEC_PATH and GIT_TEMPLATE_DIR. The text scan finds them anywhere (an `export`, a prior assignment).
 _GIT_RISK_ENV = re.compile(
     r"(?<![A-Za-z0-9_])(?:GIT_(?:PAGER|EXTERNAL_DIFF|SSH(?:_COMMAND)?|ASKPASS|EDITOR|SEQUENCE_EDITOR|PROXY_COMMAND"
-    r"|EXEC_PATH|TEMPLATE_DIR)|SSH_ASKPASS|PAGER|EDITOR|VISUAL|HOME|XDG_CONFIG_HOME|PATH(?=\+?=)"
+    r"|ALLOW_PROTOCOL|EXEC_PATH|TEMPLATE_DIR)|SSH_ASKPASS|PAGER|EDITOR|VISUAL|HOME|XDG_CONFIG_HOME|PATH(?=\+?=)"
     r"|LD_[A-Za-z0-9_]+)(?![A-Za-z0-9_])"
 )
 _CONFIG_SECTION = re.compile(r'\[([A-Za-z0-9.-]+)(?:[ \t]+"((?:[^"\\]|\\.)*)")?\][ \t]*(.*)\Z')
@@ -341,6 +411,7 @@ _CONFIG_KEY = re.compile(r"([A-Za-z][A-Za-z0-9-]*)[ \t]*(?:=[ \t]*(.*))?\Z")
 # Text that makes a shared zone worth a look even when no delete word shows: a dev folder, the scratchpad parent, or a
 # zone parent (`.local/share`, `.local`).
 _ZONE_TEXT = re.compile(r"-dev(?![A-Za-z0-9_.])|/tmp/claude|\.local(?![A-Za-z0-9_.-])")
+_GIT_WORKTREE = re.compile(r"(?<![A-Za-z0-9_-])worktree(?![A-Za-z0-9_-])")
 # Characters that can build a word the plain text does not show: `r?`, `r[m]`, `/bin/r*`, `r{m,}`, `$RM`, `$'..'`,
 # a backtick substitution.
 _SUSPECT = re.compile(r"[$`?*\[{]")
@@ -385,6 +456,16 @@ class Unparseable(Exception):
 class UnknownCommand(Unparseable):
     """The command word is built from an expansion or a glob and an argument points into a shared zone: it may be a
     delete word in disguise."""
+
+
+class _GitRemotes(NamedTuple):
+    fetch_remotes: frozenset[str]
+    push_remotes: frozenset[str]
+    remote_urls: dict[str, tuple[str, ...]]
+    default_refs: tuple[str, ...]
+    url_rewrites: tuple[tuple[str, str], ...] = ()
+    config_untrusted: bool = False
+    remote_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 class Finding(NamedTuple):
@@ -443,6 +524,19 @@ _PATH_BUILD = re.compile(
 )
 
 
+def _safe_git_remote_url(value: str, *, allow_prefix: bool = False) -> bool:
+    """Accept only HTTPS, SSH, or scp-like remote URLs with no helper syntax, control characters, or `..` segments."""
+    if (
+        not value
+        or "::" in value
+        or _PARENT_SEGMENT.search(value)
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in '"\\#; \t' for ch in value)
+    ):
+        return False
+    forms = _GIT_SAFE_URL_PREFIX_FORMS if allow_prefix else _GIT_SAFE_URL_FORMS
+    return any(form.fullmatch(value) for form in forms)
+
+
 def _safe_path_env(base: str) -> bool:
     """Keep Git helpers such as git-lfs from resolving to worktree executables."""
     path = os.environ.get("PATH")
@@ -476,13 +570,91 @@ def zone_text(text: str) -> bool:
     return any(_ZONE_TEXT.search(v) for v in (text, _QUOTES.sub("", text), _QUOTES.sub(" ", text)))
 
 
+def _git_unquote_config_value(raw: str) -> str | None:
+    """Parse one Git INI configuration value (strip unquoted `#`/`;` comments and unquote `\"...\"` segments).
+    Returns None on unbalanced quotes or invalid escape sequences so callers fail closed."""
+    out: list[str] = []
+    in_quote = False
+    last_hard = 0
+    idx = 0
+    n = len(raw)
+    escapes = {"n": "\n", "t": "\t", "b": "\b", '"': '"', "\\": "\\"}
+    while idx < n:
+        ch = raw[idx]
+        if not in_quote:
+            if ch in "#;":
+                break
+            if ch == '"':
+                in_quote = True
+                idx += 1
+                continue
+            if ch == "\\":
+                if idx + 1 >= n or raw[idx + 1] not in escapes:
+                    return None
+                out.append(escapes[raw[idx + 1]])
+                last_hard = len(out)
+                idx += 2
+                continue
+            out.append(ch)
+            if ch not in " \t":
+                last_hard = len(out)
+            idx += 1
+        else:
+            if ch == '"':
+                in_quote = False
+                last_hard = len(out)
+                idx += 1
+                continue
+            if ch == "\\":
+                if idx + 1 >= n or raw[idx + 1] not in escapes:
+                    return None
+                out.append(escapes[raw[idx + 1]])
+                last_hard = len(out)
+                idx += 2
+                continue
+            out.append(ch)
+            last_hard = len(out)
+            idx += 1
+    if in_quote:
+        return None
+    return "".join(out[:last_hard])
+
+
+def _git_has_non_builtin_sub(flat: str) -> bool:
+    """True when any `git` invocation in `flat` invokes a subcommand outside `_GIT_SAFE_FASTPATH_BUILTINS`
+    (such as a destructive/worktree-modifying command, transport command, alias, uppercase alias override, or
+    external git subcommand), an unskipped global flag, or a redirection before the subcommand."""
+    for match in _GIT_WORD.finditer(flat):
+        pos = match.end()
+        while pos < len(flat):
+            while pos < len(flat) and flat[pos] in " \t":
+                pos += 1
+            if pos >= len(flat) or flat[pos] in ";|&()\n":
+                break
+            if flat[pos] in "<>":
+                return True
+            tok_m = _GIT_GATE_TOKEN.match(flat, pos)
+            if tok_m is None:
+                break
+            tok = tok_m.group()
+            pos = tok_m.end()
+            if tok in _GIT_FASTPATH_SKIP_OPTS:
+                continue
+            if tok.startswith("-"):
+                return True
+            if tok not in _GIT_SAFE_FASTPATH_BUILTINS:
+                return True
+            break
+    return False
+
+
 def has_delete_word(text: str, cwd: str | None = None, home: str | None = None) -> bool:
     """Should this command be evaluated? True when the working directory is inside a shared zone (every command there
     is judged: `git clean`, a redirection and `mv` hold no delete word; the same for the parent of a zone, since a
     relative path from there reaches a zone without naming it), when the text holds a delete word as written,
     when it holds a character that can build one (`$`, a backtick, `?`, `*`, `[`, `{`: `r?`, `r[m]`, `/bin/r*`, `$RM`,
     `r$'m'`), or when it mentions a shared zone, also with its name quoted or split by backslashes. Backslash-newline
-    pairs are removed first. Only a command that does none of these is allowed without being parsed."""
+    pairs are removed first. Git's --config-env can hide a program entirely in the environment."""
     if cwd and home and cwd.startswith("/"):
         zones = Zones(home)
         here = norm(cwd)
@@ -498,10 +670,18 @@ def has_delete_word(text: str, cwd: str | None = None, home: str | None = None) 
     text = text.replace("\\\n", "")
     flat = _QUOTES.sub("", text)
     if _GIT_WORD.search(flat) and (
-        any(os.environ.get(name) for name in _GIT_PATH_ENV_VARS) or _GIT_TARGET_OPT.search(flat)
+        any(os.environ.get(name) for name in _GIT_GATE_ENV_VARS)
+        or _GIT_TARGET_OPT.search(flat)
+        or _git_has_non_builtin_sub(flat)
     ):
         return True
-    return plain_delete_word(text) or bool(_SUSPECT.search(text)) or zone_text(text)
+    return (
+        plain_delete_word(text)
+        or bool(_SUSPECT.search(text))
+        or zone_text(text)
+        or "--config-env" in flat
+        or bool(_GIT_WORKTREE.search(flat))
+    )
 
 
 def shifted(glob: int | None) -> int | None:
@@ -1083,6 +1263,11 @@ class Checker:
         self.home = home
         self.scan_home = scan_home
         self.zones = Zones(home)
+        try:
+            real_home = norm(os.path.realpath(home))
+        except OSError:
+            real_home = self.zones.home
+        self.real_zones = Zones(real_home) if real_home != self.zones.home else None
         self.cwd = norm(cwd) if cwd and cwd.startswith("/") else None
         self.started_in_zone = self._path_in_zone(self.cwd)
         self.seen_cwds: list[str] = [self.cwd] if self.cwd is not None else []
@@ -1096,6 +1281,7 @@ class Checker:
         self.unknown_write = False  # an earlier command wrote somewhere that could not be resolved
         self.moved = False  # the command being checked changed the shell's directory
         self.assigns: tuple[Word, ...] = ()
+        self.exported_env: dict[str, str | None] = {}  # variables exported earlier in this command line
         self.bodies: tuple[str, ...] = ()  # heredoc bodies fed to the command being checked
         self.here: tuple[Word, ...] = ()  # here-string words fed to it
         self.fd_in = False  # its standard input is a descriptor (`<&3`)
@@ -1114,6 +1300,48 @@ class Checker:
         """Is there a reason to doubt an expansion we cannot read: a zone in the command, or no safe directory?"""
         return self.near_zone() or self.cwd is None
 
+    def _raw_joined(self, word: Word) -> str | None:
+        """Join the literal prefix of `word` to `self.cwd` without collapsing `..` components."""
+        text = word.text
+        if word.glob is not None:
+            text = text[: word.glob]
+            text = text[: text.rfind("/") + 1] if "/" in text else ""
+        if "\0" in text:
+            return None
+        if text.startswith("/"):
+            return text
+        if self.cwd is None:
+            return None
+        return posixpath.join(self.cwd, text or ".")
+
+    def _resolve_real_candidates(self, word: Word, path: str) -> tuple[str, ...] | None:
+        """Resolve existing symlink prefixes on both the raw joined path (before lexical `..` collapse) and the
+        normalized path. Returns None on OSError or symlink loop (ELOOP) to fail closed."""
+        raw = self._raw_joined(word)
+        inputs = tuple(dict.fromkeys(p for p in (raw, path) if p))
+        out: list[str] = []
+        for candidate in inputs:
+            try:
+                real = norm(os.path.realpath(candidate))
+            except OSError:
+                return None
+            try:
+                os.path.realpath(candidate, strict=True)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    return None
+            if real not in out:
+                out.append(real)
+        return tuple(out)
+
+    def _shared_zones(self, path: str, glob: bool) -> Zones | None:
+        """Return the Zones instance classifying `path` as 'shared', or None."""
+        if self.zones.judge(path, glob) == "shared":
+            return self.zones
+        if self.real_zones is not None and self.real_zones.judge(path, glob) == "shared":
+            return self.real_zones
+        return None
+
     def judge_word(self, word: Word, recursive: bool) -> Finding | None:
         shown = word.text.replace("\0", "?").replace(self.home, "~")[:120]
         resolved = resolve(word, self.cwd)
@@ -1125,17 +1353,24 @@ class Checker:
                 )
             return None
         path, glob = resolved
-        if self.zones.judge(path, glob) != "shared":
-            return None
-        return self.shared_finding(word, path, shown)
+        if (z := self._shared_zones(path, glob)) is not None:
+            return self.shared_finding(word, path, shown, z)
+        reals = self._resolve_real_candidates(word, path)
+        if reals is None:
+            return Finding("a target whose real path could not be resolved", shown)
+        for real in reals:
+            if (z := self._shared_zones(real, glob)) is not None:
+                return self.shared_finding(word, real, shown, z)
+        return None
 
-    def shared_finding(self, word: Word, path: str, shown: str) -> Finding:
+    def shared_finding(self, word: Word, path: str, shown: str, zones: Zones | None = None) -> Finding:
+        z = zones or self.zones
         if word.glob is not None:
             return Finding("a glob inside a shared dev directory", shown)
-        root = self.zones.roots(path)
-        if self.zones.is_parent(path) or path == root:
+        root = z.roots(path)
+        if z.is_parent(path) or path == root:
             return Finding("removal of a shared dev directory or one of its parents", shown)
-        if root is not None and self.zones.is_agent_root(path, root):
+        if root is not None and z.is_agent_root(path, root):
             return Finding("removal of an agent folder root", shown, "agent-root")
         return Finding("a path in a shared dev directory outside a per-agent folder", shown)
 
@@ -1149,9 +1384,15 @@ class Checker:
                 return Finding("a target that cannot be resolved (an expansion, or a relative path)", shown)
             return None
         path, glob = resolved
-        if self.zones.judge(path, glob) != "shared":
-            return None
-        return self.shared_finding(word, path, shown)
+        if (z := self._shared_zones(path, glob)) is not None:
+            return self.shared_finding(word, path, shown, z)
+        reals = self._resolve_real_candidates(word, path)
+        if reals is None:
+            return Finding("a target whose real path could not be resolved", shown)
+        for real in reals:
+            if (z := self._shared_zones(real, glob)) is not None:
+                return self.shared_finding(word, real, shown, z)
+        return None
 
     @staticmethod
     def drop_redirects(words: list[Word]) -> list[Word]:
@@ -1278,14 +1519,23 @@ class Checker:
             self.unknown_write = True
         else:
             self.created.add(resolved[0])
+            reals = self._resolve_real_candidates(word, resolved[0])
+            if reals is None:
+                self.unknown_write = True
+            else:
+                self.created.update(reals)
 
     def literal_agent_prefix(self, word: Word) -> bool:
-        """The written part of the target, before its first unknown piece, already lies strictly below an agent folder
-        or the scratchpad (`$HOME/.../agents/me/work/$name`). A known limit: the unknown piece could hold `..`."""
-        head = word.text.split("\0", 1)[0]
-        if not head.startswith("/") or ".." in head.split("/"):
+        """True only when the full write target is a resolved literal path strictly below an agent root or scratchpad.
+
+        Any unresolved expansion (`\\0`), glob, or `..` traversal component fails closed so unknown suffixes cannot
+        escape the agent root into a shared zone.
+        """
+        if word.expands or word.glob is not None or "\0" in word.text:
             return False
-        return self.zones.judge(posixpath.join(norm(head.rsplit("/", 1)[0] or "/"), "x"), False) == "ok"
+        if not word.text.startswith("/") or ".." in word.text.split("/"):
+            return False
+        return self.zones.judge(norm(word.text), False) == "ok"
 
     def existing_shared(self, word: Word) -> Finding | None:
         """For a redirection, `tee`, `cp` onto a file and the in-place editors: a target in a shared zone that exists,
@@ -1298,11 +1548,18 @@ class Checker:
                 return Finding("a target that cannot be resolved (an expansion, or a relative path)", shown)
             return None
         path, glob = resolved
-        if self.zones.judge(path, glob) != "shared":
-            return None
-        if not glob and not (path in self.created or self.unknown_write or os.path.lexists(path)):
-            return None
-        return self.shared_finding(word, path, shown)
+        reals = self._resolve_real_candidates(word, path)
+        if reals is None:
+            return Finding("a target whose real path could not be resolved", shown)
+        candidates = (path, *tuple(r for r in reals if r != path))
+        for candidate in candidates:
+            z = self._shared_zones(candidate, glob)
+            if z is None:
+                continue
+            exists = glob or self.unknown_write or any(c in self.created or os.path.lexists(c) for c in candidates)
+            if exists:
+                return self.shared_finding(word, candidate, shown, z)
+        return None
 
     def redirections(self, words: list[Word]) -> Finding | None:
         """A `>`, `>|` or `&>` truncates its target (`: > file`, `echo x > file`); `>>` appends and is not judged. A
@@ -1418,6 +1675,9 @@ class Checker:
         if name == "popd":
             self.cwd = None
             self.moved = True
+            return None
+        if name == "export":
+            self._record_export(args)
             return None
         if name in SHELLS:
             return self.shell(args, depth)
@@ -1537,14 +1797,22 @@ class Checker:
     def git(self, args: list[Word], git_cmd: Word | None = None) -> Finding | None:
         """Only a short list of subcommands that cannot change a work tree is passed. Anything else (clean, reset,
         checkout, rm, stash, an alias, an unknown option) is judged by the tree it would run in."""
+        return self._git_impl(args, git_cmd, alias_expanded=False)
+
+    def _git_impl(
+        self, args: list[Word], git_cmd: Word | None = None, *, alias_expanded: bool = False
+    ) -> Finding | None:
         base = self.cwd
+        c_base = self.cwd  # directory selected solely by `-C` options
         unknown = False
-        lost = False  # a `-C` directory that could not be resolved
+        lost = False  # a `-C` or `--work-tree` directory that could not be resolved
         real_base: str | None = os.path.realpath(self.cwd) if self.cwd else None  # where git really stands (symlinks)
         c_parent = False  # a `-C` directory with a `..` segment
         redirected = False  # --work-tree, --git-dir, --namespace, --super-prefix, --bare
         zone_target = False  # `--git-dir`, `--work-tree`, `GIT_DIR`, or `git config -f` pointing into a zone
-        configs: list[Word] = []  # the values of `-c key=value`
+        git_dir_targets: list[Word] = []  # `--git-dir` / `--work-tree` values checked against cwd and final base
+        explicit_git_dir: str | None = None  # explicit `--git-dir` path for outside-repo config lookup
+        configs: list[Word] = []  # the values of `-c key=value` and `-ckey=value`
         moved_git = False  # a global option that moves the work tree, the repository or the configuration
         env_configs: list[str] = []  # the values of `--config-env key=ENVVAR`
         i = 0
@@ -1552,6 +1820,7 @@ class Checker:
             t = args[i].text
             if t == "-C" and i + 1 < len(args):
                 base = self.chdir_from(base, args[i + 1])
+                c_base = self.chdir_from(c_base, args[i + 1])
                 lost = lost or base is None
                 real_base = self.real_join(real_base, args[i + 1].text, base)
                 c_parent = c_parent or bool(_PARENT_SEGMENT.search(args[i + 1].text))
@@ -1559,6 +1828,7 @@ class Checker:
             elif t.startswith("-C") and len(t) > 2:  # the attached form, `-C<dir>`
                 attached = Word(t[2:], shifted(args[i].glob), args[i].expands, args[i].quoted)
                 base = self.chdir_from(base, attached)
+                c_base = self.chdir_from(c_base, attached)
                 lost = lost or base is None
                 real_base = self.real_join(real_base, t[2:], base)
                 c_parent = c_parent or bool(_PARENT_SEGMENT.search(t[2:]))
@@ -1593,18 +1863,34 @@ class Checker:
             elif t.startswith(("--work-tree=", "--git-dir=")):
                 moved_git = True
                 redirected = True
-                val_word = Word(t.split("=", 1)[1], None, args[i].expands, args[i].quoted)
+                eq_idx = t.index("=") + 1
+                arg_glob = args[i].glob
+                val_glob = arg_glob - eq_idx if arg_glob is not None and arg_glob >= eq_idx else None
+                val_word = Word(t[eq_idx:], val_glob, args[i].expands, args[i].quoted)
+                git_dir_targets.append(val_word)
                 zone_target = zone_target or self._word_targets_zone(val_word, base)
                 if t.startswith("--work-tree="):
-                    base = self.chdir_of(Word(t.split("=", 1)[1], None, False, False))[0]
+                    base = self.chdir_from(base, val_word)
+                    lost = lost or base is None
+                else:
+                    explicit_git_dir = self.chdir_from(base, val_word)
                 i += 1
-            elif t in ("--work-tree", "--git-dir") and i + 1 < len(args):
+            elif t in ("--work-tree", "--git-dir"):
                 moved_git = True
                 redirected = True
-                zone_target = zone_target or self._word_targets_zone(args[i + 1], base)
-                if t == "--work-tree":
-                    base = self.chdir_of(args[i + 1])[0]
-                i += 2
+                if i + 1 >= len(args):
+                    unknown = True
+                    i += 1
+                else:
+                    val_word = args[i + 1]
+                    git_dir_targets.append(val_word)
+                    zone_target = zone_target or self._word_targets_zone(val_word, base)
+                    if t == "--work-tree":
+                        base = self.chdir_from(base, val_word)
+                        lost = lost or base is None
+                    else:
+                        explicit_git_dir = self.chdir_from(base, val_word)
+                    i += 2
             elif t.startswith("--"):
                 opt = t.split("=", 1)[0]
                 if opt not in GIT_GLOBAL_LONG:
@@ -1626,55 +1912,95 @@ class Checker:
             else:
                 break
         sub = args[i].text if i < len(args) else ""
-        # A setting that names a program (`-c core.pager=...`, `-c alias.x=!...`, GIT_PAGER=...) runs it, whatever the
-        # subcommand: read its text like a command line.
+        rest = args[i + 1 :]
+        git_check_bases = tuple(dict.fromkeys(b for b in (self.cwd, base, c_base, real_base) if b is not None))
+        wt_check_bases = self._git_dir_bases(base, explicit_git_dir, git_check_bases)
+        # A setting that names a program or transport (`-c core.pager=...`, `-c remote.*.url=ext::...`,
+        # `-c alias.x=!...`, GIT_PAGER=...) runs it: validate URLs and read command text like a command line.
         for cfg in configs:
             key, _, value = cfg.text.partition("=")
-            if value and (_GIT_EXEC_KEY.search(key) or value.startswith("!") or cfg.expands):
-                found = self.nested_text(value.removeprefix("!"), self.depth)
-                if found:
-                    return found
-        found = self.git_env_config(env_configs)
+            found = self._check_git_config_pair(
+                key,
+                value,
+                expands=cfg.expands,
+                bases=wt_check_bases if key.lower() == "core.worktree" else git_check_bases,
+            )
+            if found:
+                return found
+        env_config_pairs, found = self._collect_env_git_configs(env_configs)
         if found:
             return found
+        for env_key, env_val, env_exp in env_config_pairs:
+            found = self.git_config_item(
+                env_key,
+                env_val,
+                expands=env_exp,
+                bases=wt_check_bases if env_key.lower() == "core.worktree" else git_check_bases,
+            )
+            if found:
+                return found
         for assign in self.assigns:
             name, _, value = assign.text.partition("=")
             if value and name in _GIT_EXEC_ENV:
                 found = self.nested_text(value, self.depth)
                 if found:
                     return found
-        rest = args[i + 1 :]
+        for target_w in git_dir_targets:
+            if not git_check_bases:
+                zone_target = zone_target or self._word_targets_zone(target_w, None)
+            elif any(self._word_targets_zone(target_w, cand_base) for cand_base in git_check_bases):
+                zone_target = True
         if self.git_env and self.near_zone():
             zone_target = True
         for assign in self.assigns:
             name, _, value = assign.text.partition("=")
-            if name in _GIT_PATH_ENV_VARS and self._word_targets_zone(
-                Word(value, None, assign.expands, assign.quoted), base
-            ):
-                zone_target = True
+            if name in _GIT_PATH_ENV_VARS:
+                assign_w = Word(value, None, assign.expands, assign.quoted)
+                if not git_check_bases:
+                    zone_target = zone_target or self._word_targets_zone(assign_w, None)
+                elif any(self._word_targets_zone(assign_w, cand_base) for cand_base in git_check_bases):
+                    zone_target = True
         for env_name in _GIT_PATH_ENV_VARS:
+            if env_name in self.exported_env:
+                exp_val = self.exported_env[env_name]
+                exp_w = Word(exp_val or "\0", None, exp_val is None, False)
+                if not git_check_bases:
+                    zone_target = zone_target or self._word_targets_zone(exp_w, None)
+                elif any(self._word_targets_zone(exp_w, cand_base) for cand_base in git_check_bases):
+                    zone_target = True
             env_val = os.environ.get(env_name)
-            if env_val and self._word_targets_zone(Word(env_val, None, False, False), base):
-                zone_target = True
+            if env_val:
+                env_w = Word(env_val, None, False, False)
+                if not git_check_bases:
+                    zone_target = zone_target or self._word_targets_zone(env_w, None)
+                elif any(self._word_targets_zone(env_w, cand_base) for cand_base in git_check_bases):
+                    zone_target = True
+        config_bases = tuple(dict.fromkeys(b for b in (base, c_base) if b is not None))
         if sub == "config":
             for k, word in enumerate(rest):
                 if word.text == "--":
                     break
+                cfg_target: Word | None = None
                 if word.text == "-f" and k + 1 < len(rest):
-                    zone_target = zone_target or self._config_file_targets_zone(rest[k + 1], base)
+                    cfg_target = rest[k + 1]
                 elif word.text.startswith("-f") and len(word.text) > 2:
-                    attached = Word(word.text[2:], shifted(word.glob), word.expands, word.quoted)
-                    zone_target = zone_target or self._config_file_targets_zone(attached, base)
+                    cfg_target = Word(word.text[2:], shifted(word.glob), word.expands, word.quoted)
                 elif word.text.startswith("--"):
-                    opt, eq, val = word.text[2:].partition("=")
-                    if self.abbreviates(opt, "file", 3):
-                        target_w = (
-                            Word(val, None, word.expands, word.quoted)
-                            if eq
-                            else (rest[k + 1] if k + 1 < len(rest) else None)
-                        )
-                        if target_w is not None:
-                            zone_target = zone_target or self._config_file_targets_zone(target_w, base)
+                    opt, has_eq, val = word.text[2:].partition("=")
+                    if not self.abbreviates(opt, "file", 3):
+                        continue
+                    cfg_target = (
+                        Word(val, None, word.expands, word.quoted)
+                        if has_eq
+                        else (rest[k + 1] if k + 1 < len(rest) else None)
+                    )
+                else:
+                    continue
+                if cfg_target is not None:
+                    if not config_bases:
+                        zone_target = zone_target or self._config_file_targets_zone(cfg_target, None)
+                    elif any(self._config_file_targets_zone(cfg_target, cand_base) for cand_base in config_bases):
+                        zone_target = True
         if zone_target:
             return Finding(f"`git {sub}` targeting a protected zone via git path override or environment", "")
         folder = self.agent_folder(base) or self.agent_folder(real_base)
@@ -1701,12 +2027,98 @@ class Checker:
             )
         ):
             return Finding(f"`git {sub}` in a shared zone with an unverified repository or environment", "")
-        if (
-            (folder is not None or in_shared_zone or cwd_in_zone)
-            and sub == "config"
-            and not self._git_config_readonly_ok(rest)
-        ):
-            return Finding("mutating `git config` in a shared or agent zone is not allowed", "")
+        if sub == "config" and not self._git_config_readonly_ok(rest):
+            if folder is not None or in_shared_zone or cwd_in_zone:
+                return Finding("mutating `git config` in a shared or agent zone is not allowed", "")
+            self.unknown_write = True
+        protected = folder is not None or in_shared_zone or cwd_in_zone
+        if sub and sub not in _GIT_KNOWN_BUILTINS:
+            if protected:
+                return Finding(f"`git {sub}` (non-built-in subcommand or alias) is not allowed in a protected zone", "")
+            sub_word = args[i]
+            if sub_word.expands or sub_word.glob is not None:
+                return Finding("a git subcommand built from an expansion or pattern is not allowed", "")
+            if alias_expanded:
+                if self.near_zone() or self._rest_targets_zone(rest, git_check_bases, lost=lost) is not None:
+                    return Finding(f"`git {sub}` expanded to an unverified git subcommand targeting a zone", "")
+            else:
+                alias_val, alias_untrusted = self._resolve_git_alias(
+                    sub,
+                    base,
+                    configs,
+                    env_pairs=env_config_pairs,
+                    explicit_git_dir=explicit_git_dir,
+                    bases=git_check_bases,
+                )
+                if alias_untrusted:
+                    return Finding(f"`git {sub}` cannot be verified because git configuration could not be read", "")
+                if alias_val is not None:
+                    if alias_val.lstrip().startswith("!"):
+                        shell_body = alias_val.lstrip()[1:]
+                        repo_root: str | None = None
+                        if base is not None:
+                            ok_root, repo_root = self._find_git_repo_root(base)
+                            if not ok_root:
+                                return Finding(f"`git {sub}` shell alias in an unverified repository", "")
+                        shell_cwds: tuple[str | None, ...] = tuple(
+                            dict.fromkeys(p for p in (repo_root, base, real_base) if p is not None)
+                        ) or (None,)
+                        alias_bases = tuple(
+                            dict.fromkeys([*git_check_bases, *(p for p in shell_cwds if p is not None)])
+                        )
+                        saved_cwd = self.cwd
+                        try:
+                            for shell_cwd in shell_cwds:
+                                self.cwd = shell_cwd
+                                found = self.nested_text(shell_body, self.depth)
+                                if found:
+                                    return found
+                                if rest:
+                                    if any(w.expands or w.glob is not None for w in rest) and (
+                                        self.near_zone()
+                                        or self._rest_targets_zone(rest, alias_bases, lost=lost) is not None
+                                    ):
+                                        return Finding(
+                                            f"`git {sub}` shell alias with unresolved arguments targeting a zone", ""
+                                        )
+                                    with_args = shell_body + " " + " ".join(shlex.quote(w.text) for w in rest)
+                                    found = self.nested_text(with_args, self.depth)
+                                    if found:
+                                        return found
+                            if rest:
+                                found = self._rest_targets_zone(rest, alias_bases, lost=lost)
+                                if found:
+                                    return found
+                        finally:
+                            self.cwd = saved_cwd
+                        return None
+                    try:
+                        tokens = shlex.split(alias_val)
+                    except ValueError:
+                        return Finding(f"`git {sub}` alias could not be parsed safely", "")
+                    if not tokens:
+                        return Finding(f"`git {sub}` alias could not be parsed safely", "")
+                    expanded_words = [Word(tok, None, False, True) for tok in tokens]
+                    return self._git_impl([*args[:i], *expanded_words, *rest], git_cmd, alias_expanded=True)
+                found = self._rest_targets_zone(rest, git_check_bases, lost=lost)
+                if found:
+                    return found
+        extra_config_pairs: list[tuple[str, str | None]] = [(k, v) for k, v, _ in env_config_pairs]
+        for cfg in configs:
+            ck, cfg_eq, cv = cfg.text.partition("=")
+            extra_config_pairs.append((ck, None if cfg.expands else (cv if cfg_eq else "")))
+        found = self._check_git_transport_args(
+            sub,
+            rest,
+            protected=protected,
+            base=base,
+            bases=git_check_bases,
+            lost=lost,
+            extra_config_pairs=extra_config_pairs,
+            explicit_git_dir=explicit_git_dir,
+        )
+        if found:
+            return found
         if not unknown and sub in GIT_SAFE:
             return self.git_safe(sub, rest, base, lost)
         if (
@@ -1716,13 +2128,35 @@ class Checker:
             and self.agent_git_ok(sub, rest, base, real_base, c_parent, git_cmd)
         ):
             return None
-        if self.escapes_agent_folder(lost or redirected or base != self.cwd, redirected or lost, real_base):
+        creating = sub == "worktree" and rest and rest[0].text == "add" and self.agent_folder(self.cwd) is None
+        if not creating and self.escapes_agent_folder(
+            lost or redirected or base != self.cwd, redirected or lost, real_base
+        ):
             return Finding("`git " + (sub or "?") + "` aimed outside its own agent folder by a redirecting option", "")
+        if not protected:
+            found = self._check_outside_git_worktree_config(
+                sub or "?", base, explicit_git_dir=explicit_git_dir, bases=git_check_bases
+            )
+            if found:
+                return found
         dry = False
         pathspecs: list[Word] = []
         if sub == "clean" and not unknown:
             dry, pathspecs = self.clean_options(rest)
             if dry:
+                if (
+                    folder is None
+                    and (in_shared_zone or cwd_in_zone)
+                    and (
+                        lost
+                        or moved_git
+                        or c_parent
+                        or real_base != base
+                        or base is None
+                        or not self._shared_git_safe_ok(base, git_cmd)
+                    )
+                ):
+                    return Finding("`git clean` in a shared zone with an unverified repository or environment", "")
                 return None  # a dry run removes nothing
         if lost:
             return Finding("`git -C` with a directory that could not be resolved", "")
@@ -1733,6 +2167,30 @@ class Checker:
             # the work tree may come from GIT_WORK_TREE or GIT_DIR: it cannot be told, so a zone in sight decides
             if env_set and self.near_zone():
                 return Finding("a git command whose work tree is set by the environment, aimed near a zone", "")
+            # A worktree destination is independent of the repository selected by -C.
+            if (
+                sub == "worktree"
+                and not (rest and rest[0].text == "list")
+                and (
+                    self.near_zone()
+                    or (saved and self.zones.roots(saved))
+                    or self.worktree_operand_in_zone(rest, saved)
+                )
+            ):
+                if (
+                    self.standalone
+                    and self.pure_git_line
+                    and not unknown
+                    and not lost
+                    and not moved_git
+                    and not c_parent
+                    and base is not None
+                    and real_base == base
+                    and self._shared_git_safe_ok(base, git_cmd)
+                    and self.new_agent_worktree(args[:i], rest)
+                ):
+                    return None
+                return Finding("a git worktree command outside the permitted new agent directory form", "")
             if pathspecs:
                 return self.judge_all(pathspecs)
             if base is None:
@@ -1744,6 +2202,95 @@ class Checker:
         finally:
             self.cwd = saved
 
+    def worktree_operand_in_zone(self, rest: list[Word], saved: str | None) -> bool:
+        """True when any worktree operand resolves (lexically or through symlinks) into or above a shared zone."""
+        after_dd = False
+        bases = tuple(dict.fromkeys(b for b in (self.cwd, saved) if b))
+        for w in rest[1:]:
+            t = w.text
+            if not after_dd and not w.quoted and t == "--":
+                after_dd = True
+                continue
+            if not after_dd and t.startswith("-"):
+                if t.startswith("--") and "=" in t:
+                    cand = w._replace(text=t.split("=", 1)[1], glob=None)
+                else:
+                    continue
+            else:
+                cand = w
+            raw = cand.text
+            if "\0" in raw:
+                return True
+            if raw == "~" or raw.startswith("~/"):
+                raw = self.home + raw[1:]
+            # Resolve raw operands through symlinks before any lexical `..` collapse.
+            raw_candidates = (raw,) if raw.startswith("/") else tuple(posixpath.join(base, raw) for base in bases)
+            for joined in raw_candidates:
+                try:
+                    real_raw = os.path.realpath(joined)
+                except OSError:
+                    return True
+                if self.zones.roots(real_raw) is not None or self.zones.is_parent(real_raw):
+                    return True
+            for base in bases:
+                resolved = resolve(cand, base)
+                if resolved is None:
+                    continue
+                path = resolved[0]
+                if self.zones.roots(path) is not None or self.zones.is_parent(path):
+                    return True
+                try:
+                    real = os.path.realpath(path)
+                except OSError:
+                    return True
+                if self.zones.roots(real) is not None or self.zones.is_parent(real):
+                    return True
+        return False
+
+    def new_agent_worktree(self, options: list[Word], args: list[Word]) -> bool:
+        """Accept only [-C repo] worktree add [-b branch] new-agent-root [commit].
+
+        PreToolUse cannot prevent a same-user symlink swap between inspection and Git execution (TOCTOU).
+        """
+        if options and (len(options) != 2 or options[0].text != "-C" or ".." in options[1].text.split("/")):
+            return False
+        if not args or args[0].text != "add" or self.unknown_write:
+            return False
+        if any(w.expands or w.glob is not None or "\0" in w.text for w in (*options, *args)):
+            return False
+        operands = args[1:]
+        if operands and operands[0].text == "-b":
+            if len(operands) < 3 or not operands[1].text or operands[1].text.startswith("-"):
+                return False
+            operands = operands[2:]
+        if len(operands) not in (1, 2) or any(not w.text or w.text.startswith("-") for w in operands):
+            return False
+        dest = operands[0]
+        resolved = resolve(dest, self.cwd)
+        if resolved is None or ".." in dest.text.split("/") or posixpath.basename(dest.text.rstrip("/")) == ".":
+            return False
+        path = resolved[0]
+        root = self.zones.roots(path)
+        if not root or not self.zones.is_agent_root(path, root):
+            return False
+        # Check every component without following links, including dangling ones. An earlier
+        # write in the same shell command may have installed a link the filesystem cannot show yet.
+        current = "/"
+        for part in path.lstrip("/").split("/"):
+            current = posixpath.join(current, part)
+            if current in self.created:
+                return False
+            try:
+                mode = os.lstat(current).st_mode
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            if current == path or not stat.S_ISDIR(mode):
+                return False
+        self.created.add(path)
+        return True
+
     @staticmethod
     def real_join(real: str | None, text: str, base: str | None) -> str | None:
         """Where a `-C <text>` really leads from `real`: git follows each symlink before it resolves a `..`, so the
@@ -1752,15 +2299,38 @@ class Checker:
             return None
         return os.path.realpath(posixpath.join(real, text))
 
+    def _is_zone_parent(self, path: str) -> bool:
+        return self.zones.is_parent(path) or (self.real_zones is not None and self.real_zones.is_parent(path))
+
     def _path_in_zone(self, path: str | None) -> bool:
         """True when `path` (lexical or real) lies inside a shared `*-dev`, `/tmp/claude-*`, or agent zone."""
         if path is None:
             return False
-        return (
-            self.agent_folder(path) is not None
-            or self.zones.roots(path) is not None
-            or self.zones.roots(os.path.realpath(path)) is not None
-        )
+        norm_p = norm(path)
+        try:
+            real_p = norm(os.path.realpath(path))
+        except OSError:
+            return True
+        for z in (self.zones, self.real_zones):
+            if z is not None and (z.roots(norm_p) is not None or z.roots(real_p) is not None):
+                return True
+        return self.agent_folder(norm_p) is not None or self.agent_folder(real_p) is not None
+
+    def _canonical_agent_folder(self, path: str | None) -> str | None:
+        """Return the enclosing `.../agents/<name>` folder across both lexical and real zones."""
+        if path is None:
+            return None
+        norm_p = norm(path)
+        for z in (self.zones, self.real_zones):
+            if z is None:
+                continue
+            root = z.roots(norm_p)
+            if root is None or posixpath.dirname(root) == TMP:
+                continue
+            parts = norm_p[len(root) :].strip("/").split("/")
+            if len(parts) >= 2 and parts[0] == "agents" and parts[1]:
+                return posixpath.join(root, "agents", parts[1])
+        return None
 
     def agent_folder(self, path: str | None) -> str | None:
         """Return the enclosing lexical agent folder. Callers check symlinks separately."""
@@ -1847,8 +2417,9 @@ class Checker:
     def _find_git_repo_root(base: str) -> tuple[bool, str | None]:
         """Walk upward from `base` looking for a `.git` entry without following symlinks.
 
-        Returns `(True, repo_root)` on the nearest non-symlink `.git` dir/file, `(True, None)` when no `.git` exists
-        at any ancestor up to `/`, or `(False, None)` on a symlinked `.git`, non-absolute path, or OSError."""
+        Returns `(True, repo_root)` on the nearest non-symlink `.git` dir/file, `(True, None)` when no `.git` or bare
+        git directory exists at any ancestor up to `/`, or `(False, None)` on a symlinked `.git`, bare/internal git
+        directory (`HEAD` alongside `objects` or `commondir`), non-absolute path, or OSError."""
         cur = norm(base)
         if not cur.startswith("/"):
             return False, None
@@ -1857,6 +2428,21 @@ class Checker:
             try:
                 info = os.lstat(dot)
             except FileNotFoundError:
+                try:
+                    os.lstat(posixpath.join(cur, "HEAD"))
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    return False, None
+                else:
+                    for marker in ("objects", "commondir"):
+                        try:
+                            os.lstat(posixpath.join(cur, marker))
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            return False, None
+                        return False, None
                 parent = posixpath.dirname(cur)
                 if parent == cur:
                     return True, None
@@ -1869,8 +2455,10 @@ class Checker:
             return True, cur
 
     def _git_exec_env_and_path_ok(self, base: str, git_cmd: Word | None) -> bool:
-        """Shared environment, PATH, executable, helper-shadow, and single-git checks for agent and shared zones."""
-        if self.git_env or self.exec_env:
+        """Shared environment, PATH, executable, helper-shadow, and unchained-line checks for agent and shared zones."""
+        if self.git_env or self.exec_env or self.unknown_write:
+            return False
+        if not (self.standalone or self.pure_git_line):
             return False
         if any(name.startswith("LD_") for name in os.environ):
             return False
@@ -1910,7 +2498,16 @@ class Checker:
 
     def _git_config_list_ok(self, paths: list[tuple[str, bool]], base: str) -> bool:
         """Validate every git configuration file in `paths`, including explicit-path credential helper binaries."""
+        if self.unknown_write:
+            return False
         for path, repo in paths:
+            norm_path = norm(path)
+            try:
+                real_path = norm(os.path.realpath(path))
+            except OSError:
+                return False
+            if norm_path in self.created or real_path in self.created:
+                return False
             entries = self.git_config_file(path)
             if entries is None:
                 return False
@@ -1991,8 +2588,22 @@ class Checker:
         if resolved is None:
             return True
         path, glob = resolved
-        real = norm(os.path.realpath(path))
-        return glob or self._path_in_zone(path) or self.zones.is_parent(path) or self.zones.is_parent(real)
+        if glob:
+            return True
+        raw = word.text if word.text.startswith("/") else (posixpath.join(base, word.text or ".") if base else None)
+        for candidate in dict.fromkeys(p for p in (raw, path) if p):
+            try:
+                real = norm(os.path.realpath(candidate))
+            except OSError:
+                return True
+            try:
+                os.path.realpath(candidate, strict=True)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    return True
+            if self._path_in_zone(real) or self._is_zone_parent(real):
+                return True
+        return self._path_in_zone(path) or self._is_zone_parent(path)
 
     def _config_file_targets_zone(self, word: Word, base: str | None) -> bool:
         """True when `git config -f/--file <target>` is unresolved/expanded/globbed, traverses a symlink into a zone,
@@ -2120,10 +2731,17 @@ class Checker:
 
     def git_hooks_ok(self, base: str) -> bool:
         """No hook git could run: the hooks folder of the common git dir and of the git dir may be missing or hold
-        only `*.sample` files; a symlink, an executable file or anything unreadable fails closed."""
+        only `*.sample` files; a symlink, an executable file, a prior write into the git dir, or anything unreadable
+        fails closed."""
+        if self.unknown_write:
+            return False
         dirs = self.git_dirs(base)
         if dirs is None:
             return False
+        for d in dict.fromkeys(dirs):
+            for written in self.created:
+                if written == d or written.startswith(d + "/"):
+                    return False
         for folder in dict.fromkeys(posixpath.join(d, "hooks") for d in dirs):
             try:
                 mode = os.lstat(folder).st_mode
@@ -2218,7 +2836,11 @@ class Checker:
     @staticmethod
     def git_entry_bad(section: str, sub_section: str, key: str, value: str, repo: bool) -> bool:
         """The parser folds dotted and quoted subsections into the same base section."""
-        if section in ("include", "includeif") or key in GIT_CONFIG_BAD_KEYS or key.startswith("recurse"):
+        if (
+            section in ("include", "includeif", "protocol", "remotes")
+            or key in GIT_CONFIG_BAD_KEYS
+            or key.startswith("recurse")
+        ):
             return True
         if section == "filter":
             if repo or sub_section.lower() != "lfs":
@@ -2232,7 +2854,19 @@ class Checker:
             return True
         if section == "credential" and key == "helper":
             return repo or value not in GIT_CREDENTIAL_HELPERS
-        return repo and section == "url"
+        if section == "url":
+            if repo:
+                return True
+            if key not in ("insteadof", "pushinsteadof") or not _safe_git_remote_url(sub_section, allow_prefix=True):
+                return True
+            return not value or "::" in value or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        if section in ("remote", "submodule") and key in ("url", "pushurl"):
+            return not _safe_git_remote_url(value)
+        if (section == "branch" and key in ("remote", "pushremote")) or (section == "remote" and key == "pushdefault"):
+            return value != "." and not (_REMOTE_NAME.match(value) or _safe_git_remote_url(value))
+        if section == "bundle" and key == "uri":
+            return not _safe_git_remote_url(value)
+        return section == "alias" and repo and value.lstrip().startswith("!")
 
     def git_repo_ok(self, base: str) -> bool:
         """The checks every agent root git command gets: the hooks folders and every configuration file.
@@ -2342,6 +2976,29 @@ class Checker:
                 return None
             entries.append((section, sub_section, key.group(1).lower(), (key.group(2) or "").strip()))
         return entries
+
+    def _global_git_config_entries(
+        self, path: str, real_path: str, is_repo: bool, is_explicit_env: bool
+    ) -> list[tuple[str, str, str, str]] | None:
+        """#1196 R11-1: entries of one outside-repo Git config file. Git follows a symlinked global or system file
+        (common for dotfiles repositories), so such a file is read through its resolved target. A path that does not
+        exist is an empty list. An existing path whose target is missing (dangling link), a loop, a directory, a FIFO,
+        oversize, unreadable, or not UTF-8 is None (the caller fails closed). Repository and explicit environment files
+        keep the strict no-follow read."""
+        if is_repo or is_explicit_env:
+            return self.git_config_file(path)
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return None
+        if real_path != norm(path):
+            try:
+                os.lstat(real_path)
+            except OSError:
+                return None  # dangling link, loop, or unreadable target: Git may still use it
+        return self.git_config_file(real_path)
 
     def git_pointer(self, path: str, prefix: str = "") -> str:
         """Resolve one Git metadata line without silently trimming or following symlinks."""
@@ -2473,52 +3130,1496 @@ class Checker:
                     return False
         return True
 
-    def git_config_item(self, key: str, value: str | None, expands: bool = False) -> Finding | None:
-        """One configuration pair that came from the environment. A value that names a program (or an alias that runs
-        a shell) is read like a command line; a value that cannot be read (None) fails closed for such a key."""
-        runs = bool(_GIT_EXEC_KEY.search(key) or key.lower().startswith("alias.") or not key)
-        if value is None:
-            return Finding("git configuration for a program setting that cannot be read here", "") if runs else None
-        if _GIT_EXEC_KEY.search(key) or value.startswith("!") or expands:
-            return self.nested_text(value.removeprefix("!"), self.depth)
+    @staticmethod
+    def _file_url_path(value: str) -> str | None:
+        """Extract the local filesystem path from a `file://` URL, or `""` for a non-local/malformed `file://` URL."""
+        if not value.lower().startswith("file://"):
+            return None
+        rest = value[7:]
+        if rest.startswith("/"):
+            raw_path = rest
+        elif rest.lower().startswith("localhost/"):
+            raw_path = rest[len("localhost") :]
+        else:
+            return ""
+        decoded = urllib.parse.unquote(raw_path)
+        if "\0" in decoded or not decoded.startswith("/"):
+            return ""
+        return decoded
+
+    @staticmethod
+    def _infer_clone_dir_word(repo_word: Word) -> Word:
+        """Infer the directory name `git clone` / `git submodule add` creates when no explicit destination is given."""
+        if repo_word.expands or repo_word.glob is not None or "\0" in repo_word.text:
+            return Word("\0", repo_word.glob, True, repo_word.quoted)
+        text = repo_word.text.rstrip("/")
+        if text.endswith("/.git"):
+            text = text[:-5]
+        after_scheme = text.split("://", 1)[1] if "://" in text else text
+        sep_idx = max(after_scheme.rfind("/"), after_scheme.rfind(":"))
+        name = after_scheme[sep_idx + 1 :] if sep_idx >= 0 else after_scheme
+        if name.endswith(".git") and len(name) > 4:
+            name = name[:-4]
+        if not name or name in (".", ".."):
+            return Word(".", None, False, repo_word.quoted)
+        return Word(name, None, False, repo_word.quoted)
+
+    def _record_export(self, args: list[Word]) -> None:
+        """Track variables exported earlier in the same command line so subsequent git checks see them."""
+        for a in args:
+            t = a.text
+            if t == "--":
+                continue
+            if t.startswith("-"):
+                continue
+            if "=" in t:
+                name, _, val = t.partition("=")
+                self.exported_env[name] = None if (a.expands or a.glob is not None or "\0" in val) else val
+            elif _NAME.fullmatch(t):
+                self.exported_env[t] = None
+
+    def _effective_env_map(self) -> tuple[dict[str, str | None], set[str]]:
+        """Merge inherited `os.environ`, prior `export` statements, and inline prefix assignments."""
+        values: dict[str, str | None] = dict(os.environ)
+        expands: set[str] = set()
+        for name, val in self.exported_env.items():
+            values[name] = val
+            if val is None:
+                expands.add(name)
+            else:
+                expands.discard(name)
+        for assign in self.assigns:
+            name, _, val = assign.text.partition("=")
+            if assign.expands or assign.glob is not None or "\0" in val:
+                values[name] = None
+                expands.add(name)
+            else:
+                values[name] = val
+                expands.discard(name)
+        return values, expands
+
+    def _outside_git_config_files(
+        self,
+        base: str | None,
+        *,
+        explicit_git_dir: str | None = None,
+        bases: Sequence[str] = (),
+        include_repo: bool = True,
+    ) -> tuple[list[tuple[str, bool, bool]], bool]:
+        """Return `(files, ok)` in Git precedence order (system -> global -> repo -> GIT_CONFIG) for outside-repo
+        alias, remote, and worktree lookup. Each entry is `(path, is_repo, is_explicit_env)`. Relative paths in
+        `GIT_CONFIG_*` resolve against the Git command's working directories (`base`, `self.cwd`, `bases`), never the
+        hook cwd."""
+        env_values, env_expands = self._effective_env_map()
+        files: list[tuple[str, bool, bool]] = []
+        ok = True
+        rel_bases = tuple(dict.fromkeys(b for b in (base, self.cwd, *bases) if b is not None))
+
+        def _add_env_config_file(raw_path: str) -> None:
+            nonlocal ok
+            if raw_path in ("", "/dev/null"):
+                return
+            if raw_path.startswith("/"):
+                files.append((norm(raw_path), False, True))
+                return
+            if not rel_bases:
+                ok = False
+                return
+            for cand_base in rel_bases:
+                files.append((norm(posixpath.join(cand_base, raw_path)), False, True))
+
+        if "GIT_CONFIG_SYSTEM" in env_values:
+            sys_val = env_values["GIT_CONFIG_SYSTEM"]
+            if "GIT_CONFIG_SYSTEM" in env_expands or sys_val is None:
+                ok = False
+            else:
+                _add_env_config_file(sys_val)
+        elif not env_values.get("GIT_CONFIG_NOSYSTEM"):
+            files.append((SYSTEM_GITCONFIG, False, False))
+
+        if "GIT_CONFIG_GLOBAL" in env_values:
+            glob_val = env_values["GIT_CONFIG_GLOBAL"]
+            if "GIT_CONFIG_GLOBAL" in env_expands or glob_val is None:
+                ok = False
+            else:
+                _add_env_config_file(glob_val)
+        else:
+            xdg = env_values.get("XDG_CONFIG_HOME")
+            if xdg:
+                if xdg.startswith("/"):
+                    files.append((norm(posixpath.join(xdg, "git", "config")), False, False))
+                elif rel_bases:
+                    for cand_base in rel_bases:
+                        files.append((norm(posixpath.join(cand_base, xdg, "git", "config")), False, False))
+                else:
+                    ok = False
+            else:
+                files.append((posixpath.join(self.home, ".config", "git", "config"), False, False))
+            files.append((posixpath.join(self.home, ".gitconfig"), False, False))
+
+        git_dir_path = explicit_git_dir
+        if git_dir_path is None and "GIT_DIR" in env_values:
+            env_gd = env_values["GIT_DIR"]
+            if "GIT_DIR" in env_expands or env_gd is None:
+                ok = False
+            elif env_gd:
+                git_dir_path = self.chdir_from(base, Word(env_gd, None, False, False))
+                if git_dir_path is None:
+                    ok = False
+        if git_dir_path is not None:
+            common_marker = posixpath.join(git_dir_path, "commondir")
+            try:
+                os.lstat(common_marker)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                ok = False
+            else:
+                try:
+                    common_dir = self.git_pointer(common_marker)
+                except (OSError, ValueError):
+                    ok = False
+                else:
+                    files.append((posixpath.join(common_dir, "config"), True, True))
+            files.append((posixpath.join(git_dir_path, "config"), True, True))
+            files.append((posixpath.join(git_dir_path, "config.worktree"), True, True))
+        elif include_repo and base is not None:
+            found_ok, repo_root = self._find_git_repo_root(base)
+            if not found_ok:
+                ok = False
+            elif repo_root is not None:
+                local = self.git_dir_config_paths(repo_root)
+                if local is None:
+                    ok = False
+                else:
+                    files.extend((path, True, False) for path in local)
+
+        if "GIT_CONFIG" in env_values:
+            cfg_val = env_values["GIT_CONFIG"]
+            if "GIT_CONFIG" in env_expands or cfg_val is None:
+                ok = False
+            else:
+                _add_env_config_file(cfg_val)
+        return self._expand_git_config_includes(files, ok)
+
+    _GIT_INCLUDE_MAX_DEPTH = 10
+    _GIT_INCLUDE_MAX_FILES = 64
+
+    def _expand_git_config_includes(
+        self, files: list[tuple[str, bool, bool]], ok: bool
+    ) -> tuple[list[tuple[str, bool, bool]], bool]:
+        """Follow `[include]` and `[includeIf]` targets (every condition is treated as true, a safe superset) so Git
+        settings that arrive through an included file are inspected like the including file. Targets resolve against the
+        including file (`~/` against `$HOME`) and are read through their real path. A cycle, a depth over the limit, too
+        many files, a `~user` or empty path, or a target that is not a readable regular file returns `ok=False`.
+        A missing target is ignored, as Git does."""
+        out: list[tuple[str, bool, bool]] = []
+        budget = [self._GIT_INCLUDE_MAX_FILES]
+
+        def walk(path: str, is_repo: bool, is_env: bool, stack: tuple[str, ...]) -> bool:
+            out.append((path, is_repo, is_env))
+            try:
+                real = norm(os.path.realpath(path))
+            except OSError:
+                return True  # callers already fail closed on an unresolvable path where it matters
+            entries = self.git_config_file(real)
+            if not entries:
+                return True
+            for section, _sub, key, raw in entries:
+                if section not in ("include", "includeif") or key != "path":
+                    continue
+                if len(stack) >= self._GIT_INCLUDE_MAX_DEPTH or budget[0] <= 0:
+                    return False
+                value = _git_unquote_config_value(raw)
+                if not value or "\0" in value:
+                    return False
+                if value == "~" or value.startswith("~/"):
+                    targets = [self.home + value[1:]]
+                elif value.startswith("~"):
+                    return False
+                elif value.startswith("/"):
+                    targets = [value]
+                else:
+                    # a symlinked including file: inspect the include relative to both the link and its target
+                    targets = [posixpath.join(posixpath.dirname(real), value)]
+                    if norm(path) != real:
+                        targets.append(posixpath.join(posixpath.dirname(path), value))
+                for target in dict.fromkeys(norm(t) for t in targets):
+                    try:
+                        target_real = norm(os.path.realpath(target))
+                    except OSError:
+                        return False
+                    if target_real in stack or target_real == real:
+                        return False
+                    if target in self.created or target_real in self.created:
+                        return False
+                    try:
+                        os.lstat(target_real)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        return False
+                    if self.git_config_file(target_real) is None:
+                        return False
+                    budget[0] -= 1
+                    if not walk(target_real, is_repo, is_env, (*stack, real)):
+                        return False
+            return True
+
+        for path, is_repo, is_env in files:
+            if not walk(path, is_repo, is_env, ()):
+                ok = False
+        return out, ok
+
+    @staticmethod
+    def _outside_transport_entry_bad(
+        section: str, sub_section: str, key: str, value: str, *, is_repo: bool, is_explicit_env: bool
+    ) -> bool:
+        """Reject command-running or protocol-overriding config entries on outside-repo Git transport commands."""
+        if (
+            (section == "remote" and key in ("vcs", "uploadpack", "receivepack"))
+            or section == "protocol"
+            or key in ("gitproxy", "alternaterefscommand", "packobjectshook")
+        ):
+            return True
+        if section == "credential" and key == "helper":
+            if is_repo or is_explicit_env:
+                return True
+            return value not in GIT_CREDENTIAL_HELPERS
+        # #1196 R10-3: executable transport keys run a program from any config scope, so a global `~/.gitconfig`
+        # or global included file is not exempt for them.
+        if key in ("sshcommand", "askpass"):
+            return True
+        return bool(
+            (is_repo or is_explicit_env)
+            and (
+                key in ("hookspath", "pager", "editor", "cmd", "driver")
+                or (key == "fsmonitor" and value.lower() not in ("false", "true"))
+                or (section == "remote" and key == "proxy")
+                or section in ("filter", "pager")
+                or (section, key) in _OUTSIDE_TRANSPORT_BAD_PAIRS
+            )
+        )
+
+    def _git_dir_bases(self, base: str | None, explicit_git_dir: str | None, bases: Sequence[str]) -> tuple[str, ...]:
+        """Collect candidate base directories for resolving relative `core.worktree` values, including `$GIT_DIR`
+        (which Git uses as the base for relative `core.worktree` paths) as well as working directories."""
+        out: list[str] = list(bases)
+        if explicit_git_dir:
+            out.append(explicit_git_dir)
+        env_values, _ = self._effective_env_map()
+        env_gd = env_values.get("GIT_DIR")
+        if env_gd:
+            gd = self.chdir_from(base, Word(env_gd, None, False, False))
+            if gd:
+                out.append(gd)
+        if base is not None:
+            ok_root, repo_root = self._find_git_repo_root(base)
+            if ok_root and repo_root is not None:
+                dirs = self.git_dirs(repo_root)
+                if dirs is not None:
+                    out.extend(dirs)
+                else:
+                    out.append(posixpath.join(repo_root, ".git"))
+        return tuple(dict.fromkeys(out))
+
+    def _core_worktree_targets_zone(self, value: str, bases: Sequence[str], *, expands: bool = False) -> bool:
+        """True when a `core.worktree` value is empty, expanded, uses `~user`, or resolves (lexically or via
+        symlinks) into a protected zone or zone parent from any candidate base."""
+        if expands or not value:
+            return True
+        expanded = value
+        if value == "~" or value.startswith("~/"):
+            expanded = self.home + value[1:]
+        elif value.startswith("~"):
+            return True
+        wt_word = Word(expanded, None, False, False)
+        check_bases: tuple[str | None, ...] = tuple(bases) if bases else (None,)
+        return any(self._word_targets_zone(wt_word, b) for b in check_bases)
+
+    def _check_outside_git_worktree_config(
+        self,
+        sub: str,
+        base: str | None,
+        *,
+        explicit_git_dir: str | None = None,
+        bases: Sequence[str] = (),
+    ) -> Finding | None:
+        """For worktree-modifying or destructive Git subcommands run from outside protected zones, inspect repository
+        and configured Git config files and fail closed if `core.worktree` targets a protected zone or if repository
+        configuration cannot be safely verified."""
+        if self.unknown_write:
+            return Finding(
+                f"`git {sub}` after an unverified write that could alter repository worktree configuration", ""
+            )
+        file_list, files_ok = self._outside_git_config_files(base, explicit_git_dir=explicit_git_dir, bases=bases)
+        if not files_ok:
+            return Finding(f"`git {sub}` in a repository whose worktree configuration could not be verified", "")
+        wt_bases_list: list[str] = list(self._git_dir_bases(base, explicit_git_dir, bases))
+        for path, is_repo, _ in file_list:
+            if is_repo:
+                parent = posixpath.dirname(path)
+                wt_bases_list.append(parent)
+                try:
+                    wt_bases_list.append(norm(os.path.realpath(parent)))
+                except OSError:
+                    return Finding(
+                        f"`git {sub}` in a repository whose worktree configuration could not be verified", ""
+                    )
+        wt_bases = tuple(dict.fromkeys(wt_bases_list))
+        for path, is_repo, is_explicit_env in file_list:
+            try:
+                real_path = norm(os.path.realpath(path))
+            except OSError:
+                if is_repo or is_explicit_env or self.near_zone():
+                    return Finding(
+                        f"`git {sub}` in a repository whose worktree configuration could not be verified", ""
+                    )
+                continue
+            if norm(path) in self.created or real_path in self.created:
+                return Finding(f"`git {sub}` after modifying git configuration in the same command line", "")
+            entries = self._global_git_config_entries(path, real_path, is_repo, is_explicit_env)
+            if entries is None:
+                return Finding(f"`git {sub}` in a repository whose worktree configuration could not be verified", "")
+            for section, _sub_section, key, raw_value in entries:
+                if section in ("include", "includeif"):
+                    if is_repo or is_explicit_env or self.near_zone():
+                        return Finding(f"`git {sub}` in a repository with unverified git config includes", "")
+                    continue
+                if section == "core" and key == "worktree":
+                    unquoted = _git_unquote_config_value(raw_value)
+                    if unquoted is None or self._core_worktree_targets_zone(unquoted, wt_bases):
+                        return Finding(
+                            f"`git {sub}` with `core.worktree` targeting a protected zone or unresolved path", ""
+                        )
         return None
 
-    def git_env_config(self, env_configs: list[str]) -> Finding | None:
-        """Configuration passed through the environment: `--config-env key=NAME` (NAME read from the assignments on
-        this command line), GIT_CONFIG_COUNT with GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n, and GIT_CONFIG_PARAMETERS."""
-        known: dict[str, str] = {}
-        for assign in self.assigns:
-            name, _, value = assign.text.partition("=")
-            known[name] = value
-        for item in env_configs:
-            key, _, var = item.partition("=")
-            found = self.git_config_item(key, known.get(var))
+    @staticmethod
+    def _split_git_config_key(raw_key: str) -> tuple[str, str, str] | None:
+        """Split a dotted Git config key (`section[.subsection].key`) into `(section, subsection, key)`."""
+        first = raw_key.find(".")
+        if first <= 0:
+            return None
+        last = raw_key.rfind(".")
+        if last >= len(raw_key) - 1:
+            return None
+        section = raw_key[:first].lower()
+        key = raw_key[last + 1 :].lower()
+        sub_section = "" if first == last else raw_key[first + 1 : last]
+        return section, sub_section, key
+
+    def _git_configured_remotes(
+        self,
+        base: str | None,
+        *,
+        strict: bool,
+        extra_pairs: Sequence[tuple[str, str | None]] = (),
+        explicit_git_dir: str | None = None,
+        bases: Sequence[str] = (),
+        include_repo: bool = True,
+    ) -> _GitRemotes | None:
+        """Read configured `[remote "<name>"]` sections, default remote refs, `[remotes]` groups, and `[url]` rewrites
+        from repository, global, environment, and CLI `-c` configuration. Returns None (fail closed) when `strict` is
+        True and config cannot be discovered, opened, or validated; sets `config_untrusted=True` when `strict` is
+        False and config is unreadable, modified earlier in the command line, or sets command-running remote/transport
+        settings."""
+        untrusted = _GitRemotes(frozenset(), frozenset(), {}, (), config_untrusted=True)
+        if base is None or self.unknown_write:
+            return None if strict else untrusted
+        fetch_remotes: set[str] = set()
+        push_remotes: set[str] = set()
+        remote_urls: dict[str, list[str]] = {}
+        default_refs: list[str] = []
+        url_rewrites: list[tuple[str, str]] = []
+        remote_groups: dict[str, list[str]] = {}
+        config_untrusted = False
+        if strict:
+            ok, repo_root = self._find_git_repo_root(base)
+            if not ok:
+                return None
+            if repo_root is not None:
+                strict_paths = self.git_config_paths(repo_root)
+                if strict_paths is None:
+                    return None
+            else:
+                strict_paths = self._git_global_config_paths()
+            file_list = [(path, repo, False) for path, repo in strict_paths]
+        else:
+            file_list, files_ok = self._outside_git_config_files(
+                base, explicit_git_dir=explicit_git_dir, bases=bases, include_repo=include_repo
+            )
+            if not files_ok:
+                config_untrusted = True
+        for path, repo, is_explicit_env in file_list:
+            try:
+                real_path = norm(os.path.realpath(path))
+            except OSError:
+                if strict:
+                    return None
+                if repo or is_explicit_env or self.near_zone():
+                    config_untrusted = True
+                continue
+            if norm(path) in self.created or real_path in self.created:
+                if strict:
+                    return None
+                config_untrusted = True
+                continue
+            entries = (
+                self.git_config_file(path)
+                if strict
+                else self._global_git_config_entries(path, real_path, repo, is_explicit_env)
+            )
+            if entries is None:
+                if strict:
+                    return None
+                config_untrusted = True
+                continue
+            for section, sub_section, key, raw_value in entries:
+                if strict and self.git_entry_bad(section, sub_section, key, raw_value, repo):
+                    return None
+                if not strict and section in ("include", "includeif"):
+                    if repo or is_explicit_env or self.near_zone():
+                        config_untrusted = True
+                    continue
+                if strict:
+                    value = raw_value
+                else:
+                    unquoted = _git_unquote_config_value(raw_value)
+                    if unquoted is None:
+                        if repo or is_explicit_env or self.near_zone():
+                            config_untrusted = True
+                        continue
+                    value = unquoted
+                    if self._outside_transport_entry_bad(
+                        section, sub_section, key, value, is_repo=repo, is_explicit_env=is_explicit_env
+                    ):
+                        config_untrusted = True
+                if section == "remote" and key in ("url", "pushurl"):
+                    remote_urls.setdefault(sub_section, []).append(value)
+                    if _safe_git_remote_url(value):
+                        push_remotes.add(sub_section)
+                        if key == "url":
+                            fetch_remotes.add(sub_section)
+                elif (section == "branch" and key in ("remote", "pushremote")) or (
+                    section == "remote" and key == "pushdefault"
+                ):
+                    default_refs.append(value)
+                elif section == "url" and key in ("insteadof", "pushinsteadof"):
+                    url_rewrites.append((f"url.{sub_section}.{key}", value))
+                elif section == "remotes":
+                    remote_groups.setdefault(key, []).extend(value.split())
+        if not strict:
+            for raw_key, extra_val in extra_pairs:
+                parts = self._split_git_config_key(raw_key)
+                if parts is None:
+                    continue
+                section, sub_section, key = parts
+                if (
+                    (section == "remote" and key in ("vcs", "uploadpack", "receivepack"))
+                    or section == "protocol"
+                    or key in ("gitproxy", "alternaterefscommand", "packobjectshook")
+                    or (
+                        section == "credential"
+                        and key == "helper"
+                        and (extra_val is None or extra_val not in ("", '""'))
+                    )
+                ):
+                    config_untrusted = True
+                    continue
+                # #1196 R9-2: CLI `-c` / GIT_CONFIG_COUNT pairs are explicit config; reject command-running keys
+                # (core.sshCommand, core.askPass, ...) like any other explicit-env entry.
+                if section != "credential" and self._outside_transport_entry_bad(
+                    section, sub_section, key, extra_val or "", is_repo=False, is_explicit_env=True
+                ):
+                    config_untrusted = True
+                    continue
+                if extra_val is None:
+                    continue
+                if section == "remote" and key in ("url", "pushurl"):
+                    remote_urls.setdefault(sub_section, []).append(extra_val)
+                elif (section == "branch" and key in ("remote", "pushremote")) or (
+                    section == "remote" and key == "pushdefault"
+                ):
+                    default_refs.append(extra_val)
+                elif section == "url" and key in ("insteadof", "pushinsteadof"):
+                    url_rewrites.append((raw_key, extra_val))
+                elif section == "remotes":
+                    remote_groups.setdefault(key, []).extend(extra_val.split())
+        return _GitRemotes(
+            frozenset(fetch_remotes),
+            frozenset(push_remotes),
+            {name: tuple(urls) for name, urls in remote_urls.items()},
+            tuple(default_refs),
+            tuple(url_rewrites),
+            config_untrusted,
+            tuple((name, tuple(members)) for name, members in remote_groups.items()),
+        )
+
+    def _rest_targets_zone(self, rest: list[Word], bases: Sequence[str], *, lost: bool = False) -> Finding | None:
+        """Check whether any operand or `--opt=value` argument in `rest` targets a protected zone (directly, via
+        `file://`/helper URL, or through symlink resolution)."""
+        for w in rest:
+            t = w.text
+            if t == "--":
+                continue
+            candidates: list[Word] = []
+            if t.startswith("--") and "=" in t:
+                candidates.append(Word(t.split("=", 1)[1], None, w.expands, w.quoted))
+            elif t.startswith("-") and t != "-":
+                if "/" in t or ":" in t or _ZONE_WORDS.search(t):
+                    candidates.append(Word(t[2:] if len(t) > 2 else t, shifted(w.glob), w.expands, w.quoted))
+            else:
+                candidates.append(w)
+            for cand in candidates:
+                if "::" in cand.text or _GIT_URL_SCHEME.match(cand.text):
+                    found = self._git_transport_url_finding(cand.text, protected=False, bases=bases, lost=lost)
+                    if found:
+                        return found
+                elif not ("@" in cand.text and ":" in cand.text and not cand.text.startswith("-")):
+                    found = self._local_transport_target_finding(cand, bases, protected=False, lost=lost)
+                    if found:
+                        return found
+        return None
+
+    def _resolve_git_alias(
+        self,
+        sub: str,
+        base: str | None,
+        configs: list[Word],
+        *,
+        env_pairs: Sequence[tuple[str, str | None, bool]] = (),
+        explicit_git_dir: str | None = None,
+        bases: Sequence[str] = (),
+    ) -> tuple[str | None, bool]:
+        """Look up `alias.<sub.lower()>` across Git config files, environment overrides, and inline `-c` options
+        (last wins). Returns `(alias_value_or_None, untrusted)` where `untrusted` is True if a repository or explicit
+        env config file or alias entry could not be parsed or contained an `[include]`/`[includeIf]` directive."""
+        target = sub.lower()
+        alias_val: str | None = None
+        # #1196 R10-1: include expansion does not reproduce Git's in-place include order, and an `[includeIf]` may not
+        # match in Git. A shell alias defined in ANY config file therefore stays sticky across file entries (a safe
+        # `[include]`/`[includeIf]` entry can never mask it); differing plain aliases next to an include fail closed.
+        shell_val: str | None = None
+        plain_vals: set[str] = set()
+        saw_include = False
+        files, files_ok = self._outside_git_config_files(base, explicit_git_dir=explicit_git_dir, bases=bases)
+        untrusted = not files_ok
+        for path, is_repo, is_explicit_env in files:
+            try:
+                real_path = norm(os.path.realpath(path))
+            except OSError:
+                if is_repo or is_explicit_env or self.near_zone():
+                    untrusted = True
+                continue
+            if norm(path) in self.created or real_path in self.created:
+                untrusted = True
+                continue
+            entries = self._global_git_config_entries(path, real_path, is_repo, is_explicit_env)
+            if entries is None:
+                untrusted = True
+                continue
+            for section, _sub_section, key, raw_val in entries:
+                if section in ("include", "includeif"):
+                    saw_include = True
+                    if is_repo or is_explicit_env or self.near_zone():
+                        untrusted = True
+                elif section == "alias" and key == target:
+                    parsed = _git_unquote_config_value(raw_val)
+                    if parsed is None:
+                        untrusted = True
+                    elif parsed.lstrip().startswith("!"):
+                        shell_val = parsed
+                    else:
+                        plain_vals.add(parsed)
+                        alias_val = parsed
+        if shell_val is not None:
+            alias_val = shell_val
+        elif saw_include and len(plain_vals) > 1:
+            untrusted = True
+        for env_key, env_val, env_exp in env_pairs:
+            if env_key.lower() == f"alias.{target}":
+                if env_exp or env_val is None:
+                    untrusted = True
+                else:
+                    alias_val = env_val
+        for cfg in configs:
+            key, eq, val = cfg.text.partition("=")
+            if not eq:
+                continue
+            if key.lower() == f"alias.{target}":
+                if cfg.expands or cfg.glob is not None:
+                    untrusted = True
+                else:
+                    alias_val = val
+        return alias_val, untrusted
+
+    def _local_transport_target_finding(
+        self, word: Word, bases: Sequence[str], *, protected: bool, lost: bool = False
+    ) -> Finding | None:
+        """Judge a local filesystem repository path (including symlinks) against protected zones regardless of cwd."""
+        shown = word.text.replace("\0", "?").replace(self.home, "~")[:120]
+        if word.expands or word.glob is not None or "\0" in word.text or "$" in word.text or "`" in word.text:
+            if protected or self.near_zone():
+                return Finding("a git transport target that cannot be resolved safely", shown)
+            return None
+        if lost and not word.text.startswith("/") and (protected or self.near_zone()):
+            return Finding("a git transport target with an unresolvable `-C` directory", shown)
+        check_bases: tuple[str | None, ...]
+        if bases:
+            check_bases = tuple(bases)
+        elif word.text.startswith("/"):
+            check_bases = (None,)
+        else:
+            if protected or self.near_zone():
+                return Finding("a git transport target with an unresolvable working directory", shown)
+            return None
+        for cand_base in check_bases:
+            if self._word_targets_zone(word, cand_base):
+                return Finding("a git transport target pointing into a protected zone", shown)
+        return None
+
+    def _clone_dest_finding(
+        self,
+        word: Word,
+        bases: Sequence[str],
+        *,
+        label: str,
+        allow_own_agent_subpath: bool,
+        lost: bool = False,
+    ) -> Finding | None:
+        """Judge a `git clone` / `git submodule add` destination or placement option against zones regardless of cwd.
+        Placement options (`allow_own_agent_subpath=False`) may never target any zone; clone destinations may enter a
+        zone only strictly below the caller's own canonical agent folder."""
+        shown = word.text.replace("\0", "?").replace(self.home, "~")[:120]
+        if word.expands or word.glob is not None or "\0" in word.text or "$" in word.text or "`" in word.text:
+            return Finding(f"{label} that cannot be resolved safely", shown)
+        if lost and not word.text.startswith("/"):
+            return Finding(f"{label} with an unresolvable `-C` directory", shown)
+        check_bases: tuple[str | None, ...]
+        if bases:
+            check_bases = tuple(bases)
+        elif word.text.startswith("/"):
+            check_bases = (None,)
+        else:
+            return Finding(f"{label} with an unresolvable working directory", shown)
+        caller_agent: str | None = None
+        if allow_own_agent_subpath and self.cwd is not None:
+            cand_agent = self._canonical_agent_folder(self.cwd)
+            if cand_agent is not None:
+                try:
+                    real_agent = norm(os.path.realpath(cand_agent))
+                    real_cwd = norm(os.path.realpath(self.cwd))
+                except OSError:
+                    cand_agent = None
+                else:
+                    if real_agent == cand_agent and (real_cwd == cand_agent or real_cwd.startswith(cand_agent + "/")):
+                        caller_agent = cand_agent
+        for cand_base in check_bases:
+            resolved = resolve(word, cand_base)
+            if resolved is None or resolved[1]:
+                return Finding(f"{label} that cannot be resolved safely", shown)
+            path = resolved[0]
+            raw = (
+                word.text
+                if word.text.startswith("/")
+                else (posixpath.join(cand_base, word.text or ".") if cand_base else None)
+            )
+            reals: list[str] = []
+            for candidate in dict.fromkeys(p for p in (raw, path) if p):
+                try:
+                    real = norm(os.path.realpath(candidate))
+                except OSError:
+                    return Finding(f"{label} whose real path could not be resolved", shown)
+                try:
+                    os.path.realpath(candidate, strict=True)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        return Finding(f"{label} whose real path could not be resolved", shown)
+                if real not in reals:
+                    reals.append(real)
+            for candidate in dict.fromkeys((path, *reals)):
+                if self._shared_zones(candidate, False) is not None:
+                    return Finding(f"{label} targeting a protected zone", shown)
+                if self._path_in_zone(candidate):
+                    if not allow_own_agent_subpath:
+                        return Finding(f"{label} targeting a protected zone", shown)
+                    dest_agent = self._canonical_agent_folder(candidate)
+                    if caller_agent is None or dest_agent != caller_agent:
+                        return Finding(f"{label} targeting another agent folder or protected zone", shown)
+                    if not candidate.startswith(caller_agent + "/"):
+                        return Finding(f"{label} targeting an agent folder root", shown, "agent-root")
+                elif allow_own_agent_subpath and caller_agent is not None:
+                    return Finding(f"{label} outside the caller's own agent folder", shown)
+        return None
+
+    def _git_transport_url_finding(
+        self,
+        value: str,
+        *,
+        protected: bool,
+        allow_remote_name: bool = False,
+        bases: Sequence[str] = (),
+        lost: bool = False,
+    ) -> Finding | None:
+        """Reject command-running remote helpers (`<helper>::...`, unverified `<scheme>://...`), any `file://` URL
+        resolving into a protected zone, and inside protected zones any URL outside safe HTTPS/SSH forms."""
+        if "::" in value:
+            return Finding("a git remote transport helper URL is not allowed", "")
+        scheme_m = _GIT_URL_SCHEME.match(value)
+        if scheme_m is not None:
+            scheme = scheme_m.group(1).lower()
+            if scheme not in _GIT_SAFE_URL_SCHEMES:
+                if protected or self.near_zone():
+                    return Finding("an unverified git transport protocol URL is not allowed", "")
+                if scheme == "file":
+                    file_path = self._file_url_path(value)
+                    if file_path == "":
+                        return Finding("a malformed file:// git transport URL is not allowed", "")
+                    if file_path is not None:
+                        return self._local_transport_target_finding(
+                            Word(file_path, None, False, False), bases, protected=protected, lost=lost
+                        )
+                    return None
+                if scheme in _GIT_OUTSIDE_URL_SCHEMES:
+                    return None
+                return Finding("an unverified git transport protocol URL is not allowed", "")
+            if protected and not _safe_git_remote_url(value):
+                return Finding("a malformed git remote URL is not allowed", "")
+            return None
+        if "@" in value and ":" in value and not value.startswith("-"):
+            if protected and not _safe_git_remote_url(value):
+                return Finding("a malformed git remote URL is not allowed", "")
+            return None
+        if protected:
+            if allow_remote_name and _REMOTE_NAME.match(value):
+                return None
+            if not _safe_git_remote_url(value):
+                return Finding("an unverified git remote URL or local repository path is not allowed", "")
+        return None
+
+    def _judge_git_transport_target(
+        self,
+        target_w: Word,
+        *,
+        protected: bool,
+        allow_remote_name: bool,
+        bases: Sequence[str],
+        remotes: _GitRemotes | None,
+        is_push: bool,
+        lost: bool = False,
+    ) -> Finding | None:
+        """Unified judge for Git `<repository>` operands across both protected and outside working directories:
+        validates URL/helper forms, requires bare remote names in protected zones to be configured remotes with
+        validated safe URLs, inspects configured remote URLs in outside repos, and judges local filesystem paths
+        (and symlinks) against protected zones regardless of starting cwd."""
+        value = target_w.text
+        if (
+            "::" in value
+            or _GIT_URL_SCHEME.match(value)
+            or ("@" in value and ":" in value and not value.startswith("-"))
+        ):
+            return self._git_transport_url_finding(
+                value, protected=protected, allow_remote_name=False, bases=bases, lost=lost
+            )
+        if protected:
+            if allow_remote_name and _REMOTE_NAME.match(value):
+                if remotes is None:
+                    return Finding("a git remote target in a repository whose configuration could not be verified", "")
+                allowed = remotes.push_remotes if is_push else remotes.fetch_remotes
+                if value in allowed:
+                    return None
+                return Finding("an unconfigured git remote name or local repository path is not allowed", "")
+            return Finding("an unverified git remote URL or local repository path is not allowed", "")
+        if allow_remote_name and _REMOTE_NAME.match(value) and remotes is not None and value in remotes.remote_urls:
+            for configured_url in remotes.remote_urls[value]:
+                found = self._judge_git_transport_target(
+                    Word(configured_url, None, False, False),
+                    protected=False,
+                    allow_remote_name=False,
+                    bases=bases,
+                    remotes=remotes,
+                    is_push=is_push,
+                    lost=lost,
+                )
+                if found:
+                    return found
+            return None
+        return self._local_transport_target_finding(target_w, bases, protected=False, lost=lost)
+
+    def _check_git_config_pair(
+        self, key: str, value: str, *, expands: bool = False, bases: Sequence[str] = ()
+    ) -> Finding | None:
+        """Check one git `-c` or environment config pair for command-running keys, include overrides, worktree
+        redirections, helper URLs, and zone targets."""
+        key_lower = key.lower()
+        if key_lower.startswith(("include.", "includeif.")):
+            return Finding("git include configuration override is not allowed", "")
+        parts = self._split_git_config_key(key)
+        if parts is not None:
+            p_sec, _p_sub, p_key = parts
+            if (
+                (p_sec == "remote" and p_key in ("vcs", "uploadpack", "receivepack"))
+                or p_sec == "protocol"
+                or p_key in ("gitproxy", "alternaterefscommand", "packobjectshook")
+            ):
+                return Finding(f"git transport command configuration `{key}` is not allowed", "")
+        if key_lower == "core.worktree" and self._core_worktree_targets_zone(value, bases, expands=expands):
+            return Finding("`core.worktree` targeting a protected zone or unresolved path", "")
+        if key_lower.startswith("url."):
+            url_base = key[4:]
+            for suffix in (".insteadof", ".pushinsteadof"):
+                if url_base.lower().endswith(suffix):
+                    url_base = url_base[: -len(suffix)]
+                    break
+            if "::" in url_base or _GIT_URL_SCHEME.match(url_base):
+                found = self._git_transport_url_finding(url_base, protected=False, bases=bases)
+                if found:
+                    return found
+            elif url_base and not _safe_git_remote_url(url_base, allow_prefix=True):
+                found = self._local_transport_target_finding(
+                    Word(url_base, None, expands, False), bases, protected=False
+                )
+                if found:
+                    return found
+        if _GIT_URL_CONFIG_KEY.match(key) or "::" in value:
+            found = self._git_transport_url_finding(value, protected=False, bases=bases)
             if found:
                 return found
-        if "GIT_CONFIG_COUNT" in known:
-            try:
-                count = int(known["GIT_CONFIG_COUNT"])
-            except ValueError:
-                return Finding("git configuration from the environment with a count that cannot be read", "")
-            for n in range(min(max(count, 0), 64)):
-                env_key = known.get(f"GIT_CONFIG_KEY_{n}")
-                if env_key is None:
-                    return Finding("git configuration from the environment that cannot be read here", "")
-                found = self.git_config_item(env_key, known.get(f"GIT_CONFIG_VALUE_{n}"))
+            if (
+                _GIT_URL_CONFIG_KEY.match(key)
+                and value
+                and value != "."
+                and not _safe_git_remote_url(value)
+                and not _GIT_URL_SCHEME.match(value)
+                and not ("@" in value and ":" in value)
+            ):
+                found = self._local_transport_target_finding(Word(value, None, expands, False), bases, protected=False)
                 if found:
                     return found
-            if count > 64:
-                return Finding("git configuration from the environment with too many entries to read", "")
-        if "GIT_CONFIG_PARAMETERS" in known:
-            try:
-                pairs = shlex.split(known["GIT_CONFIG_PARAMETERS"])
-            except ValueError:
-                return Finding("git configuration parameters that cannot be read here", "")
-            for pair in pairs:
-                key, _, value = pair.partition("=")
-                found = self.git_config_item(key, value)
+        if value and (_GIT_EXEC_KEY.search(key) or value.lstrip().startswith("!") or expands):
+            return self.nested_text(value.lstrip().removeprefix("!"), self.depth)
+        return None
+
+    def _clone_config_pair_finding(self, ckey: str, cval: str, expands: bool, bases: Sequence[str]) -> Finding | None:
+        """#1196 R10-2: a `git clone -c/--config key=value` pair is explicit transport config. Besides the command-text
+        check, reject command-running or protocol-overriding keys exactly like top-level `git -c` pairs."""
+        found = self._check_git_config_pair(ckey, cval, expands=expands, bases=bases)
+        if found:
+            return found
+        parts = self._split_git_config_key(ckey)
+        if parts is None:
+            return None
+        section, sub_section, key = parts
+        if section == "credential" and key == "helper":
+            if expands or cval not in ("", '""'):
+                return Finding("`git clone -c` with a credential helper is not allowed", "")
+            return None
+        if self._outside_transport_entry_bad(section, sub_section, key, cval, is_repo=False, is_explicit_env=True):
+            return Finding(
+                f"`git clone -c {section}.{key}` runs a command or overrides transport and is not allowed", ""
+            )
+        return None
+
+    def _check_git_transport_args(
+        self,
+        sub: str,
+        rest: list[Word],
+        *,
+        protected: bool,
+        base: str | None = None,
+        bases: Sequence[str] = (),
+        lost: bool = False,
+        extra_config_pairs: Sequence[tuple[str, str | None]] = (),
+        explicit_git_dir: str | None = None,
+    ) -> Finding | None:
+        """Validate transport URLs, local repository targets, clone destinations, and transport options."""
+        if sub not in _GIT_TRANSPORT_SUBS:
+            return None
+        check_bases = tuple(bases) if bases else ((base,) if base is not None else ())
+        # Pass 1: inspect every argument and `--opt=val` value so no option parser state can skip a helper/file URL.
+        for w in rest:
+            t = w.text
+            candidates = (t, t.split("=", 1)[1]) if "=" in t else (t,)
+            for cand in candidates:
+                if "::" in cand or _GIT_URL_SCHEME.match(cand):
+                    found = self._git_transport_url_finding(cand, protected=protected, bases=check_bases, lost=lost)
+                    if found:
+                        return found
+        remotes = self._git_configured_remotes(
+            base,
+            strict=protected,
+            extra_pairs=extra_config_pairs,
+            explicit_git_dir=explicit_git_dir,
+            bases=check_bases,
+            include_repo=sub != "clone" or explicit_git_dir is not None,
+        )
+        if protected and remotes is None and sub in ("push", "fetch", "pull", "ls-remote", "remote"):
+            return Finding("a git transport command in a repository whose configuration could not be verified", "")
+        if remotes is not None:
+            for u_key, u_val in remotes.url_rewrites:
+                found = self._check_git_config_pair(u_key, u_val, bases=check_bases)
                 if found:
                     return found
+            if not protected and remotes.config_untrusted:
+                return Finding("a git transport command whose repository configuration could not be verified", "")
+        take_value_opts: frozenset[str] = {
+            "fetch": frozenset(
+                {
+                    "-j",
+                    "--jobs",
+                    "--depth",
+                    "--deepen",
+                    "--shallow-since",
+                    "--shallow-exclude",
+                    "--negotiation-tip",
+                    "--refmap",
+                    "--filter",
+                    "--submodule-prefix",
+                    "--recurse-submodules-default",
+                    "-o",
+                    "--server-option",
+                    "--upload-pack",
+                    "--receive-pack",
+                    "--exec",
+                }
+            ),
+            "push": frozenset({"--repo", "--receive-pack", "--exec", "-o", "--push-option", "--recurse-submodules"}),
+            "pull": frozenset(
+                {
+                    "-s",
+                    "--strategy",
+                    "-X",
+                    "--strategy-option",
+                    "--cleanup",
+                    "--depth",
+                    "--deepen",
+                    "--shallow-since",
+                    "--shallow-exclude",
+                    "--negotiation-tip",
+                    "--refmap",
+                    "-o",
+                    "--server-option",
+                    "--upload-pack",
+                }
+            ),
+            "ls-remote": frozenset({"--upload-pack", "--exec", "--sort", "-o", "--server-option"}),
+            "clone": frozenset(
+                {
+                    "-o",
+                    "--origin",
+                    "-b",
+                    "--branch",
+                    "-j",
+                    "--jobs",
+                    "-u",
+                    "--upload-pack",
+                    "-c",
+                    "--config",
+                    "--depth",
+                    "--shallow-since",
+                    "--shallow-exclude",
+                    "--filter",
+                    "--separate-git-dir",
+                    "--ref-format",
+                    "--server-option",
+                    "--template",
+                    "--reference",
+                    "--reference-if-able",
+                    "--bundle-uri",
+                }
+            ),
+            "archive": frozenset(
+                {
+                    "--remote",
+                    "--exec",
+                    "--format",
+                    "-o",
+                    "--output",
+                    "--prefix",
+                    "--add-file",
+                    "--add-virtual-file",
+                    "--mtime",
+                }
+            ),
+            "submodule": frozenset({"-b", "--branch", "--name", "--reference", "--depth"}),
+            "remote": frozenset({"-t", "-m"}),
+        }.get(sub, frozenset())
+        short_value_opts: frozenset[str] = {
+            "fetch": frozenset("jo"),
+            "push": frozenset("o"),
+            "pull": frozenset("sXo"),
+            "ls-remote": frozenset("o"),
+            "clone": frozenset("objuc"),
+            "archive": frozenset("o"),
+            "submodule": frozenset("b"),
+            "remote": frozenset("tm"),
+        }.get(sub, frozenset())
+        long_value_names = tuple(opt[2:] for opt in take_value_opts if opt.startswith("--"))
+
+        positionals: list[Word] = []
+        multiple = False
+        all_remotes = False
+        repo_opt_seen = False
+        after_dd = False
+        k = 0
+        while k < len(rest):
+            w = rest[k]
+            t = w.text
+            nxt = rest[k + 1] if k + 1 < len(rest) else None
+            if not after_dd and not w.quoted and t == "--":
+                after_dd = True
+                k += 1
+                continue
+            if not after_dd and t.startswith("-") and t != "-":
+                if t.startswith("--"):
+                    name, eq, val = t[2:].partition("=")
+                    opt_word = Word(val, None, w.expands, w.quoted) if eq else nxt
+                    if (
+                        self.abbreviates(name, "upload-pack")
+                        or self.abbreviates(name, "receive-pack", 4)
+                        or self.abbreviates(name, "exec")
+                    ):
+                        if protected:
+                            return Finding(f"`git {sub}` with a command-running transport option is not allowed", "")
+                    elif sub == "clone" and self.abbreviates(name, "config"):
+                        if protected:
+                            return Finding("`git clone --config` in a protected zone is not allowed", "")
+                        if opt_word is not None:
+                            ckey, _, cval = opt_word.text.partition("=")
+                            found = self._clone_config_pair_finding(ckey, cval, opt_word.expands, check_bases)
+                            if found:
+                                return found
+                    elif sub == "clone" and (
+                        self.abbreviates(name, "separate-git-dir")
+                        or self.abbreviates(name, "template")
+                        or self.abbreviates(name, "reference")
+                        or self.abbreviates(name, "reference-if-able")
+                    ):
+                        if protected:
+                            return Finding(f"`git clone --{name}` in a protected zone is not allowed", "")
+                        if opt_word is None:
+                            return Finding(f"`git clone --{name}` without a path value is not allowed", "")
+                        if not (eq and not val and self.abbreviates(name, "template")):
+                            found = self._clone_dest_finding(
+                                opt_word,
+                                check_bases,
+                                label=f"a `git clone --{name}` path",
+                                allow_own_agent_subpath=False,
+                                lost=lost,
+                            )
+                            if found:
+                                return found
+                    elif sub == "clone" and (
+                        self.abbreviates(name, "recurse-submodules") or self.abbreviates(name, "recursive")
+                    ):
+                        if protected:
+                            return Finding(f"`git clone --{name}` in a protected zone is not allowed", "")
+                    elif sub == "submodule" and self.abbreviates(name, "reference"):
+                        if protected:
+                            return Finding("`git submodule --reference` in a protected zone is not allowed", "")
+                        if opt_word is None:
+                            return Finding("`git submodule --reference` without a path value is not allowed", "")
+                        found = self._clone_dest_finding(
+                            opt_word,
+                            check_bases,
+                            label="a `git submodule --reference` path",
+                            allow_own_agent_subpath=False,
+                            lost=lost,
+                        )
+                        if found:
+                            return found
+                    elif sub in ("fetch", "pull") and (
+                        self.abbreviates(name, "recurse-submodules") or self.abbreviates(name, "recursive")
+                    ):
+                        if protected:
+                            return Finding(f"`git {sub} --{name}` in a protected zone is not allowed", "")
+                    elif sub == "archive" and self.abbreviates(name, "remote"):
+                        if opt_word is None:
+                            if protected or self.near_zone():
+                                return Finding("`git archive --remote` without a verified URL is not allowed", "")
+                        else:
+                            found = self._judge_git_transport_target(
+                                opt_word,
+                                protected=protected,
+                                allow_remote_name=False,
+                                bases=check_bases,
+                                remotes=remotes,
+                                is_push=False,
+                                lost=lost,
+                            )
+                            if found:
+                                return found
+                    elif sub == "push" and self.abbreviates(name, "repo"):
+                        repo_opt_seen = True
+                        if opt_word is None:
+                            return Finding("`git push --repo` without a verified target is not allowed", "")
+                        found = self._judge_git_transport_target(
+                            opt_word,
+                            protected=protected,
+                            allow_remote_name=True,
+                            bases=check_bases,
+                            remotes=remotes,
+                            is_push=True,
+                            lost=lost,
+                        )
+                        if found:
+                            return found
+                    elif sub == "clone" and self.abbreviates(name, "bundle-uri"):
+                        if opt_word is None:
+                            if protected or self.near_zone():
+                                return Finding("`git clone --bundle-uri` without a verified URL is not allowed", "")
+                        else:
+                            found = self._judge_git_transport_target(
+                                opt_word,
+                                protected=protected,
+                                allow_remote_name=False,
+                                bases=check_bases,
+                                remotes=remotes,
+                                is_push=False,
+                                lost=lost,
+                            )
+                            if found:
+                                return found
+                    elif sub == "fetch" and self.abbreviates(name, "multiple"):
+                        multiple = True
+                    elif sub in ("push", "fetch", "pull") and (
+                        self.abbreviates(name, "all")
+                        or (sub == "push" and (self.abbreviates(name, "mirror") or self.abbreviates(name, "branches")))
+                    ):
+                        all_remotes = True
+                    if (
+                        not eq
+                        and nxt is not None
+                        and (
+                            f"--{name}" in take_value_opts
+                            or any(self.abbreviates(name, full, 3) for full in long_value_names)
+                        )
+                    ):
+                        k += 2
+                        continue
+                    k += 1
+                    continue
+                consumed_next = False
+                for idx, ch in enumerate(t[1:], start=1):
+                    if sub == "fetch" and ch == "m":
+                        multiple = True
+                    if sub == "clone" and ch == "u":
+                        if protected:
+                            return Finding("`git clone -u` in a protected zone is not allowed", "")
+                        consumed_next = idx == len(t) - 1
+                        break
+                    if sub == "clone" and ch == "c":
+                        if protected:
+                            return Finding("`git clone -c` in a protected zone is not allowed", "")
+                        tail = t[idx + 1 :]
+                        cfg_word = Word(tail, None, w.expands, w.quoted) if tail else nxt
+                        if cfg_word is not None:
+                            ckey, _, cval = cfg_word.text.partition("=")
+                            found = self._clone_config_pair_finding(ckey, cval, cfg_word.expands, check_bases)
+                            if found:
+                                return found
+                        consumed_next = not tail
+                        break
+                    if ch in short_value_opts:
+                        consumed_next = idx == len(t) - 1
+                        break
+                k += 2 if (consumed_next and nxt is not None) else 1
+                continue
+            positionals.append(w)
+            k += 1
+
+        if sub == "remote" and positionals and positionals[0].text not in ("show", "get-url"):
+            self.unknown_write = True
+        if sub in ("push", "fetch", "pull", "ls-remote"):
+            is_push = sub == "push"
+            if protected and remotes is not None:
+                allowed = remotes.push_remotes if is_push else remotes.fetch_remotes
+                for ref in remotes.default_refs:
+                    if ref != "." and not _safe_git_remote_url(ref) and ref not in allowed:
+                        return Finding("an unconfigured default git remote in repository configuration", "")
+            elif not protected and remotes is not None and all_remotes:
+                for urls in remotes.remote_urls.values():
+                    for configured_url in urls:
+                        found = self._judge_git_transport_target(
+                            Word(configured_url, None, False, False),
+                            protected=False,
+                            allow_remote_name=False,
+                            bases=check_bases,
+                            remotes=remotes,
+                            is_push=is_push,
+                            lost=lost,
+                        )
+                        if found:
+                            return found
+            if positionals:
+                targets = positionals if (sub == "fetch" and multiple) else positionals[:1]
+                for target in targets:
+                    found = self._judge_git_transport_target(
+                        target,
+                        protected=protected,
+                        allow_remote_name=True,
+                        bases=check_bases,
+                        remotes=remotes,
+                        is_push=is_push,
+                        lost=lost,
+                    )
+                    if found:
+                        return found
+            elif not repo_opt_seen:
+                if protected and remotes is not None:
+                    allowed = remotes.push_remotes if is_push else remotes.fetch_remotes
+                    if "origin" not in allowed:
+                        for cand_base in check_bases:
+                            if os.path.lexists(posixpath.join(cand_base, "origin")):
+                                return Finding(
+                                    "an unconfigured default git remote shadowed by a local path is not allowed", ""
+                                )
+                elif not protected and remotes is not None:
+                    default_names = list(remotes.default_refs) or ["origin"]
+                    for ref in default_names:
+                        if ref == ".":
+                            continue
+                        found = self._judge_git_transport_target(
+                            Word(ref, None, False, False),
+                            protected=False,
+                            allow_remote_name=True,
+                            bases=check_bases,
+                            remotes=remotes,
+                            is_push=is_push,
+                            lost=lost,
+                        )
+                        if found:
+                            return found
+        elif sub == "clone" and positionals:
+            found = self._judge_git_transport_target(
+                positionals[0],
+                protected=protected,
+                allow_remote_name=False,
+                bases=check_bases,
+                remotes=remotes,
+                is_push=False,
+                lost=lost,
+            )
+            if found:
+                return found
+            dest_words = positionals[1:] if len(positionals) >= 2 else [self._infer_clone_dir_word(positionals[0])]
+            for dest_w in dest_words:
+                found = self._clone_dest_finding(
+                    dest_w,
+                    check_bases,
+                    label="a `git clone` destination",
+                    allow_own_agent_subpath=True,
+                    lost=lost,
+                )
+                if found:
+                    return found
+                saved = self.cwd
+                self.cwd = base
+                try:
+                    self.note_written(dest_w)
+                finally:
+                    self.cwd = saved
+        elif sub == "submodule" and positionals:
+            action = positionals[0].text
+            if action == "add" and len(positionals) >= 2:
+                found = self._judge_git_transport_target(
+                    positionals[1],
+                    protected=protected,
+                    allow_remote_name=False,
+                    bases=check_bases,
+                    remotes=remotes,
+                    is_push=False,
+                    lost=lost,
+                )
+                if found:
+                    return found
+                dest_w = positionals[2] if len(positionals) >= 3 else self._infer_clone_dir_word(positionals[1])
+                found = self._clone_dest_finding(
+                    dest_w,
+                    check_bases,
+                    label="a `git submodule add` destination",
+                    allow_own_agent_subpath=True,
+                    lost=lost,
+                )
+                if found:
+                    return found
+            elif action == "set-url" and len(positionals) >= 3:
+                found = self._judge_git_transport_target(
+                    positionals[2],
+                    protected=protected,
+                    allow_remote_name=False,
+                    bases=check_bases,
+                    remotes=remotes,
+                    is_push=False,
+                    lost=lost,
+                )
+                if found:
+                    return found
+        elif sub == "remote" and positionals:
+            action = positionals[0].text
+            if action == "add" and len(positionals) >= 3:
+                found = self._judge_git_transport_target(
+                    positionals[2],
+                    protected=protected,
+                    allow_remote_name=False,
+                    bases=check_bases,
+                    remotes=remotes,
+                    is_push=False,
+                    lost=lost,
+                )
+                if found:
+                    return found
+            elif action == "set-url":
+                for url_w in positionals[2:]:
+                    if url_w.text:
+                        found = self._judge_git_transport_target(
+                            url_w,
+                            protected=protected,
+                            allow_remote_name=False,
+                            bases=check_bases,
+                            remotes=remotes,
+                            is_push=False,
+                            lost=lost,
+                        )
+                        if found:
+                            return found
+            elif action == "update":
+                group_map = dict(remotes.remote_groups) if remotes is not None else {}
+                update_targets = positionals[1:]
+                if update_targets:
+                    for target_w in update_targets:
+                        members = group_map.get(target_w.text.lower())
+                        if members is not None:
+                            for member in members:
+                                found = self._judge_git_transport_target(
+                                    Word(member, None, False, False),
+                                    protected=protected,
+                                    allow_remote_name=True,
+                                    bases=check_bases,
+                                    remotes=remotes,
+                                    is_push=False,
+                                    lost=lost,
+                                )
+                                if found:
+                                    return found
+                        else:
+                            found = self._judge_git_transport_target(
+                                target_w,
+                                protected=protected,
+                                allow_remote_name=True,
+                                bases=check_bases,
+                                remotes=remotes,
+                                is_push=False,
+                                lost=lost,
+                            )
+                            if found:
+                                return found
+                elif remotes is not None:
+                    for urls in remotes.remote_urls.values():
+                        for configured_url in urls:
+                            found = self._judge_git_transport_target(
+                                Word(configured_url, None, False, False),
+                                protected=protected,
+                                allow_remote_name=False,
+                                bases=check_bases,
+                                remotes=remotes,
+                                is_push=False,
+                                lost=lost,
+                            )
+                            if found:
+                                return found
+            elif action in ("show", "prune", "set-head"):
+                remote_targets = positionals[1:2] if action == "set-head" else positionals[1:]
+                for target_w in remote_targets:
+                    found = self._judge_git_transport_target(
+                        target_w,
+                        protected=protected,
+                        allow_remote_name=True,
+                        bases=check_bases,
+                        remotes=remotes,
+                        is_push=False,
+                        lost=lost,
+                    )
+                    if found:
+                        return found
+        return None
+
+    def git_config_item(
+        self, key: str, value: str | None, expands: bool = False, bases: Sequence[str] = ()
+    ) -> Finding | None:
+        """One configuration pair that came from the environment. A value that names a program, URL override, include,
+        worktree override, or alias is validated; a value that cannot be read (None) fails closed for such a key."""
+        key_lower = key.lower()
+        runs = bool(
+            _GIT_EXEC_KEY.search(key)
+            or _GIT_URL_CONFIG_KEY.match(key)
+            or key_lower == "core.worktree"
+            or key_lower.startswith(("alias.", "url.", "include.", "includeif."))
+            or not key
+        )
+        if value is None:
+            return Finding("git configuration for a program setting that cannot be read here", "") if runs else None
+        return self._check_git_config_pair(key, value, expands=expands, bases=bases)
+
+    def _collect_env_git_configs(
+        self, env_configs: list[str]
+    ) -> tuple[list[tuple[str, str | None, bool]], Finding | None]:
+        """Collect `(key, value_or_None, expands)` configuration overrides from inherited, exported, and inline
+        `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*`, and `--config-env`."""
+        env_values, env_expands = self._effective_env_map()
+        collected: list[tuple[str, str | None, bool]] = []
+        if "GIT_CONFIG_PARAMETERS" in env_values:
+            raw_params = env_values["GIT_CONFIG_PARAMETERS"]
+            if "GIT_CONFIG_PARAMETERS" in env_expands or raw_params is None:
+                return [], Finding("git configuration parameters that cannot be read here", "")
+            if raw_params:
+                try:
+                    pairs = shlex.split(raw_params)
+                except ValueError:
+                    return [], Finding("git configuration parameters that cannot be read here", "")
+                for pair in pairs:
+                    key, _, value = pair.partition("=")
+                    collected.append((key, value, False))
+        if "GIT_CONFIG_COUNT" in env_values:
+            raw_count = env_values["GIT_CONFIG_COUNT"]
+            if "GIT_CONFIG_COUNT" in env_expands or raw_count is None:
+                return [], Finding("git configuration from the environment with a count that cannot be read", "")
+            try:
+                count = int(raw_count)
+            except ValueError:
+                return [], Finding("git configuration from the environment with a count that cannot be read", "")
+            if count < 0 or count > 64:
+                return [], Finding("git configuration from the environment with too many entries to read", "")
+            for n in range(count):
+                k_name = f"GIT_CONFIG_KEY_{n}"
+                v_name = f"GIT_CONFIG_VALUE_{n}"
+                env_key = env_values.get(k_name)
+                if k_name in env_expands or env_key is None:
+                    return [], Finding("git configuration from the environment that cannot be read here", "")
+                val_expands = v_name in env_expands
+                env_val = None if (val_expands or v_name not in env_values) else env_values[v_name]
+                collected.append((env_key, env_val, val_expands))
+        for item in env_configs:
+            key, eq, var = item.partition("=")
+            if _GIT_EXEC_KEY.search(key):
+                return [], Finding("a git program setting supplied through --config-env", "")
+            if not eq or not var:
+                return [], Finding("a malformed --config-env option", "")
+            val_expands = var in env_expands
+            val = None if (val_expands or var not in env_values) else env_values[var]
+            collected.append((key, val, val_expands))
+        return collected, None
+
+    def git_env_config(self, env_configs: list[str], bases: Sequence[str] = ()) -> Finding | None:
+        """Configuration passed through the environment: `--config-env key=NAME`, GIT_CONFIG_COUNT with
+        GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n, and GIT_CONFIG_PARAMETERS (inherited, exported, or inline)."""
+        pairs, found = self._collect_env_git_configs(env_configs)
+        if found:
+            return found
+        for key, value, expands in pairs:
+            found = self.git_config_item(key, value, expands=expands, bases=bases)
+            if found:
+                return found
         return None
 
     @staticmethod
@@ -2529,6 +4630,9 @@ class Checker:
         """A subcommand that cannot change a work tree can still write the file an option names (`--output`, `-o`,
         `bundle create`, `config --file`) and run a program an option names (`--upload-pack`, `--exec`). A target that
         exists in a shared zone, or a program text that deletes, is a finding."""
+        config_mutating = sub == "config" and not self._git_config_readonly_ok(rest)
+        if config_mutating:
+            self.unknown_write = True
         targets: list[Word] = []
         programs: list[Word] = []
         operands = 0
@@ -2545,7 +4649,7 @@ class Checker:
                 if self.abbreviates(name, "output") or self.abbreviates(name, "output-directory"):
                     if word:
                         targets.append(word)
-                elif sub == "config" and name == "file" and word:
+                elif sub == "config" and self.abbreviates(name, "file") and word:
                     targets.append(word)
                 elif (
                     self.abbreviates(name, "upload-pack")
@@ -2553,15 +4657,18 @@ class Checker:
                     or self.abbreviates(name, "exec")
                 ) and word:
                     programs.append(word)
-            elif t.startswith("-o") and sub in ("archive", "format-patch"):
+            elif (t.startswith("-o") and sub in ("archive", "format-patch")) or (
+                t.startswith("-f") and sub == "config"
+            ):
                 if len(t) > 2:
                     targets.append(Word(t[2:], shifted(a.glob), a.expands, a.quoted))
                 elif nxt:
                     targets.append(nxt)
-            elif t == "-f" and sub == "config" and nxt:
-                targets.append(nxt)
-            elif t == "-u" and sub == "clone" and nxt:
-                programs.append(nxt)
+            elif sub == "clone" and t.startswith("-u"):
+                if len(t) > 2:
+                    programs.append(Word(t[2:], shifted(a.glob), a.expands, a.quoted))
+                elif nxt:
+                    programs.append(nxt)
             elif sub == "bundle" and not t.startswith("-"):
                 operands += 1
                 if operands == 2 and rest[0].text == "create":
@@ -2579,9 +4686,11 @@ class Checker:
             if lost and targets:
                 return Finding("`git -C` with a directory that could not be resolved", "")
             for target in targets:
-                found = self.existing_shared(target)
-                if found:
-                    return Finding("`git " + sub + "` that writes " + found.reason, found.target, found.hint)
+                if sub != "config" or config_mutating:
+                    found = self.existing_shared(target)
+                    if found:
+                        return Finding("`git " + sub + "` that writes " + found.reason, found.target, found.hint)
+                    self.note_written(target)
             return None
         finally:
             self.cwd = saved
@@ -3289,45 +5398,17 @@ def home_unknown(command: str) -> bool:
     return bool(_HOME_REDEFINED.search(flat) or _HOME_COMMANDS.search(flat))
 
 
-def too_large(command: str, home: str, cwd: str | None) -> Finding | None:
-    """A command longer than MAX_SCAN_CHARS is decided by its first MAX_SCAN_CHARS characters, deterministically: a
-    delete word or a zone name there (or a cwd inside or above a zone, or inherited git path env vars pointing into a
-    zone or paired with `git`) is a deny, anything else an allow (the caller logs it)."""
-    head = command[:MAX_SCAN_CHARS]
-    zones = Zones(home)
-    inside = False
-    if cwd and cwd.startswith("/"):
-        for candidate in (norm(cwd), norm(os.path.realpath(cwd))):
-            if zones.roots(candidate) is not None or zones.is_parent(candidate):
-                inside = True
-                break
-    if not inside:
-        for env_name in _GIT_PATH_ENV_VARS:
-            env_val = os.environ.get(env_name)
-            if not env_val:
-                continue
-            if _GIT_WORD.search(_QUOTES.sub("", head)):
-                inside = True
-                break
-            if env_val.startswith("/"):
-                for candidate in (norm(env_val), norm(os.path.realpath(env_val))):
-                    if zones.roots(candidate) is not None or zones.is_parent(candidate):
-                        inside = True
-                        break
-    if inside or plain_delete_word(head) or zone_text(head):
-        return Finding("a command too large to check, with a delete word or a zone in its first 64 KB", "")
-    return None
+def too_large() -> Finding:
+    """An evaluated command must fit in the scan budget in full."""
+    return Finding("a command too large to check safely (over 65,536 characters)", "")
 
 
 def check(command: str, home: str, cwd: str | None) -> Finding | None:
-    """The finding that makes `command` a deny, or None to allow. A command that holds no delete word, no character
-    that can build one, no zone and whose cwd is outside every zone is allowed at once, unparsed. Anything else is
-    evaluated, and what cannot be read (a syntax error, nesting, a timeout, an internal error) is a deny. A command
-    over MAX_SCAN_CHARS is decided by its head (see too_large)."""
+    """Allow commands outside the gate. Deny evaluated commands that exceed the limit or cannot be parsed."""
     if not has_delete_word(command, cwd, home):
         return None
     if len(command) > MAX_SCAN_CHARS:
-        return too_large(command, home, cwd)
+        return too_large()
     checker = Checker(home, cwd, None if home_unknown(command) else home)
     checker.zone_named = any(
         _ZONE_NAME.search(v) for v in (command, _QUOTES.sub("", command), _QUOTES.sub(" ", command))
@@ -3619,7 +5700,14 @@ def evaluate(raw: str, home: str, default_cwd: str | None) -> Outcome:
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if not isinstance(command, str):
         return Outcome("", "", "")
-    cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else default_cwd
+    raw_cwd = event.get("cwd")
+    cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else default_cwd
+    if not cwd or not cwd.startswith("/"):
+        return Outcome(
+            "safo rmguard: blocked, the working directory could not be determined (fail closed).",
+            command,
+            "",
+        )
     look, _, note = gate(command, cwd, home)
     if not look:
         return Outcome("", command, note)
@@ -3628,9 +5716,34 @@ def evaluate(raw: str, home: str, default_cwd: str | None) -> Outcome:
     except Exception:  # fail closed: an evaluated command that crashes or times out is blocked
         reason = "safo rmguard: blocked, an internal error while checking the command (fail closed). Retry it."
         return Outcome(reason, command, "")
-    if found is None and len(command) > MAX_SCAN_CHARS:
-        return Outcome("", command, "command too large to check; allowed (no delete word or zone in its first 64 KB)")
     return Outcome(message(found) if found else "", command, "")
+
+
+def _read_event(stdin: Iterable[str] | None) -> str:
+    """Use one deadline for all chunks and stop at the first excess byte."""
+    data = bytearray()
+    old = signal.signal(signal.SIGALRM, _on_alarm)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, TIMEOUT_SECONDS)
+        if stdin is None:
+            fd = sys.stdin.fileno()
+            while len(data) <= MAX_BYTES:
+                chunk = os.read(fd, min(65536, MAX_BYTES + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+        else:
+            for part in stdin:
+                remaining = MAX_BYTES + 1 - len(data)
+                data.extend(part[:remaining].encode("utf-8")[:remaining])
+                if len(data) > MAX_BYTES:
+                    break
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    if len(data) > MAX_BYTES:
+        raise OverflowError
+    return data.decode("utf-8")
 
 
 def main(
@@ -3650,13 +5763,32 @@ def main(
     if mode == "warn":
         integrity_check(home, when)
     try:
-        raw = "".join(stdin) if stdin is not None else sys.stdin.read()
-    except (OSError, UnicodeError):
-        raw = ""
-    try:
-        outcome = evaluate(raw, home, os.getcwd())
-    except Exception:  # a bug outside the checked region: the command was never shown to hold a delete word
-        outcome = Outcome("", "", "internal error while reading the event; allowed")
+        raw = _read_event(stdin)
+    except Timeout:
+        outcome = Outcome("safo rmguard: blocked, reading the hook event timed out.", "", "")
+    except OverflowError:
+        outcome = Outcome("safo rmguard: blocked, the hook event is too large.", "", "")
+    except (OSError, ValueError, AttributeError):
+        outcome = Outcome("safo rmguard: blocked, the hook event could not be read.", "", "")
+    except Exception:
+        outcome = Outcome(
+            "safo rmguard: blocked, an internal error while reading the hook event (fail closed).",
+            "",
+            "internal error while reading the hook event",
+        )
+    else:
+        try:
+            default_cwd: str | None = os.getcwd()
+        except OSError:
+            default_cwd = None
+        try:
+            outcome = evaluate(raw, home, default_cwd)
+        except Exception:
+            outcome = Outcome(
+                "safo rmguard: blocked, an internal error while evaluating the hook event (fail closed). Retry it.",
+                "",
+                "internal error while evaluating the hook event",
+            )
     if outcome.note:
         append_log(home, "rmguard-error.log", log_line(mode, outcome.note, outcome.command, home, when))
     if not outcome.reason:

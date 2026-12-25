@@ -1003,7 +1003,7 @@ def test_check_dispatch_enforces_client_scoped_readonly_defaults() -> None:
     # Antigravity allows exact-case `research`, denies Claude `Explore`, wrong case, and write-capable types.
     ok_agy = check_dispatch(
         doc,
-        {"prompt": brief, "model": "flash", "subagent_type": "research"},
+        {"prompt": brief, "model": "gemini-2.5-flash", "subagent_type": "research"},
         True,
         resolve,
         client="antigravity-cli",
@@ -1013,7 +1013,7 @@ def test_check_dispatch_enforces_client_scoped_readonly_defaults() -> None:
     for bad_type in ("Explore", "Research", "RESEARCH", "self", "implementer", "generalist", "", None):
         v = check_dispatch(
             doc,
-            {"prompt": brief, "model": "flash", "subagent_type": bad_type},
+            {"prompt": brief, "model": "gemini-2.5-flash", "subagent_type": bad_type},
             True,
             resolve,
             client="antigravity-cli",
@@ -1081,7 +1081,7 @@ def test_agentsfile_validates_read_only_subagent_types_and_marker() -> None:
     assert ok_narrow.rules == () and ok_narrow.read_only_issue_exempt is True
     denied_agy = check_dispatch(
         doc_narrow,
-        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "flash", "subagent_type": "research"},
+        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "gemini-2.5-flash", "subagent_type": "research"},
         True,
         resolve,
         client="antigravity-cli",
@@ -1094,7 +1094,7 @@ def test_agentsfile_validates_read_only_subagent_types_and_marker() -> None:
     doc_both = parse_agents(both)
     cross_agy = check_dispatch(
         doc_both,
-        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "flash", "subagent_type": "Explore"},
+        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "gemini-2.5-flash", "subagent_type": "Explore"},
         True,
         resolve,
         client="antigravity-cli",

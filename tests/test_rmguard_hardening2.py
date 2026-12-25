@@ -195,7 +195,6 @@ CASE_3_PROGRAMS = [
     "git clone -u 'rm -rf {dev}/*.py' . x",
     "git -c core.pager='rm -rf {dev}/*.py' log",
     "git -c core.fsmonitor='rm -rf {dev}/*.py' status",
-    "git -c core.sshCommand='rm -rf {dev}/*.py' fetch",
     "GIT_PAGER='rm -rf {dev}/*.py' git log",
     "GIT_EXTERNAL_DIFF='rm -rf {dev}/*.py' git diff",
     "git -c alias.x='!rm -rf {dev}/*.py' status",
@@ -206,6 +205,15 @@ CASE_3_PROGRAMS = [
 def test_hardening_case_3_programs_run_by_a_safe_subcommand(template: str) -> None:
     assert denied(template.format(dev=DEV))
     assert not denied(template.format(dev=AGENT + "/work/x").replace("/*.py", "/a.py"))
+
+
+def test_hardening_case_3_ssh_command_override_fails_closed_on_transport() -> None:
+    # #1196 R9-2: a CLI `-c core.sshCommand=...` runs a program on any outside transport command, whatever path it
+    # names, so it is denied even when the value points at an agent work folder (previously allowed).
+    assert denied(f"git -c core.sshCommand='rm -rf {DEV}/*.py' fetch")
+    assert denied(f"git -c core.sshCommand={AGENT}/work/x/a.py fetch")
+    assert denied("git -c core.sshCommand=/home/u/evil-ssh fetch origin")
+    assert not denied("git -c core.sshCommand=ssh log --oneline")
 
 
 def test_hardening_case_3_ordinary_config_values_pass() -> None:
