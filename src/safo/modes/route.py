@@ -8,6 +8,7 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 
+from safo.agentsfile import DATA_CLASSES
 from safo.context import LocalContext
 from safo.errors import EXIT_OK
 from safo.localfiles import add_agents_arguments, load_verified_for
@@ -75,7 +76,9 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         headroom["monthly_percent"] = cached_percent(
             Path(args.copilot_meter), ctx.now.strftime("%Y-%m"), doc.monthly_allowance()
         )
-    rec = recommend(doc, args.shape, headroom, probes, model=args.model, num_ctx=args.num_ctx)
+    rec = recommend(
+        doc, args.shape, headroom, probes, model=args.model, num_ctx=args.num_ctx, data_class=args.data_class
+    )
     # an agent whose evidence does not resolve is unmeasured for this run; every other agent routes as before
     unverified = {a: p for a, p in verified.errors_by_agent.items() if a == rec.agent}
     if args.json:
@@ -101,6 +104,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model", default="", help="for a local shape: a specific model")
     parser.add_argument(
         "--num-ctx", type=int, default=None, help="for a local shape: the context size you intend to use"
+    )
+    parser.add_argument(
+        "--data-class",
+        choices=DATA_CLASSES,
+        default=None,
+        help="data class (local shapes default to private; pass public or internal for non-sensitive cloud fallback)",
     )
 
 

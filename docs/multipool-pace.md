@@ -8,9 +8,9 @@ safo-pace                                          # default Claude weekly pace 
 safo-pace --client codex                           # Codex 5h/weekly rate limits (rollout tail or --codex-cache)
 safo-pace --client codex --codex-cache PATH        # dedicated prompt-free strict-0600 Codex quota cache
 safo-pace --client antigravity                     # Antigravity dual buckets (agy-gemini, agy-sonnet-3p)
-safo-pace --balance --task-class implementer-specified --json
-safo-pace --balance --task-class security-review --author-family google --json
-safo-pace --balance --task-class security-review --author-family openai --json
+safo-pace --balance --task-class implementer-specified --data-class public --json
+safo-pace --balance --task-class security-review --data-class public --author-family google --json
+safo-pace --balance --task-class security-review --data-class public --author-family openai --json
 safo-pace --balance --task-class public-copy --data-class public --allow-kimi --kimi-cache PATH --json
 ```
 
@@ -48,6 +48,11 @@ Seven pools are modeled in `src/safo/multipool.py`:
 | `codex-general` | `openai` | No | General worker and non-OpenAI second review; never receives network classes |
 | `kimi` | `moonshot` | No | Disabled by default; eligible only with `--allow-kimi` (`allow_kimi=True`) and `data_class="public"` |
 | `codex-cyber` | `openai` | No | Cyber tier only (`may_use_cyber_tier`); never selected for non-security classes |
+
+The default data class is `private`. Both `private` and `sensitive` exclude every cloud pool.
+Only `text-local`, `design-judgment`, `public-copy` and `mechanical` can use local inference.
+Other model tasks return `local-only-unsupported`. Use `internal` only for non-sensitive work
+cleared for cloud processing. Use `public` only for public data.
 
 Selection rules:
 
