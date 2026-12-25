@@ -287,6 +287,20 @@ def test_reset_boundary_is_finite_and_allowed() -> None:
     assert "0.07x" in poolguard.status_text(cfg, usage)
 
 
+def test_status_damping_applies_only_to_primary_pool() -> None:
+    cfg = poolguard.Config()
+    window = {"weekly": 9.0, "five_hour": 10.0, "resets_in_s": float(7 * DAY - 15 * 3600)}
+    usage: Any = {"agy-gemini": dict(window), "agy-sonnet-3p": dict(window)}
+    pools = json.loads(poolguard.status_json(cfg, usage))["pools"]
+    assert pools["agy-gemini"]["pace"] == 0.63
+    assert pools["agy-sonnet-3p"]["pace"] == 1.01
+    text = poolguard.status_text(cfg, usage)
+    gemini = next(line for line in text.splitlines() if line.startswith("agy-gemini"))
+    sonnet = next(line for line in text.splitlines() if line.startswith("agy-sonnet-3p"))
+    assert "0.63x" in gemini
+    assert "1.01x" in sonnet
+
+
 def test_day_one_runaway_burn_still_spills() -> None:
     cfg = poolguard.Config()
     usage = _damp_usage(15.0, 3600)

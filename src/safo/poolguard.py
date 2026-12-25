@@ -1625,7 +1625,7 @@ def status_json(cfg: Config, usage: Usage) -> str:
     pools = {}
     for pool in ALL_POOLS:
         window = usage.get(pool, {}).copy()
-        pace = _pace(cfg, window)
+        pace = _pace(cfg, window) if pool == cfg.primary_pool else weekly_pace(window)
         if pace is not None and math.isfinite(pace):
             window["pace"] = round(pace, 2)
         pools[pool] = window
@@ -1647,8 +1647,8 @@ def status_text(cfg: Config, usage: Usage) -> str:
     lines = [f"{'pool':<15}{'weekly':>8}{'5h':>8}{'pace':>9}  role"]
     for pool in ALL_POOLS:
         window = usage.get(pool, {})
-        pace = _pace(cfg, window)
-        rate = f"{pace:.2f}x" if pace is not None else "n/a"
+        pace = _pace(cfg, window) if pool == cfg.primary_pool else weekly_pace(window)
+        rate = f"{pace:.2f}x" if pace is not None and math.isfinite(pace) else "n/a"
         role = "worker" if pool in WORKER_POOLS and pool in cfg.worker_pools else "not a worker pool"
         if pool == POOL_GEMINI:
             role = "lead/" + role
