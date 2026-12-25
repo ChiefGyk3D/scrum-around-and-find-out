@@ -103,6 +103,10 @@ def labels_json(c: FContent) -> JSON:
     }
 
 
+def _updated_at(c: FContent) -> str | None:
+    return c.updated_at if c.updated_at is not None else c.closed_at
+
+
 def content_json(c: FContent, *, with_repo: bool = True) -> JSON:
     out: JSON = {
         "__typename": c.kind,
@@ -111,6 +115,7 @@ def content_json(c: FContent, *, with_repo: bool = True) -> JSON:
         "title": c.title,
         "state": c.state if c.kind == "Issue" else ("MERGED" if c.state == "MERGED" else c.state),
         "closedAt": c.closed_at,
+        "updatedAt": _updated_at(c),
         "labels": labels_json(c),
         "repository": {"nameWithOwner": c.repo},
     }
@@ -126,6 +131,24 @@ def defaults_json(project: FProject, item: FItem, v: JSON) -> JSON:
     i = 0
     while f"default{i}" in v:
         out[f"d{i}"] = _value(project, item, str(v[f"default{i}"]))
+        i += 1
+    return out
+
+
+def tracked_json(project: FProject, item: FItem, v: JSON) -> JSON:
+    """The aliased reads of tracked Kind/Epic/Effort presence: t0, t1, ... for variables t0, t1, ..."""
+    out: JSON = {}
+    i = 0
+    while f"t{i}" in v:
+        f = next((x for x in project.fields if x.name == v[f"t{i}"]), None)
+        if f is None or f.id not in item.values:
+            out[f"t{i}"] = None
+        elif f.data_type == "SINGLE_SELECT":
+            raw = item.values[f.id]
+            name = next((o.name for o in f.options if o.id == raw), str(raw))
+            out[f"t{i}"] = {"__typename": "ProjectV2ItemFieldSingleSelectValue", "name": name}
+        else:
+            out[f"t{i}"] = {"__typename": "ProjectV2ItemFieldValue"}
         i += 1
     return out
 
@@ -154,6 +177,7 @@ def project_items(fake: FakeGitHub, v: JSON) -> JSON:
                 None if item.unreadable else content_json(content) if content else {"__typename": "DraftIssue"}
             ),
             **defaults_json(project, item, v),
+            **tracked_json(project, item, v),
         }
         if v.get("withDone"):
             node["done"] = _value(project, item, str(v["doneField"]))
@@ -207,6 +231,7 @@ def _link_json(c: FContent) -> JSON:
         "state": c.state,
         "merged": c.state == "MERGED",
         "closedAt": c.closed_at,
+        "updatedAt": _updated_at(c),
         "body": c.body,
         "author": None if c.author is None else _author_json(c),
         "repository": {"nameWithOwner": c.repo},
@@ -223,7 +248,8 @@ def pull_links(fake: FakeGitHub, v: JSON) -> JSON:
             f"Could not resolve to a Repository with the name '{v['owner']}/{v['name']}'.",
             {"repository": None},
         )
-    rows = [_link_json(c) for c in repo.contents if c.kind == "PullRequest"]
+    want = set(v["states"]) if isinstance(v.get("states"), list) else {"OPEN", "MERGED", "CLOSED"}
+    rows = [_link_json(c) for c in repo.contents if c.kind == "PullRequest" and c.state in want]
     return {"repository": {"pullRequests": fake.connection(rows, v)}}
 
 
@@ -261,16 +287,18 @@ def threat_issues(fake: FakeGitHub, v: JSON) -> JSON:
             f"Could not resolve to a Repository with the name '{v['owner']}/{v['name']}'.",
             {"repository": None},
         )
+    want = set(v["states"]) if isinstance(v.get("states"), list) else {"OPEN", "CLOSED"}
     rows = [
         {
             "number": c.number,
             "state": c.state,
             "closedAt": c.closed_at,
+            "updatedAt": _updated_at(c),
             "body": c.body,
             "repository": {"nameWithOwner": c.repo},
         }
         for c in repo.contents
-        if c.kind == "Issue" and v["label"] in c.labels
+        if c.kind == "Issue" and v["label"] in c.labels and c.state in want
     ]
     return {"repository": {"issues": fake.connection(rows, v)}}
 
@@ -291,12 +319,6 @@ def tracked_items(fake: FakeGitHub, v: JSON) -> JSON:
         raise GqlError("NOT_FOUND", f"Could not resolve to a node with the global id of '{v['id']}'.", {"node": None})
     nodes: list[JSON] = []
     for item in project.items:
-        node: JSON = {"id": item.id}
-        i = 0
-        while f"t{i}" in v:
-            f = next((x for x in project.fields if x.name == v[f"t{i}"]), None)
-            held = f is not None and f.id in item.values
-            node[f"t{i}"] = {"__typename": "ProjectV2ItemFieldValue"} if held else None
-            i += 1
+        node: JSON = {"id": item.id, **tracked_json(project, item, v)}
         nodes.append(node)
     return {"node": {"items": fake.connection(nodes, v)}}

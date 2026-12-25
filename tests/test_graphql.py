@@ -706,3 +706,325 @@ def test_mutate_returns_requires_an_id_at_the_path(fake: FakeGitHub, client: Cli
         mutate(client, doc, {"input": "x"}, returns=("touchThing", "thing"))
     fake.handlers["Touch"] = lambda f, v: {"touchThing": {"thing": {"id": "T1"}}}
     assert mutate(client, doc, {"input": "x"}, returns=("touchThing", "thing"))["touchThing"]["thing"]["id"] == "T1"
+
+
+def test_queries_reuse_http11_keep_alive_connection_and_mutations_use_fresh_connection() -> None:
+    """Read-only queries reuse a persistent HTTP/1.1 keep-alive socket; mutations always open a fresh socket."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    accepted = 0
+    lock = threading.Lock()
+
+    class CountingServer(ThreadingHTTPServer):
+        def get_request(self) -> Any:
+            nonlocal accepted
+            req = super().get_request()
+            with lock:
+                accepted += 1
+            return req
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            op = body.get("operationName")
+            if op == "AddItem":
+                payload = json.dumps({"data": {"addItem": {"id": "ITEM_1"}}}).encode()
+            else:
+                payload = json.dumps({"data": {"viewer": {"login": "octocat"}}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = CountingServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/graphql"
+    try:
+        with Client("t", url, sleep=lambda _s: None) as c:
+            for _ in range(5):
+                assert c.execute("query Viewer { viewer { login } }") == {"viewer": {"login": "octocat"}}
+            assert accepted == 1, "5 sequential queries should reuse one HTTP/1.1 keep-alive connection"
+            # Mutations must NEVER reuse the pooled socket so before_send certainty stays exact.
+            assert c.execute(ADD, {"p": "PVT_1"}) == {"addItem": {"id": "ITEM_1"}}
+            assert accepted == 2
+        assert len(c._pool) == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_query_recovers_transparently_when_idle_keep_alive_socket_closes() -> None:
+    """If the server closes an idle keep-alive socket, the next query recovers on a fresh socket without sleeping."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    calls = 0
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            nonlocal calls
+            calls += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            payload = json.dumps({"data": {"ok": calls}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            if calls == 1:
+                # Server drops the socket right after sending an HTTP/1.1 keep-alive response.
+                self.close_connection = True
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/graphql"
+    waits: list[float] = []
+    try:
+        with Client("t", url, sleep=waits.append) as c:
+            assert c.execute("query Ping { ok }") == {"ok": 1}
+            assert c.execute("query Ping { ok }") == {"ok": 2}
+        assert waits == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_malformed_framing_on_keep_alive_connection_discards_socket() -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            raw = b"HTTP/1.1 200 OK\r\nContent-Length: +10\r\n\r\n0123456789"
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/graphql"
+    try:
+        with Client("t", url, sleep=lambda _s: None) as c:
+            with pytest.raises(ApiError, match="framing"):
+                c.execute("query Bad { x }")
+            assert len(c._pool) == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://user:pass@api.github.com/graphql",
+        "https://api.github.com/graphql\r\nX-Injected: 1",
+        "https:///graphql",
+        "https://api.github.com:badport/graphql",
+    ],
+)
+def test_url_with_userinfo_bad_port_or_control_chars_is_refused(bad_url: str) -> None:
+    with pytest.raises(ConfigError):
+        Client("t", bad_url)
+
+
+@pytest.mark.parametrize("bad_errors", [{}, "", 0, False, "oops", ["not-an-object"], [None]])
+def test_query_with_malformed_errors_field_raises_malformed_data_error(
+    fake: FakeGitHub, client: Client, bad_errors: Any
+) -> None:
+    from safo.errors import MalformedDataError
+
+    payload = json.dumps({"data": {"ok": True}, "errors": bad_errors})
+    fake.faults.append(Fault(200, {}, payload, times=1, op="BadErrors"))
+    with pytest.raises(MalformedDataError, match="errors that are not a list of objects"):
+        client.execute("query BadErrors { ok }")
+
+
+@pytest.mark.parametrize("ok_errors", [None, []])
+def test_query_with_null_or_empty_errors_list_succeeds(fake: FakeGitHub, client: Client, ok_errors: Any) -> None:
+    payload = json.dumps({"data": {"ok": True}, "errors": ok_errors})
+    fake.faults.append(Fault(200, {}, payload, times=1, op="CleanErrors"))
+    assert client.execute("query CleanErrors { ok }") == {"ok": True}
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("INTERNAL", ApiError),
+        ("NOT_FOUND", ApiError),
+        ("INSUFFICIENT_SCOPES", AuthError),
+    ],
+)
+def test_graphql_error_redacts_bearer_token(fake: FakeGitHub, kind: str, expected: type[Exception]) -> None:
+    secret = "ghp_SUPERSECRETTOKEN987654321"
+    fake.token = secret
+    c = Client(secret, fake.url, sleep=lambda _s: None)
+
+    def leaky_error(f: FakeGitHub, v: dict[str, object]) -> dict[str, object]:
+        raise GqlError(kind, f"Upstream echoed token {secret} in error", {"echo": secret})
+
+    fake.handlers["LeakyQuery"] = leaky_error
+    with pytest.raises(expected) as caught:
+        c.execute("query LeakyQuery { x }")
+    err = caught.value
+    assert secret not in str(err)
+    assert "[REDACTED]" in str(err)
+    if isinstance(err, ApiError):
+        assert secret not in json.dumps(err.errors)
+        assert secret not in json.dumps(err.data)
+
+
+@pytest.mark.parametrize("env_key", ["ALL_PROXY", "all_proxy"])
+def test_all_proxy_routes_https_and_http_requests_through_proxy_and_respects_no_proxy(
+    monkeypatch: pytest.MonkeyPatch, env_key: str
+) -> None:
+    """ALL_PROXY / all_proxy must actively route HTTPS and HTTP requests through the proxy, not bypass it."""
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    proxy_vars = (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    )
+    for name in proxy_vars:
+        monkeypatch.delenv(name, raising=False)
+
+    # 1. Verify an HTTPS request with only ALL_PROXY sends CONNECT to the proxy instead of going direct.
+    connect_lines: list[bytes] = []
+    connect_srv = socket.socket()
+    connect_srv.bind(("127.0.0.1", 0))
+    connect_srv.listen(2)
+    connect_port = connect_srv.getsockname()[1]
+
+    def accept_connect() -> None:
+        conn, _ = connect_srv.accept()
+        try:
+            connect_lines.append(conn.recv(4096))
+            conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+        finally:
+            conn.close()
+
+    t_connect = threading.Thread(target=accept_connect, daemon=True)
+    t_connect.start()
+    monkeypatch.setenv(env_key, f"http://127.0.0.1:{connect_port}")
+    try:
+        remote = Client("ghp_SECRET", "https://api.github.com/graphql", sleep=lambda _s: None, max_attempts=1)
+        assert remote._uses_proxy() is True
+        with pytest.raises(ApiError, match="could not reach GitHub"):
+            remote.execute(META, VARS)
+    finally:
+        t_connect.join(timeout=5)
+        connect_srv.close()
+    assert connect_lines and connect_lines[0].startswith(b"CONNECT api.github.com:443 HTTP/1.1")
+
+    monkeypatch.setenv("NO_PROXY", "api.github.com")
+    assert remote._uses_proxy() is False
+    monkeypatch.delenv("NO_PROXY", raising=False)
+
+    # 2. Verify an HTTP loopback query with only ALL_PROXY hits the proxy server and skips the direct pool.
+    proxied_targets: list[str] = []
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            proxied_targets.append(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            body = json.dumps({"data": {"organization": {"projectV2": {"title": "ViaProxy"}}}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    proxy_srv = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+    t_proxy = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    t_proxy.start()
+    monkeypatch.setenv(env_key, f"http://127.0.0.1:{proxy_srv.server_address[1]}")
+    try:
+        # Unreachable target port proves the request was answered by the proxy, not directly.
+        with Client("t", "http://127.0.0.1:9/graphql", sleep=lambda _s: None, max_attempts=1) as c:
+            assert c._uses_proxy() is True
+
+            def fail_if_pooled(_payload: bytes) -> Any:
+                raise AssertionError("direct keep-alive pool must not bypass ALL_PROXY")
+
+            monkeypatch.setattr(c, "_post_pooled", fail_if_pooled)
+            assert c.execute(META, VARS)["organization"]["projectV2"]["title"] == "ViaProxy"
+            assert len(c._pool) == 0
+            assert proxied_targets == ["http://127.0.0.1:9/graphql"]
+
+            monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+            assert c._uses_proxy() is False
+    finally:
+        proxy_srv.shutdown()
+        proxy_srv.server_close()
+        t_proxy.join(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "bad_proxy",
+    [
+        "socks5://user:supersecret@127.0.0.1:1080",
+        "socks5h://127.0.0.1:1080",
+        "https://proxy.example:8443",
+        "ftp://proxy.example:21",
+        "http://proxy.example:badport",
+        "http://",
+        "http://proxy.example:8080\r\nX-Bad: 1",
+    ],
+)
+def test_unsupported_or_malformed_all_proxy_fails_closed_without_leaking_credentials(
+    monkeypatch: pytest.MonkeyPatch, bad_proxy: str
+) -> None:
+    """Unsupported proxy schemes (like socks5) must fail closed with ConfigError, never connect direct."""
+    for name in (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ALL_PROXY", bad_proxy)
+    c = Client("ghp_SECRET", "https://api.github.com/graphql", sleep=lambda _s: None, max_attempts=1)
+    with pytest.raises(ConfigError) as caught:
+        c.execute(META, VARS)
+    assert "supersecret" not in str(caught.value)
+    assert "ghp_SECRET" not in str(caught.value)
