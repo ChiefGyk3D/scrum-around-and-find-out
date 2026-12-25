@@ -11,12 +11,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from safo.agentsfile import Agent, AgentsFile, Endpoint, Shape, Threshold
+from safo.agentsfile import CLOUD_DATA_CLASSES, DATA_CLASSES, Agent, AgentsFile, Endpoint, Shape, Threshold
 from safo.cyber_tier import (
     check_agent_for_shape,
     check_shape_request,
     may_use_cyber_tier,
 )
+from safo.errors import ConfigError
 from safo.ollama import Probe
 
 CARD_LABELS = {
@@ -60,6 +61,11 @@ class Recommendation:
     fallback_chain: tuple[str, ...] = field(default_factory=tuple)
     reviews: tuple[ReviewGate, ...] = ()
     local_role: str = ""
+
+
+def _is_public_only_agent(agent: Agent) -> bool:
+    """Return True when an agent is restricted to public material only (free-tier Gemini)."""
+    return agent.id == "gemini" or (agent.kind == "gemini" and agent.limit("free_tier") is not None)
 
 
 def tripped(doc: AgentsFile, agent_id: str, headroom: Mapping[str, float | None]) -> Threshold | None:
@@ -141,9 +147,15 @@ def recommend(
     *,
     model: str = "",
     num_ctx: int | None = None,
+    data_class: str | None = None,
 ) -> Recommendation:
     shape = doc.shape(shape_name)
     check_shape_request(doc, shape, model)  # #721: refuse, never fall through to the cyber tier
+    if data_class is not None and (type(data_class) is not str or data_class not in DATA_CLASSES):
+        raise ConfigError(f"unknown data class {data_class!r} (expected: {', '.join(DATA_CLASSES)})")
+    local_shape = bool(shape.local_role) or any(doc.agent(a).kind in {"ollama", "rag"} for a in shape.prefer)
+    effective_class = data_class if data_class is not None else ("private" if local_shape else "public")
+    local_only = effective_class not in CLOUD_DATA_CLASSES
     probes = probes or {}
     order = list(shape.chain)
     seen: set[str] = set()
@@ -159,6 +171,15 @@ def recommend(
         if agent.id in seen:
             continue
         seen.add(agent.id)
+        if local_only and agent.kind not in {"ollama", "rag", "human"}:
+            skipped.append(
+                f"{agent.id}: {effective_class} material stays local "
+                "(pass --data-class public or internal only for non-sensitive data)"
+            )
+            continue
+        if _is_public_only_agent(agent) and effective_class != "public":
+            skipped.append(f"{agent.id}: {effective_class} material cannot use Gemini free tier (public material only)")
+            continue
         trip = tripped(doc, agent.id, headroom)
         if trip:
             used = headroom[trip.meter]
@@ -175,16 +196,22 @@ def recommend(
         break
     chain = tuple(dict.fromkeys(order))
     if chosen is None:
+        why_none = (
+            "private or sensitive material stays local and no local endpoint is available: "
+            "wait for Ollama or pass --data-class public for non-sensitive work"
+            if local_only
+            else "every agent in the chain is short of headroom: wait for a reset or ask the maintainer"
+        )
         return Recommendation(
             shape.name,
             None,
-            "every agent in the chain is short of headroom: wait for a reset or ask the maintainer",
+            why_none,
             tuple(skipped),
             fallback_chain=chain,
             note=shape.note,
         )
     why = f"first in the chain with headroom ({', '.join(chain)})" if not skipped else "; ".join(skipped)
-    reviewer, reviewer_why = _reviewer(doc, shape, chosen, headroom)
+    reviewer, reviewer_why = _reviewer(doc, shape, chosen, headroom, local_only=local_only, data_class=effective_class)
     return Recommendation(
         shape.name,
         chosen.id,
@@ -199,31 +226,78 @@ def recommend(
         shape.note,
         CARD_LABELS[chosen.kind],
         chain,
-        tuple(_review_gate(doc, candidate, chosen, headroom) for candidate in shape.reviewer),
+        tuple(
+            _review_gate(doc, candidate, chosen, headroom, local_only=local_only, data_class=effective_class)
+            for candidate in shape.reviewer
+        ),
         shape.local_role,
     )
 
 
-def _review_gate(doc: AgentsFile, candidate: str, author: Agent, headroom: Mapping[str, float | None]) -> ReviewGate:
+def _review_gate(
+    doc: AgentsFile,
+    candidate: str,
+    author: Agent,
+    headroom: Mapping[str, float | None],
+    *,
+    local_only: bool = False,
+    data_class: str = "public",
+) -> ReviewGate:
     if candidate == author.id:
         return ReviewGate(candidate, False, "same as the author")
+    if local_only and doc.agent(candidate).kind not in {"ollama", "rag", "human"}:
+        return ReviewGate(
+            candidate,
+            False,
+            f"{data_class} material stays local (pass --data-class public or internal for cloud review)",
+        )
+    if _is_public_only_agent(doc.agent(candidate)) and data_class != "public":
+        return ReviewGate(
+            candidate,
+            False,
+            f"{data_class} material cannot use Gemini free tier (public material only)",
+        )
     if tripped(doc, candidate, headroom):
         return ReviewGate(candidate, False, "short of headroom: wait for a reset")
     return ReviewGate(candidate, True, "independent reviewer")
 
 
 def _reviewer(
-    doc: AgentsFile, shape: Shape, author: Agent, headroom: Mapping[str, float | None]
+    doc: AgentsFile,
+    shape: Shape,
+    author: Agent,
+    headroom: Mapping[str, float | None],
+    *,
+    local_only: bool = False,
+    data_class: str = "public",
 ) -> tuple[str | None, str]:
-    """A different agent from the author, and one that is not short of headroom."""
+    """A different agent from the author, eligible for the data class, and not short of headroom."""
+    blocked_cloud = False
+    blocked_public_only = False
     for candidate in shape.reviewer:
         if candidate == author.id:
+            continue
+        if local_only and doc.agent(candidate).kind not in {"ollama", "rag", "human"}:
+            blocked_cloud = True
+            continue
+        if _is_public_only_agent(doc.agent(candidate)) and data_class != "public":
+            blocked_public_only = True
             continue
         if tripped(doc, candidate, headroom):
             continue
         return candidate, "a fresh reviewer: not the author, with headroom"
     if not shape.reviewer:
         return None, "no review is defined for this shape"
+    if blocked_cloud:
+        return (
+            None,
+            f"{data_class} material stays local: review locally or pass --data-class public for non-sensitive work",
+        )
+    if blocked_public_only:
+        return (
+            None,
+            f"{data_class} material cannot use Gemini free tier (public material only)",
+        )
     if all(candidate == author.id for candidate in shape.reviewer):
         return None, "every configured reviewer is the author"
     return None, "no other reviewer has headroom: ask the maintainer or wait for a reset"

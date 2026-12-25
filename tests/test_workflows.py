@@ -92,6 +92,12 @@ def test_the_ci_gates_are_named_ci_green_through_python_ci_and_bash_ci() -> None
     assert all("steps" not in job for job in jobs.values())
 
 
+def test_the_ci_test_budget_is_45_minutes() -> None:
+    """The 3.12 coverage leg hit 30m at ~98% with 0 failures (#1237, GYST #527)."""
+    job = load(ROOT / ".github" / "workflows" / "ci.yml")["jobs"]["ci"]
+    assert job["with"]["timeout-minutes"] == 45
+
+
 def test_the_guard_gate_workflow_is_pinned_blocked_and_has_no_expression_in_run() -> None:
     path = ROOT / ".github" / "workflows" / "guard-gate.yml"
     assert path.exists(), "guard-gate.yml workflow is missing"

@@ -53,7 +53,7 @@ def test_the_agent_is_free_only_for_public_material_and_says_how_it_stops() -> N
         assert phrase in text, phrase
 
 
-def test_public_source_research_routes_to_gemini_with_a_claude_review() -> None:
+def test_public_source_research_routes_to_gemini_with_a_codex_review() -> None:
     doc = shipped()
     shape = doc.shape(SHAPE)
     assert shape.prefer == ("gemini",) and "gemini" not in shape.fallback
@@ -61,7 +61,7 @@ def test_public_source_research_routes_to_gemini_with_a_claude_review() -> None:
     r = recommend(doc, SHAPE, {})
     assert (r.agent, r.card_label) == ("gemini", "Gemini")
     assert r.reviewer and r.reviewer != "gemini"
-    assert "claude-sonnet" in shape.reviewer
+    assert shape.fallback == ("antigravity",) and r.reviewer == "codex"
     note = squash(shape.note)
     assert "public" in note and "source" in note
 

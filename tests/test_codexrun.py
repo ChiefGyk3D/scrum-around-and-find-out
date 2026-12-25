@@ -2280,6 +2280,10 @@ def test_attach_dispatch_and_ledger(
     first.write_text(text)
     second = world.write_prompt("# café", "trust.py")
     args = ["--attach", str(first), "--attach", str(second)]
+    world.write_prompt(tracked_brief)
+    refused(world, go(world, "security", *args))
+    assert "stay local" in capsys.readouterr().err
+    args = ["--data-class", "public", *args]
     world.write_prompt(tracked_brief + text)
     refused(world, go(world, "security", *args))
     err = capsys.readouterr().err
@@ -2609,7 +2613,7 @@ def test_review_standalone_clone_submodule_cleanliness(world: World, tmp_path: P
     git(clone / "sub", "config", "remote.origin.url", "https://example.invalid/sub.git")
     # Clean initialized submodule passes
     assert _run_on_target(world, "review", clone) == 0
-    # Modified tracked file inside submodule is refused
+    # Modified tracked file inside submodule is refused (same byte length exercises racy-clean index handling)
     (clone / "sub" / "s.txt").write_text("dirty\n")
     assert _run_on_target(world, "review", clone) == 2
     git(clone / "sub", "checkout", "--", "s.txt")
@@ -2628,6 +2632,68 @@ def test_review_standalone_clone_submodule_cleanliness(world: World, tmp_path: P
     assert _run_on_target(world, "review", clone) == 0
     (clone / "sub" / "stray.txt").write_text("stray\n")
     assert _run_on_target(world, "review", clone) == 2
+
+
+def _make_racy_clean_same_size_edit(repo: Path, index_path: Path, filename: str, dirty_text: str) -> None:
+    """Create a deterministic racy-clean state: working tree file and index share the exact same stat cache and
+    an older mtime tick (5s in the past) while the file holds a same-size modification."""
+    target = repo / filename
+    clean_bytes = target.read_bytes()
+    dirty_bytes = dirty_text.encode("utf-8")
+    assert len(dirty_bytes) == len(clean_bytes)
+    assert dirty_bytes != clean_bytes
+    clean_oid = bytes.fromhex(git(repo, "rev-parse", f"HEAD:{filename}").strip())
+    assert len(clean_oid) == 20
+    target.write_bytes(dirty_bytes)
+    old_ns = target.stat().st_mtime_ns - 5_000_000_000
+    os.utime(target, ns=(old_ns, old_ns))
+    git(repo, "add", filename)
+    dirty_oid = bytes.fromhex(git(repo, "hash-object", filename).strip())
+    assert len(dirty_oid) == 20
+    raw = index_path.read_bytes()
+    body = raw[:-20]
+    assert body.count(dirty_oid) == 1
+    patched = body.replace(dirty_oid, clean_oid, 1)
+    checksum = hashlib.sha1(patched, usedforsecurity=False).digest()
+    index_path.write_bytes(patched + checksum)
+    os.utime(index_path, ns=(old_ns, old_ns))
+
+
+def test_sealed_status_preserves_index_mtime_for_racy_clean_edits(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git_bin = shutil.which("git")
+    assert git_bin is not None
+
+    # 1. Root standalone clone: same-tick, same-size edit detected when _sealed_status runs in a later tick
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-racy" / "repo")
+    assert _run_on_target(world, "review", clone) == 0
+    _make_racy_clean_same_size_edit(clone, clone / ".git" / "index", "readme.txt", "dirty standalone repo\n")
+    assert codexrun._sealed_status(git_bin, str(world.home), str(clone), str(clone / ".git")) == " M readme.txt\0"
+    assert _run_on_target(world, "review", clone) == 2
+    git(clone, "checkout", "--", "readme.txt")
+    assert _run_on_target(world, "review", clone) == 0
+
+    # 2. Submodule inside standalone clone: same-tick, same-size edit detected when _sealed_status runs in a later tick
+    upstream = tmp_path / "ext-racy-sub-upstream"
+    make_repo(upstream, {"s.txt": "clean\n"})
+    git(clone, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "sub")
+    git(clone, "commit", "-q", "-m", "add sub")
+    git(clone, "config", "submodule.sub.url", "https://example.invalid/sub.git")
+    git(clone / "sub", "config", "remote.origin.url", "https://example.invalid/sub.git")
+    assert _run_on_target(world, "review", clone) == 0
+    sub_gitdir = Path(git(clone / "sub", "rev-parse", "--path-format=absolute", "--git-dir").strip())
+    _make_racy_clean_same_size_edit(clone / "sub", sub_gitdir / "index", "s.txt", "dirty\n")
+    assert codexrun._sealed_status(git_bin, str(world.home), str(clone / "sub"), str(sub_gitdir)) == " M s.txt\0"
+    assert _run_on_target(world, "review", clone) == 2
+
+    # 3. Failing os.utime when copying the index fails closed
+    def fail_utime(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("utime failed")
+
+    monkeypatch.setattr(os, "utime", fail_utime)
+    with pytest.raises(codexrun.CodexRunError, match="index could not be read"):
+        codexrun._sealed_status(git_bin, str(world.home), str(clone), str(clone / ".git"))
 
 
 def test_sealed_status_refuses_oversized_index(world: World, monkeypatch: pytest.MonkeyPatch) -> None:

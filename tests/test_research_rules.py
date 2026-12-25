@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from hooksdata import agents_file, dispatch, hooks, read_log, set_mode, state_folder
+from hooksdata import agents_file, dispatch, hooks, read_log, set_mode, set_probe, state_folder
 from safo.agentsfile import load_agents
 from safo.errors import ConfigError
 from safo.guardlog import RULE_IDS, summarise
@@ -29,14 +29,20 @@ def agents(tmp_path: Path) -> Path:
 
 
 def rules(home: Path, agents: Path, **kw: Any) -> list[str]:
+    set_probe(home, reachable=False, agents=agents)
     prompt = kw.pop("prompt")
     return list(
-        read_after(home, agents, dispatch(prompt=prompt + "\nlocal-llm: n/a - no text work here", **kw))["rules"]
+        read_after(home, agents, dispatch(prompt=prompt + "\nlocal-llm: n/a - code: implementation work", **kw))[
+            "rules"
+        ]
     )
 
 
 def test_research_to_a_type_without_search_warns_with_a_route_message(_private_home: Path, agents: Path) -> None:
-    payload = dispatch(prompt=TUXEDO + "\n" + LADDER + "\nlocal-llm: n/a - x", subagent_type="implementer")
+    set_probe(_private_home, reachable=False, agents=agents)
+    payload = dispatch(
+        prompt=TUXEDO + "\n" + LADDER + "\nlocal-llm: n/a - code: implementation work", subagent_type="implementer"
+    )
     code, out, _ = guard(_private_home, agents, payload)
     assert code == 0 and "research-route" in reason(out) and "route the research" in reason(out).lower()
     assert read_log(_private_home)[-1]["rules"] == ["research-route"]
@@ -84,8 +90,13 @@ def test_the_ladder_message_names_every_rung_and_the_stop_rule(_private_home: Pa
 
 
 def test_an_unknown_type_warns_but_is_allowed(_private_home: Path, agents: Path) -> None:
+    set_probe(_private_home, reachable=False, agents=agents)
     code, out, _ = guard(
-        _private_home, agents, dispatch(prompt=TUXEDO + "\n" + LADDER + "\nlocal-llm: n/a - r", subagent_type="mystery")
+        _private_home,
+        agents,
+        dispatch(
+            prompt=TUXEDO + "\n" + LADDER + "\nlocal-llm: n/a - code: implementation work", subagent_type="mystery"
+        ),
     )
     assert code == 0 and "unknown subagent type" in reason(out) and "deny" not in out.split("systemMessage")[0]
     assert read_log(_private_home)[-1]["decision"] == "warn"
@@ -97,7 +108,8 @@ def test_a_missing_type_is_the_general_purpose_default(_private_home: Path, agen
 
 def test_block_mode_never_denies_a_research_rule(_private_home: Path, agents: Path) -> None:
     set_mode(_private_home, "block")
-    payload = dispatch(prompt=TUXEDO + "\nlocal-llm: n/a - r", subagent_type="implementer")
+    set_probe(_private_home, reachable=False, agents=agents)
+    payload = dispatch(prompt=TUXEDO + "\nlocal-llm: n/a - code: implementation work", subagent_type="implementer")
     code, out, _ = guard(_private_home, agents, payload)
     assert code == 0 and '"permissionDecision": "deny"' not in out and "warn mode" in out
     assert read_log(_private_home)[-1]["decision"] == "warn"
@@ -110,12 +122,14 @@ def test_a_block_mode_rule_still_denies_next_to_a_research_rule(_private_home: P
 
 
 def test_each_rule_has_its_own_switch(_private_home: Path, tmp_path: Path) -> None:
-    prompt = TUXEDO + "\nlocal-llm: n/a - r"
+    prompt = TUXEDO + "\nlocal-llm: n/a - code: implementation work"
     off_route = agents_file(tmp_path / "a.yaml", research={"route": False})
+    set_probe(_private_home, reachable=False, agents=off_route)
     assert read_after(_private_home, off_route, dispatch(prompt=prompt, subagent_type="implementer"))["rules"] == [
         "research-ladder"
     ]
     off_ladder = agents_file(tmp_path / "b.yaml", research={"ladder": False})
+    set_probe(_private_home, reachable=False, agents=off_ladder)
     assert read_after(_private_home, off_ladder, dispatch(prompt=prompt, subagent_type="implementer"))["rules"] == [
         "research-route"
     ]
@@ -125,7 +139,8 @@ def test_the_keywords_and_the_search_types_come_from_agents_yaml(_private_home: 
     path = agents_file(
         tmp_path / "a.yaml", research={"intent_keywords": ["consult the oracle"], "search_types": ["oracle-agent"]}
     )
-    plain = "Consult the oracle about it.\nlocal-llm: n/a - r"
+    set_probe(_private_home, reachable=False, agents=path)
+    plain = "Consult the oracle about it.\nlocal-llm: n/a - code: implementation work"
     assert read_after(_private_home, path, dispatch(prompt=plain, subagent_type="implementer"))["rules"] == [
         "research-route",
         "research-ladder",
@@ -134,7 +149,12 @@ def test_the_keywords_and_the_search_types_come_from_agents_yaml(_private_home: 
         read_after(_private_home, path, dispatch(prompt=plain + "\n" + LADDER, subagent_type="oracle-agent"))["rules"]
         == []
     )
-    assert read_after(_private_home, path, dispatch(prompt=TUXEDO + "\nlocal-llm: n/a - r"))["rules"] == []
+    assert (
+        read_after(_private_home, path, dispatch(prompt=TUXEDO + "\nlocal-llm: n/a - code: implementation work"))[
+            "rules"
+        ]
+        == []
+    )
 
 
 def test_bad_research_config_is_refused(tmp_path: Path) -> None:
@@ -160,7 +180,12 @@ def test_this_repos_ordinary_implementer_briefs_are_not_flagged(_private_home: P
 
 def test_the_new_rules_are_counted_by_the_status_summary(_private_home: Path, agents: Path) -> None:
     assert "research-route" in RULE_IDS and "research-ladder" in RULE_IDS
-    guard(_private_home, agents, dispatch(prompt=TUXEDO + "\nlocal-llm: n/a - r", subagent_type="implementer"))
+    set_probe(_private_home, reachable=False, agents=agents)
+    guard(
+        _private_home,
+        agents,
+        dispatch(prompt=TUXEDO + "\nlocal-llm: n/a - code: implementation work", subagent_type="implementer"),
+    )
     counts = summarise(read_guard_log(state_folder(_private_home) / "log.jsonl"))
     assert dict(counts.rules) == {"research-ladder": 1, "research-route": 1}
     assert "research-route 1" in hooks("status", home=_private_home)[1]
