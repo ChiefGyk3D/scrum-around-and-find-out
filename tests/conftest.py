@@ -10,7 +10,8 @@ from __future__ import annotations
 import ipaddress
 import os
 import socket
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -201,52 +202,99 @@ def client(fake: FakeGitHub, sleeps: list[float]) -> Client:
     return Client(fake.token, fake.url, sleep=sleeps.append)
 
 
-@pytest.fixture(scope="session")
-def _gemini_session_keys(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Two software ed25519 keys made once per session in process, so no test needs the OpenSSH client just to start
-    (public halves only matter to the code under test).
-    A real approval key is a hardware sk key; see docs/gemini.md for what a software key cannot prove."""
-    from geminidata import make_key
+class _GeminiKeyCache:
+    """Session-scoped lazy cache for precomputed software ed25519 key material."""
 
-    folder = tmp_path_factory.mktemp("gemini-keys")
-    make_key(folder / "a")
-    make_key(folder / "b")
-    return folder
+    def __init__(self, factory: pytest.TempPathFactory) -> None:
+        self._factory = factory
+        self._lock = threading.Lock()
+        self._material: tuple[bytes, bytes, str] | None = None
+
+    def get(self) -> tuple[bytes, bytes, str]:
+        if self._material is not None:
+            return self._material
+        with self._lock:
+            if self._material is None:
+                from geminidata import make_key, signers_line
+
+                folder = self._factory.mktemp("gemini-keys")
+                make_key(folder / "a")
+                self._material = (
+                    (folder / "a").read_bytes(),
+                    (folder / "a.pub").read_bytes(),
+                    signers_line("test-key-a", folder / "a.pub") + "\n",
+                )
+            return self._material
+
+
+@pytest.fixture(scope="session")
+def _gemini_session_keys(tmp_path_factory: pytest.TempPathFactory) -> _GeminiKeyCache:
+    """Software ed25519 key material made lazily once per session in process, so no test needs the OpenSSH client just
+    to start (public halves only matter to the code under test).
+    A real approval key is a hardware sk key; see docs/gemini.md for what a software key cannot prove."""
+    return _GeminiKeyCache(tmp_path_factory)
 
 
 @pytest.fixture(autouse=True)
-def gemini_locations(
-    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch, _gemini_session_keys: Path
-) -> Any:
+def _gemini_locations_guard(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    _gemini_session_keys: _GeminiKeyCache,
+) -> Callable[[], Any]:
+    """Patch `safo.gemini.fixed_locations` for every test, materializing the per-test temporary tree lazily on first
+    call (or when a test explicitly requests `gemini_locations`)."""
+    from safo import gemini
+
+    lock = threading.Lock()
+    cached: list[Any] = []
+
+    def get_locations() -> Any:
+        if cached:
+            return cached[0]
+        with lock:
+            if cached:
+                return cached[0]
+            key_bytes, pub_bytes, signers_text = _gemini_session_keys.get()
+            root = tmp_path_factory.mktemp("gemini-fixed")
+            key_path = root / "key"
+            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                handle = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
+                handle.write(key_bytes)
+            (root / "key.pub").write_bytes(pub_bytes)
+            signers = root / "signers"
+            signers.write_text(signers_text)
+            signers.chmod(0o644)
+            locations = gemini.Locations(
+                root,
+                root / "gemini.yaml",
+                root / "state" / "approvals",
+                root / "privacy-terms.txt",
+                signers,
+                root / "revoked",
+                os.geteuid(),
+                False,
+                False,
+            )
+            cached.append(locations)
+            return locations
+
+    monkeypatch.setattr(gemini, "fixed_locations", get_locations)
+    return get_locations
+
+
+@pytest.fixture
+def gemini_locations(_gemini_locations_guard: Callable[[], Any]) -> Any:
     """The fixed Gemini locations (config, approvals, terms, allowed-signers) point into a temporary directory in every
     test. This is the only seam: production reads them from the account database, never from a flag or the environment.
     The seam also turns `require_hardware` off and names the test user as the trust-file owner, so a software key made
     for the test can sign; the default and the root-owner rule are proven in tests/test_gemini_sign.py."""
-    import shutil
-
-    from geminidata import signers_line
-    from safo import gemini
-
-    root = tmp_path_factory.mktemp("gemini-fixed")
-    shutil.copy(_gemini_session_keys / "a", root / "key")
-    shutil.copy(_gemini_session_keys / "a.pub", root / "key.pub")
-    (root / "key").chmod(0o600)
-    signers = root / "signers"
-    signers.write_text(signers_line("test-key-a", root / "key.pub") + "\n")
-    signers.chmod(0o644)
-    locations = gemini.Locations(
-        root,
-        root / "gemini.yaml",
-        root / "state" / "approvals",
-        root / "privacy-terms.txt",
-        signers,
-        root / "revoked",
-        os.geteuid(),
-        False,
-        False,
-    )
-    monkeypatch.setattr(gemini, "fixed_locations", lambda: locations)
-    return locations
+    return _gemini_locations_guard()
 
 
 @pytest.fixture
@@ -300,7 +348,7 @@ def pytest_terminal_summary(terminalreporter: Any) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _approval_paths_guard(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def _approval_paths_guard(request: pytest.FixtureRequest) -> None:
     """Keep approval tests away from machine trust and key files."""
     if not (
         request.node.name
@@ -317,6 +365,9 @@ def _approval_paths_guard(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
     import subprocess
 
     from safo import hooks
+
+    monkeypatch: pytest.MonkeyPatch = request.getfixturevalue("monkeypatch")
+    tmp_path: Path = request.getfixturevalue("tmp_path")
 
     real_home = pwd.getpwuid(os.getuid()).pw_dir
     forbidden = ("/etc/safo", os.path.join(real_home, ".ssh", "safo-model-approval"))

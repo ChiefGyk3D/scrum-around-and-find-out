@@ -14,6 +14,7 @@ safo-suite [options] [WORKTREE] -- COMMAND [ARG...]
 safo-suite ~/src/project/wt-12 -- python -m pytest -q
 safo-suite --fetch out/report-xml --timeout 1800 -- ./run-gate
 safo-suite --plan-only -- python -m pytest -q
+safo-suite prune --dry-run --older-than-hours 1
 ```
 
 Everything after the first `--` is the command, passed as separate arguments; no shell ever sees it, so `;`, `$(...)` and
@@ -23,10 +24,21 @@ quotes are plain text. In order it:
 2. resolves the worktree (it must be a worktree root) and the commit (`--commit REF`, default `HEAD`);
 3. makes, or reuses, a detached checkout of that exact commit under the allowed folder, named `suite-<16 hex of the
    commit>`, with `git worktree add --detach`. Your worktree is never changed. A checkout of that name that is a link, or
-   is another repository or commit, is refused. Remove one you no longer need with `git worktree remove` on its exact path;
+   is another repository or commit, is refused. When the run finishes (including on error, timeout, or interrupt),
+   `safo-suite` automatically removes that exact clean, detached, verified managed `suite-*` checkout via `git worktree remove` and
+   `git worktree prune` once no concurrent `safo-suite` run or active process is using it;
 4. prints the plan (for `ra-remote`, its own `--plan`, which connects nowhere), then runs;
 5. streams every line to the screen and to a log under `~/.local/share/safo-dev/runner-logs` (mode 600, folder mode 700),
    and ends with `safo-suite: target=NAME outcome=OUTCOME exit=CODE log=PATH`.
+
+To reclaim older leaked `suite-*` checkouts under `checkout_root`, run `safo-suite prune [--dry-run] [--older-than-hours N]`
+(default `1` hour). `prune` only removes clean, verified managed `suite-<16 hex>` detached linked worktrees inside
+`checkout_root` (without `--force`) whose linked gitdir carries the `safo-suite-managed` provenance marker written when
+`safo-suite` created the checkout. It skips non-`suite-*` worktrees, unmanaged or pre-marker checkouts, dirty or
+untracked worktrees, symlinks, locked git worktrees, non-detached branch worktrees, and checkouts with an active lock or
+running process, and reports the exact paths and reclaimed size. Unmarked pre-existing `suite-*` worktrees (including
+any created before provenance markers were introduced) are never silently adopted or deleted on a guess: `prune` lists
+them with their sizes and age so the operator can inspect and remove them explicitly with `git worktree remove`.
 
 The exit code is the command's own. `2` is a refusal or bad usage; `75` means the target was unavailable or the local job
 slot was taken, and nothing ran. Uncommitted files are not sent unless you pass `--with-uncommitted`; that flag needs the
@@ -72,8 +84,9 @@ does only that and needs no command. Skip it with `--no-preflight` or `preflight
   subprocess calls and `which` lookups; whether each test skips when a tool is absent was not checked one by one.
 - The runner image needs the OpenSSH client package (it provides `ssh-keygen`). That is an owner-side change to the runner,
   not something this command does or can do.
-- If the target does not answer the check (the probe exits non-zero or prints nothing usable) the tools could not be verified;
-  a warning is printed and the run goes on. `--check` then exits 3.
+- If the target does not answer the check (the probe exits non-zero or prints incomplete/unusable output) the tools
+  could not be verified; `safo-suite` stops with exit 3 (`preflight=unverified`) and runs nothing. Pass `--no-preflight`
+  to bypass when you explicitly want to proceed without tool verification.
 
 ## Compact output and the summary
 
@@ -99,7 +112,11 @@ log, exit-code and fallback behavior come with it.
 
 ## Probing availability
 
-`safo-suite --probe [--backend NAME]` runs `ra-remote --probe` read-only without creating a detached checkout or staging any files, and exits `0` (ready), `75` (busy), or `255` (unreachable).
+`safo-suite --probe [--backend NAME]` runs `ra-remote --probe` read-only without creating a detached checkout or staging any files, and exits `0` (ready), `2` (refused, unsupported `--probe`, or oversized output), `75` (busy), `124` (timed out), `255` (unreachable), or propagates any other non-zero exit code returned by `ra-remote`.
+
+Before staging or transferring a large archive during a remote run (including `safo-suite --check`), `safo-suite` runs a bounded read-only `ra-remote --probe` reachability check. If `ra-remote` reports all backends unreachable (or times out), `safo-suite` fast-fails with `transport=unreachable outcome=unreachable` (exit `75`) without packing or uploading the checkout. If an older installed `ra-remote` binary does not support `--probe`, `safo-suite` logs a notice and falls back cleanly to the direct path.
+
+`safo-suite --check [WORKTREE]` reports transport reachability (`transport=reachable` vs `transport=unreachable`) separately from runner-image tool preflight (`preflight=ok`, `preflight=missing-tools`, `preflight=unverified`, or `preflight=not-run`) on stdout and in the structured run log. Exit `3` with `transport=reachable preflight=missing-tools` proves the network/SSH path works and only a container-image tool (such as `ssh-keygen`) is missing.
 
 `safo-suite --local --probe` checks the local job slot without starting a job. It reports `ready` (exit 0)
 or `busy` (exit 75). Combining `--local` with an explicit `--backend` exits 2.
@@ -110,12 +127,22 @@ When the local fallback (`--local`) runs on a Linux workstation with a trusted `
 
 If `ra-remote` cannot reach the runner (exit 255), the runner is busy or low on disk (75), or it refuses the request in the
 plan step (a privacy gate, a missing setting), `safo-suite` stops, says which, and prints that the runner or target is
-unavailable: tell the owner in the same turn. Nothing runs locally by itself. Exactly one fallback exists: run the same
+unavailable: tell the owner in the same turn. On `unreachable`, `safo-suite` also runs a bounded read-only tunnel status check (never claiming a false outage when a restricted sandbox makes the client report `not-running`) and prints sanitized recovery guidance. Nothing runs locally by itself. Exactly one fallback exists: run the same
 command again with `--local`. A local job runs in the same checkout, niced at 10, and only one heavy local job runs at a
 time (a lock file in the log folder; a second one stops with exit 75 instead of waiting).
 
+## Outage troubleshooting (after power, network, or reboot events)
+
+When either Local AI or the private-network runner becomes unreachable after a power outage, router bounce, or host reboot, check in this order:
+
+1. **Check the zero-trust remote-access client on the host first.** Run the tunnel client's status check directly on the workstation (never trust a `not-running` answer from inside a restricted sandbox, which cannot reach the host daemon socket). If the client is offline or awaiting authentication, sign in or reconnect on the host. If the client reports `online` while connections time out, restart the host tunnel service and re-check.
+2. **Do not infer connector health from a different service.** Reaching Local AI does not prove tunnel connectivity to the runner's connector or resource, and reaching the runner does not prove connectivity to Local AI. Verify the specific connector and resource routing for each unreachable target.
+3. **Verify the runner host and SSH daemon.** Confirm the runner machine finished booting, holds its expected DHCP lease / DNS entry, and accepts SSH on its configured alias. Run `safo-suite --probe` (read-only) or `safo-suite --check WORKTREE` to verify `transport=reachable`.
+4. **Separate transport reachability from image preflight gaps.** If `safo-suite --check` prints `transport=reachable preflight=missing-tools` (exit 3), the tunnel and SSH transport are healthy and only the runner container image needs the missing package (for example, the OpenSSH client package for `ssh-keygen`). Suites that do not need the missing tool can pass `--no-preflight` while the image is rebuilt.
+
 ## Limits
 
+- Because the runner sits on the owner's private network, both public repositories and private repositories explicitly listed on `ra-remote`'s allow list should offload heavy suites whenever the runner is reachable, keeping workstation load and hosted CI costs down.
 - It does not install anything and writes only into the checkout folder and the log folder. It never reads or edits the
   `ra-remote` deny file or allow list, the ssh config or any key. A private repository must already be on the owner's
   allow list for `ra-remote` to accept it.

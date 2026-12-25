@@ -23,6 +23,7 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import math
 import os
 import re
 import secrets
@@ -33,6 +34,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
@@ -62,6 +64,9 @@ GIT_TIMEOUT = 120.0
 PLAN_WALL_SECONDS = 300.0
 PROBE_WALL_SECONDS = 60.0
 PROBE_MAX_BYTES = 65_536
+TUNNEL_CHECK_SECONDS = 5.0
+TUNNEL_CHECK_MAX_BYTES = 4096
+MAX_SYMLINK_HOPS = 8
 WALL_SLACK_SECONDS = 600.0  # ra-remote enforces the timeout itself; this only bounds a hung client
 TARGET_RA_REMOTE = "runner-ra-remote"
 TARGET_LOCAL = "local"
@@ -69,13 +74,40 @@ PYTHONS = ("3.11", "3.12", "3.13")
 PROFILES = ("py311", "py312", "py313", "node", "visual")
 MAX_WAIT_SECONDS = 3600
 LOCK_NAME = "heavy-local.lock"
+DEFAULT_PRUNE_HOURS = 1.0
+MAX_PRUNE_HOURS = 87_600.0
+MAX_GIT_FILE_BYTES = 4096
+MANAGED_MARKER_NAME = "safo-suite-managed"
+MAX_MANAGED_MARKER_BYTES = 256
+MAX_SIZE_SCAN_ENTRIES = 50_000
+MAX_SIZE_SCAN_BYTES = 16 * 1024 * 1024 * 1024
+MAX_SIZE_SCAN_SECONDS = 5.0
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _BACKEND = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _COMMAND = re.compile(r"/?[A-Za-z0-9._][A-Za-z0-9._/-]{0,200}")
 _MEMORY = re.compile(r"([1-9][0-9]?)g")
 _HEX_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_SUITE_CHECKOUT_NAME = re.compile(r"^suite-[0-9a-f]{16}$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_UNSUPPORTED_PROBE_LINE = re.compile(
+    r"^(?:ra-remote:\s*)?(?:unknown|unrecognized|invalid)\s+option:?\s+['\"]?--probe['\"]?$",
+    re.IGNORECASE,
+)
+_UNSUPPORTED_PROBE_ARGPARSE_LINE = re.compile(
+    r"^(?:[A-Za-z0-9._-]+:\s*)?error:\s+unrecognized arguments:\s+--probe$",
+    re.IGNORECASE,
+)
+_PROBE_USAGE_LINE = re.compile(r"^usage:\s+\S+", re.IGNORECASE)
+_PROBE_WARNING_LINE = re.compile(
+    r"^ra-remote:\s*warning:\s+\S+\s+is absent;\s+using the per-user file\s+\S+$",
+)
+_PROBE_STATUS_LINE = re.compile(
+    r"^backend=([a-z0-9][a-z0-9-]{0,31}) state=(ready|busy|unreachable)(?: exit=[0-9]{1,3})?$"
+)
+_TUNNEL_OFFLINE_TOKENS = frozenset({"offline", "authenticating", "disconnected", "stopped", "starting", "stopping"})
+TUNNEL_SEARCH_DIRS: tuple[Path, ...] = (Path("/usr/bin"), Path("/usr/local/bin"))
 
 
 class Refused(SafoError):
@@ -288,6 +320,7 @@ class Job:
     fetch: tuple[str, ...] = ()
     with_uncommitted: bool = False
     backend: str = ""
+    worktree: Path | None = None
 
 
 class Adapter(ABC):
@@ -323,15 +356,35 @@ class RaRemoteAdapter(Adapter):
     def __init__(self, settings: RaRemoteSettings) -> None:
         self.settings = settings
 
-    def _binary(self) -> str:
-        found = shutil.which(self.settings.command)
-        if not found:
-            refuse(f"the ra-remote command '{self.settings.command}' is not on PATH")
-        return found
+    @staticmethod
+    def _exclude_roots(job: Job) -> tuple[Path, ...]:
+        return (job.checkout, job.worktree) if job.worktree is not None else (job.checkout,)
+
+    def _binary(self, *, exclude_roots: Sequence[Path] = ()) -> str:
+        cmd = self.settings.command
+        if "/" in cmd:
+            if not os.path.isabs(cmd):
+                refuse(f"the ra-remote command '{cmd}' must be a bare name or an absolute path")
+            found = _trusted_exec_path(Path(cmd), exclude_roots=exclude_roots)
+            if found is None:
+                refuse(f"the ra-remote command '{cmd}' is not a trusted executable outside the worktree")
+            return found
+        seen: set[Path] = set()
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            if not entry or not os.path.isabs(entry):
+                continue
+            folder = Path(entry)
+            if folder in seen:
+                continue
+            seen.add(folder)
+            found = _trusted_exec_path(folder / cmd, exclude_roots=exclude_roots)
+            if found is not None:
+                return found
+        refuse(f"the ra-remote command '{cmd}' is not a trusted executable on PATH")
 
     def _argv(self, job: Job, *, plan: bool) -> list[str]:
         limits = job.limits
-        argv = [self._binary()]
+        argv = [self._binary(exclude_roots=self._exclude_roots(job))]
         backend = job.backend or self.settings.backend
         if backend:
             argv += ["--backend", backend]
@@ -359,11 +412,12 @@ class RaRemoteAdapter(Adapter):
             argv.append("--plan")
         return [*argv, str(job.checkout), "--", *job.command]
 
-    def probe_argv(self, backend: str = "") -> list[str]:
+    def probe_argv(self, backend: str = "", *, exclude_roots: Sequence[Path] = ()) -> list[str]:
         chosen = backend or self.settings.backend
+        binary = self._binary(exclude_roots=exclude_roots)
         if chosen:
-            return [self._binary(), "--backend", chosen, "--probe"]
-        return [self._binary(), "--probe"]
+            return [binary, "--backend", chosen, "--probe"]
+        return [binary, "--probe"]
 
     def plan_argv(self, job: Job) -> list[str] | None:
         return self._argv(job, plan=True)
@@ -390,16 +444,46 @@ class RaRemoteAdapter(Adapter):
         return None
 
 
-def _trusted_exec_path(path: Path) -> str | None:
-    """Verify an absolute executable path by walking every component with O_NOFOLLOW from root."""
-    if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2:
-        return None
+def _enclosing_repo_roots(path: Path) -> list[Path]:
+    """All enclosing git repository or worktree roots (directories containing a `.git` entry) up to `/`."""
     try:
-        cwd = Path(os.path.realpath(os.getcwd()))
-        real = Path(os.path.realpath(path))
+        cur = Path(os.path.realpath(path))
     except OSError:
+        return []
+    found: list[Path] = []
+    while True:
+        try:
+            os.lstat(cur / ".git")
+            found.append(cur)
+        except OSError:
+            pass
+        if cur == cur.parent:
+            break
+        cur = cur.parent
+    return found
+
+
+def _under_excluded(path: Path, exclude_roots: Sequence[Path]) -> bool:
+    try:
+        real = Path(os.path.realpath(path))
+        bases: list[Path] = [Path(os.path.realpath(os.getcwd()))]
+        for root in exclude_roots:
+            bases.append(Path(os.path.realpath(root)))
+    except OSError:
+        return True
+    if _enclosing_repo_roots(real.parent) or _enclosing_repo_roots(path.parent):
+        return True
+    roots: list[Path] = list(bases)
+    for base in bases:
+        roots.extend(_enclosing_repo_roots(base))
+    return any(path == root or path.is_relative_to(root) or real == root or real.is_relative_to(root) for root in roots)
+
+
+def _trusted_exec_path(path: Path, *, exclude_roots: Sequence[Path] = ()) -> str | None:
+    """Verify an absolute executable path by walking every component with O_NOFOLLOW from root."""
+    if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2 or path.parts[0] != "/":
         return None
-    if real == cwd or real.is_relative_to(cwd):
+    if _under_excluded(path, exclude_roots):
         return None
     uid = os.geteuid()
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -450,7 +534,7 @@ def _trusted_exec_path(path: Path) -> str | None:
     return str(path)
 
 
-def _trusted_ai_run() -> str | None:
+def _trusted_ai_run(*, exclude_roots: Sequence[Path] = ()) -> str | None:
     """Return a trusted `ai-run` executable when a user systemd session bus is reachable, else None."""
     if os.environ.get("SAFO_LOCAL_NO_AI_RUN"):
         return None
@@ -463,10 +547,244 @@ def _trusted_ai_run() -> str | None:
         if folder in seen:
             continue
         seen.add(folder)
-        found = _trusted_exec_path(folder / "ai-run")
+        found = _trusted_exec_path(folder / "ai-run", exclude_roots=exclude_roots)
         if found is not None:
             return found
     return None
+
+
+@dataclass(frozen=True)
+class TunnelStatus:
+    """Sanitized result of a bounded read-only tunnel health check."""
+
+    state: str
+    guidance: str
+
+
+def _resolve_trusted_tunnel_binary(path: Path, *, exclude_roots: Sequence[Path] = ()) -> str | None:
+    """Verify an absolute tunnel-client executable with descriptor walks from root.
+
+    Follows bounded root-or-self-owned symlinks (e.g. Debian alternatives chains) by re-verifying
+    every hop and every ancestor directory from root with O_NOFOLLOW, and accepts root:root 0775
+    binaries packaged by vendor installers while rejecting any group/world write by non-root accounts.
+    """
+    uid = os.geteuid()
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    current = path
+    for _ in range(MAX_SYMLINK_HOPS + 1):
+        if not current.is_absolute() or ".." in current.parts or len(current.parts) < 2 or current.parts[0] != "/":
+            return None
+        if _under_excluded(current, exclude_roots):
+            return None
+        parts = current.parts
+        parents = parts[1:-1]
+        leaf = parts[-1]
+        dir_fd = -1
+        next_target: Path | None = None
+        try:
+            dir_fd = os.open(parts[0], dir_flags)
+            root_st = os.fstat(dir_fd)
+            root_group_only = root_st.st_uid == 0 and root_st.st_gid == 0
+            if (
+                not stat.S_ISDIR(root_st.st_mode)
+                or root_st.st_uid not in (0, uid)
+                or (root_st.st_mode & stat.S_IWOTH)
+                or ((root_st.st_mode & stat.S_IWGRP) and not root_group_only)
+            ):
+                return None
+            for idx, part in enumerate(parents):
+                next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+                st = os.fstat(dir_fd)
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
+                    return None
+                is_last_parent = idx == len(parents) - 1
+                sticky_root = bool(st.st_mode & stat.S_ISVTX) and st.st_uid == 0
+                grp_root = st.st_uid == 0 and st.st_gid == 0
+                if (st.st_mode & stat.S_IWOTH) and (is_last_parent or not sticky_root):
+                    return None
+                if (st.st_mode & stat.S_IWGRP) and not grp_root and (is_last_parent or not sticky_root):
+                    return None
+            lst = os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(lst.st_mode):
+                if lst.st_uid not in (0, uid):
+                    return None
+                raw_link = os.readlink(leaf, dir_fd=dir_fd)
+                if not raw_link or "\x00" in raw_link:
+                    return None
+                if os.path.isabs(raw_link):
+                    next_target = Path(os.path.normpath(raw_link))
+                else:
+                    next_target = Path(os.path.normpath(str(Path(*parts[:-1]) / raw_link)))
+            else:
+                file_fd = os.open(leaf, file_flags, dir_fd=dir_fd)
+                try:
+                    fst = os.fstat(file_fd)
+                finally:
+                    os.close(file_fd)
+                file_grp_root = fst.st_uid == 0 and fst.st_gid == 0
+                if (
+                    not stat.S_ISREG(fst.st_mode)
+                    or fst.st_uid not in (0, uid)
+                    or (fst.st_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_IWOTH))
+                    or ((fst.st_mode & stat.S_IWGRP) and not file_grp_root)
+                    or not (fst.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
+                    or not os.access(current, os.X_OK)
+                ):
+                    return None
+                if _under_excluded(current, exclude_roots):
+                    return None
+                return str(current)
+        except OSError:
+            return None
+        finally:
+            if dir_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(dir_fd)
+        if next_target is None:
+            return None
+        current = next_target
+    return None
+
+
+def _trusted_tunnel_binary(*, exclude_roots: Sequence[Path] = ()) -> str | None:
+    """Locate a trusted `twingate` binary ONLY in fixed system directories (never caller PATH)."""
+    seen: set[Path] = set()
+    for folder in TUNNEL_SEARCH_DIRS:
+        if folder in seen or not folder.is_absolute():
+            continue
+        seen.add(folder)
+        found = _resolve_trusted_tunnel_binary(folder / "twingate", exclude_roots=exclude_roots)
+        if found is not None:
+            return found
+    return None
+
+
+def check_tunnel_status(*, exclude_roots: Sequence[Path] = ()) -> TunnelStatus:
+    """Run a bounded read-only `twingate status` check and return a sanitized classification.
+
+    Never echoes raw subprocess output and never reports `not-running` as a confirmed host outage,
+    because restricted sandboxes cause `twingate status` to print `not-running` even while the host
+    daemon is online.
+    """
+    binary = _trusted_tunnel_binary(exclude_roots=exclude_roots)
+    if binary is None:
+        return TunnelStatus(
+            state="unavailable",
+            guidance=(
+                "Trusted twingate client binary was not found. Check Twingate client and connector routing on the "
+                "host first (another reachable homelab service does not prove Twingate connectivity to a different "
+                "connector or resource), then check runner host DHCP lease and sshd."
+            ),
+        )
+    tunnel_env = {
+        "PATH": "/usr/bin:/bin",
+        "LC_ALL": "C",
+    }
+    try:
+        ran = idea_gate_io.run_bounded(
+            [binary, "status"],
+            env=tunnel_env,
+            out_cap=TUNNEL_CHECK_MAX_BYTES,
+            err_cap=TUNNEL_CHECK_MAX_BYTES,
+            timeout=TUNNEL_CHECK_SECONDS,
+        )
+    except SafoError:
+        return TunnelStatus(
+            state="unverified",
+            guidance=(
+                "Tunnel status check could not start (possible sandbox or permission restriction). Verify on the host "
+                "first with 'twingate status', check Twingate connector/resource routing (another reachable homelab "
+                "service does not prove Twingate connectivity to a different connector or resource), and check runner "
+                "host DHCP lease and sshd."
+            ),
+        )
+    if ran.timed_out:
+        return TunnelStatus(
+            state="timeout",
+            guidance=(
+                "twingate status timed out. Verify Twingate on the host with 'twingate status' (restart with "
+                "'sudo systemctl restart twingate' if stuck), check Twingate connector/resource routing (another "
+                "reachable homelab service does not prove Twingate connectivity to a different connector or "
+                "resource), and check runner host DHCP lease and sshd."
+            ),
+        )
+    if ran.out_capped or ran.err_capped:
+        return TunnelStatus(
+            state="unverified",
+            guidance=(
+                "twingate status output exceeded the bounded limit. Verify Twingate on the host first with "
+                "'twingate status', check Twingate connector/resource routing (another reachable homelab service does "
+                "not prove Twingate connectivity to a different connector or resource), and check runner host DHCP "
+                "lease and sshd."
+            ),
+        )
+    cleaned = _ANSI_RE.sub("", ran.out.decode("utf-8", "replace"))
+    lines = [ln.strip().lower() for ln in cleaned.splitlines() if ln.strip()]
+    status_word = lines[0] if len(lines) == 1 else ""
+    if ran.rc == 0 and status_word == "online":
+        return TunnelStatus(
+            state="online",
+            guidance=(
+                "Twingate client reports online, yet the runner is unreachable. Check Twingate connector/resource "
+                "routing for this target first (another reachable homelab service does not prove Twingate "
+                "connectivity to a different connector or resource); if online-but-timing-out, run "
+                "'sudo systemctl restart twingate' on the host, then check runner host power, DHCP lease, and sshd."
+            ),
+        )
+    if status_word == "not-running":
+        return TunnelStatus(
+            state="not-running-or-sandboxed",
+            guidance=(
+                "twingate status reported not-running (this occurs both when the daemon is stopped and inside a "
+                "restricted sandbox where the host daemon is unreachable; do not treat this as confirmed downtime). "
+                "Verify on the host with 'twingate status', start/authenticate or run "
+                "'sudo systemctl restart twingate' if needed, check connector/resource routing (another reachable "
+                "homelab service does not prove Twingate connectivity to a different connector or resource), and "
+                "check runner host DHCP lease and sshd."
+            ),
+        )
+    if ran.rc == 0 and status_word in _TUNNEL_OFFLINE_TOKENS:
+        return TunnelStatus(
+            state="offline",
+            guidance=(
+                "Twingate client is not online. Authenticate or reconnect Twingate on the host until "
+                "'twingate status' reports online, check connector/resource routing (another reachable homelab "
+                "service does not prove Twingate connectivity to a different connector or resource), and verify "
+                "runner host DHCP lease and sshd."
+            ),
+        )
+    return TunnelStatus(
+        state="unverified",
+        guidance=(
+            "Tunnel status could not be verified (command error or sandbox restriction). Verify Twingate on the host "
+            "first with 'twingate status' (another reachable homelab service does not prove Twingate connectivity to "
+            "a different connector or resource; restart with 'sudo systemctl restart twingate' if "
+            "online-but-timing-out), then check runner host DHCP lease and sshd."
+        ),
+    )
+
+
+def _is_unsupported_probe_output(out_text: str, err_text: str) -> bool:
+    """True only when stdout is empty and stderr consists strictly of optional harmless per-user fallback warnings
+    (max 2) followed by either an exact unknown/unrecognized/invalid `--probe` option error or a standard argparse
+    `usage: ...` line plus `error: unrecognized arguments: --probe`."""
+    if out_text.strip():
+        return False
+    lines = [ln.strip() for ln in err_text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    idx = 0
+    while idx < len(lines) and idx < 2 and _PROBE_WARNING_LINE.fullmatch(lines[idx]):
+        idx += 1
+    rest = lines[idx:]
+    if len(rest) == 1:
+        return bool(_UNSUPPORTED_PROBE_LINE.fullmatch(rest[0]))
+    if len(rest) == 2:
+        return bool(_PROBE_USAGE_LINE.match(rest[0]) and _UNSUPPORTED_PROBE_ARGPARSE_LINE.fullmatch(rest[1]))
+    return False
 
 
 class LocalAdapter(Adapter):
@@ -477,7 +795,8 @@ class LocalAdapter(Adapter):
         return None
 
     def run_argv(self, job: Job) -> list[str]:
-        ai_run = _trusted_ai_run()
+        excludes = (job.checkout, job.worktree) if job.worktree is not None else (job.checkout,)
+        ai_run = _trusted_ai_run(exclude_roots=excludes)
         if ai_run is not None:
             return [ai_run, *job.command]
         nice = shutil.which("nice")
@@ -586,19 +905,38 @@ def _verified(checkout: Path, root_real: Path, worktree: Path, sha: str) -> bool
     return True
 
 
-def private_root(root: Path) -> None:
-    """The allowed folder must be a real directory (no link in its path below the home folder) owned by this user and
-    closed to others' writes, before a checkout is made or reused in it."""
+def _verify_private_root(root: Path, *, create: bool) -> bool:
+    """Verify `root` has no symlink below HOME, is owned by this user and closed to others' writes.
+
+    Returns False only when `create=False` and `root` does not exist yet.
+    """
     home = Path.home()
     here = root
     while here != here.parent and here != home:
         if here.is_symlink():
             refuse("the allowed folder, or a folder above it, is a link")
         here = here.parent
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    info = root.stat()
+    if not create and not root.exists() and not root.is_symlink():
+        return False
+    if create:
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        refuse("the allowed folder is not a real directory owned by this user and closed to others' writes")
+    try:
+        info = os.fstat(dir_fd)
+    finally:
+        os.close(dir_fd)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         refuse("the allowed folder is not a directory owned by this user and closed to others' writes")
+    return True
+
+
+def private_root(root: Path) -> None:
+    """The allowed folder must be a real directory (no link in its path below the home folder) owned by this user and
+    closed to others' writes, before a checkout is made or reused in it."""
+    _verify_private_root(root, create=True)
 
 
 def ensure_checkout(worktree: Path, sha: str, root: Path) -> Path:
@@ -617,7 +955,493 @@ def ensure_checkout(worktree: Path, sha: str, root: Path) -> Path:
             return checkout
         raise
     _verified(checkout, root_real, worktree, sha)
+    _write_managed_marker(checkout, sha)
     return checkout
+
+
+def _write_managed_marker(checkout: Path, sha: str) -> None:
+    """Record managed provenance inside the worktree's gitdir (never inside the working tree)."""
+    if not _HEX_SHA.fullmatch(sha):
+        refuse("invalid commit id for suite checkout marker")
+    gitdir = _read_worktree_gitdir(checkout)
+    if gitdir is None:
+        refuse("could not verify linked gitdir for suite checkout")
+    uid = os.geteuid()
+    dir_fd = -1
+    marker_fd = -1
+    try:
+        dir_fd = os.open(gitdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        dst = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != uid:
+            refuse("suite checkout gitdir ownership check failed")
+        marker_fd = os.open(
+            MANAGED_MARKER_NAME,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        mst = os.fstat(marker_fd)
+        if not stat.S_ISREG(mst.st_mode) or mst.st_uid != uid:
+            refuse("suite checkout provenance marker is not a regular file owned by this user")
+        payload = f"safo-suite {sha}\n".encode("ascii")
+        view = memoryview(payload)
+        while view:
+            written = os.write(marker_fd, view)
+            view = view[written:]
+    except OSError as err:
+        refuse(f"could not record suite checkout provenance ({err.strerror or type(err).__name__})")
+    finally:
+        if marker_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(marker_fd)
+        if dir_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+
+
+def _is_managed_suite_worktree(checkout: Path, gitdir: Path, head_sha: str) -> bool:
+    """True only when `checkout` matches `suite-<16hex>`, HEAD matches its prefix, and gitdir holds our marker."""
+    if not _SUITE_CHECKOUT_NAME.fullmatch(checkout.name) or not _HEX_SHA.fullmatch(head_sha):
+        return False
+    expected_prefix = checkout.name[len("suite-") :]
+    if not head_sha.startswith(expected_prefix):
+        return False
+    uid = os.geteuid()
+    dir_fd = -1
+    marker_fd = -1
+    try:
+        dir_fd = os.open(gitdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        dst = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != uid:
+            return False
+        marker_fd = os.open(
+            MANAGED_MARKER_NAME,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=dir_fd,
+        )
+        mst = os.fstat(marker_fd)
+        if (
+            not stat.S_ISREG(mst.st_mode)
+            or mst.st_uid != uid
+            or (mst.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+            or mst.st_size > MAX_MANAGED_MARKER_BYTES
+        ):
+            return False
+        raw = os.read(marker_fd, MAX_MANAGED_MARKER_BYTES + 1)
+    except OSError:
+        return False
+    finally:
+        if marker_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(marker_fd)
+        if dir_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+    if len(raw) > MAX_MANAGED_MARKER_BYTES:
+        return False
+    try:
+        marker_text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return False
+    if marker_text != f"safo-suite {head_sha}\n":
+        return False
+    try:
+        live_head = safegit.run(
+            checkout, "rev-parse", "--verify", "HEAD", timeout=GIT_TIMEOUT, text=True, user_config=True
+        )
+    except (gitconfig.GitConfigRefused, safegit.GitUnavailable, OSError):
+        return False
+    if live_head.returncode != 0:
+        return False
+    return str(live_head.stdout).strip() == head_sha
+
+
+def _is_clean_suite_checkout(checkout: Path) -> bool:
+    """True only when `checkout` has no modified, staged, untracked, ignored, or index-hidden files (fail closed)."""
+    try:
+        status = safegit.run(
+            checkout,
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+            timeout=GIT_TIMEOUT,
+            text=False,
+            user_config=True,
+        )
+        if status.returncode != 0 or status.stdout:
+            return False
+        ls_files = safegit.run(checkout, "ls-files", "-v", "-z", timeout=GIT_TIMEOUT, text=False, user_config=True)
+        if ls_files.returncode != 0:
+            return False
+        raw_entries = ls_files.stdout if isinstance(ls_files.stdout, bytes) else os.fsencode(ls_files.stdout)
+        entries = raw_entries.split(b"\0")
+        if entries.pop() or any(not entry.startswith(b"H ") for entry in entries):
+            return False
+        diff_wt = safegit.run(
+            checkout, "diff", "--no-ext-diff", "--quiet", "HEAD", timeout=GIT_TIMEOUT, text=False, user_config=True
+        )
+        if diff_wt.returncode != 0:
+            return False
+        diff_idx = safegit.run(
+            checkout,
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--quiet",
+            "HEAD",
+            timeout=GIT_TIMEOUT,
+            text=False,
+            user_config=True,
+        )
+        return diff_idx.returncode == 0
+    except (gitconfig.GitConfigRefused, safegit.GitUnavailable, OSError):
+        return False
+
+
+def _open_checkout_lock(directory: Path, name: str, *, create: bool) -> int | None:
+    """Open the per-checkout advisory lock file for `suite-<16hex>` with O_NOFOLLOW."""
+    if not _SUITE_CHECKOUT_NAME.fullmatch(name):
+        refuse("invalid suite checkout lock name")
+    flags = (os.O_RDWR | os.O_CREAT) if create else os.O_RDONLY
+    try:
+        fd = os.open(directory / f"checkout-{name}.lock", flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            refuse("the suite checkout lock is not a regular file owned by this user")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_worktree_gitdir(checkout: Path) -> Path | None:
+    """Return the resolved gitdir for a linked git worktree, or None if not a valid linked worktree."""
+    uid = os.geteuid()
+    try:
+        dir_fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        dst = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != uid:
+            return None
+        try:
+            git_fd = os.open(".git", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+        except OSError:
+            return None
+        try:
+            fst = os.fstat(git_fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_uid != uid or fst.st_size > MAX_GIT_FILE_BYTES:
+                return None
+            raw = os.read(git_fd, MAX_GIT_FILE_BYTES + 1)
+        finally:
+            os.close(git_fd)
+    except OSError:
+        return None
+    finally:
+        os.close(dir_fd)
+    if len(raw) > MAX_GIT_FILE_BYTES:
+        return None
+    try:
+        text = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    if not text.startswith("gitdir:") or "\n" in text or "\r" in text:
+        return None
+    target_text = text[len("gitdir:") :].strip()
+    if not target_text or _CONTROL.search(target_text):
+        return None
+    candidate = Path(target_text)
+    if not candidate.is_absolute():
+        candidate = checkout / candidate
+    try:
+        resolved = candidate.resolve(strict=True)
+        gst = os.lstat(resolved)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not stat.S_ISDIR(gst.st_mode) or gst.st_uid != uid or resolved.parent.name != "worktrees":
+        return None
+    return resolved
+
+
+def _is_git_worktree_locked(gitdir: Path) -> bool:
+    """True when git's `locked` marker exists in `gitdir` or cannot be safely checked (fail closed)."""
+    try:
+        os.lstat(gitdir / "locked")
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _common_repo_for_gitdir(gitdir: Path) -> Path | None:
+    """Resolve the owning repository working tree (or bare git dir) for a linked worktree gitdir."""
+    uid = os.geteuid()
+    common_git: Path | None = None
+    try:
+        gfd = os.open(gitdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        gst = os.fstat(gfd)
+        if not stat.S_ISDIR(gst.st_mode) or gst.st_uid != uid:
+            return None
+        try:
+            cfd = os.open("commondir", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=gfd)
+        except FileNotFoundError:
+            common_git = gitdir.parent.parent
+        except OSError:
+            return None
+        else:
+            try:
+                cst = os.fstat(cfd)
+                if not stat.S_ISREG(cst.st_mode) or cst.st_uid != uid or cst.st_size > MAX_GIT_FILE_BYTES:
+                    return None
+                raw = os.read(cfd, MAX_GIT_FILE_BYTES + 1)
+            finally:
+                os.close(cfd)
+            if len(raw) > MAX_GIT_FILE_BYTES:
+                return None
+            rel = raw.decode("utf-8", "strict").strip()
+            if not rel or "\n" in rel or _CONTROL.search(rel):
+                return None
+            common_git = Path(rel) if os.path.isabs(rel) else (gitdir / rel)
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(gfd)
+    try:
+        common_real = common_git.resolve(strict=True)
+        st = os.lstat(common_real)
+        head_st = os.lstat(common_real / "HEAD")
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or not stat.S_ISREG(head_st.st_mode):
+        return None
+    if common_real.name == ".git" and common_real.parent.is_dir():
+        return common_real.parent
+    return common_real
+
+
+@dataclass(frozen=True)
+class _WorktreeInfo:
+    head: str
+    detached: bool
+    locked: bool
+
+
+def _porcelain_worktree_info(repo_cwd: Path) -> dict[Path, _WorktreeInfo] | None:
+    """Parse `git worktree list --porcelain -z` for `repo_cwd`, or None on error (fail closed)."""
+    try:
+        done = safegit.run(
+            repo_cwd, "worktree", "list", "--porcelain", "-z", timeout=GIT_TIMEOUT, text=False, user_config=True
+        )
+    except (gitconfig.GitConfigRefused, safegit.GitUnavailable, OSError):
+        return None
+    if done.returncode != 0:
+        return None
+    raw = done.stdout if isinstance(done.stdout, bytes) else os.fsencode(done.stdout)
+    out: dict[Path, _WorktreeInfo] = {}
+    current_path: Path | None = None
+    head = ""
+    detached = False
+    locked = False
+    for token in raw.split(b"\0"):
+        if not token:
+            if current_path is not None:
+                out[current_path] = _WorktreeInfo(head=head, detached=detached, locked=locked)
+                current_path = None
+                head = ""
+                detached = False
+                locked = False
+            continue
+        text = os.fsdecode(token)
+        if text.startswith("worktree "):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                current_path = Path(text[len("worktree ") :]).resolve(strict=False)
+        elif text.startswith("HEAD "):
+            head = text[len("HEAD ") :].strip()
+        elif text == "detached":
+            detached = True
+        elif text == "locked" or text.startswith("locked "):
+            locked = True
+    if current_path is not None:
+        out[current_path] = _WorktreeInfo(head=head, detached=detached, locked=locked)
+    return out
+
+
+def _active_pids_using(target: Path) -> list[int]:
+    """Return current-user PIDs (excluding self) whose cwd or cmdline references `target`."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    try:
+        target_str = str(target.resolve(strict=False))
+    except (OSError, RuntimeError, ValueError):
+        return []
+    target_prefix = target_str + os.sep
+    my_uid = os.geteuid()
+    my_pid = os.getpid()
+    active: list[int] = []
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return []
+    for entry in entries:
+        if not (entry.name.isascii() and entry.name.isdigit()):
+            continue
+        pid = int(entry.name)
+        if pid == my_pid:
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+            if st.st_uid != my_uid:
+                continue
+        except OSError:
+            continue
+        matched = False
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+            if cwd == target_str or cwd.startswith(target_prefix):
+                matched = True
+        except OSError:
+            pass
+        if not matched:
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                    raw_cmd = fh.read(65_536)
+                for part in raw_cmd.split(b"\0"):
+                    if not part:
+                        continue
+                    arg = os.fsdecode(part)
+                    if arg == target_str or arg.startswith(target_prefix):
+                        matched = True
+                        break
+            except OSError:
+                pass
+        if matched:
+            active.append(pid)
+    return sorted(active)
+
+
+def _dir_size_bytes(
+    path: Path,
+    *,
+    max_entries: int | None = None,
+    max_bytes: int | None = None,
+    max_seconds: float | None = None,
+) -> int | None:
+    """Measure regular-file bytes under `path` without following symlinks or double-counting hardlinks.
+
+    Enumerates incrementally via `os.scandir` and returns None when the bounded entry, byte, or wall-time
+    budget is exceeded so one oversized directory cannot stall or exhaust memory during `safo-suite prune`.
+    """
+    entry_limit = MAX_SIZE_SCAN_ENTRIES if max_entries is None else max_entries
+    byte_limit = MAX_SIZE_SCAN_BYTES if max_bytes is None else max_bytes
+    time_limit = MAX_SIZE_SCAN_SECONDS if max_seconds is None else max_seconds
+    total = 0
+    entries = 0
+    deadline = time.monotonic() + time_limit
+    seen: set[tuple[int, int]] = set()
+    stack: list[Path | str] = [path]
+    while stack:
+        if time.monotonic() > deadline:
+            return None
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    entries += 1
+                    if entries > entry_limit or time.monotonic() > deadline:
+                        return None
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(entry.path)
+                    elif stat.S_ISREG(st.st_mode):
+                        key = (st.st_dev, st.st_ino)
+                        if key not in seen:
+                            seen.add(key)
+                            total += st.st_size
+                            if total > byte_limit:
+                                return None
+        except OSError:
+            continue
+    return total
+
+
+def _format_bytes(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024.0 or unit == "GiB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{size} B"  # pragma: no cover
+
+
+def _format_optional_bytes(size: int | None) -> str:
+    return _format_bytes(size) if size is not None else "size unavailable (scan limit reached)"
+
+
+def _remove_managed_checkout(worktree: Path, checkout: Path, root_real: Path) -> bool:
+    """Safely remove one clean, detached, verified managed `suite-<16hex>` worktree, then prune metadata."""
+    if not _SUITE_CHECKOUT_NAME.fullmatch(checkout.name):
+        return False
+    if checkout.is_symlink() or not checkout.is_dir():
+        return False
+    try:
+        resolved_checkout = checkout.resolve(strict=True)
+        if resolved_checkout.parent != root_real:
+            return False
+    except (OSError, RuntimeError, ValueError):
+        return False
+    gitdir = _read_worktree_gitdir(checkout)
+    if gitdir is None or _is_git_worktree_locked(gitdir):
+        return False
+    wt_map = _porcelain_worktree_info(worktree)
+    if wt_map is None or resolved_checkout not in wt_map:
+        return False
+    info = wt_map[resolved_checkout]
+    if info.locked:
+        return False
+    if not info.detached:
+        warn(f"cleanup: skipping auto-cleanup for non-detached suite checkout {checkout}")
+        return False
+    if not _is_managed_suite_worktree(checkout, gitdir, info.head):
+        return False
+    if _active_pids_using(checkout):
+        return False
+    if not _is_clean_suite_checkout(checkout):
+        warn(f"cleanup: skipping auto-cleanup for dirty suite checkout {checkout}")
+        return False
+    try:
+        removed = safegit.run(
+            worktree,
+            "worktree",
+            "remove",
+            "--",
+            str(checkout),
+            timeout=GIT_TIMEOUT,
+            text=True,
+            user_config=True,
+        )
+        if removed.returncode != 0:
+            warn(f"cleanup: git worktree remove failed for {checkout} (exit {removed.returncode})")
+            return False
+        safegit.run(worktree, "worktree", "prune", timeout=GIT_TIMEOUT, text=True, user_config=True)
+    except (gitconfig.GitConfigRefused, safegit.GitUnavailable, OSError) as err:
+        warn(f"cleanup: could not remove temporary checkout {checkout} ({err})")
+        return False
+    return not checkout.exists()
 
 
 def uncommitted_notice(worktree: Path) -> bool:
@@ -720,11 +1544,13 @@ def stream(
         if pipe is None:
             refuse("the command's output could not be read")
         for chunk in iter(lambda: pipe.readline(65_536), b""):
-            if written < MAX_LOG_BYTES:
-                log.write(chunk)
-                log.flush()
-                written += len(chunk)
             text = chunk.decode("utf-8", "replace").rstrip("\r\n")
+            safe = output.line(text)
+            if written < MAX_LOG_BYTES:
+                record = f"child: {safe}\n".encode()
+                log.write(record)
+                log.flush()
+                written += len(record)
             if observe is not None:
                 observe(text)
             output.write(sys.stdout, text)
@@ -752,8 +1578,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = _Parser(
         prog="safo-suite",
         allow_abbrev=False,
-        usage="safo-suite [options] [WORKTREE] -- COMMAND [ARG...]",
-        description="Run one heavy command for a worktree on the configured heavy-work target.",
+        usage=(
+            "safo-suite [options] [WORKTREE] -- COMMAND [ARG...] | safo-suite prune [--dry-run] [--older-than-hours N]"
+        ),
+        description=(
+            "Run one heavy command for a worktree on the configured heavy-work target, "
+            "or prune stale suite-* worktrees."
+        ),
     )
     p.add_argument("worktree", nargs="?", default=".", help="the worktree root (default: the current directory)")
     p.add_argument("--config", help="the heavy-work config (default: SAFO_HEAVY_CONFIG or ~/.config/safo/heavy.yaml)")
@@ -787,6 +1618,240 @@ def build_parser() -> argparse.ArgumentParser:
         "--fetch", action="append", default=[], help="a result file (relative path) to bring back; repeatable"
     )
     return p
+
+
+def build_prune_parser() -> argparse.ArgumentParser:
+    p = _Parser(
+        prog="safo-suite prune",
+        allow_abbrev=False,
+        usage="safo-suite prune [--config FILE] [--dry-run] [--older-than-hours N]",
+        description="Safely prune stale detached suite-* worktrees under the configured checkout root.",
+    )
+    p.add_argument("--config", help="the heavy-work config (default: SAFO_HEAVY_CONFIG or ~/.config/safo/heavy.yaml)")
+    p.add_argument("--dry-run", action="store_true", help="report qualifying suite-* worktrees without removing them")
+    p.add_argument(
+        "--older-than-hours",
+        type=float,
+        default=DEFAULT_PRUNE_HOURS,
+        help=f"only prune suite-* worktrees untouched for at least N hours (default: {DEFAULT_PRUNE_HOURS:g})",
+    )
+    return p
+
+
+def _split_prune_argv(args: Sequence[str]) -> list[str] | None:
+    """Return prune subcommand args when invoked as `safo-suite [--config F] prune ...`, else None."""
+    if not args or "--" in args:
+        return None
+    if args[0] == "prune":
+        return list(args[1:])
+    idx = 0
+    prefix: list[str] = []
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--config" and idx + 1 < len(args):
+            prefix.extend([tok, args[idx + 1]])
+            idx += 2
+            continue
+        if tok.startswith("--config="):
+            prefix.append(tok)
+            idx += 1
+            continue
+        if tok == "prune":
+            return [*prefix, *args[idx + 1 :]]
+        return None
+    return None
+
+
+def run_prune(args: argparse.Namespace) -> int:
+    """Safely prune stale, unlocked, inactive detached `suite-<16hex>` worktrees under checkout_root."""
+    hours = args.older_than_hours
+    if not isinstance(hours, (int, float)) or isinstance(hours, bool) or not math.isfinite(hours):
+        refuse("--older-than-hours must be a finite number")
+    if hours < 0.0 or hours > MAX_PRUNE_HOURS:
+        refuse(f"--older-than-hours must be between 0 and {int(MAX_PRUNE_HOURS)}")
+    cfg = load_config(args.config)
+    root = checkout_root(cfg)
+    if not _verify_private_root(root, create=False):
+        mode = "prune (dry-run)" if args.dry_run else "prune"
+        say(f"{mode}: checkout folder {root} does not exist; 0 suite worktree(s) found")
+        return EXIT_OK
+    root_real = root.resolve()
+    logs = private_dir(log_dir(), read_only=args.dry_run)
+    now = time.time()
+    min_age_seconds = float(hours) * 3600.0
+    uid = os.geteuid()
+    porcelain_cache: dict[Path, dict[Path, _WorktreeInfo] | None] = {}
+    affected_repos: set[Path] = set()
+    removed = 0
+    skipped = 0
+    reclaimed = 0
+    reclaimed_partial = False
+    unmanaged = 0
+    unmanaged_bytes = 0
+    unmanaged_partial = False
+
+    with os.scandir(root_real) as it:
+        entries = sorted(it, key=lambda e: e.name)
+
+    for entry in entries:
+        if not _SUITE_CHECKOUT_NAME.fullmatch(entry.name):
+            continue  # strict prefix+shape confinement: never touch non-suite-* worktrees or files
+        entry_path = root_real / entry.name
+        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            skipped += 1
+            say(f"prune: skip {entry_path} (symlink or not a directory)")
+            continue
+        try:
+            dir_st = os.lstat(entry_path)
+            resolved_entry = entry_path.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            skipped += 1
+            say(f"prune: skip {entry_path} (cannot stat or resolve)")
+            continue
+        if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != uid or resolved_entry.parent != root_real:
+            skipped += 1
+            say(f"prune: skip {entry_path} (ownership or confinement check failed)")
+            continue
+        newest_mtime = dir_st.st_mtime
+        with contextlib.suppress(OSError):
+            newest_mtime = max(newest_mtime, os.lstat(entry_path / ".git").st_mtime)
+        age_seconds = max(0.0, now - newest_mtime)
+        age_hours = age_seconds / 3600.0
+        if age_seconds < min_age_seconds:
+            skipped += 1
+            say(f"prune: skip {entry_path} (age {age_hours:.2f}h < {hours:g}h)")
+            continue
+        lock_fd: int | None = None
+        try:
+            if logs.exists() or not args.dry_run:
+                lock_fd = _open_checkout_lock(logs, entry.name, create=not args.dry_run)
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    skipped += 1
+                    say(f"prune: skip {entry_path} (active suite lock)")
+                    continue
+            gitdir = _read_worktree_gitdir(entry_path)
+            if gitdir is None:
+                skipped += 1
+                say(f"prune: skip {entry_path} (not a linked git worktree)")
+                continue
+            if _is_git_worktree_locked(gitdir):
+                skipped += 1
+                say(f"prune: skip {entry_path} (git worktree locked)")
+                continue
+            repo_cwd = _common_repo_for_gitdir(gitdir)
+            if repo_cwd is None:
+                skipped += 1
+                say(f"prune: skip {entry_path} (owning repository unavailable)")
+                continue
+            if repo_cwd not in porcelain_cache:
+                porcelain_cache[repo_cwd] = _porcelain_worktree_info(repo_cwd)
+            wt_map = porcelain_cache[repo_cwd]
+            if wt_map is None or resolved_entry not in wt_map:
+                skipped += 1
+                say(f"prune: skip {entry_path} (not registered in git worktree list)")
+                continue
+            info = wt_map[resolved_entry]
+            if info.locked:
+                skipped += 1
+                say(f"prune: skip {entry_path} (git worktree locked)")
+                continue
+            if not info.detached:
+                skipped += 1
+                say(f"prune: skip {entry_path} (not a detached worktree)")
+                continue
+            if not _is_managed_suite_worktree(entry_path, gitdir, info.head):
+                size = _dir_size_bytes(entry_path)
+                skipped += 1
+                unmanaged += 1
+                if size is None:
+                    unmanaged_partial = True
+                else:
+                    unmanaged_bytes += size
+                say(
+                    f"prune: skip {entry_path} (not a verified managed suite checkout) "
+                    f"[{_format_optional_bytes(size)}, age {age_hours:.2f}h]"
+                )
+                continue
+            pids = _active_pids_using(entry_path)
+            if pids:
+                skipped += 1
+                shown = ",".join(str(p) for p in pids[:5])
+                say(f"prune: skip {entry_path} (active process pid={shown})")
+                continue
+            if not _is_clean_suite_checkout(entry_path):
+                skipped += 1
+                say(f"prune: skip {entry_path} (worktree is not clean)")
+                continue
+            size = _dir_size_bytes(entry_path)
+            if args.dry_run:
+                removed += 1
+                if size is None:
+                    reclaimed_partial = True
+                else:
+                    reclaimed += size
+                say(
+                    f"prune (dry-run): would remove {entry_path} ({_format_optional_bytes(size)}, age {age_hours:.2f}h)"
+                )
+            else:
+                try:
+                    done = safegit.run(
+                        repo_cwd,
+                        "worktree",
+                        "remove",
+                        "--",
+                        str(entry_path),
+                        timeout=GIT_TIMEOUT,
+                        text=True,
+                        user_config=True,
+                    )
+                except (gitconfig.GitConfigRefused, safegit.GitUnavailable, OSError) as err:
+                    skipped += 1
+                    warn(f"prune: could not remove {entry_path} ({err})")
+                    continue
+                if done.returncode != 0 or entry_path.exists():
+                    skipped += 1
+                    warn(f"prune: git worktree remove failed for {entry_path} (exit {done.returncode})")
+                    continue
+                affected_repos.add(repo_cwd)
+                removed += 1
+                if size is None:
+                    reclaimed_partial = True
+                else:
+                    reclaimed += size
+                say(f"prune: removed {entry_path} ({_format_optional_bytes(size)})")
+        finally:
+            if lock_fd is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(lock_fd)
+
+    if not args.dry_run:
+        for repo_cwd in sorted(affected_repos):
+            with contextlib.suppress(gitconfig.GitConfigRefused, safegit.GitUnavailable, OSError):
+                safegit.run(repo_cwd, "worktree", "prune", timeout=GIT_TIMEOUT, text=True, user_config=True)
+
+    reclaimed_label = (
+        f"at least {_format_bytes(reclaimed)} (scan limit reached)" if reclaimed_partial else _format_bytes(reclaimed)
+    )
+    if args.dry_run:
+        say(f"prune (dry-run): would remove {removed} suite worktree(s), reclaim {reclaimed_label}; skipped {skipped}")
+    else:
+        say(f"prune: removed {removed} suite worktree(s), reclaimed {reclaimed_label}; skipped {skipped}")
+    if unmanaged > 0:
+        unmanaged_label = (
+            f"at least {_format_bytes(unmanaged_bytes)} (scan limit reached)"
+            if unmanaged_partial
+            else _format_bytes(unmanaged_bytes)
+        )
+        say(
+            f"prune: {unmanaged} unmarked suite-* worktree(s) ({unmanaged_label}) left untouched "
+            "(pre-marker or manual; never deleted on a guess; inspect and remove explicitly with git worktree remove)"
+        )
+    return EXIT_OK
 
 
 def split_command(argv: Sequence[str]) -> tuple[list[str], list[str]]:
@@ -857,11 +1922,43 @@ def _child_env(extra: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def _report(adapter: Adapter, outcome: str, code: int, log_path: Path) -> None:
-    say(f"target={adapter.name} outcome={outcome} exit={code} log={log_path}")
+def _write_log_line(log: IO[bytes] | None, text: str) -> None:
+    if log is not None and not log.closed:
+        log.write(f"safo-suite: {output.line(text)}\n".encode())
+        log.flush()
 
 
-def _stop_unavailable(adapter: Adapter, why: str, rc: int, log_path: Path) -> int:
+def _report(
+    adapter: Adapter,
+    outcome: str,
+    code: int,
+    log_path: Path,
+    *,
+    transport: str | None = None,
+    preflight: str | None = None,
+    log: IO[bytes] | None = None,
+) -> None:
+    parts = [f"target={adapter.name}"]
+    if transport is not None:
+        parts.append(f"transport={transport}")
+    if preflight is not None:
+        parts.append(f"preflight={preflight}")
+    parts.extend([f"outcome={outcome}", f"exit={code}", f"log={log_path}"])
+    line = " ".join(parts)
+    say(line)
+    _write_log_line(log, line)
+
+
+def _stop_unavailable(
+    adapter: Adapter,
+    why: str,
+    rc: int,
+    log_path: Path,
+    *,
+    log: IO[bytes] | None = None,
+    preflight: str | None = None,
+    exclude_roots: Sequence[Path] = (),
+) -> int:
     detail = {"unreachable": "unreachable", "busy": "busy (runner busy or disk low)", "refused": "refused the request"}[
         why
     ]
@@ -869,12 +1966,90 @@ def _stop_unavailable(adapter: Adapter, why: str, rc: int, log_path: Path) -> in
         f"the heavy-work target '{adapter.name}' is unavailable: {detail} (exit {rc}). Nothing ran. "
         "The runner or target is unavailable: tell the owner now."
     )
+    if why == "unreachable" and not adapter.local:
+        tunnel = check_tunnel_status(exclude_roots=exclude_roots)
+        diag = f"tunnel={tunnel.state}: {tunnel.guidance}"
+        warn(diag)
+        _write_log_line(log, diag)
     warn(
         f"one local fallback exists: run the same command again with --local (niced {NICE_LEVEL}, one heavy local "
         "job at a time). Nothing runs locally unless you pass it."
     )
-    _report(adapter, why, EXIT_UNAVAILABLE, log_path)
+    transport: str | None = None
+    if not adapter.local:
+        if why == "unreachable":
+            transport = "unreachable"
+        elif why == "busy":
+            transport = "reachable"
+    _report(adapter, why, EXIT_UNAVAILABLE, log_path, transport=transport, preflight=preflight, log=log)
     return EXIT_UNAVAILABLE
+
+
+def _fast_fail_probe(
+    adapter: RaRemoteAdapter,
+    job: Job,
+    env: dict[str, str],
+    log: IO[bytes],
+    log_path: Path,
+    *,
+    check: bool,
+) -> int | None:
+    """Run a bounded read-only `ra-remote --probe` before packing/sending an archive.
+
+    Returns an exit code when the run should stop immediately, or None to continue (including clean
+    fallback when an older installed `ra-remote` binary does not support `--probe`).
+    """
+    excludes = RaRemoteAdapter._exclude_roots(job)
+    argv = adapter.probe_argv(job.backend, exclude_roots=excludes)
+    try:
+        ran = idea_gate_io.run_bounded(
+            argv,
+            env=env,
+            out_cap=PROBE_MAX_BYTES,
+            err_cap=PROBE_MAX_BYTES,
+            timeout=min(PROBE_WALL_SECONDS, float(job.limits.timeout)),
+        )
+    except SafoError as err:
+        refuse(f"reachability probe could not start ({err})")
+    preflight_state = "not-run" if check else None
+    _write_log_line(log, f"fast-probe rc={ran.rc} timed_out={ran.timed_out}")
+    if ran.timed_out:
+        warn("probe: timed out waiting for runner backend reachability; skipping archive transfer")
+        return _stop_unavailable(
+            adapter, "unreachable", EXIT_TIMEOUT, log_path, log=log, preflight=preflight_state, exclude_roots=excludes
+        )
+    if ran.out_capped or ran.err_capped:
+        warn("probe: runner backend status output exceeded size limit; stopping before archive transfer")
+        return _stop_unavailable(
+            adapter, "refused", EXIT_REFUSED, log_path, log=log, preflight=preflight_state, exclude_roots=excludes
+        )
+    if ran.rc == 0:
+        return None
+    if ran.rc == 75:
+        if job.limits.wait_seconds > 0:
+            return None
+        return _stop_unavailable(
+            adapter, "busy", 75, log_path, log=log, preflight=preflight_state, exclude_roots=excludes
+        )
+    if ran.rc == 2:
+        err_text = ran.err.decode("utf-8", "replace")
+        out_text = ran.out.decode("utf-8", "replace")
+        if _is_unsupported_probe_output(out_text, err_text):
+            note = "probe: installed ra-remote does not support --probe; continuing without fast-fail probe"
+            say(note)
+            _write_log_line(log, note)
+            return None
+        warn(
+            "probe: ra-remote refused the reachability probe (exit 2); "
+            "run 'ra-remote --probe' directly to inspect local configuration"
+        )
+        return _stop_unavailable(
+            adapter, "refused", 2, log_path, log=log, preflight=preflight_state, exclude_roots=excludes
+        )
+    code = ran.rc if ran.rc is not None else 255
+    return _stop_unavailable(
+        adapter, "unreachable", code, log_path, log=log, preflight=preflight_state, exclude_roots=excludes
+    )
 
 
 def run_preflight(
@@ -882,6 +2057,7 @@ def run_preflight(
 ) -> int | None:
     """Ask the target, through the same path as the job, which tools the tests call are missing. Returns an exit code
     to stop with, or None to go on (always an exit code in `check` mode)."""
+    excludes = RaRemoteAdapter._exclude_roots(job)
     probe = replace(
         job,
         command=probe_command(),
@@ -907,15 +2083,27 @@ def run_preflight(
     )
     why = adapter.unavailable(rc, planning=False)
     if why:
-        return _stop_unavailable(adapter, why, rc, log_path)
+        return _stop_unavailable(
+            adapter,
+            why,
+            rc,
+            log_path,
+            log=log,
+            preflight="not-run" if check else None,
+            exclude_roots=excludes,
+        )
+    transport = None if adapter.local else "reachable"
     present, missing = parse_probe(seen)
     asked = {*REQUIRED_TOOLS, *OPTIONAL_TOOLS}
     if rc != 0 or not (present | missing) >= asked or present & missing:
-        warn(f"preflight: the target did not answer the tool check (exit {rc}); the tools could not be verified")
-        if check:
-            _report(adapter, "unverified", EXIT_PREREQ, log_path)
-            return EXIT_PREREQ
-        return None
+        if transport is not None:
+            say(f"transport={transport} preflight=unverified")
+        warn(
+            f"preflight: the target did not answer the tool check (exit {rc}); the tools could not be verified. "
+            "Nothing ran (pass --no-preflight to bypass)."
+        )
+        _report(adapter, "unverified", EXIT_PREREQ, log_path, transport=transport, preflight="unverified", log=log)
+        return EXIT_PREREQ
     absent_required = [t for t in REQUIRED_TOOLS if t in missing]
     absent_optional = [t for t in OPTIONAL_TOOLS if t in missing]
     if absent_optional:
@@ -924,20 +2112,33 @@ def run_preflight(
             f"{', '.join(absent_optional)}"
         )
     if absent_required:
+        if transport is not None:
+            say(f"transport={transport} preflight=missing-tools")
         warn(
-            f"preflight: required tools missing on the target: {', '.join(absent_required)}. The runner image needs "
-            "them (the OpenSSH client package provides ssh-keygen); that is an owner-side runner change. Nothing ran."
+            f"preflight: required tools missing on the target: {', '.join(absent_required)}. "
+            "Transport is reachable, but the runner image needs them (the OpenSSH client package provides "
+            "ssh-keygen); that is an owner-side runner change. Nothing ran."
         )
-        _report(adapter, "missing-tools", EXIT_PREREQ, log_path)
+        _report(
+            adapter,
+            "missing-tools",
+            EXIT_PREREQ,
+            log_path,
+            transport=transport,
+            preflight="missing-tools",
+            log=log,
+        )
         return EXIT_PREREQ
     say("preflight: every required tool is present on the target")
     if check:
-        _report(adapter, "ok", EXIT_OK, log_path)
+        if transport is not None:
+            say(f"transport={transport} preflight=ok")
+        _report(adapter, "ok", EXIT_OK, log_path, transport=transport, preflight="ok", log=log)
         return EXIT_OK
     return None
 
 
-def run_backend_probe(adapter: Adapter, backend: str) -> int:
+def run_backend_probe(adapter: Adapter, backend: str, *, exclude_roots: Sequence[Path] = ()) -> int:
     """Run a read-only availability probe against configured backends without creating a checkout or staging files."""
     if adapter.local:
         with local_slot(private_dir(log_dir(), read_only=True), probe=True) as available:
@@ -946,7 +2147,7 @@ def run_backend_probe(adapter: Adapter, backend: str) -> int:
     if not isinstance(adapter, RaRemoteAdapter):
         refuse(f"target '{adapter.name}' does not support --probe")
     env = _child_env(adapter.environment(Job(checkout=Path("."), command=("true",), limits=Limits())))
-    argv = adapter.probe_argv(backend)
+    argv = adapter.probe_argv(backend, exclude_roots=exclude_roots)
     try:
         ran = idea_gate_io.run_bounded(
             argv,
@@ -958,18 +2159,33 @@ def run_backend_probe(adapter: Adapter, backend: str) -> int:
     except SafoError as err:
         refuse(f"probe could not start ({err})")
     if ran.timed_out:
+        tunnel = check_tunnel_status(exclude_roots=exclude_roots)
         warn("probe: timed out waiting for runner backend status")
+        warn(f"transport=unreachable tunnel={tunnel.state}: {tunnel.guidance}")
         return EXIT_TIMEOUT
     if ran.out_capped or ran.err_capped:
         warn("probe: runner backend status output exceeded size limit")
         return EXIT_REFUSED
-    for ln in ran.out.decode("utf-8", errors="replace").splitlines():
-        if ln.strip():
-            output.write(sys.stdout, ln)
-    for ln in ran.err.decode("utf-8", errors="replace").splitlines():
-        if ln.strip():
-            output.write(sys.stderr, ln)
-    return ran.rc if ran.rc is not None else EXIT_UNAVAILABLE
+    out_text = ran.out.decode("utf-8", errors="replace")
+    err_text = ran.err.decode("utf-8", errors="replace")
+    for ln in out_text.splitlines():
+        stripped = ln.strip()
+        if _PROBE_STATUS_LINE.fullmatch(stripped):
+            output.write(sys.stdout, stripped)
+    rc = ran.rc if ran.rc is not None else EXIT_UNAVAILABLE
+    if rc == 2:
+        if _is_unsupported_probe_output(out_text, err_text):
+            warn("probe: installed ra-remote does not support --probe")
+        else:
+            warn("probe: ra-remote refused the probe (exit 2)")
+    elif rc == 75:
+        warn("probe: runner backends reported busy (exit 75)")
+    elif rc == 255:
+        tunnel = check_tunnel_status(exclude_roots=exclude_roots)
+        warn(f"transport=unreachable tunnel={tunnel.state}: {tunnel.guidance}")
+    elif rc != 0:
+        warn(f"probe: runner backend probe failed (exit {rc})")
+    return rc
 
 
 def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
@@ -986,84 +2202,146 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
     if adapter.local and args.backend is not None:
         refuse("--backend cannot be used when the selected target is local")
     if args.probe:
-        return run_backend_probe(adapter, backend)
+        probe_excludes: tuple[Path, ...] = ()
+        if args.worktree:
+            try:
+                probe_excludes = (Path(args.worktree).resolve(strict=False),)
+            except (OSError, RuntimeError, ValueError):
+                refuse("the worktree path could not be resolved")
+        return run_backend_probe(adapter, backend, exclude_roots=probe_excludes)
     if args.check:
         command = probe_command()
     elif not adapter.local and cfg.pytest.compact and not args.no_compact:
         command = compact_command(command, cfg.pytest.maxfail)
     worktree = resolve_worktree(args.worktree)
     root = checkout_root(cfg)
-    if args.with_uncommitted:
-        if args.commit:
-            refuse("--with-uncommitted runs the worktree as it is: it cannot be combined with --commit")
-        if not adapter.local and not strictly_under(worktree, root.resolve()):
-            refuse("--with-uncommitted needs the worktree itself under the allowed folder; make or move it there")
-        sha = resolve_commit(worktree, "HEAD")
-        checkout = worktree
-    else:
-        sha = resolve_commit(worktree, "HEAD" if args.commit is None else args.commit)
-        checkout = ensure_checkout(worktree, sha, root)
-        if uncommitted_notice(worktree):
-            say(
-                "the worktree has uncommitted changes; they are not sent (the exact commit runs). "
-                "Use --with-uncommitted to send them."
-            )
-    job = Job(
-        checkout=checkout,
-        command=command,
-        limits=limits,
-        fetch=fetch,
-        with_uncommitted=args.with_uncommitted,
-        backend=backend,
-    )
     logs = private_dir(log_dir())
-    stream_out, log_path = open_log(logs, sha)
-    with stream_out:
-        say(f"plan: target={adapter.name} commit={sha[:12]} checkout={checkout}")
-        env = _child_env(adapter.environment(job))
-        plan = adapter.plan_argv(job)
-        if plan is None:
-            say(f"plan: nice {NICE_LEVEL}, one local heavy job at a time, run in {checkout}: {shlex.join(command)}")
+    managed_checkout: Path | None = None
+    checkout_lock_fd: int | None = None
+    try:
+        if args.with_uncommitted:
+            if args.commit:
+                refuse("--with-uncommitted runs the worktree as it is: it cannot be combined with --commit")
+            if not adapter.local and not strictly_under(worktree, root.resolve()):
+                refuse("--with-uncommitted needs the worktree itself under the allowed folder; make or move it there")
+            sha = resolve_commit(worktree, "HEAD")
+            checkout = worktree
         else:
-            rc = stream(plan, env, None, stream_out, PLAN_WALL_SECONDS)
-            why = adapter.unavailable(rc, planning=True)
+            sha = resolve_commit(worktree, "HEAD" if args.commit is None else args.commit)
+            checkout_name = f"suite-{sha[:16]}"
+            checkout_lock_fd = _open_checkout_lock(logs, checkout_name, create=True)
+            if checkout_lock_fd is None:
+                refuse("could not open suite checkout lock")
+            fcntl.flock(checkout_lock_fd, fcntl.LOCK_EX)
+            checkout = ensure_checkout(worktree, sha, root)
+            managed_checkout = checkout
+            fcntl.flock(checkout_lock_fd, fcntl.LOCK_SH)
+            if uncommitted_notice(worktree):
+                say(
+                    "the worktree has uncommitted changes; they are not sent (the exact commit runs). "
+                    "Use --with-uncommitted to send them."
+                )
+        job = Job(
+            checkout=checkout,
+            command=command,
+            limits=limits,
+            fetch=fetch,
+            with_uncommitted=args.with_uncommitted,
+            backend=backend,
+            worktree=worktree,
+        )
+        excludes = RaRemoteAdapter._exclude_roots(job)
+        stream_out, log_path = open_log(logs, sha)
+        with stream_out:
+            say(f"plan: target={adapter.name} commit={sha[:12]} checkout={checkout}")
+            env = _child_env(adapter.environment(job))
+            plan = adapter.plan_argv(job)
+            if plan is None:
+                say(f"plan: nice {NICE_LEVEL}, one local heavy job at a time, run in {checkout}: {shlex.join(command)}")
+            else:
+                rc = stream(plan, env, None, stream_out, PLAN_WALL_SECONDS)
+                why = adapter.unavailable(rc, planning=True)
+                if why:
+                    return _stop_unavailable(
+                        adapter,
+                        why,
+                        rc,
+                        log_path,
+                        log=stream_out,
+                        preflight="not-run" if args.check else None,
+                        exclude_roots=excludes,
+                    )
+                if rc != 0:
+                    _report(adapter, "plan-failed", rc, log_path, log=stream_out)
+                    return rc
+            if args.plan_only:
+                _report(adapter, "plan-only", 0, log_path, log=stream_out)
+                return EXIT_OK
+            if isinstance(adapter, RaRemoteAdapter):
+                stopped = _fast_fail_probe(adapter, job, env, stream_out, log_path, check=args.check)
+                if stopped is not None:
+                    return stopped
+            if args.check:
+                checked = run_preflight(adapter, job, env, stream_out, log_path, check=True)
+                return EXIT_PREREQ if checked is None else checked
+            if not adapter.local and cfg.preflight and not args.no_preflight:
+                stopped = run_preflight(adapter, job, env, stream_out, log_path, check=False)
+                if stopped is not None:
+                    return stopped
+            summary = Summary()
+            if adapter.local:
+                with local_slot(logs) as held:
+                    if not held:
+                        warn(
+                            "another heavy local job is running (one at a time); nothing ran. "
+                            "Wait for it and run again."
+                        )
+                        _report(adapter, "busy", EXIT_UNAVAILABLE, log_path, log=stream_out)
+                        return EXIT_UNAVAILABLE
+                    code = stream(
+                        adapter.run_argv(job), env, checkout, stream_out, adapter.wall_seconds(job), summary.feed
+                    )
+            else:
+                code = stream(adapter.run_argv(job), env, None, stream_out, adapter.wall_seconds(job), summary.feed)
+            why = adapter.unavailable(code, planning=False)
             if why:
-                return _stop_unavailable(adapter, why, rc, log_path)
-            if rc != 0:
-                _report(adapter, "plan-failed", rc, log_path)
-                return rc
-        if args.plan_only:
-            _report(adapter, "plan-only", 0, log_path)
-            return EXIT_OK
-        if args.check:
-            checked = run_preflight(adapter, job, env, stream_out, log_path, check=True)
-            return EXIT_PREREQ if checked is None else checked
-        if not adapter.local and cfg.preflight and not args.no_preflight:
-            stopped = run_preflight(adapter, job, env, stream_out, log_path, check=False)
-            if stopped is not None:
-                return stopped
-        summary = Summary()
-        if adapter.local:
-            with local_slot(logs) as held:
-                if not held:
-                    warn("another heavy local job is running (one at a time); nothing ran. Wait for it and run again.")
-                    _report(adapter, "busy", EXIT_UNAVAILABLE, log_path)
-                    return EXIT_UNAVAILABLE
-                code = stream(adapter.run_argv(job), env, checkout, stream_out, adapter.wall_seconds(job), summary.feed)
-        else:
-            code = stream(adapter.run_argv(job), env, None, stream_out, adapter.wall_seconds(job), summary.feed)
-    why = adapter.unavailable(code, planning=False)
-    if why:
-        return _stop_unavailable(adapter, why, code, log_path)
-    for line in summary.report():
-        say(line)
-    _report(adapter, "ok" if code == 0 else "command-failed", code, log_path)
-    return code
+                return _stop_unavailable(adapter, why, code, log_path, log=stream_out, exclude_roots=excludes)
+            for line in summary.report():
+                say(line)
+            transport = None if adapter.local else "reachable"
+            _report(
+                adapter,
+                "ok" if code == 0 else "command-failed",
+                code,
+                log_path,
+                transport=transport,
+                log=stream_out,
+            )
+            return code
+    finally:
+        if checkout_lock_fd is not None:
+            try:
+                if managed_checkout is not None:
+                    try:
+                        fcntl.flock(checkout_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        say(f"checkout {managed_checkout} is still in use by another run; skipping auto-cleanup")
+                    else:
+                        _remove_managed_checkout(worktree, managed_checkout, root.resolve())
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(checkout_lock_fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(checkout_lock_fd)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     try:
+        prune_argv = _split_prune_argv(args)
+        if prune_argv is not None:
+            parsed_prune = build_prune_parser().parse_args(prune_argv)
+            return run_prune(parsed_prune)
         if "--" not in args and ("-h" in args or "--help" in args):
             build_parser().parse_args(args)  # prints the help and exits
         if "--" not in args and ("--check" in args or "--probe" in args):

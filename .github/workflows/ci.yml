@@ -39,9 +39,14 @@ jobs:
         pip install --no-deps -e .
       # Budget for each Python version's jobs, in minutes (python-ci defaults to 15). The suite sat at that limit
       # (PR 158's 3.13 job was cancelled after 15m17s), and a slow runner must not fail the gate by timeout (#169).
-      timeout-minutes: 30
-      # -n auto: pytest-xdist, one worker per core; coverage is combined across workers by pytest-cov
-      test-command: pytest -n auto --cov=safo --cov-report=xml
+      # Raised from 30 to 45: the Python 3.12 coverage leg hit the 30m limit at ~98% with 0 failures (tracks #1237
+      # and GYST #527).
+      timeout-minutes: 45
+      # -n auto --dist=worksteal: pytest-xdist, one worker per core with work-stealing to avoid slow-file tail skew;
+      # coverage is combined across workers by pytest-cov.
+      # Do NOT enable skip-docs-only: true here: tests/test_privacy.py and docs tests read README.md and docs/*.md.
+      # COVERAGE_CORE=sysmon is set here in CI (Python 3.12-3.14 only), not in pyproject.toml, because coverage.py 7.11.1+ raises ConfigError for sysmon on Python 3.11.
+      test-command: COVERAGE_CORE=sysmon pytest -n auto --dist=worksteal --cov=safo --cov-report=xml
       lint-install-command: pip install --require-hashes -r requirements-dev.txt
       lint-command: |
         ruff check .

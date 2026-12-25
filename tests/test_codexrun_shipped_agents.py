@@ -29,4 +29,6 @@ def test_a_valid_brief_is_allowed_for_every_class(cls: str, tmp_path: Path, monk
     write_tracked_agents(folder / "agents.yaml")  # the shipped routing only: no extra agent
     monkeypatch.setattr(dispatchcheck, "make_resolver", lambda ctx: lambda ref: "open")
     data = BRIEF_OK.encode()
-    codexrun.require_dispatch_ok(codexrun.Prompt(data, hashlib.sha256(data).hexdigest()), cls, str(tmp_path))
+    codexrun.require_dispatch_ok(
+        codexrun.Prompt(data, hashlib.sha256(data).hexdigest()), cls, str(tmp_path), data_class="public"
+    )

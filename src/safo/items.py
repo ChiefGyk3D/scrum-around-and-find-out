@@ -11,15 +11,87 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 from safo.errors import MalformedDataError, NotFoundError
 from safo.graphql import JSON, Client, check_connection
 from safo.live import LiveBoard
 from safo.schema import Board, Repository
-from safo.values import iso_day, utc_timestamp, whole_number
+from safo.values import iso_day, utc_timestamp, utc_timestamp_exact, whole_number
+
+AUDIT_MAX_WORKERS = 4
+_R = TypeVar("_R")
+_T = TypeVar("_T")
+
+
+def map_repos(
+    client: Client, repos: Sequence[_R], fn: Callable[[_R], _T], *, max_workers: int = AUDIT_MAX_WORKERS
+) -> list[_T]:
+    """Run read-only per-repo `fn` with bounded concurrency, preserving exact repository order.
+
+    Runs sequentially for 0-1 repositories or non-`Client` test stubs.
+    """
+    if len(repos) <= 1 or not isinstance(client, Client) or max_workers <= 1:
+        return [fn(repo) for repo in repos]
+    workers = min(max_workers, len(repos))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(fn, repo) for repo in repos]
+        return [fut.result() for fut in futures]
+
+
+def tracked_names(board: Board) -> list[tuple[str, str]]:
+    """(label, field name) of each Kind/Epic/Effort field board.yaml defines; the rest are not configured."""
+    t = board.rules.tracking
+    pairs = (("Kind", t.kind_field), ("Epic", t.epic_field), ("Effort", t.effort_field))
+    return [(label, name) for label, name in pairs if name and board.field_named(name) is not None]
+
+
+class DescendingWindow:
+    """Verify monotonic descending `updatedAt` across pages before allowing early-stop at `since`.
+
+    Early-stop is permitted only when every node seen so far carried a valid RFC 3339 `updatedAt`,
+    timestamps remained monotonically non-increasing (`prev >= cur`, and never earlier than
+    `closed_at` when supplied), and the current page ended strictly before `since` (UTC date).
+    Any missing `updatedAt` or ordering violation disables early-stop (fail closed) so pagination
+    continues to exhaustion.
+    """
+
+    def __init__(self, since: dt.date | None) -> None:
+        self._since = since
+        self._prev: tuple[dt.datetime, str] | None = None
+        self._monotonic = since is not None
+        self._page_last: dt.datetime | None = None
+
+    def begin_page(self) -> None:
+        self._page_last = None
+
+    def observe(self, node: JSON, what: str, *, closed_at: tuple[dt.datetime, str] | None = None) -> None:
+        if self._since is None:
+            return
+        raw = node.get("updatedAt")
+        if raw is None:
+            self._monotonic = False
+            self._page_last = None
+            return
+        instant = utc_timestamp_exact(raw, what)
+        if self._prev is not None and instant > self._prev:
+            self._monotonic = False
+        if closed_at is not None and instant < closed_at:
+            self._monotonic = False
+        self._prev = instant
+        self._page_last = instant[0]
+
+    def can_stop(self) -> bool:
+        return (
+            self._monotonic
+            and self._since is not None
+            and self._page_last is not None
+            and self._page_last.date() < self._since
+        )
+
 
 _LABELS = "labels(first: 20) { totalCount pageInfo { hasNextPage endCursor } nodes { name } }"
 
@@ -53,12 +125,31 @@ def _default_selections(count: int) -> str:
     return "".join(f"\n      d{i}: fieldValueByName(name: $default{i}) {_SELECT}" for i in range(count))
 
 
-def items_query(defaults: int) -> str:
-    """The board walk, with one aliased read per `new_item_defaults` field, so no card is read twice."""
+def _tracked_declarations(count: int) -> str:
+    return "".join(f", $t{i}: String!" for i in range(count))
+
+
+def _tracked_selections(count: int, kind_index: int | None = None) -> str:
+    parts: list[str] = []
+    for i in range(count):
+        if i == kind_index:
+            parts.append(
+                f"\n      t{i}: fieldValueByName(name: $t{i}) "
+                "{ __typename ... on ProjectV2ItemFieldSingleSelectValue { name } }"
+            )
+        else:
+            parts.append(f"\n      t{i}: fieldValueByName(name: $t{i}) {{ __typename }}")
+    return "".join(parts)
+
+
+def items_query(defaults: int, tracked: int = 0, kind_index: int | None = None) -> str:
+    """The board walk, with aliased reads for `new_item_defaults` and tracked fields so no card is read twice."""
+    extra_decls = _default_declarations(defaults) + _tracked_declarations(tracked)
+    extra_sels = _default_selections(defaults) + _tracked_selections(tracked, kind_index)
     return (
         f"""query ProjectItems(
   $id: ID!, $statusField: String!, $doneField: String!, $areaField: String!, $withDone: Boolean!,
-  $endCursor: String{_default_declarations(defaults)}
+  $endCursor: String{extra_decls}
 ) {{
   node(id: $id) {{ ... on ProjectV2 {{ items(first: 100, after: $endCursor) {{
     pageInfo {{ hasNextPage endCursor }}
@@ -66,7 +157,7 @@ def items_query(defaults: int) -> str:
       id
       status: fieldValueByName(name: $statusField) {_SELECT}
       done: fieldValueByName(name: $doneField) @include(if: $withDone) {_DATE}
-      area: fieldValueByName(name: $areaField) {_SELECT}{_default_selections(defaults)}"""
+      area: fieldValueByName(name: $areaField) {_SELECT}{extra_sels}"""
         + _CONTENT
         + """
     }
@@ -121,6 +212,8 @@ Q_BATCH_ITEMS = batch_query(0)
 
 _REPO_NODE = "id number title state closedAt repository { nameWithOwner } " + _LABELS
 _PULL_NODE = "id number title state isDraft merged closedAt repository { nameWithOwner } " + _LABELS
+_CLOSED_REPO_NODE = _REPO_NODE + " updatedAt"
+_CLOSED_PULL_NODE = _PULL_NODE + " updatedAt"
 
 Q_OPEN_ISSUES = (
     """query RepoOpenIssues($owner: String!, $name: String!, $endCursor: String) {
@@ -150,7 +243,7 @@ Q_CLOSED_ISSUES = (
     issues(states: CLOSED, first: 100, after: $endCursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes { """
-    + _REPO_NODE
+    + _CLOSED_REPO_NODE
     + """ }
     }
   }
@@ -165,7 +258,7 @@ Q_CLOSED_PULLS = (
     ) {
       pageInfo { hasNextPage endCursor }
       nodes { """
-    + _PULL_NODE
+    + _CLOSED_PULL_NODE
     + """ }
     }
   }
@@ -216,6 +309,8 @@ class ItemState:
     area: str | None
     content_type: str | None = None
     values: dict[str, str | None] = field(default_factory=dict)  # new_item_defaults fields -> current option
+    tracked: set[str] | None = None  # Kind/Epic/Effort labels present on this card when read alongside the walk
+    tracked_kind: str | None = None  # single-select Kind name when effort_exempt_kinds is configured
 
 
 _REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -245,15 +340,22 @@ def _content_from_node(node: JSON, repo: str, typename: str) -> Content:
     if raw_state is None:
         raise MalformedDataError(f"{typename} state of {repo}: expected OPEN, CLOSED or MERGED")
     merged = node.get("merged")
-    if merged is not None and not isinstance(merged, bool):
+    if merged is not None and type(merged) is not bool:
         raise MalformedDataError(f"{typename} of {repo}: merged is {type(merged).__name__}, not a boolean")
+    if kind == "pr":
+        raw_draft = node.get("isDraft")
+        if type(raw_draft) is not bool:
+            raise MalformedDataError(f"{typename} of {repo}: isDraft is {type(raw_draft).__name__}, not a boolean")
+        draft = raw_draft
+    else:
+        draft = False
     state = "merged" if merged is True else raw_state
     labels = tuple(str(label["name"]) for label in (node.get("labels") or {}).get("nodes") or [] if label)
     return Content(
         str(node["id"]),
         kind,
         state,
-        bool(node.get("isDraft")),
+        draft,
         _closed_at(node.get("closedAt"), f"a {typename} closedAt of {repo}"),
         whole_number(node["number"], f"a {typename} number of {repo}"),
         repo,
@@ -404,12 +506,47 @@ def _read_variables(board: Board, live: LiveBoard) -> dict[str, Any]:
     return out
 
 
+def parse_tracked_value(raw: object, *, op: str, label: str, read_kind_name: bool) -> tuple[bool, str | None]:
+    """Validate a GraphQL `fieldValueByName` tracked-field entry (fail closed on malformed shapes).
+
+    Returns `(present, kind_name)`: explicit null means absent; any non-null entry must be an object
+    with a non-empty string `__typename` (and non-empty string `name` when `read_kind_name` selects
+    `ProjectV2ItemFieldSingleSelectValue`).
+    """
+    if raw is None:
+        return False, None
+    if not isinstance(raw, dict):
+        raise MalformedDataError(f"{op}: the {label} value is not an object")
+    typename = raw.get("__typename")
+    if not isinstance(typename, str) or not typename.strip():
+        raise MalformedDataError(f"{op}: the {label} value has no valid __typename")
+    if read_kind_name and typename == "ProjectV2ItemFieldSingleSelectValue":
+        name = raw.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise MalformedDataError(f"{op}: the {label} value has no valid name")
+        return True, name
+    return True, None
+
+
 def list_board_items(client: Client, board: Board, live: LiveBoard) -> list[ItemState]:
-    """One walk of the board. The listing can lag behind `live.items_total` for a while after an add."""
+    """One walk of the board (including configured Kind/Epic/Effort presence).
+
+    The listing can lag behind `live.items_total` for a while after an add.
+    """
     defaults = _default_names(board)
-    variables = {"id": live.id, **_read_variables(board, live)}
+    tracked = tracked_names(board)
+    kind_index = next((i for i, (label, _) in enumerate(tracked) if label == "Kind"), None)
+    if not board.rules.tracking.effort_exempt_kinds:
+        kind_index = None
+    variables = {
+        "id": live.id,
+        **_read_variables(board, live),
+        **{f"t{i}": name for i, (_, name) in enumerate(tracked)},
+    }
     items: list[ItemState] = []
-    for node in client.nodes(items_query(len(defaults)), variables, ("node", "items"), ("id",)):
+    seen_ids: set[str] = set()
+    query = items_query(len(defaults), len(tracked), kind_index)
+    for node in client.nodes(query, variables, ("node", "items"), ("id",)):
         raw = node.get("content") or {}
         if not isinstance(raw, dict):
             raise MalformedDataError("a board item's content from GitHub is not an object")
@@ -418,7 +555,29 @@ def list_board_items(client: Client, board: Board, live: LiveBoard) -> list[Item
         if typename in ("Issue", "PullRequest"):
             content = content_from_node(raw, _canonical_repo(raw, "a board item's content"), typename)
             content = with_all_labels(client, raw, content)
-        items.append(_state(node, content, typename, "a board item", board, defaults))
+        item = _state(node, content, typename, "a board item", board, defaults)
+        if item.id in seen_ids:
+            raise MalformedDataError("ProjectItems: a board item was listed twice")
+        seen_ids.add(item.id)
+        if tracked:
+            present: set[str] = set()
+            kind_value: str | None = None
+            for i, (label, _) in enumerate(tracked):
+                key = f"t{i}"
+                if key not in node:
+                    raise MalformedDataError(f"ProjectItems: the {label} value was not sent")
+                is_present, parsed_kind = parse_tracked_value(
+                    node[key], op="ProjectItems", label=label, read_kind_name=(i == kind_index)
+                )
+                if is_present:
+                    present.add(label)
+                if parsed_kind is not None:
+                    kind_value = parsed_kind
+            item.tracked = present
+            item.tracked_kind = kind_value
+        else:
+            item.tracked = set()
+        items.append(item)
     return items
 
 
@@ -441,14 +600,26 @@ def list_repo_work(client: Client, repo: Repository, *, closed_since: dt.date | 
         yield parse(node, "PullRequest")
     if closed_since is None:
         return
+    since_iso = closed_since.isoformat()
     for doc, key, typename in ((Q_CLOSED_ISSUES, "issues", "Issue"), (Q_CLOSED_PULLS, "pullRequests", "PullRequest")):
-        for node in client.nodes(doc, variables, ("repository", key), ISSUE_KEYS):
-            content = parse(node, typename)
-            if content.closed_day and content.closed_day >= closed_since.isoformat():
-                yield content
+        window = DescendingWindow(closed_since)
+        for page in client.pages(doc, variables, ("repository", key), ISSUE_KEYS):
+            window.begin_page()
+            for node in page["nodes"]:
+                content = parse(node, typename)
+                closed_exact = utc_timestamp_exact(node.get("closedAt"), f"a {typename} closedAt of {repo.full_name}")
+                window.observe(node, f"a {typename} updatedAt of {repo.full_name}", closed_at=closed_exact)
+                if content.closed_day is not None and content.closed_day >= since_iso:
+                    yield content
+            # Both queries order by UPDATED_AT DESC; stop early only when observed updatedAt values
+            # remain monotonically non-increasing (and >= closedAt) and this page ends before closed_since.
+            if window.can_stop():
+                break
 
 
-def collect_work(client: Client, board: Board, today: dt.date) -> tuple[dict[str, list[Content]], list[str]]:
+def collect_work(
+    client: Client, board: Board, today: dt.date, *, max_workers: int = AUDIT_MAX_WORKERS
+) -> tuple[dict[str, list[Content]], list[str]]:
     """Every listed repository's work, keyed by lower-case owner/name, and the names it could not read.
 
     A repository the token's installation does not cover answers NOT_FOUND; it is reported, never skipped silently.
@@ -458,13 +629,20 @@ def collect_work(client: Client, board: Board, today: dt.date) -> tuple[dict[str
         since = today - dt.timedelta(days=days) if days else None
     except OverflowError:
         since = dt.date.min  # a window longer than the calendar: every closed item counts
+
+    def read_one(repo: Repository) -> tuple[str, list[Content] | None]:
+        try:
+            return repo.full_name, list(list_repo_work(client, repo, closed_since=since))
+        except NotFoundError:
+            return repo.full_name, None
+
     work: dict[str, list[Content]] = {}
     unreachable: list[str] = []
-    for repo in board.repositories:
-        try:
-            work[repo.full_name.lower()] = list(list_repo_work(client, repo, closed_since=since))
-        except NotFoundError:
-            unreachable.append(repo.full_name)
+    for full_name, contents in map_repos(client, board.repositories, read_one, max_workers=max_workers):
+        if contents is None:
+            unreachable.append(full_name)
+        else:
+            work[full_name.lower()] = contents
     return work, unreachable
 
 

@@ -63,6 +63,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -79,8 +80,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NoReturn
 
-from safo import codexrun, envelope, output, poolguard, tracking
+from safo import clauderun, codexrun, dispatchcheck, envelope, output, poolguard, tracking
+from safo.agentsfile import DATA_CLASSES
 from safo.bounded import loads
+from safo.context import LocalContext
 from safo.cyber_tier import names_cyber_tier, refuse_env_override
 from safo.errors import EXIT_OK, EXIT_UNKNOWN, SafoError
 
@@ -182,6 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--parent-run-id", default=None)
     parser.add_argument("--task-id", default=None)
     parser.add_argument("--attempt", default=None)
+    parser.add_argument("--data-class", choices=DATA_CLASSES, default=None)
     return parser
 
 
@@ -352,6 +356,26 @@ def check_brief(prompt: codexrun.Prompt) -> None:
             "the prompt has no `local-llm:` line naming `safo local run`, `llm-local` or `n/a - <reason>`; "
             "nothing was run"
         )
+
+
+def require_dispatch_ok(prompt: codexrun.Prompt, cls: str, home: str, *, data_class: str | None = None) -> None:
+    """Run the shared Antigravity-aware dispatch rules (trusted data-class/local-only gate, issue, model, local step)
+    before starting agy, using only the trusted account HOME and fixed SAFE_PATH. Any denial or error refuses with
+    exit 2 and runs nothing."""
+    ctx = LocalContext(io.StringIO(), codexrun.dispatch_env(home), dt.datetime.now(dt.UTC))
+    args = argparse.Namespace(agents="", agents_local="", data_class=data_class)
+    try:
+        text = prompt.data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise AgyRunError("the dispatch check refused this brief: it is not valid UTF-8; nothing was run") from None
+    try:
+        with clauderun._isolated_dispatch_os_env(home):
+            result = dispatchcheck.check_brief(ctx, args, "agy", SPECS[cls].model, text)
+    except Exception as err:
+        raise AgyRunError(f"the dispatch check could not run ({type(err).__name__}); nothing was run") from None
+    if not result.allowed:
+        detail = "; ".join(result.reasons) or "denied"
+        raise AgyRunError(f"the dispatch check refused this brief: {detail}; nothing was run")
 
 
 # -- agy, its environment, and its argument list ----------------------------------------------------------------------
@@ -756,6 +780,10 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     prompt = read_prompt(args.prompt_file, home)
     scan_prompt(prompt, home)
     check_brief(prompt)
+    if getattr(args, "data_class", None) is not None:
+        require_dispatch_ok(prompt, cls, home, data_class=args.data_class)
+    else:
+        require_dispatch_ok(prompt, cls, home)
     try:
         refuse_env_override(cls, caller_env)  # a cyber-tier override from the caller is refused, not ignored
     except SafoError as err:

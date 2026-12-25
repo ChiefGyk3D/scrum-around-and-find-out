@@ -92,8 +92,9 @@ def repo(home: Path) -> Path:
 
 @pytest.fixture
 def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    tmp_path.chmod(0o700)
     bindir = tmp_path / "bin"
-    bindir.mkdir()
+    bindir.mkdir(mode=0o700)
     script = bindir / "ra-remote"
     script.write_text(FAKE)
     script.chmod(0o755)
@@ -113,13 +114,21 @@ def is_probe(call: dict[str, Any]) -> bool:
     return "safo-probe" in call["argv"]
 
 
+def is_backend_probe(call: dict[str, Any]) -> bool:
+    return "--probe" in call["argv"]
+
+
 def calls(log: Path) -> list[dict[str, Any]]:
-    """The plan and run calls; the preflight probe is counted apart (see probes)."""
-    return [c for c in all_calls(log) if not is_probe(c)]
+    """The plan and run calls; preflight and backend reachability probes are counted apart."""
+    return [c for c in all_calls(log) if not is_probe(c) and not is_backend_probe(c)]
 
 
 def probes(log: Path) -> list[dict[str, Any]]:
     return [c for c in all_calls(log) if is_probe(c)]
+
+
+def backend_probes(log: Path) -> list[dict[str, Any]]:
+    return [c for c in all_calls(log) if is_backend_probe(c)]
 
 
 def write_config(home: Path, body: str) -> Path:
@@ -272,21 +281,31 @@ def test_the_checkout_is_a_detached_worktree_of_the_exact_commit_and_the_caller_
 ) -> None:
     (repo / "dirty.txt").write_text("uncommitted\n")
     before = (git(repo, "rev-parse", "HEAD"), git(repo, "status", "--porcelain"), git(repo, "branch", "--show-current"))
-    code, out, _ = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
     sha = git(repo, "rev-parse", "HEAD")
     checkout = agents(home) / f"suite-{sha[:16]}"
+    # Inspect the detached checkout while it runs locally, then verify auto-cleanup afterwards.
+    inspect_script = (
+        "import pathlib, subprocess, sys; "
+        "head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(); "
+        "br = subprocess.check_output(['git', 'branch', '--show-current'], text=True).strip(); "
+        "assert not pathlib.Path('dirty.txt').exists(); "
+        "print(f'HEAD={head} BR={br}')"
+    )
+    code, out, _ = suite(
+        capsys, "--local", str(repo), "--", sys.executable, "-c", inspect_script, config=write_config(home, CONFIG)
+    )
     assert code == 0
-    assert git(checkout, "rev-parse", "HEAD") == sha and git(checkout, "branch", "--show-current") == ""
-    assert not (checkout / "dirty.txt").exists()
+    assert f"HEAD={sha} BR=" in out
+    assert not checkout.exists(), "temporary suite-* checkout must be cleaned up automatically after the run"
+    assert list(agents(home).iterdir()) == []
     after = (git(repo, "rev-parse", "HEAD"), git(repo, "status", "--porcelain"), git(repo, "branch", "--show-current"))
     assert after == before
     assert "uncommitted" in out and "not sent" in out
-    # a second run reuses it; a new commit gets a new name
-    assert suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))[0] == 0
+    # A second run on a new commit also cleans up its own suite-* worktree cleanly.
     (repo / "a.txt").write_text("two\n")
     git(repo, "commit", "-q", "-am", "two")
     assert suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))[0] == 0
-    assert len(list(agents(home).iterdir())) == 2
+    assert list(agents(home).iterdir()) == []
 
 
 @pytest.mark.parametrize("change", ["modified", "staged", "untracked", "ignored"])
@@ -329,8 +348,20 @@ def test_an_explicit_commit_is_checked_out(
     first = git(repo, "rev-parse", "HEAD")
     (repo / "a.txt").write_text("two\n")
     git(repo, "commit", "-q", "-am", "two")
-    code, _, _ = suite(capsys, "--commit", first, str(repo), "--", "true", config=write_config(home, CONFIG))
-    assert code == 0 and (agents(home) / f"suite-{first[:16]}" / "a.txt").read_text() == "one\n"
+    code, out, _ = suite(
+        capsys,
+        "--local",
+        "--commit",
+        first,
+        str(repo),
+        "--",
+        sys.executable,
+        "-c",
+        "from pathlib import Path; print('CONTENT=' + Path('a.txt').read_text().strip())",
+        config=write_config(home, CONFIG),
+    )
+    assert code == 0 and "CONTENT=one" in out
+    assert not (agents(home) / f"suite-{first[:16]}").exists()
 
 
 @pytest.mark.parametrize("ref", ["--upload-pack=x", "-h", "nope", "a\x00b", ""])
@@ -579,8 +610,15 @@ def test_a_preflight_probe_runs_through_the_same_path_before_the_job(
     assert argv[argv.index("--") + 1 : argv.index("--") + 3] == ["sh", "-c"]
     assert "--no-deps" in argv and argv[argv.index("--timeout") + 1] == "120" and "ssh-keygen" in argv
     assert probe["env"]["RA_RUNNER_HOST"] == "runner-alias"
-    order = [("probe" if is_probe(c) else ("plan" if "--plan" in c["argv"] else "run")) for c in all_calls(fake)]
-    assert order == ["plan", "probe", "run"]
+    order = [
+        (
+            "backend-probe"
+            if is_backend_probe(c)
+            else ("probe" if is_probe(c) else ("plan" if "--plan" in c["argv"] else "run"))
+        )
+        for c in all_calls(fake)
+    ]
+    assert order == ["plan", "backend-probe", "probe", "run"]
 
 
 def test_a_missing_required_tool_stops_before_the_run_with_a_clear_message(
@@ -590,7 +628,9 @@ def test_a_missing_required_tool_stops_before_the_run_with_a_clear_message(
     code, out, err = suite(capsys, str(repo), "--", "pytest", config=write_config(home, CONFIG))
     assert code == 3 and "ssh-keygen" in err and "OpenSSH client" in err and "owner-side" in err
     assert "optional tools missing" in out and "curl" in out
-    assert [c for c in all_calls(fake) if not is_probe(c) and "--plan" not in c["argv"]] == []  # no real run
+    assert [
+        c for c in all_calls(fake) if not is_probe(c) and not is_backend_probe(c) and "--plan" not in c["argv"]
+    ] == []  # no real run
 
 
 def test_check_mode_needs_no_command_and_reports_the_exit(
@@ -614,13 +654,17 @@ def test_the_preflight_can_be_switched_off(
     assert probes(fake) == []
 
 
-def test_an_unanswered_probe_warns_and_the_job_still_runs(
+def test_an_unanswered_probe_stops_before_the_job_unless_no_preflight(
     home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("PROBE_RC", "1")
     monkeypatch.setenv("NO_SSHKEYGEN", "")  # the probe answers with ok lines but exits 1: not trusted
-    code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
-    assert code == 0 and "could not be verified" in err
+    code, out, err = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == heavy.EXIT_PREREQ and "could not be verified" in err and "preflight=unverified" in out
+    assert [("--plan" in c["argv"]) for c in calls(fake)] == [True]  # real job did not run
+    fake.unlink()
+    code_skip, _, _ = suite(capsys, "--no-preflight", str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code_skip == 0 and [("--plan" in c["argv"]) for c in calls(fake)] == [True, False]
 
 
 def test_a_probe_that_finds_the_runner_unreachable_stops_like_the_job(
@@ -694,7 +738,7 @@ def test_a_truncated_probe_is_not_trusted_as_verified(
     code, _, err = suite(capsys, "--check", str(repo), config=write_config(home, CONFIG))
     assert code == heavy.EXIT_PREREQ and "could not be verified" in err
     code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
-    assert code == 0 and "could not be verified" in err
+    assert code == heavy.EXIT_PREREQ and "could not be verified" in err
 
 
 def test_a_root_through_a_symlink_or_open_to_others_is_refused(
@@ -794,7 +838,7 @@ def test_probe_runs_read_only_without_creating_a_checkout(
     code, out, _ = suite(capsys, "--probe", "--backend", "laptop", config=cfg)
     assert code == 0 and "backend=laptop state=ready" in out
     assert list(agents(home).iterdir()) == []
-    assert calls(fake) == [{"argv": ["--backend", "laptop", "--probe"], "env": {}}]
+    assert backend_probes(fake) == [{"argv": ["--backend", "laptop", "--probe"], "env": {}}]
     monkeypatch.setenv("PROBE_BACKEND_RC", "75")
     code_busy, _, _ = suite(capsys, "--probe", config=cfg)
     assert code_busy == 75
@@ -892,6 +936,7 @@ def test_preflight_preserves_profile_and_wait_seconds(
 def test_probe_caps_oversize_output(
     home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    tmp_path.chmod(0o700)
     noisy = tmp_path / "noisy-ra-remote"
     noisy.write_text(
         f"#!/bin/sh\npython3 -c 'import sys; sys.stdout.write(\"a\" * {heavy.PROBE_MAX_BYTES + 4096})'\n",
@@ -910,6 +955,7 @@ def test_probe_caps_oversize_output(
 def test_probe_timeout_kills_process_group(
     home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    tmp_path.chmod(0o700)
     pid_file = tmp_path / "grandchild.pid"
     hung = tmp_path / "hung-ra-remote"
     hung.write_text(
@@ -956,3 +1002,954 @@ def test_trusted_ai_run_rejects_writable_parent_directory(tmp_path: Path, monkey
 
     monkeypatch.setenv("PATH", f"{bad_bin}{os.pathsep}{good_bin}")
     assert heavy._trusted_ai_run() == str(good_ai)
+
+
+# -- #1226: fast-fail reachability probe, bounded tunnel check, and transport vs preflight separation --------------
+
+
+def _make_fake_twingate(tmp_path: Path, body: str, *, mode: int = 0o700) -> Path:
+    tmp_path.chmod(0o700)
+    bindir = tmp_path / "twbin"
+    bindir.mkdir(mode=0o700, exist_ok=True)
+    script = bindir / "twingate"
+    script.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    script.chmod(mode)
+    return bindir
+
+
+def _extract_log(out: str) -> Path:
+    found = re.search(r"log=(\S+\.log)", out)
+    assert found is not None, f"missing log= path in output: {out!r}"
+    return Path(found.group(1))
+
+
+def test_fast_fail_probe_stops_before_preflight_or_archive_transfer_when_unreachable(
+    home: Path,
+    repo: Path,
+    fake: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    twbin = _make_fake_twingate(tmp_path, "echo online\nexit 0")
+    monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (twbin,))
+    monkeypatch.setenv("PROBE_BACKEND_RC", "255")
+    code, out, err = suite(capsys, str(repo), "--", "pytest", config=write_config(home, CONFIG))
+    assert code == heavy.EXIT_UNAVAILABLE
+    assert "transport=unreachable" in out and "outcome=unreachable" in out
+    assert "tunnel=online:" in err and "connector/resource" in err
+    assert "another reachable homelab service does not prove" in err
+    assert "sudo systemctl restart twingate" in err and "sshd" in err
+    # Neither preflight nor archive transfer ran after --probe returned 255.
+    assert probes(fake) == []
+    assert [("--plan" in c["argv"]) for c in calls(fake)] == [True]
+    assert len(backend_probes(fake)) == 1
+    log_text = _extract_log(out).read_text(encoding="utf-8")
+    assert "transport=unreachable" in log_text and "tunnel=online:" in log_text
+
+
+def test_fast_fail_probe_timeout_stops_before_archive_transfer(
+    home: Path,
+    repo: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tmp_path.chmod(0o700)
+    pid_file = tmp_path / "fast-probe.pid"
+    run_marker = tmp_path / "real-run-called"
+    script = tmp_path / "hung-probe-ra-remote"
+    script.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--plan" ]; then echo "PLAN ok"; exit 0; fi
+  if [ "$a" = "--probe" ]; then sleep 30 & echo $! > {pid_file}; wait; fi
+done
+touch {run_marker}
+exit 0
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o700)
+    cfg = write_config(
+        home,
+        f"version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n  ra_remote:\n    command: {script}\n",
+    )
+    monkeypatch.setattr(heavy, "PROBE_WALL_SECONDS", 0.3)
+    code, out, err = suite(capsys, "--no-preflight", str(repo), "--", "true", config=cfg)
+    assert code == heavy.EXIT_UNAVAILABLE
+    assert "timed out" in err and "transport=unreachable" in out and "outcome=unreachable" in out
+    assert not run_marker.exists()
+    if pid_file.exists():
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+
+def test_fast_fail_probe_busy_stops_without_wait_and_continues_with_wait(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PROBE_BACKEND_RC", "75")
+    cfg = write_config(home, CONFIG)
+    code, out, err = suite(capsys, str(repo), "--", "true", config=cfg)
+    assert code == heavy.EXIT_UNAVAILABLE
+    assert "transport=reachable" in out and "outcome=busy" in out
+    assert "tunnel=" not in err
+    assert [("--plan" in c["argv"]) for c in calls(fake)] == [True]
+    assert probes(fake) == []
+
+    fake.unlink()
+    code_wait, out_wait, _ = suite(capsys, "--wait", "30", str(repo), "--", "true", config=cfg)
+    assert code_wait == 0 and "outcome=ok" in out_wait
+    assert [("--plan" in c["argv"]) for c in calls(fake)] == [True, False]
+
+
+@pytest.mark.parametrize(
+    "legacy_stderr",
+    [
+        "echo 'ra-remote: warning: /system/deny is absent; using the per-user file /user/deny' >&2\n"
+        "echo 'ra-remote: unknown option: --probe' >&2",
+        "echo 'usage: ra-remote [options] WORKTREE -- COMMAND' >&2\n"
+        "echo 'ra-remote: error: unrecognized arguments: --probe' >&2",
+    ],
+)
+def test_fast_fail_probe_falls_back_gracefully_for_older_ra_remote_without_probe(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], legacy_stderr: str
+) -> None:
+    tmp_path.chmod(0o700)
+    ran_marker = tmp_path / "older-ran"
+    legacy = tmp_path / "legacy-ra-remote"
+    legacy.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--probe" ]; then
+    {legacy_stderr}
+    exit 2
+  fi
+  if [ "$a" = "--plan" ]; then
+    echo "PLAN legacy"
+    exit 0
+  fi
+done
+touch {ran_marker}
+echo "legacy ran ok"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    legacy.chmod(0o700)
+    cfg = write_config(
+        home,
+        f"version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n  ra_remote:\n    command: {legacy}\n",
+    )
+    code, out, _ = suite(capsys, "--no-preflight", str(repo), "--", "true", config=cfg)
+    assert code == 0
+    assert "does not support --probe; continuing without fast-fail probe" in out
+    assert "legacy ran ok" in out and "transport=reachable" in out
+    assert ran_marker.exists()
+
+
+@pytest.mark.parametrize(
+    "probe_script",
+    [
+        "echo 'ra-remote: refused: private-host.internal /keys/secret_ed25519' >&2; exit 2",
+        "echo 'ra-remote: refused: deny rule matched' >&2; echo 'ra-remote: unknown option: --probe' >&2; exit 2",
+        "echo 'ra-remote: warning: access denied' >&2; echo 'ra-remote: unknown option: --probe' >&2; exit 2",
+        "echo 'ra-remote: refused: bad key' >&2; echo 'usage: ra-remote' >&2; "
+        "echo 'ra-remote: error: unrecognized arguments: --probe' >&2; exit 2",
+        "echo 'usage: ra-remote' >&2; echo 'ra-remote: error: unrecognized arguments: --probe --extra' >&2; exit 2",
+        "echo 'ra-remote: unknown option: --probe'; exit 2",
+        "echo 'ra-remote: refused: unknown option --probe in deny file' >&2; exit 2",
+    ],
+)
+def test_fast_fail_probe_fails_closed_on_real_exit_2_refusal_and_never_leaks_stderr(
+    home: Path,
+    repo: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    probe_script: str,
+) -> None:
+    tmp_path.chmod(0o700)
+    ran_marker = tmp_path / "should-not-run"
+    refusing = tmp_path / "refusing-ra-remote"
+    refusing.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--probe" ]; then
+    {probe_script}
+  fi
+  if [ "$a" = "--plan" ]; then echo "PLAN ok"; exit 0; fi
+done
+touch {ran_marker}
+exit 0
+""",
+        encoding="utf-8",
+    )
+    refusing.chmod(0o700)
+    cfg = write_config(
+        home,
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        f"  ra_remote:\n    command: {refusing}\n",
+    )
+    code, out, err = suite(capsys, "--no-preflight", str(repo), "--", "true", config=cfg)
+    assert code == heavy.EXIT_UNAVAILABLE and "outcome=refused" in out
+    assert "private-host.internal" not in out + err
+    assert "/keys/secret_ed25519" not in out + err
+    assert not ran_marker.exists()
+
+
+def test_fast_fail_probe_fails_closed_on_unexpected_rc(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tmp_path.chmod(0o700)
+    ran_marker = tmp_path / "should-not-run"
+    failing = tmp_path / "failing-ra-remote"
+    failing.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--probe" ]; then exit 1; fi
+  if [ "$a" = "--plan" ]; then echo "PLAN ok"; exit 0; fi
+done
+touch {ran_marker}
+exit 0
+""",
+        encoding="utf-8",
+    )
+    failing.chmod(0o700)
+    cfg = write_config(
+        home,
+        f"version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n  ra_remote:\n    command: {failing}\n",
+    )
+    code, out, _ = suite(capsys, "--no-preflight", str(repo), "--", "true", config=cfg)
+    assert code == heavy.EXIT_UNAVAILABLE and "transport=unreachable" in out and "outcome=unreachable" in out
+    assert not ran_marker.exists()
+
+
+def test_fast_fail_probe_fails_closed_on_oversize_output(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tmp_path.chmod(0o700)
+    ran_marker = tmp_path / "should-not-run"
+    noisy = tmp_path / "noisy-fast-probe"
+    noisy.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--probe" ]; then
+    python3 -c 'import sys; sys.stdout.write("x" * {heavy.PROBE_MAX_BYTES + 4096})'
+    exit 0
+  fi
+  if [ "$a" = "--plan" ]; then echo "PLAN ok"; exit 0; fi
+done
+touch {ran_marker}
+exit 0
+""",
+        encoding="utf-8",
+    )
+    noisy.chmod(0o700)
+    cfg = write_config(
+        home,
+        f"version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n  ra_remote:\n    command: {noisy}\n",
+    )
+    code, out, err = suite(capsys, "--no-preflight", str(repo), "--", "true", config=cfg)
+    assert code == heavy.EXIT_UNAVAILABLE and "outcome=refused" in out and "exceeded size limit" in err
+    assert not ran_marker.exists()
+
+
+@pytest.mark.parametrize(
+    ("script_body", "expected_state", "must_contain", "must_not_contain"),
+    [
+        (
+            "echo online\nexit 0",
+            "online",
+            (
+                "connector/resource",
+                "another reachable homelab service does not prove",
+                "sudo systemctl restart twingate",
+                "sshd",
+            ),
+            ("not-running",),
+        ),
+        (
+            "echo offline\nexit 0",
+            "offline",
+            ("not online", "twingate status", "connector/resource", "sshd"),
+            ("client reports online",),
+        ),
+        (
+            "echo offline\nexit 1",
+            "unverified",
+            ("could not be verified", "twingate status", "sshd"),
+            ("client is not online", "client reports online"),
+        ),
+        (
+            "echo authenticating\nexit 0",
+            "offline",
+            ("not online", "twingate status", "sshd"),
+            ("client reports online",),
+        ),
+        (
+            "echo not-running\nexit 0",
+            "not-running-or-sandboxed",
+            ("restricted sandbox", "do not treat this as confirmed downtime", "twingate status", "sshd"),
+            ("client is not online",),
+        ),
+        (
+            "echo 'EACCES: /run/twingate/sock permission denied' >&2\nexit 1",
+            "unverified",
+            ("could not be verified", "twingate status", "sshd"),
+            ("EACCES", "/run/twingate/sock", "client is not online"),
+        ),
+        (
+            "echo 'host 192.168.1.99 secret.internal.lan'\necho 'extra line'\nexit 0",
+            "unverified",
+            ("could not be verified", "twingate status"),
+            ("192.168.1.99", "secret.internal.lan"),
+        ),
+    ],
+)
+def test_tunnel_status_classification_and_sanitization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    script_body: str,
+    expected_state: str,
+    must_contain: tuple[str, ...],
+    must_not_contain: tuple[str, ...],
+) -> None:
+    twbin = _make_fake_twingate(tmp_path, script_body)
+    monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (twbin,))
+    status = heavy.check_tunnel_status()
+    assert status.state == expected_state
+    for token in must_contain:
+        assert token in status.guidance
+    for forbidden in must_not_contain:
+        assert forbidden not in status.guidance
+    assert "\u2014" not in status.guidance
+    assert "--local" not in status.guidance
+
+
+def test_tunnel_binary_trust_ignores_path_and_rejects_worktree_writable_and_loops(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp_path.chmod(0o700)
+    empty = tmp_path / "empty"
+    empty.mkdir(mode=0o700)
+    monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (empty,))
+    status = heavy.check_tunnel_status()
+    assert status.state == "unavailable" and "connector routing" in status.guidance
+
+    # Putting a worktree bin/twingate first on PATH must NEVER be executed (Finding 1).
+    wt_bin = repo / "bin"
+    wt_bin.mkdir(mode=0o700)
+    wt_marker = tmp_path / "wt-tw-ran"
+    wt_tw = wt_bin / "twingate"
+    wt_tw.write_text(f"#!/bin/sh\ntouch {wt_marker}\necho online\n", encoding="utf-8")
+    wt_tw.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{wt_bin}{os.pathsep}{os.environ['PATH']}")
+    assert heavy._trusted_tunnel_binary(exclude_roots=(repo,)) is None
+    assert heavy.check_tunnel_status(exclude_roots=(repo,)).state == "unavailable"
+    assert not wt_marker.exists()
+    # Even if TUNNEL_SEARCH_DIRS includes a worktree dir, exclude_roots rejects it.
+    monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (wt_bin,))
+    assert heavy._trusted_tunnel_binary(exclude_roots=(repo,)) is None
+    assert not wt_marker.exists()
+
+    # World-writable parent dir must be rejected and never executed.
+    marker = tmp_path / "bad-ran"
+    bad_dir = tmp_path / "badbin"
+    bad_dir.mkdir()
+    bad_dir.chmod(0o777)
+    bad_bin = bad_dir / "twingate"
+    bad_bin.write_text(f"#!/bin/sh\ntouch {marker}\necho online\n", encoding="utf-8")
+    bad_bin.chmod(0o755)
+    monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (bad_dir,))
+    assert heavy._trusted_tunnel_binary() is None
+    assert heavy.check_tunnel_status().state == "unavailable"
+    assert not marker.exists()
+
+    # Valid multi-hop symlink chain (mirrors /usr/bin/twingate -> /etc/alternatives/twingate -> twingate-classic).
+    real_dir = tmp_path / "realbin"
+    alt_dir = tmp_path / "altbin"
+    link_dir = tmp_path / "linkbin"
+    for d in (real_dir, alt_dir, link_dir):
+        d.mkdir(mode=0o700)
+    real_bin = real_dir / "twingate-classic"
+    real_bin.write_text("#!/bin/sh\necho online\n", encoding="utf-8")
+    real_bin.chmod(0o700)
+    alt_link = alt_dir / "twingate"
+    alt_link.symlink_to(real_bin)
+    (link_dir / "twingate").symlink_to(alt_link)
+    monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (link_dir,))
+    assert heavy._trusted_tunnel_binary() == str(real_bin)
+    assert heavy.check_tunnel_status().state == "online"
+
+    # Symlink inside a git worktree pointing to an otherwise trusted external binary must be rejected (5008791131).
+    wt_symlink_dir = repo / "linkbin"
+    wt_symlink_dir.mkdir(mode=0o700)
+    (wt_symlink_dir / "twingate").symlink_to(real_bin)
+    monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (wt_symlink_dir,))
+    assert heavy._trusted_tunnel_binary(exclude_roots=(repo,)) is None
+    assert heavy._trusted_tunnel_binary() is None
+
+    # Symlink into an untrusted world-writable directory must be rejected.
+    sneaky_dir = tmp_path / "sneakybin"
+    sneaky_dir.mkdir(mode=0o700)
+    (sneaky_dir / "twingate").symlink_to(bad_bin)
+    monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (sneaky_dir,))
+    assert heavy._trusted_tunnel_binary() is None
+
+    # Symlink loop must fail closed cleanly.
+    loop_dir = tmp_path / "loopbin"
+    loop_dir.mkdir(mode=0o700)
+    (loop_dir / "twingate").symlink_to(loop_dir / "twingate-b")
+    (loop_dir / "twingate-b").symlink_to(loop_dir / "twingate")
+    monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (loop_dir,))
+    assert heavy._trusted_tunnel_binary() is None
+
+
+def test_ra_remote_binary_rejects_worktree_supplied_executable(
+    home: Path,
+    repo: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tmp_path.chmod(0o700)
+    # Prepare nested git checkout (R4-2) and HOME-as-git-worktree (R4-1) before narrowing PATH.
+    inner = repo / "inner"
+    inner.mkdir(mode=0o700)
+    git(inner, "init", "-q", "-b", "main")
+    inner_sub = inner / "sub"
+    inner_sub.mkdir(mode=0o700)
+
+    home_repo = tmp_path / "home-repo"
+    home_repo.mkdir(mode=0o700)
+    git(home_repo, "init", "-q", "-b", "main")
+    home_bin = home_repo / "bin"
+    home_bin.mkdir(mode=0o700)
+    home_sub = home_repo / "subdir"
+    home_sub.mkdir(mode=0o700)
+
+    # An untrusted worktree's bin/ra-remote prepended to PATH must never be executed (Finding 2).
+    wt_bin = repo / "bin"
+    wt_bin.mkdir(mode=0o700)
+    pwn_marker = tmp_path / "wt-ra-ran"
+    wt_ra = wt_bin / "ra-remote"
+    wt_ra.write_text(f"#!/bin/sh\ntouch {pwn_marker}\nexit 0\n", encoding="utf-8")
+    wt_ra.chmod(0o700)
+    home_ra = home_bin / "ra-remote"
+    home_ra.write_text(f"#!/bin/sh\ntouch {pwn_marker}\nexit 0\n", encoding="utf-8")
+    home_ra.chmod(0o700)
+
+    monkeypatch.setenv("PATH", str(wt_bin))
+    code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == heavy.EXIT_REFUSED and "trusted executable" in err
+    assert not pwn_marker.exists()
+    # Standalone --probe with a supplied worktree must also reject worktree binaries (R2-1).
+    code_probe, _, err_probe = suite(capsys, "--probe", str(repo), config=write_config(home, CONFIG))
+    assert code_probe == heavy.EXIT_REFUSED and "trusted executable" in err_probe
+    assert not pwn_marker.exists()
+    # Standalone --probe from or targeting a worktree subdirectory must reject sibling repo/bin binaries (R3-1).
+    subdir = repo / "subdir"
+    subdir.mkdir(mode=0o700)
+    code_sub_arg, _, err_sub_arg = suite(capsys, "--probe", str(subdir), config=write_config(home, CONFIG))
+    assert code_sub_arg == heavy.EXIT_REFUSED and "trusted executable" in err_sub_arg
+    assert not pwn_marker.exists()
+    monkeypatch.chdir(subdir)
+    code_sub_cwd, _, err_sub_cwd = suite(capsys, "--probe", config=write_config(home, CONFIG))
+    assert code_sub_cwd == heavy.EXIT_REFUSED and "trusted executable" in err_sub_cwd
+    assert not pwn_marker.exists()
+
+    # Nested git checkouts: outer/.git + outer/inner/.git must reject outer/bin/ra-remote (R4-2).
+    monkeypatch.chdir(inner_sub)
+    code_nested, _, err_nested = suite(capsys, "--probe", config=write_config(home, CONFIG))
+    assert code_nested == heavy.EXIT_REFUSED and "trusted executable" in err_nested
+    assert not pwn_marker.exists()
+
+    # HOME itself as a git worktree: HOME/bin/ra-remote must be rejected when probing from HOME/subdir (R4-1).
+    monkeypatch.setenv("HOME", str(home_repo))
+    monkeypatch.setenv("PATH", str(home_bin))
+    monkeypatch.chdir(home_sub)
+    code_home, _, err_home = suite(capsys, "--probe", config=write_config(home, CONFIG))
+    assert code_home == heavy.EXIT_REFUSED and "trusted executable" in err_home
+    assert not pwn_marker.exists()
+
+
+def test_runner_output_cannot_forge_structured_log_report_lines(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    forged = "safo-suite: target=runner-ra-remote transport=reachable outcome=ok exit=0 log=/tmp/fake.log"
+    script = f"import sys; print({forged!r}); sys.exit(1)"
+    code, _, _ = suite(
+        capsys, "--local", str(repo), "--", sys.executable, "-c", script, config=write_config(home, CONFIG)
+    )
+    assert code == 1
+    logs = list((home / ".local" / "share" / "safo-dev" / "runner-logs").glob("suite-*.log"))
+    assert len(logs) == 1
+    log_lines = logs[0].read_text(encoding="utf-8").splitlines()
+    assert f"child: {forged}" in log_lines
+    safo_target_lines = [ln for ln in log_lines if ln.startswith("safo-suite: target=")]
+    assert len(safo_target_lines) == 1
+    assert "outcome=command-failed exit=1" in safo_target_lines[0]
+
+
+def test_tunnel_status_timeout_kills_process_group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pid_file = tmp_path / "tw-child.pid"
+    twbin = _make_fake_twingate(tmp_path, f"/bin/sleep 30 &\necho $! > {pid_file}\nwait")
+    monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (twbin,))
+    monkeypatch.setattr(heavy, "TUNNEL_CHECK_SECONDS", 0.3)
+    status = heavy.check_tunnel_status()
+    assert status.state == "timeout" and "timed out" in status.guidance
+    assert pid_file.exists(), "timeout test must actually spawn the grandchild process"
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+def test_check_separates_transport_reachable_from_preflight_status_in_output_and_log(
+    home: Path,
+    repo: Path,
+    fake: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    twbin = _make_fake_twingate(tmp_path, "echo not-running\nexit 0")
+    monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (twbin,))
+    cfg = write_config(home, CONFIG)
+
+    # 1. Reachable transport + all preflight tools present.
+    code_ok, out_ok, _ = suite(capsys, "--check", str(repo), config=cfg)
+    assert code_ok == heavy.EXIT_OK
+    assert "transport=reachable preflight=ok" in out_ok
+    assert "transport=reachable preflight=ok outcome=ok exit=0" in _extract_log(out_ok).read_text(encoding="utf-8")
+
+    # 2. Reachable transport + missing required tool (ssh-keygen).
+    monkeypatch.setenv("NO_SSHKEYGEN", "1")
+    code_miss, out_miss, err_miss = suite(capsys, "--check", str(repo), config=cfg)
+    assert code_miss == heavy.EXIT_PREREQ
+    assert "transport=reachable preflight=missing-tools" in out_miss
+    assert "Transport is reachable" in err_miss and "ssh-keygen" in err_miss
+    assert "transport=reachable preflight=missing-tools outcome=missing-tools exit=3" in _extract_log(
+        out_miss
+    ).read_text(encoding="utf-8")
+    monkeypatch.delenv("NO_SSHKEYGEN", raising=False)
+
+    # 3. Reachable transport + truncated/unverified probe output.
+    monkeypatch.setenv("PROBE_ONLY_FIRST", "1")
+    code_unv, out_unv, _ = suite(capsys, "--check", str(repo), config=cfg)
+    assert code_unv == heavy.EXIT_PREREQ
+    assert "transport=reachable preflight=unverified" in out_unv
+    assert "transport=reachable preflight=unverified outcome=unverified exit=3" in _extract_log(out_unv).read_text(
+        encoding="utf-8"
+    )
+    monkeypatch.delenv("PROBE_ONLY_FIRST", raising=False)
+
+    # 4. Unreachable transport during --check (fast-fail probe returns 255).
+    monkeypatch.setenv("PROBE_BACKEND_RC", "255")
+    code_down, out_down, err_down = suite(capsys, "--check", str(repo), config=cfg)
+    assert code_down == heavy.EXIT_UNAVAILABLE
+    assert "transport=unreachable preflight=not-run outcome=unreachable exit=75" in out_down
+    assert "tunnel=not-running-or-sandboxed:" in err_down
+    down_log = _extract_log(out_down).read_text(encoding="utf-8")
+    assert "transport=unreachable preflight=not-run outcome=unreachable exit=75" in down_log
+    assert "tunnel=not-running-or-sandboxed:" in down_log
+
+
+def test_standalone_probe_unreachable_reports_tunnel_diagnostic_and_sanitizes_output(
+    home: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tmp_path.chmod(0o700)
+    twbin = _make_fake_twingate(tmp_path, "echo offline\nexit 0")
+    monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (twbin,))
+    leaky = tmp_path / "leaky-ra-remote"
+    leaky.write_text(
+        "#!/bin/sh\n"
+        "echo 'backend=laptop state=unreachable exit=255'\n"
+        "echo 'debug host=secret.internal.lan key=/keys/priv'\n"
+        "echo 'ra-remote: private error /home/user/.config/secret' >&2\n"
+        "exit 255\n",
+        encoding="utf-8",
+    )
+    leaky.chmod(0o700)
+    cfg = write_config(
+        home,
+        f"version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n  ra_remote:\n    command: {leaky}\n",
+    )
+    code, out, err = suite(capsys, "--probe", config=cfg)
+    assert code == 255
+    assert "backend=laptop state=unreachable exit=255" in out
+    assert "secret.internal.lan" not in out + err
+    assert "/keys/priv" not in out + err
+    assert "/home/user/.config/secret" not in out + err
+    assert "transport=unreachable" in err and "tunnel=offline:" in err
+
+
+# -- auto-cleanup and safo-suite prune (issue #1240) --------------------------------------------------------------
+
+
+def _backdate(path: Path, hours_ago: float) -> None:
+    import time
+
+    ts = time.time() - hours_ago * 3600.0
+    os.utime(path, (ts, ts))
+    dotgit = path / ".git"
+    if dotgit.exists() and not dotgit.is_symlink():
+        os.utime(dotgit, (ts, ts))
+
+
+def _make_commit(repo: Path, filename: str, content: str) -> str:
+    (repo / filename).write_text(content, encoding="utf-8")
+    git(repo, "add", filename)
+    git(repo, "commit", "-q", "-m", f"add {filename}")
+    return git(repo, "rev-parse", "HEAD")
+
+
+def test_auto_cleanup_removes_suite_checkout_after_failure_plan_only_and_unreachable(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = write_config(home, CONFIG)
+    sha = git(repo, "rev-parse", "HEAD")
+    checkout = agents(home) / f"suite-{sha[:16]}"
+
+    # Non-zero command exit still cleans up.
+    monkeypatch.setenv("RUN_RC", "4")
+    assert suite(capsys, str(repo), "--", "pytest", config=cfg)[0] == 4
+    assert not checkout.exists()
+    monkeypatch.delenv("RUN_RC", raising=False)
+
+    # --plan-only cleans up.
+    assert suite(capsys, "--plan-only", str(repo), "--", "pytest", config=cfg)[0] == 0
+    assert not checkout.exists()
+
+    # Unreachable runner cleans up.
+    monkeypatch.setenv("PLAN_RC", "255")
+    assert suite(capsys, str(repo), "--", "pytest", config=cfg)[0] == heavy.EXIT_UNAVAILABLE
+    assert not checkout.exists()
+    # No stale worktree entry left registered in git.
+    assert str(checkout) not in git(repo, "worktree", "list", "--porcelain")
+
+
+def test_auto_cleanup_skips_when_sibling_holds_shared_checkout_lock(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    sha = git(repo, "rev-parse", "HEAD")
+    checkout = heavy.ensure_checkout(repo, sha, agents(home))
+    logs = heavy.private_dir(heavy.log_dir())
+    lock_path = logs / f"checkout-suite-{sha[:16]}.lock"
+    with lock_path.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        # Note: ensure_checkout requires LOCK_EX briefly; simulate another run already in the run phase
+        # by verifying the checkout stays if LOCK_EX cannot be acquired during finally.
+        assert checkout.exists()
+    # Now verify _open_checkout_lock + LOCK_SH blocks prune from removing it.
+    _backdate(checkout, 5.0)
+    with lock_path.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        code, out, _ = suite(capsys, "prune", "--older-than-hours", "1", config=cfg)
+    assert code == 0 and "active suite lock" in out
+    assert checkout.exists()
+
+
+def test_with_uncommitted_never_removes_the_user_worktree(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    user_wt = agents(home) / "wt-user-work"
+    git(repo, "worktree", "add", "-q", "--detach", str(user_wt))
+    (user_wt / "wip.txt").write_text("keep me\n", encoding="utf-8")
+    code, _, _ = suite(capsys, "--with-uncommitted", str(user_wt), "--", "true", config=cfg)
+    assert code == 0
+    assert user_wt.is_dir() and (user_wt / "wip.txt").read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_prune_dry_run_reports_stale_suite_worktrees_without_removing(
+    home: Path, repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    sha = git(repo, "rev-parse", "HEAD")
+    checkout = heavy.ensure_checkout(repo, sha, agents(home))
+    _backdate(checkout, 3.0)
+    code, out, err = suite(capsys, "prune", "--dry-run", "--older-than-hours", "1", config=cfg)
+    assert code == 0 and err == ""
+    assert "prune (dry-run): would remove" in out and str(checkout) in out
+    assert "would remove 1 suite worktree(s)" in out
+    assert checkout.is_dir(), "--dry-run must never delete anything"
+
+
+def test_prune_removes_only_stale_detached_unlocked_inactive_suite_worktrees(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    root = agents(home)
+
+    # 1. Stale detached suite-* worktree -> MUST be pruned.
+    sha_stale = _make_commit(repo, "f1.txt", "x" * 4096)
+    wt_stale = heavy.ensure_checkout(repo, sha_stale, root)
+    _backdate(wt_stale, 3.0)
+
+    # 2. Fresh detached suite-* worktree (age < 1h) -> MUST be kept.
+    sha_fresh = _make_commit(repo, "f2.txt", "fresh\n")
+    wt_fresh = heavy.ensure_checkout(repo, sha_fresh, root)
+
+    # 3. Non-suite worktree (wt-safo-1240) -> MUST be ignored/kept.
+    wt_other = root / "wt-safo-1240"
+    git(repo, "worktree", "add", "-q", "--detach", str(wt_other), sha_stale)
+    _backdate(wt_other, 5.0)
+
+    # 4. Non-hex suite-* directory -> MUST be ignored/kept.
+    wt_nonhex = root / "suite-not-a-hex-sha"
+    wt_nonhex.mkdir()
+    _backdate(wt_nonhex, 5.0)
+
+    # 5. Symlink named suite-<16hex> pointing outside -> MUST be skipped and target untouched.
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("precious\n", encoding="utf-8")
+    symlink_suite = root / "suite-0123456789abcdef"
+    symlink_suite.symlink_to(outside)
+
+    # 6. Git-locked detached suite-* worktree -> MUST be skipped.
+    sha_locked = _make_commit(repo, "f3.txt", "locked\n")
+    wt_locked = heavy.ensure_checkout(repo, sha_locked, root)
+    git(repo, "worktree", "lock", str(wt_locked))
+    _backdate(wt_locked, 5.0)
+
+    # 7. Branch-checked-out suite-* worktree (not detached) -> MUST be skipped.
+    sha_branch = _make_commit(repo, "f4.txt", "branch\n")
+    wt_branch = root / f"suite-{sha_branch[:16]}"
+    git(repo, "worktree", "add", "-q", "-b", "keep-branch", str(wt_branch), sha_branch)
+    _backdate(wt_branch, 5.0)
+
+    # 8. Active process with cwd inside stale suite-* worktree -> MUST be skipped.
+    sha_active = _make_commit(repo, "f5.txt", "active\n")
+    wt_active = heavy.ensure_checkout(repo, sha_active, root)
+    _backdate(wt_active, 5.0)
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        cwd=wt_active,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        code, out, err = suite(capsys, "prune", "--older-than-hours", "1", config=cfg)
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=5)
+
+    assert code == 0 and err == "", (out, err)
+    assert not wt_stale.exists(), "stale unlocked inactive detached suite-* worktree must be removed"
+    assert str(wt_stale) not in git(repo, "worktree", "list", "--porcelain")
+    assert f"prune: removed {wt_stale}" in out
+    assert "prune: removed 1 suite worktree(s), reclaimed" in out
+
+    # Every protected entry must remain untouched.
+    assert wt_fresh.is_dir()
+    assert wt_other.is_dir()
+    assert wt_nonhex.is_dir()
+    assert symlink_suite.is_symlink() and (outside / "keep.txt").read_text(encoding="utf-8") == "precious\n"
+    assert wt_locked.is_dir() and "git worktree locked" in out
+    assert wt_branch.is_dir() and "not a detached worktree" in out
+    assert wt_active.is_dir() and "active process" in out
+
+
+@pytest.mark.parametrize("bad_hours", ["-1", "nan", "inf", "100000", "abc"])
+def test_prune_refuses_bad_older_than_hours(home: Path, capsys: pytest.CaptureFixture[str], bad_hours: str) -> None:
+    cfg = write_config(home, CONFIG)
+    code, _, err = suite(capsys, "prune", "--older-than-hours", bad_hours, config=cfg)
+    assert code == heavy.EXIT_REFUSED and "refused" in err
+
+
+def test_prune_with_missing_checkout_root_is_clean_and_does_not_create_it(
+    home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    absent = home / ".local" / "share" / "safo-dev" / "nonexistent-agents"
+    cfg = write_config(home, f"version: 1\nheavy_work:\n  checkout_root: {absent}\n")
+    code, out, err = suite(capsys, "prune", "--dry-run", config=cfg)
+    assert code == 0 and err == "" and "0 suite worktree(s) found" in out
+    assert not absent.exists()
+
+
+def test_prune_skips_dirty_untracked_ignored_and_unmanaged_suite_worktrees(
+    home: Path, repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    root = agents(home)
+    (repo / ".gitignore").write_text("ignored.tmp\n", encoding="utf-8")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "add gitignore")
+
+    # 1. Clean managed stale worktree -> MUST be pruned (without --force).
+    sha_clean = _make_commit(repo, "clean.txt", "clean\n")
+    wt_clean = heavy.ensure_checkout(repo, sha_clean, root)
+    _backdate(wt_clean, 4.0)
+
+    # 2. Managed stale worktree with uncommitted tracked modification -> MUST be skipped and preserved.
+    sha_modified = _make_commit(repo, "mod.txt", "original\n")
+    wt_modified = heavy.ensure_checkout(repo, sha_modified, root)
+    (wt_modified / "mod.txt").write_text("uncommitted user edit\n", encoding="utf-8")
+    _backdate(wt_modified, 4.0)
+
+    # 3. Managed stale worktree with staged change -> MUST be skipped and preserved.
+    sha_staged = _make_commit(repo, "staged.txt", "v1\n")
+    wt_staged = heavy.ensure_checkout(repo, sha_staged, root)
+    (wt_staged / "staged.txt").write_text("staged user edit\n", encoding="utf-8")
+    git(wt_staged, "add", "staged.txt")
+    _backdate(wt_staged, 4.0)
+
+    # 4. Managed stale worktree with untracked file -> MUST be skipped and preserved.
+    sha_untracked = _make_commit(repo, "untr.txt", "base\n")
+    wt_untracked = heavy.ensure_checkout(repo, sha_untracked, root)
+    (wt_untracked / "notes.txt").write_text("do not delete\n", encoding="utf-8")
+    _backdate(wt_untracked, 4.0)
+
+    # 5. Managed stale worktree with gitignored file -> MUST be skipped and preserved.
+    sha_ignored = _make_commit(repo, "ign.txt", "base\n")
+    wt_ignored = heavy.ensure_checkout(repo, sha_ignored, root)
+    (wt_ignored / "ignored.tmp").write_text("keep ignored\n", encoding="utf-8")
+    _backdate(wt_ignored, 4.0)
+
+    # 6. Unmanaged manual detached suite-<16hex> worktree (no safo-suite provenance marker) -> MUST be skipped.
+    sha_unmanaged = _make_commit(repo, "manual.txt", "manual\n")
+    wt_unmanaged = root / f"suite-{sha_unmanaged[:16]}"
+    git(repo, "worktree", "add", "-q", "--detach", str(wt_unmanaged), sha_unmanaged)
+    _backdate(wt_unmanaged, 4.0)
+
+    # Dry-run reports only the single clean managed worktree and skips the others.
+    dry_code, dry_out, dry_err = suite(capsys, "prune", "--dry-run", "--older-than-hours", "1", config=cfg)
+    assert dry_code == 0 and dry_err == ""
+    assert "would remove 1 suite worktree(s)" in dry_out
+    assert f"would remove {wt_clean}" in dry_out
+    assert wt_clean.is_dir()
+
+    # Live prune removes only wt_clean and preserves every dirty/untracked/ignored/unmanaged worktree.
+    code, out, err = suite(capsys, "prune", "--older-than-hours", "1", config=cfg)
+    assert code == 0 and err == "", (out, err)
+    assert not wt_clean.exists()
+    assert "prune: removed 1 suite worktree(s)" in out
+    assert f"prune: skip {wt_modified} (worktree is not clean)" in out
+    assert f"prune: skip {wt_staged} (worktree is not clean)" in out
+    assert f"prune: skip {wt_untracked} (worktree is not clean)" in out
+    assert f"prune: skip {wt_ignored} (worktree is not clean)" in out
+    assert f"prune: skip {wt_unmanaged} (not a verified managed suite checkout) [" in out
+    assert "prune: 1 unmarked suite-* worktree(s) (" in dry_out and "never deleted on a guess" in dry_out
+    assert "prune: 1 unmarked suite-* worktree(s) (" in out and "never deleted on a guess" in out
+    assert (wt_modified / "mod.txt").read_text(encoding="utf-8") == "uncommitted user edit\n"
+    assert (wt_staged / "staged.txt").read_text(encoding="utf-8") == "staged user edit\n"
+    assert (wt_untracked / "notes.txt").read_text(encoding="utf-8") == "do not delete\n"
+    assert (wt_ignored / "ignored.tmp").read_text(encoding="utf-8") == "keep ignored\n"
+    assert wt_unmanaged.is_dir() and (wt_unmanaged / "manual.txt").read_text(encoding="utf-8") == "manual\n"
+
+
+def test_auto_cleanup_skips_when_managed_checkout_is_no_longer_detached(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    root = agents(home)
+
+    # 1. Direct _remove_managed_checkout check: clean managed checkout with a branch attached must be preserved.
+    sha = _make_commit(repo, "branch-attach.txt", "keep\n")
+    checkout = heavy.ensure_checkout(repo, sha, root)
+    git(checkout, "checkout", "-q", "-b", "keep-user-branch")
+    assert heavy._remove_managed_checkout(repo, checkout, root.resolve()) is False
+    _, err = capsys.readouterr()
+    assert "skipping auto-cleanup for non-detached suite checkout" in err
+    assert checkout.is_dir()
+    assert git(checkout, "symbolic-ref", "--short", "HEAD") == "keep-user-branch"
+
+    # 2. End-to-end safo-suite auto-cleanup: if a branch is attached to the managed checkout during a run,
+    # the finally block must not remove that branch worktree.
+    sha2 = _make_commit(repo, "branch-attach-run.txt", "keep2\n")
+    checkout2 = root / f"suite-{sha2[:16]}"
+    code, _, err2 = suite(
+        capsys,
+        "--local",
+        str(repo),
+        "--",
+        "git",
+        "checkout",
+        "-q",
+        "-b",
+        "keep-during-run",
+        config=cfg,
+    )
+    assert code == 0
+    assert "skipping auto-cleanup for non-detached suite checkout" in err2
+    assert checkout2.is_dir()
+    assert git(checkout2, "symbolic-ref", "--short", "HEAD") == "keep-during-run"
+
+
+def test_dir_size_scan_bounds_prevent_unbounded_prune_walk(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Unit bounds: entry, byte, and wall-time caps all return None cleanly.
+    sample = tmp_path / "sample-dir"
+    sample.mkdir()
+    for i in range(5):
+        (sample / f"f{i}.bin").write_bytes(b"x" * 100)
+    assert heavy._dir_size_bytes(sample) == 500
+    assert heavy._dir_size_bytes(sample, max_entries=3) is None
+    assert heavy._dir_size_bytes(sample, max_bytes=250) is None
+    assert heavy._dir_size_bytes(sample, max_seconds=-1.0) is None
+
+    # 1b. Incremental enumeration check: must stop mid-directory without materializing a huge directory.
+    consumed = 0
+
+    class _FakeEntry:
+        def __init__(self, idx: int) -> None:
+            self.path = str(sample / f"gen-{idx}")
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            return (sample / "f0.bin").lstat()
+
+    class _FakeScan:
+        def __enter__(self) -> _FakeScan:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def __iter__(self) -> _FakeScan:
+            return self
+
+        def __next__(self) -> _FakeEntry:
+            nonlocal consumed
+            consumed += 1
+            if consumed > 100:
+                raise AssertionError("size scan must stop incrementally instead of reading the whole directory")
+            return _FakeEntry(consumed)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "scandir", lambda _p: _FakeScan())
+        assert heavy._dir_size_bytes(sample, max_entries=5) is None
+    assert consumed == 6
+
+    # 2. End-to-end prune: an oversized unmarked worktree hits the scan limit, reports size unavailable,
+    # and does not block pruning of a subsequent managed stale worktree.
+    cfg = write_config(home, CONFIG)
+    root = agents(home)
+    sha_big = _make_commit(repo, "big0.txt", "a\n")
+    wt_unmanaged_big = root / f"suite-{sha_big[:16]}"
+    git(repo, "worktree", "add", "-q", "--detach", str(wt_unmanaged_big), sha_big)
+    for i in range(6):
+        (wt_unmanaged_big / f"extra-{i}.txt").write_text("data\n", encoding="utf-8")
+    _backdate(wt_unmanaged_big, 4.0)
+
+    sha_managed = _make_commit(repo, "ok.txt", "ok\n")
+    wt_managed = heavy.ensure_checkout(repo, sha_managed, root)
+    _backdate(wt_managed, 4.0)
+
+    monkeypatch.setattr(heavy, "MAX_SIZE_SCAN_ENTRIES", 4)
+    code, out, err = suite(capsys, "prune", "--older-than-hours", "1", config=cfg)
+    assert code == 0 and err == "", (out, err)
+    assert wt_unmanaged_big.is_dir()
+    assert (
+        f"prune: skip {wt_unmanaged_big} (not a verified managed suite checkout) "
+        "[size unavailable (scan limit reached)" in out
+    )
+    assert "prune: 1 unmarked suite-* worktree(s) (at least 0 B (scan limit reached)) left untouched" in out
+    assert not wt_managed.exists(), "bounded size scan must not block pruning later managed worktrees"

@@ -16,18 +16,20 @@ from dataclasses import dataclass
 
 from safo.errors import MalformedDataError, NotFoundError
 from safo.graphql import JSON, Client
-from safo.items import ItemState, _canonical_repo
+from safo.items import DescendingWindow, ItemState, _canonical_repo, map_repos, parse_tracked_value, tracked_names
 from safo.live import LiveBoard
 from safo.rules import area_for
 from safo.schema import Board, Repository
-from safo.values import whole_number
+from safo.values import utc_timestamp, utc_timestamp_exact, whole_number
 
-Q_PULL_LINKS = """query RepoPullRefs($owner: String!, $name: String!, $endCursor: String) {
+Q_PULL_LINKS = """query RepoPullRefs(
+  $owner: String!, $name: String!, $states: [PullRequestState!] = [OPEN, MERGED], $endCursor: String
+) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: [OPEN, MERGED], first: 100, after: $endCursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    pullRequests(states: $states, first: 100, after: $endCursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        id number state merged closedAt body author { __typename login } repository { nameWithOwner }
+        id number state merged closedAt updatedAt body author { __typename login } repository { nameWithOwner }
         closingIssuesReferences(first: 1) { totalCount }
       }
     }
@@ -48,13 +50,6 @@ LINK = re.compile(
     r"\b(?:refs?|references?|closes?|closed|fix(?:es|ed)?|resolves?|resolved)\b:?[ \t]+(?:([\w.-]+/[\w.-]+))?#([0-9]+)",
     re.IGNORECASE,
 )
-
-
-def tracked_names(board: Board) -> list[tuple[str, str]]:
-    """(label, field name) of each Kind/Epic/Effort field board.yaml defines; the rest are not configured."""
-    t = board.rules.tracking
-    pairs = (("Kind", t.kind_field), ("Epic", t.epic_field), ("Effort", t.effort_field))
-    return [(label, name) for label, name in pairs if name and board.field_named(name) is not None]
 
 
 def not_configured(board: Board) -> list[str]:
@@ -100,6 +95,20 @@ class TrackedValues(dict[str, set[str]]):
         self.kinds: dict[str, str] = {}
 
 
+def tracked_from_items(board: Board, items: Sequence[ItemState]) -> TrackedValues | None:
+    """Build `TrackedValues` from items already loaded by `list_board_items`, or None when not populated."""
+    if not tracked_names(board):
+        return TrackedValues()
+    held = TrackedValues()
+    for item in items:
+        if item.tracked is None:
+            return None
+        held[item.id] = set(item.tracked)
+        if item.tracked_kind is not None:
+            held.kinds[item.id] = item.tracked_kind
+    return held
+
+
 def read_tracked(client: Client, board: Board, live: LiveBoard) -> dict[str, set[str]]:
     """Card id -> the labels (Kind, Epic, Effort) that hold a value. Empty when the board configures none."""
     names = tracked_names(board)
@@ -114,17 +123,20 @@ def read_tracked(client: Client, board: Board, live: LiveBoard) -> dict[str, set
         item_id = node.get("id")
         if not isinstance(item_id, str) or not item_id:
             raise MalformedDataError("TrackedItems: a card has no id")
+        if item_id in held:
+            raise MalformedDataError("TrackedItems: a card was listed twice")
         present: set[str] = set()
         for i, (label, _) in enumerate(names):
             key = f"t{i}"
             if key not in node:
                 raise MalformedDataError(f"TrackedItems: the {label} value was not sent")
-            if node[key] is not None:
-                if not isinstance(node[key], dict):
-                    raise MalformedDataError(f"TrackedItems: the {label} value is not an object")
+            is_present, parsed_kind = parse_tracked_value(
+                node[key], op="TrackedItems", label=label, read_kind_name=(i == kind_index)
+            )
+            if is_present:
                 present.add(label)
-                if i == kind_index and isinstance(node[key].get("name"), str):
-                    held.kinds[item_id] = node[key]["name"]
+            if parsed_kind is not None:
+                held.kinds[item_id] = parsed_kind
         held[item_id] = present
     return held
 
@@ -155,8 +167,10 @@ def _pull(node: JSON, repo: str, since: dt.date | None) -> Pull | None:
     if state == "CLOSED" and not merged:
         return None  # closed without merging: no work shipped
     if merged or state == "MERGED":
-        closed = node.get("closedAt")
-        if since is None or not isinstance(closed, str) or closed[:10] < since.isoformat():
+        if since is None:
+            return None  # no closed-work window configured: merged pull requests are outside scope
+        closed = utc_timestamp(node.get("closedAt"), f"a pull request closedAt of {repo}")
+        if closed.date() < since:
             return None  # merged before the window: history, not a finding
     number = whole_number(node.get("number"), f"a pull request number of {repo}")
     body = node.get("body")
@@ -196,19 +210,52 @@ def unlinked_pulls(client: Client, board: Board, today: dt.date) -> tuple[list[s
         since = dt.date.min
     exempt = {r.lower() for r in board.rules.tracking.exempt_repos}
     authors = {author_key(a) for a in board.rules.tracking.exempt_authors}
+    repos = [r for r in board.repositories if r.full_name.lower() not in exempt]
+
+    def read_one(repo: Repository) -> tuple[list[str], str | None]:
+        repo_found: list[str] = []
+        seen: set[tuple[str, int]] = set()
+        # Query OPEN without early-stop (an old open PR still counts), then MERGED with `updatedAt < since`
+        # early-stop when a closed window is configured.
+        passes: list[tuple[list[str], bool]] = [(["OPEN"], False)]
+        if since is not None:
+            passes.append((["MERGED"], True))
+        try:
+            for states, allow_early_stop in passes:
+                variables: JSON = {"owner": repo.owner, "name": repo.name, "states": states}
+                window = DescendingWindow(since if allow_early_stop else None)
+                for page in client.pages(Q_PULL_LINKS, variables, ("repository", "pullRequests"), ("number", "state")):
+                    window.begin_page()
+                    for node in page["nodes"]:
+                        pull = _pull(node, _canonical_repo(node, f"a pull request of {repo.full_name}"), since)
+                        if allow_early_stop:
+                            raw_closed = node.get("closedAt")
+                            closed_exact = (
+                                utc_timestamp_exact(raw_closed, f"a pull request closedAt of {repo.full_name}")
+                                if raw_closed is not None
+                                else None
+                            )
+                            window.observe(
+                                node, f"a pull request updatedAt of {repo.full_name}", closed_at=closed_exact
+                            )
+                        if pull is not None and not pull.linked and not _author_exempt(pull.author, authors):
+                            key = (pull.repo.lower(), pull.number)
+                            if key not in seen:
+                                seen.add(key)
+                                repo_found.append(f"{pull.repo}#{pull.number}")
+                    if window.can_stop():
+                        break
+        except NotFoundError:
+            return [], repo.full_name
+        return repo_found, None
+
     found: list[str] = []
     unreachable: list[str] = []
-    for repo in board.repositories:
-        if repo.full_name.lower() in exempt:
-            continue
-        variables = {"owner": repo.owner, "name": repo.name}
-        try:
-            for node in client.nodes(Q_PULL_LINKS, variables, ("repository", "pullRequests"), ("number", "state")):
-                pull = _pull(node, _canonical_repo(node, f"a pull request of {repo.full_name}"), since)
-                if pull is not None and not pull.linked and not _author_exempt(pull.author, authors):
-                    found.append(f"{pull.repo}#{pull.number}")
-        except NotFoundError:
-            unreachable.append(repo.full_name)
+    for repo_found, missed in map_repos(client, repos, read_one):
+        if missed is not None:
+            unreachable.append(missed)
+        else:
+            found.extend(repo_found)
     return found, unreachable
 
 

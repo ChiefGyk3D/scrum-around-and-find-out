@@ -486,7 +486,13 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     dry = ctx.client.dry_run
     live = load_live(ctx.client, ctx.board.project)
     validate(ctx.board, live)
-    items = list_board_items(ctx.client, ctx.board, live)
+    try:
+        items = list_board_items(ctx.client, ctx.board, live)
+    except MalformedDataError as err:
+        if "listed twice" not in str(err):
+            raise
+        say(ctx, f"UNKNOWN {err}: contradictory reads, cannot tell; no mutations sent")
+        return EXIT_UNKNOWN
     ids = [i.id for i in items]
     if len(set(ids)) != len(ids) or len(ids) > live.items_total:
         say(

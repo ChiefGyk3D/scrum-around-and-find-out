@@ -1,4 +1,4 @@
-# Scrum Around and Find Out — design
+# Scrum Around and Find Out - design
 
 **Status:** approved by the maintainer, 2026-10-07 (SAFO #1).
 **Repository:** `ChiefGyk3D/scrum-around-and-find-out` (public).

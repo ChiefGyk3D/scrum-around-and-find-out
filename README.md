@@ -159,7 +159,10 @@ model can write it. The other accepted residuals are listed in [docs/limits.md](
 SAFO has a threat model as a whole: assets, actors, trust boundaries, 25 ranked risks, and a mitigation, a verification and
 a residual risk for each, with each control marked verified or inferred. Read it in
 [docs/safo-threat-model.md](docs/safo-threat-model.md); the OWASP Threat Dragon file is
-[docs/threat-model/safo.threat-dragon.json](docs/threat-model/safo.threat-dragon.json). The paid Gemini path has its own model in
+[docs/threat-model/safo.threat-dragon.json](docs/threat-model/safo.threat-dragon.json). The Tier-2 Podman worker isolation
+threat model is in [docs/podman-threat-model.md](docs/podman-threat-model.md)
+([docs/threat-models/podman-worker-isolation.json](docs/threat-models/podman-worker-isolation.json)) alongside its Stage 2
+architecture specification in [docs/podman-stage2-architecture.md](docs/podman-stage2-architecture.md). The paid Gemini path has its own model in
 [docs/gemini-broker-threat-model.md](docs/gemini-broker-threat-model.md). The rule that requires a model is [docs/threat-model.md](docs/threat-model.md).
 
 ## Routing
@@ -243,6 +246,8 @@ replaced are gone.
 - [Review gate](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Review-gate) checks Daybreak receipts before a pull request opens.
 - [Key approval UX](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-ux): `safo-key-ux`, single-step YubiKey approval UX with firmware 5.8 CTAP 2.3 preference and `<5.8` FIDO2 fallback ([`docs/key-approval-ux.md`](docs/key-approval-ux.md))
 - [Podman isolation](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Podman-isolation): `safo-podman-check` and Tier-2 rootless Podman worker isolation ([`docs/podman-isolation.md`](docs/podman-isolation.md))
+- [Podman threat model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Podman-threat-model): living OWASP Threat Dragon v2 threat model for Tier-2 rootless Podman worker isolation ([`docs/podman-threat-model.md`](docs/podman-threat-model.md))
+- [Podman Stage 2 architecture](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Podman-stage2-architecture): Phase 2B-2D hardened worker OCI image, host auth/egress broker, and runner wiring spec ([`docs/podman-stage2-architecture.md`](docs/podman-stage2-architecture.md))
 - [Handoff](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Handoff)
 - [Limits](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Limits)
 - [Board](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Board)

@@ -10,24 +10,26 @@ safo route only recommends: the lead sets the card and hands the work out.
 {"shape":"adversarial-review","agent":"codex-cyber","why":"first in the chain with headroom (codex-cyber)","skipped":[],"reviewer":null,"reviewer_why":"no review is defined for this shape","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Cyber tier only, in both directions. No fallback and no general reviewer; when the cyber tier is short of headroom, stop and report.","card_label":"Codex","fallback_chain":["codex-cyber"],"reviews":[],"local_role":"","warnings":[]}
 ## changelog-draft  exit=0
 shape: changelog-draft
-recommended: claude-haiku (put Agent = Claude on the card)
-why: ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)
-required review: claude-sonnet: ready (independent reviewer)
-reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
-chain: ollama -> claude-haiku
+recommended: nobody (private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work)
+skipped: ollama (instance-a: unreachable)
+skipped: ollama (instance-b: not a general endpoint)
+skipped: antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)
+note: Cloud fallback requires explicit --data-class public or internal; private and sensitive drafts stay local.
+chain: ollama -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## changelog-draft --json exit=0
-{"shape":"changelog-draft","agent":"claude-haiku","why":"ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)"],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Claude","fallback_chain":["ollama","claude-haiku"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"}],"local_role":"general","warnings":[]}
+{"shape":"changelog-draft","agent":null,"why":"private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)","antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Cloud fallback requires explicit --data-class public or internal; private and sensitive drafts stay local.","card_label":"","fallback_chain":["ollama","antigravity"],"reviews":[],"local_role":"","warnings":[]}
 ## ci-log-summary  exit=0
 shape: ci-log-summary
-recommended: claude-haiku (put Agent = Claude on the card)
-why: ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)
-required review: claude-sonnet: ready (independent reviewer)
-reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
-chain: ollama -> claude-haiku
+recommended: nobody (private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work)
+skipped: ollama (instance-a: unreachable)
+skipped: ollama (instance-b: not a general endpoint)
+skipped: antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)
+note: Cloud fallback applies only with explicit --data-class public or internal; private and sensitive logs stay local even during Ollama outages.
+chain: ollama -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## ci-log-summary --json exit=0
-{"shape":"ci-log-summary","agent":"claude-haiku","why":"ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)"],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Claude","fallback_chain":["ollama","claude-haiku"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"}],"local_role":"general","warnings":[]}
+{"shape":"ci-log-summary","agent":null,"why":"private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)","antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Cloud fallback applies only with explicit --data-class public or internal; private and sensitive logs stay local even during Ollama outages.","card_label":"","fallback_chain":["ollama","antigravity"],"reviews":[],"local_role":"","warnings":[]}
 ## decision  exit=0
 shape: decision
 recommended: maintainer (put Agent = You on the card)
@@ -40,125 +42,125 @@ safo route only recommends: the lead sets the card and hands the work out.
 {"shape":"decision","agent":"maintainer","why":"first in the chain with headroom (maintainer)","skipped":[],"reviewer":null,"reviewer_why":"no review is defined for this shape","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"The lead frames the options and recommends; the maintainer decides. Opus only with the maintainer's OK and the reason stated.","card_label":"You","fallback_chain":["maintainer"],"reviews":[],"local_role":"","warnings":[]}
 ## docs-proofread  exit=0
 shape: docs-proofread
-recommended: claude-haiku (put Agent = Claude on the card)
-why: ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)
-required review: claude-sonnet: ready (independent reviewer)
-reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
-chain: ollama -> claude-haiku
+recommended: nobody (private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work)
+skipped: ollama (instance-a: unreachable)
+skipped: ollama (instance-b: not a general endpoint)
+skipped: antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)
+note: Cloud fallback requires explicit --data-class public or internal; private and sensitive docs stay local.
+chain: ollama -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## docs-proofread --json exit=0
-{"shape":"docs-proofread","agent":"claude-haiku","why":"ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)"],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Claude","fallback_chain":["ollama","claude-haiku"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"}],"local_role":"general","warnings":[]}
+{"shape":"docs-proofread","agent":null,"why":"private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)","antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Cloud fallback requires explicit --data-class public or internal; private and sensitive docs stay local.","card_label":"","fallback_chain":["ollama","antigravity"],"reviews":[],"local_role":"","warnings":[]}
 ## duplicate-issue-search  exit=0
 shape: duplicate-issue-search
-recommended: claude-haiku (put Agent = Claude on the card)
-why: ollama (instance-a: not a embedding endpoint); ollama (instance-b: unreachable)
-required review: claude-sonnet: ready (independent reviewer)
-reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
-chain: ollama -> claude-haiku
+recommended: nobody (private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work)
+skipped: ollama (instance-a: not a embedding endpoint)
+skipped: ollama (instance-b: unreachable)
+skipped: antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)
+note: Cloud fallback requires explicit --data-class public or internal; private and sensitive searches stay local.
+chain: ollama -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## duplicate-issue-search --json exit=0
-{"shape":"duplicate-issue-search","agent":"claude-haiku","why":"ollama (instance-a: not a embedding endpoint); ollama (instance-b: unreachable)","skipped":["ollama (instance-a: not a embedding endpoint)","ollama (instance-b: unreachable)"],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Claude","fallback_chain":["ollama","claude-haiku"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"}],"local_role":"embedding","warnings":[]}
+{"shape":"duplicate-issue-search","agent":null,"why":"private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work","skipped":["ollama (instance-a: not a embedding endpoint)","ollama (instance-b: unreachable)","antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Cloud fallback requires explicit --data-class public or internal; private and sensitive searches stay local.","card_label":"","fallback_chain":["ollama","antigravity"],"reviews":[],"local_role":"","warnings":[]}
 ## integration-code  exit=0
 shape: integration-code
-recommended: claude-sonnet (put Agent = Claude on the card)
-why: first in the chain with headroom (claude-sonnet, codex)
-required review: codex: ready (independent reviewer)
-required review: claude-sonnet: unavailable (same as the author)
-reviewer: codex (a fresh reviewer: not the author, with headroom)
-note: Manual lead policy, not read by `safo route`. At weekly Claude pace 0.9x or higher, specified implementer work goes to Codex first; below 0.9x, Sonnet remains first. The temporary Codex-for-all override ended on 2026-11-28.
-chain: claude-sonnet -> codex
+recommended: codex (put Agent = Codex on the card)
+why: first in the chain with headroom (codex, antigravity)
+required review: antigravity: ready (independent reviewer)
+required review: codex: unavailable (same as the author)
+reviewer: antigravity (a fresh reviewer: not the author, with headroom)
+chain: codex -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## integration-code --json exit=0
-{"shape":"integration-code","agent":"claude-sonnet","why":"first in the chain with headroom (claude-sonnet, codex)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Manual lead policy, not read by `safo route`. At weekly Claude pace 0.9x or higher, specified implementer work goes to Codex first; below 0.9x, Sonnet remains first. The temporary Codex-for-all override ended on 2026-11-28.","card_label":"Claude","fallback_chain":["claude-sonnet","codex"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"},{"reviewer":"claude-sonnet","available":false,"reason":"same as the author"}],"local_role":"","warnings":[]}
+{"shape":"integration-code","agent":"codex","why":"first in the chain with headroom (codex, antigravity)","skipped":[],"reviewer":"antigravity","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Codex","fallback_chain":["codex","antigravity"],"reviews":[{"reviewer":"antigravity","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":false,"reason":"same as the author"}],"local_role":"","warnings":[]}
 ## issue-triage  exit=0
 shape: issue-triage
-recommended: claude-haiku (put Agent = Claude on the card)
-why: ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)
-required review: claude-sonnet: ready (independent reviewer)
-reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
-note: Only field values a reviewer checked are applied, never the draft's verdicts.
-chain: ollama -> claude-haiku
+recommended: nobody (private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work)
+skipped: ollama (instance-a: unreachable)
+skipped: ollama (instance-b: not a general endpoint)
+skipped: antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)
+note: Only field values a reviewer checked are applied, never the draft's verdicts. Cloud fallback requires explicit --data-class public or internal; private and sensitive issues stay local.
+chain: ollama -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## issue-triage --json exit=0
-{"shape":"issue-triage","agent":"claude-haiku","why":"ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)"],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Only field values a reviewer checked are applied, never the draft's verdicts.","card_label":"Claude","fallback_chain":["ollama","claude-haiku"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"}],"local_role":"general","warnings":[]}
+{"shape":"issue-triage","agent":null,"why":"private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)","antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Only field values a reviewer checked are applied, never the draft's verdicts. Cloud fallback requires explicit --data-class public or internal; private and sensitive issues stay local.","card_label":"","fallback_chain":["ollama","antigravity"],"reviews":[],"local_role":"","warnings":[]}
 ## ops-runbook  exit=0
 shape: ops-runbook
-recommended: claude-sonnet (put Agent = Claude on the card)
-why: first in the chain with headroom (claude-sonnet)
+recommended: antigravity (put Agent = Gemini on the card)
+why: first in the chain with headroom (antigravity)
 required review: codex: ready (independent reviewer)
 reviewer: codex (a fresh reviewer: not the author, with headroom)
-chain: claude-sonnet
+chain: antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## ops-runbook --json exit=0
-{"shape":"ops-runbook","agent":"claude-sonnet","why":"first in the chain with headroom (claude-sonnet)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Claude","fallback_chain":["claude-sonnet"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
+{"shape":"ops-runbook","agent":"antigravity","why":"first in the chain with headroom (antigravity)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Gemini","fallback_chain":["antigravity"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
 ## plan-writing  exit=0
 shape: plan-writing
 recommended: codex (put Agent = Codex on the card)
-why: first in the chain with headroom (codex, claude-sonnet, claude-lead)
-required review: claude-sonnet: ready (independent reviewer)
+why: first in the chain with headroom (codex, antigravity)
+required review: antigravity: ready (independent reviewer)
 required review: codex: unavailable (same as the author)
-reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
-chain: codex -> claude-sonnet -> claude-lead
+reviewer: antigravity (a fresh reviewer: not the author, with headroom)
+chain: codex -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## plan-writing --json exit=0
-{"shape":"plan-writing","agent":"codex","why":"first in the chain with headroom (codex, claude-sonnet, claude-lead)","skipped":[],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Codex","fallback_chain":["codex","claude-sonnet","claude-lead"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":false,"reason":"same as the author"}],"local_role":"","warnings":[]}
+{"shape":"plan-writing","agent":"codex","why":"first in the chain with headroom (codex, antigravity)","skipped":[],"reviewer":"antigravity","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Codex","fallback_chain":["codex","antigravity"],"reviews":[{"reviewer":"antigravity","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":false,"reason":"same as the author"}],"local_role":"","warnings":[]}
 ## project-retrieval  exit=0
 shape: project-retrieval
 recommended: rag (put Agent = RAG on the card)
-why: first in the chain with headroom (rag, claude-haiku)
-required review: claude-sonnet: ready (independent reviewer)
-reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
-note: RAG returns sources, not verdicts. Claude reads the passages and answers; the answer is checked against the source, never taken from the retrieval alone.
-chain: rag -> claude-haiku
+why: first in the chain with headroom (rag, antigravity)
+required review: codex: unavailable (private material stays local (pass --data-class public or internal for cloud review))
+reviewer: nobody (private material stays local: review locally or pass --data-class public for non-sensitive work)
+note: RAG returns sources, not verdicts. The reviewer checks the passages and answers. The answer is checked against the source, never taken from the retrieval alone.
+chain: rag -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## project-retrieval --json exit=0
-{"shape":"project-retrieval","agent":"rag","why":"first in the chain with headroom (rag, claude-haiku)","skipped":[],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"RAG returns sources, not verdicts. Claude reads the passages and answers; the answer is checked against the source, never taken from the retrieval alone.","card_label":"RAG","fallback_chain":["rag","claude-haiku"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
+{"shape":"project-retrieval","agent":"rag","why":"first in the chain with headroom (rag, antigravity)","skipped":[],"reviewer":null,"reviewer_why":"private material stays local: review locally or pass --data-class public for non-sensitive work","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"RAG returns sources, not verdicts. The reviewer checks the passages and answers. The answer is checked against the source, never taken from the retrieval alone.","card_label":"RAG","fallback_chain":["rag","antigravity"],"reviews":[{"reviewer":"codex","available":false,"reason":"private material stays local (pass --data-class public or internal for cloud review)"}],"local_role":"","warnings":[]}
 ## prompt-language-for-local-llm  exit=0
 shape: prompt-language-for-local-llm
 recommended: chatgpt (put Agent = ChatGPT on the card)
-why: first in the chain with headroom (chatgpt, claude-sonnet)
-required review: claude-sonnet: ready (independent reviewer)
+why: first in the chain with headroom (chatgpt, antigravity)
+required review: codex: ready (independent reviewer)
 required review: maintainer: ready (independent reviewer)
-reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
-note: Ollama runs the generation, ChatGPT authors the wording, Claude integrates it as data and measures the local output (repetition, adherence), and the maintainer approves public copy.
-chain: chatgpt -> claude-sonnet
+reviewer: codex (a fresh reviewer: not the author, with headroom)
+note: Ollama runs the generation, ChatGPT authors the wording, Codex integrates it as data and measures the local output (repetition, adherence), and the maintainer approves public copy.
+chain: chatgpt -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## prompt-language-for-local-llm --json exit=0
-{"shape":"prompt-language-for-local-llm","agent":"chatgpt","why":"first in the chain with headroom (chatgpt, claude-sonnet)","skipped":[],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Ollama runs the generation, ChatGPT authors the wording, Claude integrates it as data and measures the local output (repetition, adherence), and the maintainer approves public copy.","card_label":"ChatGPT","fallback_chain":["chatgpt","claude-sonnet"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"},{"reviewer":"maintainer","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
+{"shape":"prompt-language-for-local-llm","agent":"chatgpt","why":"first in the chain with headroom (chatgpt, antigravity)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Ollama runs the generation, ChatGPT authors the wording, Codex integrates it as data and measures the local output (repetition, adherence), and the maintainer approves public copy.","card_label":"ChatGPT","fallback_chain":["chatgpt","antigravity"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"},{"reviewer":"maintainer","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
 ## prose-in-voice  exit=0
 shape: prose-in-voice
 recommended: chatgpt (put Agent = ChatGPT on the card)
-why: first in the chain with headroom (chatgpt, claude-sonnet)
+why: first in the chain with headroom (chatgpt, codex)
 required review: maintainer: ready (independent reviewer)
 reviewer: maintainer (a fresh reviewer: not the author, with headroom)
-note: The maintainer's judgment from his own use, not a benchmark. The voice rules have been exported and used through Codex since 2026-11-08. Claude Sonnet with the skill is the fallback. A draft until the maintainer approves it. For public README or docs prose, technical-docs owns the technical correctness and only the voice pass is this shape.
-chain: chatgpt -> claude-sonnet
+note: The maintainer's judgment from his own use, not a benchmark. The voice rules have been exported and used through Codex since 2026-11-08. Codex with the skill is the fallback. A draft until the maintainer approves it. For public README or docs prose, technical-docs owns the technical correctness and only the voice pass is this shape.
+chain: chatgpt -> codex
 safo route only recommends: the lead sets the card and hands the work out.
 ## prose-in-voice --json exit=0
-{"shape":"prose-in-voice","agent":"chatgpt","why":"first in the chain with headroom (chatgpt, claude-sonnet)","skipped":[],"reviewer":"maintainer","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"The maintainer's judgment from his own use, not a benchmark. The voice rules have been exported and used through Codex since 2026-11-08. Claude Sonnet with the skill is the fallback. A draft until the maintainer approves it. For public README or docs prose, technical-docs owns the technical correctness and only the voice pass is this shape.","card_label":"ChatGPT","fallback_chain":["chatgpt","claude-sonnet"],"reviews":[{"reviewer":"maintainer","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
+{"shape":"prose-in-voice","agent":"chatgpt","why":"first in the chain with headroom (chatgpt, codex)","skipped":[],"reviewer":"maintainer","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"The maintainer's judgment from his own use, not a benchmark. The voice rules have been exported and used through Codex since 2026-11-08. Codex with the skill is the fallback. A draft until the maintainer approves it. For public README or docs prose, technical-docs owns the technical correctness and only the voice pass is this shape.","card_label":"ChatGPT","fallback_chain":["chatgpt","codex"],"reviews":[{"reviewer":"maintainer","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
 ## public-source-research  exit=0
 shape: public-source-research
 recommended: gemini (put Agent = Gemini on the card)
-why: first in the chain with headroom (gemini, claude-sonnet)
-required review: claude-sonnet: ready (independent reviewer)
+why: first in the chain with headroom (gemini, antigravity)
 required review: codex: ready (independent reviewer)
-reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
+reviewer: codex (a fresh reviewer: not the author, with headroom)
 note: Free tier only, and only for public material: its prompts may be used for training and read by people. A 429 or a spent local quota sends the work to the fallback and never to paid Gemini; paid use is disabled (docs/gemini.md). Every cited claim is checked at its source before it is used.
-chain: gemini -> claude-sonnet
+chain: gemini -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## public-source-research --json exit=0
-{"shape":"public-source-research","agent":"gemini","why":"first in the chain with headroom (gemini, claude-sonnet)","skipped":[],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Free tier only, and only for public material: its prompts may be used for training and read by people. A 429 or a spent local quota sends the work to the fallback and never to paid Gemini; paid use is disabled (docs/gemini.md). Every cited claim is checked at its source before it is used.","card_label":"Gemini","fallback_chain":["gemini","claude-sonnet"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
+{"shape":"public-source-research","agent":"gemini","why":"first in the chain with headroom (gemini, antigravity)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Free tier only, and only for public material: its prompts may be used for training and read by people. A 429 or a spent local quota sends the work to the fallback and never to paid Gemini; paid use is disabled (docs/gemini.md). Every cited claim is checked at its source before it is used.","card_label":"Gemini","fallback_chain":["gemini","antigravity"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
 ## research  exit=0
 shape: research
 recommended: codex (put Agent = Codex on the card)
-why: first in the chain with headroom (codex, claude-sonnet)
-required review: claude-sonnet: ready (independent reviewer)
+why: first in the chain with headroom (codex, antigravity)
+required review: antigravity: ready (independent reviewer)
 required review: codex: unavailable (same as the author)
-reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
-chain: codex -> claude-sonnet
+reviewer: antigravity (a fresh reviewer: not the author, with headroom)
+chain: codex -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## research --json exit=0
-{"shape":"research","agent":"codex","why":"first in the chain with headroom (codex, claude-sonnet)","skipped":[],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Codex","fallback_chain":["codex","claude-sonnet"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":false,"reason":"same as the author"}],"local_role":"","warnings":[]}
+{"shape":"research","agent":"codex","why":"first in the chain with headroom (codex, antigravity)","skipped":[],"reviewer":"antigravity","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Codex","fallback_chain":["codex","antigravity"],"reviews":[{"reviewer":"antigravity","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":false,"reason":"same as the author"}],"local_role":"","warnings":[]}
 ## security-sensitive-code  exit=0
 shape: security-sensitive-code
 recommended: claude-sonnet (put Agent = Claude on the card)
@@ -185,36 +187,36 @@ safo route only recommends: the lead sets the card and hands the work out.
 ## small-mechanical-pr  exit=0
 shape: small-mechanical-pr
 recommended: copilot (put Agent = Copilot on the card)
-why: first in the chain with headroom (copilot, claude-haiku)
-required review: claude-sonnet: ready (independent reviewer)
+why: first in the chain with headroom (copilot, antigravity)
 required review: codex: ready (independent reviewer)
-reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
+required review: antigravity: ready (independent reviewer)
+reviewer: codex (a fresh reviewer: not the author, with headroom)
 headroom unknown for: monthly_percent (not blocking)
-chain: copilot -> claude-haiku
+chain: copilot -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## small-mechanical-pr --json exit=0
-{"shape":"small-mechanical-pr","agent":"copilot","why":"first in the chain with headroom (copilot, claude-haiku)","skipped":[],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":["monthly_percent"],"endpoint":"","model":"","note":"","card_label":"Copilot","fallback_chain":["copilot","claude-haiku"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
+{"shape":"small-mechanical-pr","agent":"copilot","why":"first in the chain with headroom (copilot, antigravity)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":["monthly_percent"],"endpoint":"","model":"","note":"","card_label":"Copilot","fallback_chain":["copilot","antigravity"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"},{"reviewer":"antigravity","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
 ## status-headline  exit=0
 shape: status-headline
-recommended: nobody (every agent in the chain is short of headroom: wait for a reset or ask the maintainer)
+recommended: nobody (private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work)
 skipped: ollama (instance-a: unreachable)
 skipped: ollama (instance-b: not a general endpoint)
 note: Used only if it is one plain line whose numbers are the computed counts; otherwise the template line is posted. It stays local; if it is posted publicly under the maintainer's name it becomes prose-in-voice work instead.
 chain: ollama
 safo route only recommends: the lead sets the card and hands the work out.
 ## status-headline --json exit=0
-{"shape":"status-headline","agent":null,"why":"every agent in the chain is short of headroom: wait for a reset or ask the maintainer","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Used only if it is one plain line whose numbers are the computed counts; otherwise the template line is posted. It stays local; if it is posted publicly under the maintainer's name it becomes prose-in-voice work instead.","card_label":"","fallback_chain":["ollama"],"reviews":[],"local_role":"","warnings":[]}
+{"shape":"status-headline","agent":null,"why":"private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Used only if it is one plain line whose numbers are the computed counts; otherwise the template line is posted. It stays local; if it is posted publicly under the maintainer's name it becomes prose-in-voice work instead.","card_label":"","fallback_chain":["ollama"],"reviews":[],"local_role":"","warnings":[]}
 ## technical-docs  exit=0
 shape: technical-docs
-recommended: claude-sonnet (put Agent = Claude on the card)
-why: first in the chain with headroom (claude-sonnet)
+recommended: antigravity (put Agent = Gemini on the card)
+why: first in the chain with headroom (antigravity)
 required review: codex: ready (independent reviewer)
 reviewer: codex (a fresh reviewer: not the author, with headroom)
-note: When the page is a runbook or procedure someone follows on a live system, ops-runbook wins; it has the same chain. For public README or docs prose, this shape owns the technical correctness with Claude, and only the voice pass is prose-in-voice language work.
-chain: claude-sonnet
+note: When the page is a runbook or procedure someone follows on a live system, ops-runbook wins; it has the same chain. For public README or docs prose, Antigravity drafts the technical content and Codex checks it, and only the voice pass is prose-in-voice language work.
+chain: antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## technical-docs --json exit=0
-{"shape":"technical-docs","agent":"claude-sonnet","why":"first in the chain with headroom (claude-sonnet)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"When the page is a runbook or procedure someone follows on a live system, ops-runbook wins; it has the same chain. For public README or docs prose, this shape owns the technical correctness with Claude, and only the voice pass is prose-in-voice language work.","card_label":"Claude","fallback_chain":["claude-sonnet"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
+{"shape":"technical-docs","agent":"antigravity","why":"first in the chain with headroom (antigravity)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"When the page is a runbook or procedure someone follows on a live system, ops-runbook wins; it has the same chain. For public README or docs prose, Antigravity drafts the technical content and Codex checks it, and only the voice pass is prose-in-voice language work.","card_label":"Gemini","fallback_chain":["antigravity"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
 ## threat-model  exit=0
 shape: threat-model
 recommended: claude-sonnet (put Agent = Claude on the card)
@@ -228,13 +230,13 @@ safo route only recommends: the lead sets the card and hands the work out.
 {"shape":"threat-model","agent":"claude-sonnet","why":"first in the chain with headroom (claude-sonnet)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Opus only with the maintainer's OK and the reason stated. Codex reviews, so it never drafts. The file's shape is checked by git-your-ship-together's threat-model workflow; whether it is true of the system is a person's call.","card_label":"Claude","fallback_chain":["claude-sonnet"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
 ## well-specified-code  exit=0
 shape: well-specified-code
-recommended: claude-haiku (put Agent = Claude on the card)
-why: first in the chain with headroom (claude-haiku, claude-sonnet)
-required review: claude-sonnet: ready (independent reviewer)
-required review: codex: ready (independent reviewer)
-reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
-note: Haiku transcribes the plan's code exactly, its bugs included, so the review reads the plan's code as well.
-chain: claude-haiku -> claude-sonnet
+recommended: codex (put Agent = Codex on the card)
+why: first in the chain with headroom (codex, antigravity)
+required review: antigravity: ready (independent reviewer)
+required review: codex: unavailable (same as the author)
+reviewer: antigravity (a fresh reviewer: not the author, with headroom)
+note: Review both the plan and the implementation.
+chain: codex -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## well-specified-code --json exit=0
-{"shape":"well-specified-code","agent":"claude-haiku","why":"first in the chain with headroom (claude-haiku, claude-sonnet)","skipped":[],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Haiku transcribes the plan's code exactly, its bugs included, so the review reads the plan's code as well.","card_label":"Claude","fallback_chain":["claude-haiku","claude-sonnet"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
+{"shape":"well-specified-code","agent":"codex","why":"first in the chain with headroom (codex, antigravity)","skipped":[],"reviewer":"antigravity","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Review both the plan and the implementation.","card_label":"Codex","fallback_chain":["codex","antigravity"],"reviews":[{"reviewer":"antigravity","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":false,"reason":"same as the author"}],"local_role":"","warnings":[]}
