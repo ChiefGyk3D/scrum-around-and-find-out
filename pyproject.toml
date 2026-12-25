@@ -85,9 +85,6 @@ mypy_path = "src:tests:packaging"
 files = ["src", "tests", "packaging"]
 python_version = "3.11"
 
-[tool.coverage.run]
-core = "sysmon"
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "tests", "packaging"]

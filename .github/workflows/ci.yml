@@ -45,7 +45,8 @@ jobs:
       # -n auto --dist=worksteal: pytest-xdist, one worker per core with work-stealing to avoid slow-file tail skew;
       # coverage is combined across workers by pytest-cov.
       # Do NOT enable skip-docs-only: true here: tests/test_privacy.py and docs tests read README.md and docs/*.md.
-      test-command: pytest -n auto --dist=worksteal --cov=safo --cov-report=xml
+      # COVERAGE_CORE=sysmon is set here in CI (Python 3.12-3.14 only), not in pyproject.toml, because coverage.py 7.11.1+ raises ConfigError for sysmon on Python 3.11.
+      test-command: COVERAGE_CORE=sysmon pytest -n auto --dist=worksteal --cov=safo --cov-report=xml
       lint-install-command: pip install --require-hashes -r requirements-dev.txt
       lint-command: |
         ruff check .
