@@ -66,7 +66,7 @@ def _model_primitive_functions(root: Path = SOURCE) -> set[tuple[str, str]]:
             )
             call = (
                 ast.get_source_segment(source, node) or ""
-                if name in {"_request", "request", "send", "VendorRequest"}
+                if name in {"_request", "request", "_send", "send", "VendorRequest"}
                 else ""
             )
             imported_generate = any(
@@ -80,7 +80,17 @@ def _model_primitive_functions(root: Path = SOURCE) -> set[tuple[str, str]]:
                 or (name == "generate" and imported_generate)
                 or (name == "_run_cmd" and module in {"safo.localeval", "safo.evalcanary"})
                 or (name == "VendorRequest" and module == "safo.broker.vendor")
-                or any(marker in call for marker in ("/api/generate", ":generateContent", ".transport.send("))
+                or any(
+                    marker in call
+                    for marker in ("/api/generate", "/v1/chat/completions", ":generateContent", ".transport.send(")
+                )
+                or (
+                    name == "_send"
+                    and any(
+                        kw.arg == "operation" and isinstance(kw.value, ast.Constant) and kw.value.value == "generate"
+                        for kw in node.keywords
+                    )
+                )
             )
             if not primitive:
                 continue
@@ -90,6 +100,20 @@ def _model_primitive_functions(root: Path = SOURCE) -> set[tuple[str, str]]:
                 parent = parents[parent]
                 if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     names.append(parent.name)
+            # Only the native, prompt-free unload operation shares a generation URL.
+            if (
+                module == "safo.ollama"
+                and names == ["unload"]
+                and name == "_send"
+                and len(node.args) == 4
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "/api/generate"
+                and any(
+                    kw.arg == "operation" and isinstance(kw.value, ast.Constant) and kw.value.value == "unload"
+                    for kw in node.keywords
+                )
+            ):
+                continue
             if names:
                 found.add((module, ".".join(reversed(names))))
     return found
@@ -110,6 +134,19 @@ def test_new_call_in_registered_module_but_unregistered_function_fails(tmp_path:
     (package / "sample.py").write_text("def registered():\n    call_local()\n\ndef surprise():\n    call_local()\n")
     with pytest.raises(AssertionError):
         _assert_inventory(package, {("safo.sample", "registered")})
+
+
+@pytest.mark.parametrize("path", ["/api/generate", "/v1/chat/completions"])
+def test_generation_inventory_excludes_only_native_unload(tmp_path: Path, path: str) -> None:
+    package = tmp_path / "safo"
+    package.mkdir()
+    (package / "ollama.py").write_text(
+        'def unload():\n    _send(endpoint, "/api/generate", data, timeout, operation="unload")\n'
+        f'def unexpected():\n    _send(endpoint, "{path}", data, timeout, operation="generate")\n'
+        f'def raw():\n    _request("{path}", data=data, timeout=timeout)\n'
+        f'def mislabeled():\n    _send(endpoint, "{path}", data, timeout, operation="unload")\n'
+    )
+    _assert_inventory(package, {("safo.ollama", name) for name in ("unexpected", "raw", "mislabeled")})
 
 
 def test_stale_registered_function_fails(tmp_path: Path) -> None:

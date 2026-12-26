@@ -21,7 +21,7 @@ from safo.errors import SafoError
 from safo.localfiles import load_agents_for
 from safo.modelout import ModelOutputRejected, closed_label
 from safo.ollama import build_guarded_prompt, generate, guard_context, probe
-from safo.routing import probes_by_id, resolve_endpoint
+from safo.routing import model_matches, probes_by_id, resolve_endpoint
 from safo.statusgroups import PROSE_CLAUSES, Groups
 
 SHAPE = "status-headline"
@@ -63,7 +63,7 @@ def local_headline(env: Mapping[str, str], args: argparse.Namespace, groups: Gro
         agent = next((doc.agent(a) for a in shape.chain if doc.agent(a).kind == "ollama"), None)
         if agent is None:
             return None
-        probes = probes_by_id([probe(e) for e in agent.endpoints])  # two GETs each; never a generate
+        probes = probes_by_id([probe(e) for e in agent.endpoints])
         endpoint, model, _ = resolve_endpoint(agent, shape, probes)
         if endpoint is None:
             return None
@@ -75,10 +75,12 @@ def local_headline(env: Mapping[str, str], args: argparse.Namespace, groups: Gro
             prompt_for(groups, loaded_ctx),
             think=False,
             num_ctx=num_ctx,
-            timeout=TIMEOUT_SECONDS,
+            timeout=endpoint.timeout_seconds or TIMEOUT_SECONDS,
             keep_alive=endpoint.keep_alive_for(model),
         )
     except (SafoError, OSError, TimeoutError, UnicodeError, ValueError):
+        return None
+    if not model_matches(endpoint, model, answer.model):
         return None
     # Validate the entire response. Embedded CR/LF, quoting and Markdown are not removed.
     try:
