@@ -27,6 +27,9 @@ from safo.trust import TooLargeError, read_trusted_regular_file
 
 KINDS = ("claude", "codex", "copilot", "chatgpt", "ollama", "rag", "gemini", "human")
 ROLES = ("general", "embedding", "guard")
+BACKENDS = ("ollama", "llama-cpp", "llama-swap")
+MAX_ENDPOINT_TIMEOUT_SECONDS = 3600
+DEFAULT_CHAT_TEMPLATE_KWARGS = (("enable_thinking", False),)
 METERS = ("five_hour", "weekly", "monthly_percent")
 
 # The agents that may go without a profile while profiles are rolled out, and the day that stops. Both live here, in
@@ -44,7 +47,7 @@ PROMOTION_BOUNDS = {"min_outcomes": (3, 1000), "min_distinct_dates": (1, 30), "w
 
 @dataclass(frozen=True)
 class Endpoint:
-    """One Ollama server. The URL comes from configuration; a real one lives in a git-ignored local file."""
+    """One local inference server. Its URL lives in a git-ignored local file."""
 
     id: str
     url: str = field(repr=False)
@@ -60,6 +63,11 @@ class Endpoint:
     # allowed beside the protected residents, loaded when asked for and unloaded after keep_alive; never resident
     on_demand_models: tuple[str, ...] = ()
     keep_alive: str = ""
+    backend: str = "ollama"
+    unload_path: str = "/unload"
+    chat_template_kwargs: tuple[tuple[str, bool], ...] = DEFAULT_CHAT_TEMPLATE_KWARGS
+    reasoning_effort: str = ""
+    timeout_seconds: int = 0
 
     def loaded_ctx(self, model: str) -> int | None:
         return next((n for name, n in self.loaded_num_ctx if name == model), None)
@@ -321,6 +329,11 @@ def _strings(r: Reader, value: object, path: str) -> tuple[str, ...]:
     return tuple(r.string(x, f"{path}[{i}]") for i, x in enumerate(r.seq(value if value is not None else [], path)))
 
 
+def valid_unload_path(value: object) -> bool:
+    """Only plain path segments under the configured endpoint, with no URL escapes or traversal."""
+    return isinstance(value, str) and len(value) <= 256 and re.fullmatch(r"(/[A-Za-z0-9_-]+)+", value) is not None
+
+
 def _endpoints(r: Reader, value: object, path: str) -> tuple[Endpoint, ...]:
     out: list[Endpoint] = []
     for i, raw in enumerate(r.seq(value if value is not None else [], path)):
@@ -340,10 +353,46 @@ def _endpoints(r: Reader, value: object, path: str) -> tuple[Endpoint, ...]:
                 "keep_alive",
                 "think",
                 "shared_with_production",
+                "backend",
+                "unload_path",
+                "chat_template_kwargs",
+                "reasoning_effort",
+                "timeout_seconds",
                 "note",
             },
             {"id", "url", "roles", "models", "num_ctx_max"},
         )
+        backend = r.choice_bounded(m.get("backend", "ollama"), f"{p}.backend", BACKENDS)
+        if "unload_path" in m and backend != "llama-swap":
+            raise r.fail(f"{p}.unload_path", "only llama-swap supports an unload path")
+        unload_path = m.get("unload_path", "/unload")
+        if not valid_unload_path(unload_path):
+            raise r.fail(f"{p}.unload_path", "expected a plain path such as /unload")
+        unsupported = (
+            ("chat_template_kwargs", "reasoning_effort") if backend == "ollama" else ("on_demand_models", "keep_alive")
+        )
+        for key in unsupported:
+            if key in m:
+                raise r.fail(f"{p}.{key}", f"unsupported for {backend}")
+        kwargs = r.mapping(
+            m.get("chat_template_kwargs", dict(DEFAULT_CHAT_TEMPLATE_KWARGS)),
+            f"{p}.chat_template_kwargs",
+            {"enable_thinking", "thinking"},
+            bounded=True,
+        )
+        for key, flag in kwargs.items():
+            if not isinstance(flag, bool):
+                raise r.fail(f"{p}.chat_template_kwargs.{key}", "expected true or false")
+        if len(set(kwargs.values())) > 1:
+            raise r.fail(f"{p}.chat_template_kwargs", "thinking flags must agree")
+        effort = ""
+        if "reasoning_effort" in m:
+            effort = r.choice_bounded(m["reasoning_effort"], f"{p}.reasoning_effort", ("none", "low", "medium", "high"))
+        timeout = 0
+        if "timeout_seconds" in m:
+            timeout = r.integer(m["timeout_seconds"], f"{p}.timeout_seconds", minimum=1)
+            if timeout > MAX_ENDPOINT_TIMEOUT_SECONDS:
+                raise r.fail(f"{p}.timeout_seconds", f"expected at most {MAX_ENDPOINT_TIMEOUT_SECONDS} seconds")
         url = r.string(m["url"], f"{p}.url")
         try:
             parts = urlsplit(url)
@@ -371,6 +420,8 @@ def _endpoints(r: Reader, value: object, path: str) -> tuple[Endpoint, ...]:
             r.choice(role, f"{p}.roles[{j}]", ROLES)
         models = _strings(r, m["models"], f"{p}.models")
         protected = _strings(r, m.get("protected_models"), f"{p}.protected_models")
+        if backend == "llama-swap" and protected:
+            raise r.fail(f"{p}.protected_models", "automatic model swaps can evict protected models")
         if not models:
             raise r.fail(f"{p}.models", "needs at least one model")
         on_demand = _strings(r, m.get("on_demand_models"), f"{p}.on_demand_models")
@@ -406,10 +457,12 @@ def _endpoints(r: Reader, value: object, path: str) -> tuple[Endpoint, ...]:
                 "with: any other value reloads it and can evict a resident",
             )
         flags = {}
-        for key in ("think", "shared_with_production"):
-            flags[key] = m.get(key, False)
+        for key, default in (("think", any(kwargs.values())), ("shared_with_production", False)):
+            flags[key] = m.get(key, default)
             if not isinstance(flags[key], bool):
                 raise r.fail(f"{p}.{key}", "expected true or false")
+        if backend == "llama-swap" and flags["shared_with_production"]:
+            raise r.fail(f"{p}.shared_with_production", "automatic model swaps require a dedicated endpoint")
         out.append(
             Endpoint(
                 r.string(m["id"], f"{p}.id"),
@@ -424,6 +477,11 @@ def _endpoints(r: Reader, value: object, path: str) -> tuple[Endpoint, ...]:
                 loaded,
                 on_demand,
                 keep_alive,
+                backend=backend,
+                unload_path=unload_path,
+                chat_template_kwargs=tuple(kwargs.items()),
+                reasoning_effort=effort,
+                timeout_seconds=timeout,
             )
         )
     ids = [e.id for e in out]

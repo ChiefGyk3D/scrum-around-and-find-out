@@ -54,7 +54,7 @@ checks for exactly that.
 A home server is not always reachable: it is there on the home network and may not be elsewhere. SAFO handles this without
 guessing:
 
-- `safo usage` probes each configured endpoint **read-only**: `GET /api/tags` and `GET /api/ps` with a 3-second timeout. It
+- `safo usage` probes each Ollama endpoint **read-only** with `GET /api/tags` and `GET /api/ps` with a 3-second timeout. It
   never calls the generate endpoint, so a probe can never load a model.
 - `safo route` uses the local agent only when the probe finds it reachable, and falls back to a named Claude model
   otherwise.
@@ -65,7 +65,100 @@ guessing:
   live in a local, git-ignored override file. The privacy check fails on carrier-grade (VPN) addresses and on remote-access
   product names; see [Privacy check](privacy.md).
 
-## The dispatch guard
+## Using llama.cpp and llama-swap
+
+Keep the existing `ollama` agent and select the protocol on each endpoint. Omitting `backend` retains Ollama.
+This example replaces the endpoint list in the private `agents.local.yaml` override. Keep only the servers
+you run and include any existing endpoints you still need. Use the exact model aliases advertised by each server.
+Replace `<loopback>` with a numeric loopback address in each example. Use the server root URL without `/v1`.
+
+```yaml
+agents:
+  ollama:
+    endpoints:
+      - id: direct
+        backend: llama-cpp
+        url: http://<loopback>:8081
+        roles: [general]
+        models: [small-4b-agent]
+        num_ctx_max: 8192
+        loaded_num_ctx: {small-4b-agent: 8192}
+      - id: swap
+        backend: llama-swap
+        url: http://<loopback>:8080
+        roles: [general]
+        models: [small-4b-agent]
+        num_ctx_max: 8192
+        loaded_num_ctx: {small-4b-agent: 8192}
+        chat_template_kwargs: {enable_thinking: false}
+        timeout_seconds: 300
+        unload_path: /unload
+```
+
+SAFO probes `GET /health` and `GET /v1/models`, plus `GET /running` on llama-swap, within one three-second
+deadline. Generation uses `POST /v1/chat/completions`. A failed probe can route to another eligible endpoint.
+SAFO does not resend a submitted prompt on failure. Keep inference and management listeners on loopback where
+possible. Use a dedicated swap instance because loading a model can evict another. SAFO rejects swap endpoints
+with protected models or production sharing. Only Ollama supports `on_demand_models` and `keep_alive`.
+
+For either llama backend, choose the boolean template key your model understands, `enable_thinking` (default
+false) or `thinking`. Set `chat_template_kwargs: {}` to omit template flags. An explicit `think` overrides the
+template default. The effective default must match the agent profile. Only set `reasoning_effort` if the server
+supports it. SAFO accepts `none`, `low`, `medium` or `high` and omits the field by default. If thinking is
+enabled, SAFO omits a configured `none` to avoid conflicting instructions.
+
+Both running and cold models need a live `context_length` or a verified per-model size in `loaded_num_ctx`.
+SAFO skips models with an unknown window even when you supply `--num-ctx`.
+Set `timeout_seconds` to 1 through 3600 whole seconds for generation and unload. An explicit `--timeout`
+takes precedence and must be positive and at most 3600 seconds.
+
+### Server templates
+
+These examples use a single slot. Choose a local GGUF file and check your build's options and API support.
+The direct server uses these launch arguments.
+
+```text
+llama-server --host <loopback> --port 8081 --model /models/model.gguf --alias small-4b-agent --ctx-size 8192 --parallel 1
+```
+
+For automatic loading, put this model entry in the swap configuration. Keep the literal `${PORT}` for
+llama-swap to fill in. Bind the proxy itself to loopback with `-listen <loopback>:8080`.
+
+```yaml
+models:
+  small-4b-agent:
+    cmd: >
+      llama-server --host <loopback> --port ${PORT}
+      --model /models/model.gguf --alias small-4b-agent
+      --ctx-size 8192 --parallel 1
+```
+
+Check the installed swap version's management API before enabling unload. Preview a single model with
+`safo --dry-run local unload --endpoint swap --model small-4b-agent`. Without `--dry-run`, SAFO sends an
+empty POST to `/api/models/unload/<model>`. A failed request never falls back to global unload.
+
+**Omitting `--model` unloads all models on the swap instance.** SAFO sends an empty POST to
+`/unload` by default. Only HTTP 405 on global unload triggers a retry with GET under the same deadline.
+Override `unload_path` only for a compatible route on that instance. A path starts
+with a slash and contains only slash-separated letters, digits, underscores and hyphens (256 characters total).
+Preview with `safo --dry-run local unload --endpoint swap`. Ollama requires a model name.
+SAFO refuses manual unload on direct llama.cpp servers.
+
+### Sizing context and memory
+
+Set `num_ctx_max` to the usable context per slot. Pin each model's verified per-slot size in `loaded_num_ctx`
+when the server may omit its context length.
+The llama server sets the actual window at launch. Validate it at the intended concurrency and leave room
+for the chat template, reply and inference buffers. Start with one slot and a modest window, then measure
+peak memory and latency on representative prompts before increasing either concurrency or context.
+
+- Longer contexts grow the key/value (KV) cache. If memory is tight, try `--cache-type-k q8_0 --cache-type-v q8_0`
+  on a compatible build. Compare memory, speed and answer quality against the default precision before adopting it.
+- For mixture-of-experts (MoE) models, `--n-cpu-moe N` keeps expert weights for the first N layers in system
+  RAM. `--cpu-moe` keeps all experts there. This frees device memory but can slow generation and increase
+  system memory pressure. Leave RAM for other services, check for paging and measure both cold and warm calls.
+
+## The Ollama dispatch guard
 
 The dangerous failure is not a wrong answer but eviction. A GPU shared with other services keeps its models resident, and
 Ollama loads a new model when a request names a different model **or the same model with a different context size**, which
@@ -98,7 +191,7 @@ supplies it) and the `num_ctx` they send, so a larger live window never lets thr
 unknown window fails closed rather than assuming a larger one. The `num_ctx` sent to Ollama remains the exact configured
 loaded value because changing it can reload and evict a resident model.
 
-Every local call goes through `llm-local`, the maintainer's own wrapper around the Ollama endpoint. It lives in the
+Wrapper-based workflows use `llm-local`, the maintainer's own wrapper around the Ollama endpoint. It lives in the
 maintainer's dotfiles, not in this repository; the details below are what its code and `--help` say, and the
 repository reads its log (`safo local report`, `safo spend`, `safo-eval`, `safo-draft`).
 

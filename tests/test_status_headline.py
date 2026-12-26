@@ -116,7 +116,9 @@ def test_a_closed_label_is_validated_by_the_shared_model_output_boundary(
         seen.append((value, allowed))
         return real(value, allowed)
 
-    endpoint = SimpleNamespace(id="e1", ctx_for=lambda _model: 8192, keep_alive_for=lambda _model: None)
+    endpoint = SimpleNamespace(
+        id="e1", backend="ollama", timeout_seconds=0, ctx_for=lambda _model: 8192, keep_alive_for=lambda _model: None
+    )
     agent = SimpleNamespace(kind="ollama", endpoints=())
     document = SimpleNamespace(
         shape=lambda _name: SimpleNamespace(chain=("local",)),
@@ -127,7 +129,9 @@ def test_a_closed_label_is_validated_by_the_shared_model_output_boundary(
         headline, "probes_by_id", lambda _probes: {"e1": SimpleNamespace(context_for=lambda _model: 8192)}
     )
     monkeypatch.setattr(headline, "resolve_endpoint", lambda *_args: (endpoint, "model", ""))
-    monkeypatch.setattr(headline, "generate", lambda *_args, **_kwargs: SimpleNamespace(response="A steady week."))
+    monkeypatch.setattr(
+        headline, "generate", lambda *_args, **_kwargs: SimpleNamespace(response="A steady week.", model="model")
+    )
     monkeypatch.setattr(headline, "closed_label", recording)
     groups = Groups(dt.date(2026, 10, 6), (), (), (), ())
     assert headline.local_headline({"HOME": "/private"}, argparse.Namespace(), groups) == "A steady week."

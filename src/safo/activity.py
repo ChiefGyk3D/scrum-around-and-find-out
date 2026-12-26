@@ -367,7 +367,7 @@ class OllamaSnap:
 
 
 def _endpoint_urls(env: Mapping[str, str], home: str) -> list[str]:
-    """Only $LLM_LOCAL_URL or an endpoint of the agents config; nothing is ever assumed."""
+    """Only $LLM_LOCAL_URL or a configured native Ollama endpoint."""
     from safo import netguard
 
     def sound(url: str) -> bool:
@@ -407,7 +407,7 @@ def _endpoint_urls(env: Mapping[str, str], home: str) -> list[str]:
     if not path.exists():
         return []
     doc = load_agents_merged(path, local if local.exists() else None)
-    urls = [e.url.rstrip("/") for a in doc.agents if a.kind == "ollama" for e in a.endpoints]
+    urls = [e.url.rstrip("/") for a in doc.agents if a.kind == "ollama" for e in a.endpoints if e.backend == "ollama"]
     return [u for u in dict.fromkeys(urls) if sound(u)]
 
 

@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A small Ollama client: a read-only probe, and one native generate call.
+"""Local-only Ollama, llama.cpp and llama-swap requests over one pinned transport.
 
-The probe asks `GET /api/tags` (what is installed) and `GET /api/ps` (what is loaded) and nothing else, with a short
-timeout. It never calls `/api/generate`, so it can never load a model and evict a resident one. `generate` is only
-reached from `safo local run`, after routing has checked the model and the context size against the endpoint's rules.
+Probes use only GETs. Generation and unload are separate, explicit operations.
 """
 
 from __future__ import annotations
@@ -19,7 +17,7 @@ import urllib.error
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from safo import netguard
 from safo.bounded import MAX_BYTES, count, loads
@@ -229,6 +227,7 @@ def _request(
     data: bytes | None,
     timeout: float,
     deadline: float | None = None,
+    raw_response: bool = False,
     clock: Callable[[], float] = time.monotonic,
 ) -> Any:
     if not math.isfinite(timeout) or timeout <= 0:
@@ -285,6 +284,10 @@ def _request(
             deadline=deadline,
             clock=clock,
         )
+        if raw_response:
+            if len(raw) > MAX_BYTES:
+                raise ValueError("response exceeds size limit")
+            return raw
         return loads(raw)
     finally:
         if response is not None:
@@ -315,12 +318,58 @@ def _loaded_contexts(body: Any) -> tuple[tuple[str, int], ...]:
     return tuple(found)
 
 
+def _llama_models(body: Any, *, running: bool = False) -> tuple[str, ...]:
+    if isinstance(body, dict):
+        rows = body.get("running", body.get("models")) if running else body.get("data")
+    else:
+        rows = body if running else None
+    if not isinstance(rows, list):
+        raise ValueError("invalid model list")
+    names: list[str] = []
+    for row in rows:
+        if isinstance(row, dict):
+            keys = ("model", "model_id", "id", "name") if running else ("id",)
+            name = next((row[k] for k in keys if k in row), None)
+        else:
+            name = row if running else None
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("invalid model name")
+        names.append(name)
+    return tuple(names)
+
+
+def _llama_probe(endpoint: Endpoint, timeout: float, deadline: float) -> Probe:
+    def get(path: str, *, raw: bool = False) -> Any:
+        return _request(endpoint.url + path, data=None, timeout=timeout, deadline=deadline, raw_response=raw)
+
+    health = get("/health", raw=True)
+    if health.strip().lower() != b"ok":
+        status = loads(health)
+        if not isinstance(status, dict) or status.get("status") != "ok":
+            raise ValueError("endpoint is not ready")
+    models = get("/v1/models")
+    available = _llama_models(models)
+    loaded = _llama_models(get("/running"), running=True) if endpoint.backend == "llama-swap" else available
+    contexts = []
+    for row in models["data"]:
+        if "context_length" in row:
+            ctx = count(row["context_length"])
+            if not ctx:
+                raise ValueError("invalid model context")
+            contexts.append((row["id"], ctx))
+    return Probe(endpoint.id, endpoint.url, True, loaded, available, loaded_contexts=tuple(contexts))
+
+
 def probe(endpoint: Endpoint, timeout: float = PROBE_TIMEOUT) -> Probe:
-    """Reachable, installed models, loaded models. Two GETs sharing one deadline; never a generate."""
+    """Reachable, installed models, loaded models. GETs sharing one deadline; never a generate."""
     if not math.isfinite(timeout) or timeout <= 0:
         return Probe(endpoint.id, endpoint.url, False, error="TimeoutError")
     deadline = time.monotonic() + timeout
     try:
+        if endpoint.backend in ("llama-cpp", "llama-swap"):
+            return _llama_probe(endpoint, timeout, deadline)
+        if endpoint.backend != "ollama":
+            raise ValueError("unsupported backend")
         tags = _request(f"{endpoint.url}/api/tags", data=None, timeout=timeout, deadline=deadline)
         ps = _request(f"{endpoint.url}/api/ps", data=None, timeout=timeout, deadline=deadline)
     except (OSError, http.client.HTTPException, ValueError) as err:  # URLError, timeouts and resets are OSError
@@ -335,10 +384,128 @@ def probe(endpoint: Endpoint, timeout: float = PROBE_TIMEOUT) -> Probe:
     )
 
 
+def _swap_unload(url: str, timeout: float, *, allow_get: bool) -> None:
+    """Older swap servers accept only GET. Retry exclusively after a method refusal."""
+    deadline = time.monotonic() + timeout
+    try:
+        _request(url, data=b"", timeout=timeout, deadline=deadline, raw_response=True)
+    except urllib.error.HTTPError as err:
+        if not allow_get or err.code != 405:
+            raise
+        _request(url, data=None, timeout=timeout, deadline=deadline, raw_response=True)
+
+
+def _send(
+    endpoint: Endpoint, path: str, data: bytes, timeout: float, *, operation: str, allow_get: bool = False
+) -> Any:
+    try:
+        if operation == "unload" and endpoint.backend == "llama-swap":
+            _swap_unload(endpoint.url + path, timeout, allow_get=allow_get)
+            return None
+        return _request(endpoint.url + path, data=data, timeout=timeout)
+    except netguard.BlockedDestinationError:
+        raise EndpointUnreachableError(f"{endpoint.id} refused: its destination address is not allowed") from None
+    except urllib.error.HTTPError as err:
+        raise ApiError(f"{endpoint.id} answered {err.code} to the {operation} request") from None
+    except (OSError, http.client.HTTPException) as err:
+        raise EndpointUnreachableError(f"{endpoint.id} stopped answering ({err.__class__.__name__})") from None
+    except ValueError:
+        if operation == "unload":
+            raise ApiError(f"{endpoint.id} sent an invalid unload response") from None
+        raise ApiError(f"{endpoint.id} sent an answer that is not JSON") from None
+
+
+def unload(endpoint: Endpoint, model: str | None, *, timeout: float) -> None:
+    """A missing model requests global unload only on a dedicated swap server."""
+    from safo import outcomes
+    from safo.agentsfile import valid_unload_path
+
+    if endpoint.shared_with_production or endpoint.protected_models:
+        raise ApiError(f"{endpoint.id} refuses unload on a shared or protected endpoint")
+    if endpoint.backend == "llama-swap":
+        if model is None:
+            if not valid_unload_path(endpoint.unload_path):
+                raise ApiError(f"{endpoint.id} requires a valid global unload path")
+            path = endpoint.unload_path
+        else:
+            if model not in endpoint.models or not outcomes.valid_model(model):
+                raise ApiError(f"{endpoint.id} requires an allowed model to unload")
+            path = "/api/models/unload/" + quote(model, safe="")
+        _send(endpoint, path, b"", timeout, operation="unload", allow_get=model is None)
+    elif endpoint.backend == "ollama":
+        if not model or model not in endpoint.models:
+            raise ApiError(f"{endpoint.id} requires an allowed model to unload")
+        data = json.dumps({"model": model, "keep_alive": 0, "stream": False}).encode()
+        answer = _send(endpoint, "/api/generate", data, timeout, operation="unload")
+        if not isinstance(answer, dict) or answer.get("done") is not True or "error" in answer:
+            raise ApiError(f"{endpoint.id} did not confirm unload")
+    else:
+        raise ApiError(f"{endpoint.id} does not support unload")
+
+
+def _chat_generation(endpoint: Endpoint, answer: Any) -> Generation:
+    try:
+        choice = answer["choices"][0]
+        content = choice["message"]["content"]
+        if not isinstance(content, str) or "error" in answer:
+            raise ValueError
+        usage = answer.get("usage", {})
+        if not isinstance(usage, dict):
+            raise ValueError
+        completion = count(usage.get("completion_tokens", 0))
+        prompt = count(usage.get("prompt_tokens", 0))
+    except (KeyError, TypeError, IndexError, ValueError):
+        raise ApiError(f"{endpoint.id} sent an invalid chat response") from None
+    model = answer.get("model")
+    return Generation(content, model if isinstance(model, str) else "", completion, prompt, 0)
+
+
+def chat_context(endpoint: Endpoint, model: str, live_ctx: int | None) -> int:
+    """A client cap alone cannot establish a server-side chat context."""
+    pin = endpoint.loaded_ctx(model)
+    if pin is None and live_ctx is None:
+        raise ApiError(
+            f"{endpoint.id} requires a live context_length for {model} or an exact loaded_num_ctx[{model}] pin"
+        )
+    if live_ctx is not None and (type(live_ctx) is not int or live_ctx <= 0):
+        raise ApiError(f"{endpoint.id} sent an invalid context_length for {model}")
+    if pin is not None and not 0 < pin <= endpoint.num_ctx_max:
+        raise ApiError(f"{endpoint.id} loaded_num_ctx[{model}] must be positive and at most num_ctx_max")
+    return guard_context(live_ctx, endpoint.ctx_for(model))
+
+
 def generate(
-    endpoint: Endpoint, model: str, prompt: str, *, think: bool, num_ctx: int, timeout: float, keep_alive: str = ""
+    endpoint: Endpoint,
+    model: str,
+    prompt: str,
+    *,
+    think: bool,
+    num_ctx: int,
+    timeout: float,
+    keep_alive: str = "",
+    live_ctx: int | None = None,
 ) -> Generation:
-    """One non-streaming native generate. `think` is always sent: a thinking model spends hundreds of tokens."""
+    """Send one non-streaming request without changing the guarded prompt."""
+    if endpoint.backend in ("llama-cpp", "llama-swap"):
+        if model not in endpoint.models:
+            raise ApiError(f"{endpoint.id} requires an allowed model")
+        if not prompt_fits(prompt, min(num_ctx, chat_context(endpoint, model, live_ctx)), REPLY_TOKEN_RESERVE):
+            raise PromptTooLargeError("prompt exceeds the configured context, nothing was sent")
+        chat: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "max_tokens": REPLY_TOKEN_RESERVE,
+        }
+        kwargs = {key: think for key, _ in endpoint.chat_template_kwargs}
+        if kwargs:
+            chat["chat_template_kwargs"] = kwargs
+        if endpoint.reasoning_effort and not (think and endpoint.reasoning_effort == "none"):
+            chat["reasoning_effort"] = endpoint.reasoning_effort
+        reply = _send(endpoint, "/v1/chat/completions", json.dumps(chat).encode(), timeout, operation="generate")
+        return _chat_generation(endpoint, reply)
+    if endpoint.backend != "ollama":
+        raise ApiError(f"{endpoint.id} has an unsupported backend")
     payload: dict[str, Any] = {
         "model": model,
         "prompt": prompt,
@@ -348,17 +515,7 @@ def generate(
     }
     if keep_alive:
         payload["keep_alive"] = keep_alive  # only for an on-demand model: it unloads soon after
-    body = json.dumps(payload).encode()
-    try:
-        answer = _request(f"{endpoint.url}/api/generate", data=body, timeout=timeout)
-    except netguard.BlockedDestinationError:
-        raise EndpointUnreachableError(f"{endpoint.id} refused: its destination address is not allowed") from None
-    except urllib.error.HTTPError as err:
-        raise ApiError(f"{endpoint.id} answered {err.code} to the generate request") from None
-    except (OSError, http.client.HTTPException) as err:
-        raise EndpointUnreachableError(f"{endpoint.id} stopped answering ({err.__class__.__name__})") from None
-    except ValueError:
-        raise ApiError(f"{endpoint.id} sent an answer that is not JSON") from None
+    answer = _send(endpoint, "/api/generate", json.dumps(payload).encode(), timeout, operation="generate")
     if not isinstance(answer, dict) or "response" not in answer:
         raise ApiError(f"{endpoint.id} sent an answer with no response field")
     try:

@@ -12,6 +12,7 @@ import socket
 import threading
 import time
 from typing import Any
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -209,6 +210,41 @@ def test_general_dns_resolution_allows_public_answers_and_refuses_denylist(monke
     monkeypatch.setattr(netguard, "resolver", fake_resolver({"api.example": ["203.0.113.1", "64:ff9b:1::10.0.0.1"]}))
     with pytest.raises(netguard.BlockedDestinationError):
         netguard.validated_addresses("api.example", 443, local_only=False, timeout=2.0)
+
+
+def test_local_pin_reuses_validated_addresses_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    host, port = ALLOWED_LITERALS[-1], 11434
+    addresses = ALLOWED_LITERALS[:2]
+    deadline = time.monotonic() + 5
+    validate = Mock(return_value=addresses)
+    connected = Mock(spec=socket.socket)
+    connect = Mock(side_effect=[ConnectionRefusedError(), connected])
+    monkeypatch.setattr(netguard, "validated_addresses", validate)
+    monkeypatch.setattr(socket, "create_connection", connect)
+
+    with netguard.pin_local(host, port, deadline=deadline) as pinned:
+        assert pinned == tuple(addresses)
+        assert netguard.connect_pinned((host, port), local_only=True) is connected
+    validate.assert_called_once_with(host, port, local_only=True, deadline=deadline)
+    assert connect.call_args_list == [call((ip, port), None, None) for ip in addresses]
+    assert netguard._LOCAL_PIN.get() is None
+
+
+@pytest.mark.parametrize("destination", [(ALLOWED_LITERALS[0], 11434), (ALLOWED_LITERALS[1], 11435)])
+def test_local_pin_rejects_changed_destination_and_resets_on_error(
+    monkeypatch: pytest.MonkeyPatch, destination: tuple[str, int]
+) -> None:
+    host = ALLOWED_LITERALS[1]
+    connect = Mock()
+    monkeypatch.setattr(socket, "create_connection", connect)
+
+    with (
+        pytest.raises(netguard.BlockedDestinationError, match="differs from the pinned local endpoint"),
+        netguard.pin_local(host, 11434, deadline=time.monotonic() + 5),
+    ):
+        netguard.connect_pinned(destination, local_only=True)
+    connect.assert_not_called()
+    assert netguard._LOCAL_PIN.get() is None
 
 
 def test_the_connection_goes_to_the_validated_address_with_the_original_host_header(

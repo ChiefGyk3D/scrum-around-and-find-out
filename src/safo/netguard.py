@@ -23,7 +23,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from typing import Any
 
 from safo import bounded
@@ -573,6 +574,20 @@ def validated_addresses(
     return found
 
 
+_LOCAL_PIN: ContextVar[tuple[str, int, tuple[str, ...]] | None] = ContextVar("local_pin", default=None)
+
+
+@contextlib.contextmanager
+def pin_local(host: str, port: int, *, deadline: float) -> Iterator[tuple[str, ...]]:
+    """Bind the local connection to exactly the addresses inspected by the caller, preserving TLS and Host."""
+    addresses = tuple(validated_addresses(host, port, local_only=True, deadline=deadline))
+    token = _LOCAL_PIN.set((host, port, addresses))
+    try:
+        yield addresses
+    finally:
+        _LOCAL_PIN.reset(token)
+
+
 def connect_pinned(
     address: tuple[str, int],
     timeout: float | None = None,
@@ -594,15 +609,21 @@ def connect_pinned(
         raise TimeoutError("the connect deadline passed")
     host, port = address
     last: OSError | None = None
-    addresses = validated_addresses(
-        host,
-        port,
-        local_only=local_only,
-        timeout=timeout,
-        deadline=deadline,
-        clock=clock,
-        expired=expired,
-    )
+    pin = _LOCAL_PIN.get() if local_only else None
+    if pin is not None:
+        if (host, port) != pin[:2]:
+            raise BlockedDestinationError("destination differs from the pinned local endpoint")
+        addresses = list(pin[2])
+    else:
+        addresses = validated_addresses(
+            host,
+            port,
+            local_only=local_only,
+            timeout=timeout,
+            deadline=deadline,
+            clock=clock,
+            expired=expired,
+        )
     for ip in addresses:
         attempt = timeout
         if deadline is not None:

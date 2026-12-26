@@ -2,7 +2,7 @@
 """Rules plus live headroom: which agent a task shape should go to, and why.
 
 Pure functions. `safo route` prints the answer for the lead to put on the card's Agent field; nothing here
-dispatches anything. A local (Ollama) agent is used only when its endpoint is reachable and the request cannot
+dispatches anything. A local agent is used only when its endpoint is reachable and the request cannot
 evict a protected model.
 """
 
@@ -17,8 +17,8 @@ from safo.cyber_tier import (
     check_shape_request,
     may_use_cyber_tier,
 )
-from safo.errors import ConfigError
-from safo.ollama import Probe
+from safo.errors import ApiError, ConfigError
+from safo.ollama import Probe, chat_context
 
 CARD_LABELS = {
     "claude": "Claude",
@@ -80,6 +80,15 @@ def unknown_meters(doc: AgentsFile, agent_id: str, headroom: Mapping[str, float 
     return [t.meter for t in doc.thresholds if t.agent == agent_id and headroom.get(t.meter) is None]
 
 
+def model_matches(endpoint: Endpoint, requested: str, reported: str) -> bool:
+    """Only Ollama treats an omitted tag as :latest."""
+    if not reported:
+        return False
+    if endpoint.backend == "ollama":
+        return requested.removesuffix(":latest") == reported.removesuffix(":latest")
+    return requested == reported
+
+
 def resolve_endpoint(
     agent: Agent,
     shape: Shape,
@@ -122,6 +131,15 @@ def resolve_endpoint(
         if "guard" in e.roles and chosen in e.protected_models:
             skipped.append(f"{e.id}: {chosen} is a guard model for a production service and is never routed to")
             continue
+        if e.backend != "ollama" and chosen not in state.available:
+            skipped.append(f"{e.id}: {chosen} is not advertised by the endpoint")
+            continue
+        if e.backend != "ollama":
+            try:
+                chat_context(e, chosen, state.context_for(chosen))
+            except ApiError as err:
+                skipped.append(str(err))
+                continue
         loaded = e.loaded_ctx(chosen)
         if num_ctx is not None and loaded is not None and num_ctx != loaded:
             skipped.append(
