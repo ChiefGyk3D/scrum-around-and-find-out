@@ -81,6 +81,7 @@ DOCUMENT_KEYS = {
     "user.signingkey",
     "user.name",
     "user.email",
+    "llama.cpp",  # upstream inference engine name in docs/local-llm.md and docs/untrusted-model-paths.md
 }
 FILE_SUFFIXES = {
     "md",
@@ -97,6 +98,7 @@ FILE_SUFFIXES = {
     "pub",
     "sig",  # an SSH signature file (ssh-keygen -Y sign writes FILE.sig), named in docs/gemini-enrollment.md
     "rules",  # a udev rules file, named in docs/gemini-enrollment.md
+    "gguf",  # a GGUF model file name (docs/local-llm.md); `.gguf` is not a top-level domain
 }  # pub: a public key file
 
 # Names that only the two broker documents may use. Scoped by file, not global: the same text in any other file is
