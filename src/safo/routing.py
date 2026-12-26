@@ -17,8 +17,8 @@ from safo.cyber_tier import (
     check_shape_request,
     may_use_cyber_tier,
 )
-from safo.errors import ConfigError
-from safo.ollama import Probe
+from safo.errors import ApiError, ConfigError
+from safo.ollama import Probe, chat_context
 
 CARD_LABELS = {
     "claude": "Claude",
@@ -134,6 +134,12 @@ def resolve_endpoint(
         if e.backend != "ollama" and chosen not in state.available:
             skipped.append(f"{e.id}: {chosen} is not advertised by the endpoint")
             continue
+        if e.backend != "ollama":
+            try:
+                chat_context(e, chosen, state.context_for(chosen))
+            except ApiError as err:
+                skipped.append(str(err))
+                continue
         loaded = e.loaded_ctx(chosen)
         if num_ctx is not None and loaded is not None and num_ctx != loaded:
             skipped.append(

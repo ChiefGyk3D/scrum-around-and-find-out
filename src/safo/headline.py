@@ -68,13 +68,15 @@ def local_headline(env: Mapping[str, str], args: argparse.Namespace, groups: Gro
         if endpoint is None:
             return None
         num_ctx = endpoint.ctx_for(model)
-        loaded_ctx = guard_context(probes[endpoint.id].context_for(model), num_ctx)
+        live_ctx = probes[endpoint.id].context_for(model)
+        loaded_ctx = guard_context(live_ctx, num_ctx)
         answer = generate(
             endpoint,
             model,
             prompt_for(groups, loaded_ctx),
             think=False,
             num_ctx=num_ctx,
+            live_ctx=live_ctx,
             timeout=endpoint.timeout_seconds or TIMEOUT_SECONDS,
             keep_alive=endpoint.keep_alive_for(model),
         )

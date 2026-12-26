@@ -17,7 +17,7 @@ import urllib.error
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from safo import netguard
 from safo.bounded import MAX_BYTES, count, loads
@@ -384,21 +384,23 @@ def probe(endpoint: Endpoint, timeout: float = PROBE_TIMEOUT) -> Probe:
     )
 
 
-def _swap_unload(url: str, timeout: float) -> None:
+def _swap_unload(url: str, timeout: float, *, allow_get: bool) -> None:
     """Older swap servers accept only GET. Retry exclusively after a method refusal."""
     deadline = time.monotonic() + timeout
     try:
         _request(url, data=b"", timeout=timeout, deadline=deadline, raw_response=True)
     except urllib.error.HTTPError as err:
-        if err.code != 405:
+        if not allow_get or err.code != 405:
             raise
         _request(url, data=None, timeout=timeout, deadline=deadline, raw_response=True)
 
 
-def _send(endpoint: Endpoint, path: str, data: bytes, timeout: float, *, operation: str) -> Any:
+def _send(
+    endpoint: Endpoint, path: str, data: bytes, timeout: float, *, operation: str, allow_get: bool = False
+) -> Any:
     try:
         if operation == "unload" and endpoint.backend == "llama-swap":
-            _swap_unload(endpoint.url + path, timeout)
+            _swap_unload(endpoint.url + path, timeout, allow_get=allow_get)
             return None
         return _request(endpoint.url + path, data=data, timeout=timeout)
     except netguard.BlockedDestinationError:
@@ -413,16 +415,23 @@ def _send(endpoint: Endpoint, path: str, data: bytes, timeout: float, *, operati
         raise ApiError(f"{endpoint.id} sent an answer that is not JSON") from None
 
 
-def unload(endpoint: Endpoint, model: str, *, timeout: float) -> None:
-    """Only a dedicated swap server can be unloaded globally. Ollama unloads one allowed model."""
+def unload(endpoint: Endpoint, model: str | None, *, timeout: float) -> None:
+    """A missing model requests global unload only on a dedicated swap server."""
+    from safo import outcomes
     from safo.agentsfile import valid_unload_path
 
     if endpoint.shared_with_production or endpoint.protected_models:
         raise ApiError(f"{endpoint.id} refuses unload on a shared or protected endpoint")
     if endpoint.backend == "llama-swap":
-        if model or not valid_unload_path(endpoint.unload_path):
-            raise ApiError(f"{endpoint.id} requires a valid global unload path and no model")
-        _send(endpoint, endpoint.unload_path, b"", timeout, operation="unload")
+        if model is None:
+            if not valid_unload_path(endpoint.unload_path):
+                raise ApiError(f"{endpoint.id} requires a valid global unload path")
+            path = endpoint.unload_path
+        else:
+            if model not in endpoint.models or not outcomes.valid_model(model):
+                raise ApiError(f"{endpoint.id} requires an allowed model to unload")
+            path = "/api/models/unload/" + quote(model, safe="")
+        _send(endpoint, path, b"", timeout, operation="unload", allow_get=model is None)
     elif endpoint.backend == "ollama":
         if not model or model not in endpoint.models:
             raise ApiError(f"{endpoint.id} requires an allowed model to unload")
@@ -451,14 +460,36 @@ def _chat_generation(endpoint: Endpoint, answer: Any) -> Generation:
     return Generation(content, model if isinstance(model, str) else "", completion, prompt, 0)
 
 
+def chat_context(endpoint: Endpoint, model: str, live_ctx: int | None) -> int:
+    """A client cap alone cannot establish a server-side chat context."""
+    pin = endpoint.loaded_ctx(model)
+    if pin is None and live_ctx is None:
+        raise ApiError(
+            f"{endpoint.id} requires a live context_length for {model} or an exact loaded_num_ctx[{model}] pin"
+        )
+    if live_ctx is not None and (type(live_ctx) is not int or live_ctx <= 0):
+        raise ApiError(f"{endpoint.id} sent an invalid context_length for {model}")
+    if pin is not None and not 0 < pin <= endpoint.num_ctx_max:
+        raise ApiError(f"{endpoint.id} loaded_num_ctx[{model}] must be positive and at most num_ctx_max")
+    return guard_context(live_ctx, endpoint.ctx_for(model))
+
+
 def generate(
-    endpoint: Endpoint, model: str, prompt: str, *, think: bool, num_ctx: int, timeout: float, keep_alive: str = ""
+    endpoint: Endpoint,
+    model: str,
+    prompt: str,
+    *,
+    think: bool,
+    num_ctx: int,
+    timeout: float,
+    keep_alive: str = "",
+    live_ctx: int | None = None,
 ) -> Generation:
     """Send one non-streaming request without changing the guarded prompt."""
     if endpoint.backend in ("llama-cpp", "llama-swap"):
         if model not in endpoint.models:
             raise ApiError(f"{endpoint.id} requires an allowed model")
-        if not prompt_fits(prompt, min(num_ctx, endpoint.ctx_for(model)), REPLY_TOKEN_RESERVE):
+        if not prompt_fits(prompt, min(num_ctx, chat_context(endpoint, model, live_ctx)), REPLY_TOKEN_RESERVE):
             raise PromptTooLargeError("prompt exceeds the configured context, nothing was sent")
         chat: dict[str, Any] = {
             "model": model,

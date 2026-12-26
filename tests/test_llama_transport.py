@@ -25,7 +25,16 @@ from safo.ollama import (
 )
 
 LOOPBACK = str(ipaddress.IPv4Address(socket.INADDR_LOOPBACK))
-SWAP = Endpoint("local", f"http://{LOOPBACK}", ("general",), ("m",), 4096, False, backend="llama-swap")
+SWAP = Endpoint(
+    "local",
+    f"http://{LOOPBACK}",
+    ("general",),
+    ("m",),
+    4096,
+    False,
+    loaded_num_ctx=(("m", 4096),),
+    backend="llama-swap",
+)
 CPP = replace(SWAP, backend="llama-cpp")
 OLLAMA = replace(SWAP, backend="ollama")
 MODELS = b'{"data":[{"id":"m","context_length":2048},{"id":"other"}]}'
@@ -142,9 +151,36 @@ def test_prompt_guard_and_allowlist_before_send(wire: Wire) -> None:
 @pytest.mark.parametrize("reply", [b"", b"Models unloaded"])
 def test_swap_unload_empty_post(wire: Wire, reply: bytes) -> None:
     wire.responses = [reply]
-    unload(replace(SWAP, unload_path="/custom/unload"), "", timeout=2)
+    unload(replace(SWAP, unload_path="/custom/unload"), None, timeout=2)
     assert wire.requests[0].startswith(b"POST /custom/unload HTTP/1.1")
     assert not wire.requests[0].partition(b"\r\n\r\n")[2]
+
+
+def test_swap_named_unload(wire: Wire) -> None:
+    wire.responses = [b""]
+    model = "org/model.v1:8b"
+    unload(replace(SWAP, models=(model,), unload_path="/custom/unload"), model, timeout=2)
+    [request] = wire.requests
+    assert request.splitlines()[0] == b"POST /api/models/unload/org%2Fmodel.v1%3A8b HTTP/1.1"
+    assert not request.partition(b"\r\n\r\n")[2]
+
+
+@pytest.mark.parametrize("status", [404, 405])
+def test_swap_named_unload_never_falls_back(wire: Wire, status: int) -> None:
+    wire.responses = [b""]
+    wire.statuses = [status]
+    with pytest.raises(ApiError, match=str(status)):
+        unload(SWAP, "m", timeout=2)
+    assert [r.splitlines()[0] for r in wire.requests] == [b"POST /api/models/unload/m HTTP/1.1"]
+
+
+@pytest.mark.parametrize(
+    "model", ["", ".", "..", "m/../x", "m/./x", "m//x", "m%2fx", "m\\x", "m?x", "m#x", "m\n", "m\x00", "m\x7f"]
+)
+def test_swap_rejects_unsafe_model_even_if_configured(wire: Wire, model: str) -> None:
+    with pytest.raises(ApiError):
+        unload(replace(SWAP, models=(model,)), model, timeout=2)
+    assert not wire.requests
 
 
 def test_ollama_unload(wire: Wire) -> None:
@@ -158,14 +194,16 @@ def test_ollama_unload(wire: Wire) -> None:
     ("endpoint", "model"),
     [
         (CPP, "m"),
-        (SWAP, "m"),
+        (SWAP, "other"),
+        (replace(SWAP, shared_with_production=True), "m"),
+        (replace(SWAP, protected_models=("other",)), "m"),
         (OLLAMA, "other"),
-        (replace(SWAP, unload_path="//other"), ""),
-        (replace(SWAP, protected_models=("other",)), ""),
+        (replace(SWAP, unload_path="//other"), None),
+        (replace(SWAP, protected_models=("other",)), None),
         (replace(OLLAMA, shared_with_production=True), "m"),
     ],
 )
-def test_unsafe_unload_never_connects(wire: Wire, endpoint: Endpoint, model: str) -> None:
+def test_unsafe_unload_never_connects(wire: Wire, endpoint: Endpoint, model: str | None) -> None:
     with pytest.raises(ApiError):
         unload(endpoint, model, timeout=2)
     assert not wire.requests
@@ -179,7 +217,7 @@ def test_response_bound_and_redirect_refusal(wire: Wire, status: int) -> None:
     with pytest.raises(ApiError):
         generate(SWAP, "m", "text", think=False, num_ctx=4096, timeout=2)
     with pytest.raises(ApiError):
-        unload(SWAP, "", timeout=2)
+        unload(SWAP, None, timeout=2)
     assert len(wire.requests) == 3
 
 
@@ -189,14 +227,14 @@ def test_nonlocal_address_blocked_before_connect(wire: Wire) -> None:
     with pytest.raises(EndpointUnreachableError):
         generate(endpoint, "m", "text", think=False, num_ctx=4096, timeout=2)
     with pytest.raises(EndpointUnreachableError):
-        unload(endpoint, "", timeout=2)
+        unload(endpoint, None, timeout=2)
     assert not wire.requests
 
 
 def test_unload_retries_only_method_refusal_with_get(wire: Wire) -> None:
     wire.statuses = [405, 204]
     wire.responses = [b"", b""]
-    unload(SWAP, "", timeout=2)
+    unload(SWAP, None, timeout=2)
     assert [r.splitlines()[0] for r in wire.requests] == [b"POST /unload HTTP/1.1", b"GET /unload HTTP/1.1"]
 
 
@@ -214,3 +252,17 @@ def test_explicit_thinking_overrides_configured_keys_only(wire: Wire, think: boo
     body = json.loads(wire.requests[0].partition(b"\r\n\r\n")[2])
     assert body["chat_template_kwargs"] == {"thinking": think}
     assert body.get("reasoning_effort") == (None if think else "none")
+
+
+@pytest.mark.parametrize("endpoint", [CPP, SWAP])
+def test_chat_requires_exact_context_evidence(wire: Wire, endpoint: Endpoint) -> None:
+    unpinned = replace(endpoint, loaded_num_ctx=(("other", 4096),))
+    with pytest.raises(ApiError, match=r"context_length.*loaded_num_ctx\[m\]"):
+        generate(unpinned, "m", "text", think=False, num_ctx=4096, timeout=3)
+    with pytest.raises(ApiError, match="invalid context_length"):
+        generate(endpoint, "m", "text", think=False, num_ctx=4096, live_ctx=0, timeout=3)
+    with pytest.raises(ApiError, match="num_ctx_max"):
+        generate(replace(endpoint, num_ctx_max=2048), "m", "text", think=False, num_ctx=4096, timeout=3)
+    with pytest.raises(PromptTooLargeError):
+        generate(endpoint, "m", "text", think=False, num_ctx=4096, live_ctx=1024, timeout=3)
+    assert not wire.requests

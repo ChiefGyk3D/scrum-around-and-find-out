@@ -82,12 +82,14 @@ agents:
         roles: [general]
         models: [small-4b-agent]
         num_ctx_max: 8192
+        loaded_num_ctx: {small-4b-agent: 8192}
       - id: swap
         backend: llama-swap
         url: http://<loopback>:8080
         roles: [general]
         models: [small-4b-agent]
         num_ctx_max: 8192
+        loaded_num_ctx: {small-4b-agent: 8192}
         chat_template_kwargs: {enable_thinking: false}
         timeout_seconds: 300
         unload_path: /unload
@@ -105,8 +107,10 @@ template default. The effective default must match the agent profile. Only set `
 supports it. SAFO accepts `none`, `low`, `medium` or `high` and omits the field by default. If thinking is
 enabled, SAFO omits a configured `none` to avoid conflicting instructions.
 
-For slow cold starts, `timeout_seconds` sets a generation budget from 1 to
-3600 whole seconds. An explicit run timeout takes precedence. Longer budgets let slow requests occupy a slot longer.
+Both running and cold models need a live `context_length` or a verified per-model size in `loaded_num_ctx`.
+SAFO skips models with an unknown window even when you supply `--num-ctx`.
+Set `timeout_seconds` to 1 through 3600 whole seconds for generation and unload. An explicit `--timeout`
+takes precedence and must be positive and at most 3600 seconds.
 
 ### Server templates
 
@@ -129,16 +133,21 @@ models:
       --ctx-size 8192 --parallel 1
 ```
 
-Check the installed swap version's management API before enabling unload. SAFO sends an empty POST to
-`/unload` by default. Only HTTP 405 triggers a retry with GET under the same deadline.
+Check the installed swap version's management API before enabling unload. Preview a single model with
+`safo --dry-run local unload --endpoint swap --model small-4b-agent`. Without `--dry-run`, SAFO sends an
+empty POST to `/api/models/unload/<model>`. A failed request never falls back to global unload.
+
+**Omitting `--model` unloads all models on the swap instance.** SAFO sends an empty POST to
+`/unload` by default. Only HTTP 405 on global unload triggers a retry with GET under the same deadline.
 Override `unload_path` only for a compatible route on that instance. A path starts
 with a slash and contains only slash-separated letters, digits, underscores and hyphens (256 characters total).
-Preview with `safo --dry-run local unload --endpoint swap`. **Removing the dry-run flag unloads all models
-on the swap instance.** Ollama requires a model name. SAFO refuses manual unload on direct llama.cpp servers.
+Preview with `safo --dry-run local unload --endpoint swap`. Ollama requires a model name.
+SAFO refuses manual unload on direct llama.cpp servers.
 
 ### Sizing context and memory
 
-Set `num_ctx_max` to the usable context per slot. Use `loaded_num_ctx` for smaller per-model limits.
+Set `num_ctx_max` to the usable context per slot. Pin each model's verified per-slot size in `loaded_num_ctx`
+when the server may omit its context length.
 The llama server sets the actual window at launch. Validate it at the intended concurrency and leave room
 for the chat template, reply and inference buffers. Start with one slot and a modest window, then measure
 peak memory and latency on representative prompts before increasing either concurrency or context.

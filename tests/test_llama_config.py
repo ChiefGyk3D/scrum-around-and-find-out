@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -43,23 +44,25 @@ def test_defaults_keep_ollama_and_mixed_endpoints_independent() -> None:
     assert custom.unload_path == "/v2/stop_all-1" and custom.chat_template_kwargs == ()
 
 
-@pytest.mark.parametrize(
-    ("key", "value"),
-    [("backend", unknown) for unknown in [None, False, "openai", "LLAMA-CPP", "llama-swap "]]
-    + [("timeout_seconds", bad) for bad in [None, True, 0, -5, 3601, 1.5, "60"]]
-    + [("reasoning_effort", bad) for bad in [None, True, "", "auto", ["high"]]]
-    + [
-        ("chat_template_kwargs", bad)
-        for bad in [None, [], {"enable_thinking": 1}, {"thinking": "true"}, {"model": True}, {1: True}]
-    ]
-    + [
-        ("chat_template_kwargs", {"thinking": True, "enable_thinking": False}),
-        ("shared_with_production", True),
-        ("protected_models", ["resident-12b-thinking"]),
-        ("keep_alive", "30s"),
-        ("on_demand_models", ["small-4b-agent"]),
-    ],
-)
+INVALID_OPTIONS: list[tuple[str, Any]] = [
+    *(("backend", bad) for bad in [None, False, "openai", "LLAMA-CPP", "llama-swap "]),
+    *(("timeout_seconds", bad) for bad in [None, True, 0, -5, 3601, 1.5, "60"]),
+    *(("reasoning_effort", bad) for bad in [None, True, "", "auto", ["high"]]),
+    ("chat_template_kwargs", None),
+    ("chat_template_kwargs", []),
+    ("chat_template_kwargs", {"enable_thinking": 1}),
+    ("chat_template_kwargs", {"thinking": "true"}),
+    ("chat_template_kwargs", {"model": True}),
+    ("chat_template_kwargs", {1: True}),
+    ("chat_template_kwargs", {"thinking": True, "enable_thinking": False}),
+    ("shared_with_production", True),
+    ("protected_models", ["resident-12b-thinking"]),
+    ("keep_alive", "30s"),
+    ("on_demand_models", ["small-4b-agent"]),
+]
+
+
+@pytest.mark.parametrize(("key", "value"), INVALID_OPTIONS)
 def test_invalid_options_name_the_key(key: str, value: object) -> None:
     with pytest.raises(ConfigError, match=rf"endpoints\[0\]\.{key}"):
         endpoint(**{"backend": "llama-swap", key: value})
@@ -119,3 +122,9 @@ def test_think_defaults_to_template_and_can_be_overridden() -> None:
     with pytest.raises(ConfigError, match=r"profile\.thinking\.value"):
         endpoint(backend="llama-cpp", chat_template_kwargs={"thinking": True})
     assert not endpoint(backend="llama-cpp", chat_template_kwargs={"thinking": True}, think=False).think
+
+
+@pytest.mark.parametrize("backend", ["llama-cpp", "llama-swap"])
+def test_pin_cannot_exceed_cap(backend: str) -> None:
+    with pytest.raises(ConfigError, match="loaded context exceeds num_ctx_max"):
+        endpoint(backend=backend, loaded_num_ctx={"small-4b-agent": 8193}, num_ctx_max=8192)

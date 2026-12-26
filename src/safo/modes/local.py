@@ -12,12 +12,15 @@ before anything lands.
 from __future__ import annotations
 
 import argparse
-import math
+import ipaddress
+import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from safo import ollama, outcomes, output
-from safo.agentsfile import AgentsFile
+from safo import netguard, ollama, outcomes, output
+from safo.agentsfile import MAX_ENDPOINT_TIMEOUT_SECONDS, AgentsFile, Endpoint
 from safo.bounded import read_bounded
 from safo.context import LocalContext
 from safo.errors import EXIT_DRIFT, EXIT_OK, ConfigError
@@ -40,6 +43,17 @@ EXIT_MODEL_MISMATCH = 3  # the endpoint reported a different model than routing 
 MAX_SHOWN = 80  # characters of a model name echoed in a message
 
 
+def _destination(endpoint: Endpoint) -> tuple[str, int]:
+    parts = urlsplit(endpoint.url)
+    if not parts.hostname or parts.scheme not in ("http", "https") or parts.port == 0:
+        raise ConfigError("invalid local endpoint")
+    return parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+
+
+def _identities(addresses: Iterable[str]) -> set[str]:
+    return {"loopback" if ipaddress.ip_address(ip).is_loopback else ip for ip in addresses}
+
+
 def _unload(ctx: LocalContext, args: argparse.Namespace, doc: AgentsFile) -> int:
     if args.shape or args.prompt_file or args.num_ctx is not None or args.think is not None or args.card or args.log:
         raise ConfigError("generation and outcome options are invalid for local unload")
@@ -48,21 +62,42 @@ def _unload(ctx: LocalContext, args: argparse.Namespace, doc: AgentsFile) -> int
     if not args.endpoint or len(targets) != 1:
         raise ConfigError("local unload requires --endpoint naming one configured endpoint")
     endpoint = targets[0]
-    if any(e.url == endpoint.url and (e.shared_with_production or e.protected_models) for e in endpoints):
+    if endpoint.shared_with_production or endpoint.protected_models:
         raise ConfigError("cannot unload a shared or protected endpoint")
     if endpoint.backend == "ollama":
         if args.model not in endpoint.models:
             raise ConfigError("Ollama unload requires --model naming an allowed model")
     elif endpoint.backend == "llama-swap":
-        if args.model:
-            raise ConfigError("llama-swap unload affects all models on the endpoint, omit --model")
+        if args.model is not None and (args.model not in endpoint.models or not outcomes.valid_model(args.model)):
+            raise ConfigError("llama-swap unload requires an allowed model when --model is supplied")
     else:
         raise ConfigError("this backend does not support unload")
     target = f"{args.model or 'all models'} on {endpoint.id}"
-    if ctx.dry_run:
-        ctx.say(f"dry run: would request unload of {target}")
-        return EXIT_OK
-    ollama.unload(endpoint, args.model, timeout=args.timeout or endpoint.timeout_seconds or DEFAULT_TIMEOUT_SECONDS)
+    timeout = args.timeout or endpoint.timeout_seconds or DEFAULT_TIMEOUT_SECONDS
+    deadline = time.monotonic() + timeout
+    try:
+        host, port = _destination(endpoint)
+        with netguard.pin_local(host, port, deadline=deadline) as addresses:
+            selected = _identities(addresses)
+            for other in endpoints:
+                if not (other.shared_with_production or other.protected_models):
+                    continue
+                other_host, other_port = _destination(other)
+                if other_port != port:
+                    continue
+                if host.rstrip(".") == other_host.rstrip(".") or selected.intersection(
+                    _identities(netguard.validated_addresses(other_host, port, local_only=True, deadline=deadline))
+                ):
+                    raise ConfigError("cannot unload a shared or protected endpoint")
+            if ctx.dry_run:
+                ctx.say(f"dry run: would request unload of {target}")
+                return EXIT_OK
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ConfigError("the unload deadline passed during endpoint verification")
+            ollama.unload(endpoint, args.model, timeout=min(timeout, remaining))
+    except (OSError, ValueError):
+        raise ConfigError("cannot verify a dedicated local endpoint for unload") from None
     ctx.say(f"requested unload of {target}")
     return EXIT_OK
 
@@ -72,8 +107,8 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         return local_report.run(ctx, args)
     if args.days is not None or args.json:
         raise ConfigError("--days and --json belong to `local report`")
-    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
-        raise ConfigError("--timeout must be finite and positive")
+    if args.timeout is not None and not 0 < args.timeout <= MAX_ENDPOINT_TIMEOUT_SECONDS:
+        raise ConfigError(f"--timeout must be positive and at most {MAX_ENDPOINT_TIMEOUT_SECONDS} seconds")
     doc = load_agents_for(ctx, args)
     for warning in doc.warnings:
         ctx.say(f"warning: {warning}")
@@ -99,7 +134,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         return EXIT_OK
     probes = probes_by_id([probe(e) for e in agent.endpoints])
     endpoint, model, skipped = resolve_endpoint(
-        agent, shape, probes, model=args.model, num_ctx=args.num_ctx, endpoint_id=args.endpoint
+        agent, shape, probes, model=args.model or "", num_ctx=args.num_ctx, endpoint_id=args.endpoint
     )
     fallback = fallback_of(doc, shape.name)
     if endpoint is None:
@@ -115,7 +150,8 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     label = model
     think = endpoint.think if args.think is None else args.think
     num_ctx = args.num_ctx or endpoint.ctx_for(model)
-    loaded_ctx = guard_context(probes[endpoint.id].context_for(model), num_ctx)
+    live_ctx = probes[endpoint.id].context_for(model)
+    loaded_ctx = guard_context(live_ctx, num_ctx)
     guarded_prompt = build_guarded_prompt(LOCAL_INSTRUCTIONS, prompt.decode("utf-8", "replace"), loaded_ctx=loaded_ctx)
     try:
         result = generate(
@@ -124,6 +160,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             guarded_prompt,
             think=think,
             num_ctx=num_ctx,
+            live_ctx=live_ctx,
             timeout=args.timeout or endpoint.timeout_seconds or DEFAULT_TIMEOUT_SECONDS,
             keep_alive=endpoint.keep_alive_for(model),
         )
@@ -184,19 +221,21 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "action",
         choices=["run", "report", "unload"],
         action=ActionAction,
-        help="run a prompt, report use or unload a model (all models on llama-swap)",
+        help="run a prompt, report use or unload a model (all models on llama-swap if --model is omitted)",
     )
     parser.add_argument("--shape", required=True, help="run only, a local task shape from agents.yaml")
     parser.add_argument("--prompt-file", required=True, help="run only, prompt text file")
     parser.add_argument("--endpoint", default="", help="select one endpoint id (required for unload)")
-    parser.add_argument(
-        "--model", default="", help="an allowed model (required for Ollama unload, omit for llama-swap unload)"
-    )
+    parser.add_argument("--model", help="an allowed model (required for Ollama unload, optional for llama-swap unload)")
     parser.add_argument("--num-ctx", type=int, default=None, help="exactly the num_ctx the model is loaded with")
     parser.add_argument(
         "--think", action=argparse.BooleanOptionalAction, default=None, help="default: the endpoint's setting"
     )
-    parser.add_argument("--timeout", type=float, help="seconds, defaults to endpoint timeout or 120")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        help=f"positive seconds up to {MAX_ENDPOINT_TIMEOUT_SECONDS}, defaults to endpoint timeout or 120",
+    )
     parser.add_argument("--card", default="", help="the issue or pull request URL, for the outcomes log")
     parser.add_argument(
         "--log", default="", help="the outcomes log (default: $SAFO_OUTCOMES, else ~/.local/state/safo/outcomes.jsonl)"
