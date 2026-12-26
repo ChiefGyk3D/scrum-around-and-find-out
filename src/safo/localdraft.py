@@ -54,7 +54,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
 from safo import bounded, canary, draftscan
-from safo.ollama import PromptTooLargeError, build_guarded_prompt, configured_loaded_context
+from safo.ollama import (
+    CONFIGURED_LOCAL_CONTEXTS,
+    PromptTooLargeError,
+    build_guarded_prompt,
+    configured_loaded_context,
+)
 
 if TYPE_CHECKING:  # annotations only: briefscan imports this module on the guard path, which must never load argparse
     import argparse
@@ -1445,33 +1450,40 @@ def _selected_model(args: argparse.Namespace, env: Mapping[str, str]) -> str:
 
 
 def _loaded_context(model: str, env: Mapping[str, str]) -> int:
-    """Use the smallest trusted pin since llm-local picks the endpoint."""
+    """Use the smallest trusted pin across every eligible endpoint; unknown endpoints fail closed."""
     # Keep agentsfile off the briefscan import path to avoid an import cycle.
     from safo.agentsfile import load_agents_merged
     from safo.errors import ConfigError
     from safo.localfiles import refuse_workspace
 
+    conservative = min(CONFIGURED_LOCAL_CONTEXTS.values())
     fallback = configured_loaded_context(model)
     config = Path(env.get("HOME", "")) / ".config" / "safo"
     base, local = env.get("SAFO_AGENTS"), env.get("SAFO_AGENTS_LOCAL")
     path = Path(base) if base else config / "agents.yaml"
     overlay = Path(local) if local else config / "agents.local.yaml"
     if not path.is_absolute() or not overlay.is_absolute():
+        return conservative if (base or local) else fallback
+    if not base and not local and not os.path.lexists(path) and not os.path.lexists(overlay):
         return fallback
     try:
         refuse_workspace(path, env, "agents file", explicit=bool(base))
         refuse_workspace(overlay, env, "local agents file", explicit=bool(local))
         agents = load_agents_merged(path, overlay, trusted=True)
     except (ConfigError, OSError, ValueError, TypeError, RecursionError):
-        return fallback
-    pins = (
-        pin
+        return conservative
+    endpoints = [
+        endpoint
         for agent in agents.agents
         if agent.kind == "ollama"
         for endpoint in agent.endpoints
-        if (pin := endpoint.loaded_ctx(model)) is not None and pin > 0
+        if model in endpoint.models
+    ]
+    if not endpoints:
+        return fallback
+    return min(
+        pin if (pin := endpoint.loaded_ctx(model)) is not None and pin > 0 else conservative for endpoint in endpoints
     )
-    return min(pins, default=fallback)
 
 
 def _draft(args: argparse.Namespace, ctx: Ctx) -> int:

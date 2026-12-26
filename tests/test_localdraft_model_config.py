@@ -123,6 +123,22 @@ def test_omitted_pin_does_not_use_endpoint_cap(tmp_path: Path) -> None:
     assert localdraft._loaded_context(CUSTOM, config(tmp_path, None)) == 8192
 
 
+def test_mixed_pinned_and_unpinned_endpoints_fail_closed(tmp_path: Path) -> None:
+    assert localdraft._loaded_context(CUSTOM, config(tmp_path, 65536, None)) == 8192
+    assert localdraft._loaded_context(CUSTOM, config(tmp_path, None, 65536)) == 8192
+
+
+def test_broken_config_fails_closed_even_for_builtin_large_model(tmp_path: Path) -> None:
+    env = config(tmp_path, 65536)
+    Path(env["SAFO_AGENTS_LOCAL"]).write_text("agents: [")
+    assert localdraft._loaded_context("gemma4:12b", env) == 8192
+
+
+def test_absent_default_config_keeps_builtin_window(tmp_path: Path) -> None:
+    assert localdraft._loaded_context("gemma4:12b", {"HOME": str(tmp_path)}) == 131072
+    assert localdraft._loaded_context(CUSTOM, {"HOME": str(tmp_path)}) == 8192
+
+
 @pytest.mark.parametrize("key", ["SAFO_AGENTS", "SAFO_AGENTS_LOCAL"])
 def test_relative_config_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str) -> None:
     env = config(tmp_path, 65536)
