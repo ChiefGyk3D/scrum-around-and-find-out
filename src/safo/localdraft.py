@@ -4,8 +4,8 @@
     safo-draft issue   --repo o/r --title T [--epic N] [--facts FILE] [--post-without-review] [PROMPT]
     safo-draft pr      --repo o/r --title T [--head B] [--base B] [--facts FILE] [--post-without-review] [PROMPT]
     safo-draft comment --repo o/r --number N [--facts FILE] [--post-without-review] [PROMPT]
-    safo-draft digest ci-log [FILE|-]
-    safo-draft digest board-drift [FILE|-]
+    safo-draft digest ci-log [--model MODEL] [FILE|-]
+    safo-draft digest board-drift [--model MODEL] [FILE|-]
     safo-draft --report
     safo-draft --outcome ID fact-error
 
@@ -1436,17 +1436,55 @@ def _with_footer(body: str) -> str:
     return "\n".join(lines).rstrip() + f"\n\n{PR_FOOTER}"
 
 
+def _selected_model(args: argparse.Namespace, env: Mapping[str, str]) -> str:
+    key, default = ("SAFO_DIGEST_MODEL", DIGEST_MODEL) if args.cmd == "digest" else ("SAFO_DRAFT_MODEL", DRAFT_MODEL)
+    model = args.model or env.get(key) or env.get("LLM_LOCAL_MODEL") or default
+    if ".." in model or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", model):
+        raise Failure("invalid model name", EXIT_ERROR)
+    return model
+
+
+def _loaded_context(model: str, env: Mapping[str, str]) -> int:
+    """Use the smallest trusted pin since llm-local picks the endpoint."""
+    # Keep agentsfile off the briefscan import path to avoid an import cycle.
+    from safo.agentsfile import load_agents_merged
+    from safo.errors import ConfigError
+    from safo.localfiles import refuse_workspace
+
+    fallback = configured_loaded_context(model)
+    config = Path(env.get("HOME", "")) / ".config" / "safo"
+    base, local = env.get("SAFO_AGENTS"), env.get("SAFO_AGENTS_LOCAL")
+    path = Path(base) if base else config / "agents.yaml"
+    overlay = Path(local) if local else config / "agents.local.yaml"
+    if not path.is_absolute() or not overlay.is_absolute():
+        return fallback
+    try:
+        refuse_workspace(path, env, "agents file", explicit=bool(base))
+        refuse_workspace(overlay, env, "local agents file", explicit=bool(local))
+        agents = load_agents_merged(path, overlay, trusted=True)
+    except (ConfigError, OSError, ValueError, TypeError, RecursionError):
+        return fallback
+    pins = (
+        pin
+        for agent in agents.agents
+        if agent.kind == "ollama"
+        for endpoint in agent.endpoints
+        if (pin := endpoint.loaded_ctx(model)) is not None and pin > 0
+    )
+    return min(pins, default=fallback)
+
+
 def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
     kind = args.cmd
+    model = _selected_model(args, ctx.env)
     deny, allow = load_deny(ctx.env, ctx.err), allow_words(ctx.env)  # a config error stops the run before any call
     facts = _read_facts(args.facts, ctx.stdin)
     if not args.prompt and not facts:
         raise Failure("give a short prompt or --facts FILE", EXIT_ERROR)
     block = canary.wrap(facts, "facts file") if facts else None
     facts_text = block.text if block else ""
-    model = args.model or DRAFT_MODEL
     untrusted = f"Request: {args.prompt or ''}\n\nFacts:\n{facts_text}"
-    prompt = build_guarded_prompt(_INSTRUCTIONS[kind], untrusted, configured_loaded_context(model))
+    prompt = build_guarded_prompt(_INSTRUCTIONS[kind], untrusted, _loaded_context(model, ctx.env))
     ctx.model, ctx.chars_in = model, len(prompt)
     if kind != "comment" and len(args.title) > MAX_TITLE_CHARS:  # refused before any model call; never echo the title
         raise Failure(
@@ -1553,6 +1591,7 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
 
 def _digest(args: argparse.Namespace, ctx: Ctx) -> int:
     ctx.sub = f"digest-{args.what}"
+    model = _selected_model(args, ctx.env)
     path = args.file or "-"
     text = ctx.stdin.read() if path == "-" else Path(path).read_text(errors="replace")
     groups = group_ci_log(text) if args.what == "ci-log" else group_board_drift(text)
@@ -1567,12 +1606,12 @@ def _digest(args: argparse.Namespace, ctx: Ctx) -> int:
         f"Summarize these grouped {what} in exactly five short lines. The counts are correct; do not recount, "
         "regroup or invent items. No em dashes."
     )
-    prompt = build_guarded_prompt(instructions, block.text, configured_loaded_context(DIGEST_MODEL))
-    ctx.model, ctx.chars_in = DIGEST_MODEL, len(prompt)
+    prompt = build_guarded_prompt(instructions, block.text, _loaded_context(model, ctx.env))
+    ctx.model, ctx.chars_in = model, len(prompt)
     ctx.project = project_of(ctx.env, None)
     # logged before the call, so a timeout or a service failure is still counted
     canary.log_event(ctx.env, ctx.now, "draft-digest", "block", chars_in=block.chars)
-    summary = call_local(ctx.env, ctx.sleep, ctx.sub, DIGEST_MODEL, prompt, ctx.ids)
+    summary = call_local(ctx.env, ctx.sleep, ctx.sub, model, prompt, ctx.ids)
     ctx.chars_out = len(summary)
     if canary.leaked(summary, block):  # fail closed: the summary is never shown
         canary.log_event(
@@ -1639,7 +1678,7 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument("prompt", nargs="?", default="", help="a short prompt")
         s.add_argument("--repo", required=True, help="owner/repo")
         s.add_argument("--facts", help="a fact file (- for stdin)")
-        s.add_argument("--model", help=f"override the model (default {DRAFT_MODEL})")
+        s.add_argument("--model", help=f"override SAFO_DRAFT_MODEL or LLM_LOCAL_MODEL (default {DRAFT_MODEL})")
         s.add_argument(
             "--yes", action="store_true", help="accepted for old scripts; it no longer skips the confirmation prompt"
         )
@@ -1661,6 +1700,7 @@ def parser() -> argparse.ArgumentParser:
     ds = d.add_subparsers(dest="what", required=True)
     for what in ("ci-log", "board-drift"):
         s = ds.add_parser(what)
+        s.add_argument("--model", help=f"override SAFO_DIGEST_MODEL or LLM_LOCAL_MODEL (default {DIGEST_MODEL})")
         s.add_argument("file", nargs="?", help="a file, or - (default) for stdin")
     return p
 

@@ -8,10 +8,10 @@ is untouched.
 
 ```
 safo-draft issue   --repo o/r --title T [--epic N] [--facts FILE] [--model M] [--post-without-review] [PROMPT]
-safo-draft pr      --repo o/r --title T [--head B] [--base B] [--facts FILE] [--post-without-review] [PROMPT]
-safo-draft comment --repo o/r --number N [--facts FILE] [--post-without-review] [PROMPT]
-safo-draft digest ci-log [FILE|-]
-safo-draft digest board-drift [FILE|-]
+safo-draft pr      --repo o/r --title T [--head B] [--base B] [--facts FILE] [--model M] [--post-without-review] [PROMPT]
+safo-draft comment --repo o/r --number N [--facts FILE] [--model M] [--post-without-review] [PROMPT]
+safo-draft digest ci-log [--model M] [FILE|-]
+safo-draft digest board-drift [--model M] [FILE|-]
 safo-draft --report
 safo-draft --outcome ID fact-error
 ```
@@ -39,11 +39,23 @@ safo audit | safo-draft digest board-drift -
   prompt is the last check, not the detectors. `--yes` no longer skips it: only `--post-without-review`, meant for a trusted script, files without asking, and it logs a counts-only `unreviewed` event (one stderr line and an `unreviewed` marker in the local-share log row, no text).
 - The checks run on the draft, not on what the model was sent: `--facts` and the prompt go to the local model only.
 
+## Model selection
+
+`safo-draft` uses the first nonempty value in each row, reading left to right.
+
+| Command | Flag | Command-specific variable | Shared variable | Default |
+| --- | --- | --- | --- | --- |
+| `issue`, `pr`, `comment` | `--model` | `SAFO_DRAFT_MODEL` | `LLM_LOCAL_MODEL` | `gemma4:12b` |
+| `digest ci-log`, `digest board-drift` | `--model` | `SAFO_DIGEST_MODEL` | `LLM_LOCAL_MODEL` | `qwen3.5:4b` |
+
+The entire name must match `[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}` and cannot contain `..`.
+An invalid selection exits with code 2. The [prompt size check](local-llm.md#prompt-truncation-guard) uses the selected model's context.
+
 ## What it does
 
-- **Models.** `issue`, `pr` and `comment` always use `gemma4:12b`, whatever the input length (run4 scored it 0.78 on
-  issue drafts and 0.89 on PR summaries against 0.51 and 0.27 for `qwen3.5:4b`); `--model` overrides. The `digest`
-  subcommands still use `qwen3.5:4b`, since they send only short grouped lines and run4 did not measure them. `llm-local` is always called with stdin from /dev/null, because it hangs on an open stdin.
+- **Defaults.** In run4, `gemma4:12b` scored 0.78 on issue drafts and 0.89 on PR summaries against 0.51 and 0.27
+  for `qwen3.5:4b`. Digests send only short grouped lines and run4 did not measure them.
+  `safo-draft` calls `llm-local` with stdin from `/dev/null` because it hangs on an open stdin.
 - **Checks before filing** (a failing draft is withheld, never printed, and never filed, even with `--post-without-review`; the output lists the failed rules only). The
   same checks run on the body and on `--title` (a title failure is named `title: ...`): no em dash (U+2014 and the
   look-alike dashes; the horizontal bar U+2015 is not blocked), no IPv4 or IPv6 address, no
@@ -387,7 +399,7 @@ same counts per project. A `fact-error` mark replaces the earlier outcome of the
 | --- | --- |
 | 0 | done |
 | 1 | refused: the draft or the title failed a check (never filed, even with `--post-without-review`) |
-| 2 | error: usage, a missing tool, input too large, or a config file problem |
+| 2 | usage error, invalid model name, missing tool, oversized input, or config file problem |
 | 10 | declined: you answered no at the prompt |
 | 11 | timeout: `llm-local` or `gh` (for `gh` the filing state is unknown) |
 | 12 | unexpected internal error (a bug; the message names it) |

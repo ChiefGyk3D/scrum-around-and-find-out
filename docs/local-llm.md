@@ -191,6 +191,11 @@ supplies it) and the `num_ctx` they send, so a larger live window never lets thr
 unknown window fails closed rather than assuming a larger one. The `num_ctx` sent to Ollama remains the exact configured
 loaded value because changing it can reload and evict a resident model.
 
+For drafts and digests, `safo-draft` checks the [selected model](local-draft.md#model-selection) against the
+smallest positive `loaded_num_ctx` for that model across endpoints that list it under an `ollama` agent in the trusted, merged
+`agents.yaml` and `agents.local.yaml` configuration. If no such value exists, `configured_loaded_context` uses
+the model's built-in window or the smallest built-in window for an unknown model.
+
 Wrapper-based workflows use `llm-local`, the maintainer's own wrapper around the Ollama endpoint. It lives in the
 maintainer's dotfiles, not in this repository; the details below are what its code and `--help` say, and the
 repository reads its log (`safo local report`, `safo spend`, `safo-eval`, `safo-draft`).
