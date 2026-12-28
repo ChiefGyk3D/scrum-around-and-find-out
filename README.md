@@ -79,7 +79,7 @@ Checked 2026-11-29 against `main` at 047cee0.
 | `routing-selftest` (offline check of the routing rules; runs in the CI gate and in `safo doctor`; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; in review, not yet merged on `main` |
 | `write-surface` (which client write tools SAFO can read as one path, old, new shape and which are reported unsupported; see [`docs/write-surface.md`](docs/write-surface.md)) | Built for #1104; in review, not yet merged on `main` |
 | `kvm-stage` (toggleable KVM staging directory manager with fail-closed `lstat` verification, 0600 state file, copy-paste sudo output by default, and SessionStart reminder) | Built for #1285; unreleased (after v0.2.0) |
-| `agy-sync` (syncs Antigravity CLI `permissions.allow` `<repo>-dev` work-directory entries for tracked repositories with 0600 backups, unified diff, and strict `deny`/`ask` preservation) | Built for #1285; unreleased (after v0.2.0) |
+| `agy-sync` (syncs tracked-repo work-dir allowlist entries in Antigravity settings with 0600 backups, unified diff, while keeping deny and prompt rules intact) | Built for #1285; unreleased (after v0.2.0) |
 | Approval broker design for complete-brief gated model approval | Proposed for #993; not implemented |
 
 <!-- status:end -->
@@ -125,7 +125,7 @@ and the implementation plan is split into seven pull-request groups, listed on t
 | `routing-selftest` | Exercise routing decisions offline; also runs in CI and doctor. |
 | `write-surface` | Lists which client write tools (Claude, Codex, Antigravity) map to one path, old, new shape and which are reported unsupported; `--check CLIENT TOOL --input JSON` tests one call. See [`docs/write-surface.md`](docs/write-surface.md) |
 | `kvm-stage` | Enables, disables, or verifies a toggleable KVM staging directory under a libvirt images root (`enable`, `disable`, `status`) with fail-closed `lstat` checks, atomic 0600 state, and a SessionStart reminder when enabled |
-| `agy-sync` | Checks, previews (`--dry-run`), or applies (`--apply`) missing Antigravity CLI `write_file(<home>/.local/share/<repo>-dev)` allowlist entries for tracked repositories with 0600 backups and strict `permissions.deny`/`permissions.ask` preservation |
+| `agy-sync` | Checks, previews (`--dry-run`), or applies (`--apply`) missing tracked-repo work-dir allowlist entries in Antigravity settings with 0600 backups without changing deny or prompt rules |
 | `doctor` | Is each prerequisite present, missing or too old? Python, git and gh are required; the other tools, plugins and skill packs are reported. Read-only: it runs only `<tool> --version`. See [`docs/prerequisites.md`](docs/prerequisites.md) |
 
 The Action runs the modes that talk to the board. The local modes (`ready`, `usage`, `spend`, `spend-post`, `route`, `outcome`, `local`, `hooks`, `profiles`, `handoff`, `protection`, `doctor`, `routing-selftest`, `write-surface`, `kvm-stage`, `agy-sync`) read

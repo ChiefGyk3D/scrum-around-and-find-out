@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import grp
 import io
 import json
@@ -22,6 +23,31 @@ from safo.cli import main
 from safo.errors import EXIT_DRIFT, EXIT_OK, ConfigError
 
 NOW = dt.datetime(2026, 12, 28, 6, 0, 0, tzinfo=dt.UTC)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_pwd_home(_private_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep pwd.getpwuid().pw_dir pointed at _private_home so tests never read the developer's real home."""
+    real_getpwuid = pwd.getpwuid
+    current_uids = {os.getuid(), os.geteuid()}
+
+    def stub_getpwuid(uid: int) -> pwd.struct_passwd:
+        entry = real_getpwuid(uid)
+        if uid in current_uids:
+            return pwd.struct_passwd(
+                (
+                    entry.pw_name,
+                    entry.pw_passwd,
+                    entry.pw_uid,
+                    entry.pw_gid,
+                    entry.pw_gecos,
+                    str(_private_home),
+                    entry.pw_shell,
+                )
+            )
+        return entry
+
+    monkeypatch.setattr(pwd, "getpwuid", stub_getpwuid)
 
 
 def _current_group() -> tuple[int, str]:
@@ -141,7 +167,8 @@ def test_enable_apply_verifies_live_stat_before_recording_state(
     assert res.exit_code == EXIT_OK
     assert res.enabled
     assert len(seen_argv) == 1
-    assert seen_argv[0][1:5] == ["install", "-d", "-m", "2770"]
+    assert Path(seen_argv[0][1]).name == "install"
+    assert seen_argv[0][2:5] == ["-d", "-m", "2770"]
     assert state_file.is_file()
     assert stat.S_IMODE(os.lstat(state_file).st_mode) == 0o600
 
@@ -324,7 +351,7 @@ def test_disable_prints_command_and_apply_records_disabled(tmp_path: Path, monke
 
     def fake_runner(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
         ran.append(argv)
-        if "chmod" in argv:
+        if Path(argv[1]).name == "chmod":
             locked["done"] = True
         return SimpleNamespace(returncode=0)
 
@@ -340,8 +367,8 @@ def test_disable_prints_command_and_apply_records_disabled(tmp_path: Path, monke
     )
     assert res_apply.exit_code == EXIT_OK
     assert res_apply.enabled is False
-    assert any("chown" in cmd for cmd in ran)
-    assert any("chmod" in cmd for cmd in ran)
+    assert any(Path(cmd[1]).name == "chown" for cmd in ran)
+    assert any(Path(cmd[1]).name == "chmod" for cmd in ran)
     assert json.loads(state_file.read_text(encoding="utf-8"))["enabled"] is False
 
     # Status now reports disabled and exits 0
@@ -730,7 +757,7 @@ def test_session_reminder_detects_default_stage_dir_under_traverse_only_root(
     # Real traverse-only permissions (0o111 blocks owner scandir while allowing lstat on known child).
     images_root.chmod(0o111)
     try:
-        assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False)
+        assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False, True)
         rem = kvm_stage.session_reminder(env)
         assert rem == (
             f"KVM staging: ENABLED ({default_stage}) -- run 'safo kvm-stage disable' when KVM testing is done."
@@ -749,7 +776,7 @@ def test_session_reminder_detects_default_stage_dir_under_traverse_only_root(
         return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", deny_root_scandir)
-    assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False)
+    assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False, True)
     rem2 = kvm_stage.session_reminder(env)
     assert rem2 == f"KVM staging: ENABLED ({default_stage}) -- run 'safo kvm-stage disable' when KVM testing is done."
 
@@ -1044,16 +1071,16 @@ def test_inspect_live_dir_detects_posix_acl_xattrs_as_mismatch_and_enable_runs_s
     assert check_dis.state == "mismatch"
     assert "system.posix_acl_default" in check_dis.detail
 
-    # Filesystem without xattr support (OSError) degrades cleanly to normal stat check.
+    # Filesystem without xattr support (ENOTSUP) degrades cleanly to normal stat check.
     monkeypatch.setattr(os, "lstat", real_lstat)
 
     def no_xattr(_p: Any, follow_symlinks: bool = False) -> list[str]:
-        raise OSError("operation not supported")
+        raise OSError(errno.ENOTSUP, "Operation not supported")
 
     monkeypatch.setattr(os, "listxattr", no_xattr)
     assert kvm_stage.inspect_live_dir(stage, images_root, uid, gid).state == "enabled"
 
-    # When trusted system setfacl exists, enable_commands + run_enable --apply run setfacl -b before verification.
+    # When trusted system setfacl exists, enable_commands + run_enable --apply run resolved setfacl -b.
     fresh_stage = images_root / "fresh-stage"
     monkeypatch.setattr(kvm_stage, "_resolve_sudo", lambda _env: "/usr/bin/sudo")
     monkeypatch.setattr(kvm_stage, "_resolve_setfacl", lambda: "/usr/bin/setfacl")
@@ -1063,7 +1090,7 @@ def test_inspect_live_dir_detects_posix_acl_xattrs_as_mismatch_and_enable_runs_s
 
     def fake_runner(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
         seen.append(argv)
-        if argv[1] == "install":
+        if Path(argv[1]).name == "install":
             fresh_stage.mkdir()
             os.chmod(fresh_stage, kvm_stage.ENABLED_MODE)
         return SimpleNamespace(returncode=0)
@@ -1080,8 +1107,9 @@ def test_inspect_live_dir_detects_posix_acl_xattrs_as_mismatch_and_enable_runs_s
     )
     assert res_en.exit_code == EXIT_OK
     assert len(seen) == 2
-    assert seen[0][1:5] == ["install", "-d", "-m", "2770"]
-    assert seen[1] == ["/usr/bin/sudo", "setfacl", "-b", "--", str(fresh_stage)]
+    assert Path(seen[0][1]).name == "install"
+    assert seen[0][2:5] == ["-d", "-m", "2770"]
+    assert seen[1] == ["/usr/bin/sudo", "/usr/bin/setfacl", "-b", "--", str(fresh_stage)]
 
 
 def test_scan_truncation_emits_mismatch_in_session_reminder_and_status(
@@ -1097,9 +1125,10 @@ def test_scan_truncation_emits_mismatch_in_session_reminder_and_status(
     gid, group = _current_group()
     uid, _ = _current_user()
 
-    matches, truncated = kvm_stage.scan_live_stage_dirs(images_root, uid, gid)
+    matches, truncated, scan_error = kvm_stage.scan_live_stage_dirs(images_root, uid, gid)
     assert matches == []
     assert truncated is True
+    assert scan_error is False
 
     env = {"HOME": str(home), "PATH": "", kvm_stage.ENV_IMAGES_ROOT: str(images_root), kvm_stage.ENV_GROUP: group}
     rem = kvm_stage.session_reminder(env, state_file=home / "absent.json", images_root=images_root, group=group)
@@ -1206,3 +1235,492 @@ def test_kvm_stage_cli_help_accurately_describes_apply_sudo_policy() -> None:
         help_text = " ".join(subparsers_action.choices[action_name].format_help().split())
         assert "workstation sudo policy" in help_text
         assert "not an owner auth gate" in help_text
+
+
+def test_r2_1_unexpected_posix_acls_fails_closed_on_permission_and_oserror_allows_enotsup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _make_private_home(tmp_path)
+    images_root = tmp_path / "images"
+    stage = _make_enabled_dir(images_root, "acl-err-stage")
+    state_file = home / ".local" / "state" / "safo" / "kvm-stage.json"
+    gid, group = _current_group()
+    uid, _ = _current_user()
+
+    # PermissionError and non-ENOTSUP OSError MUST fail closed as mismatch ("unable to inspect POSIX ACLs").
+    for err in (
+        PermissionError(errno.EACCES, "Permission denied"),
+        OSError(errno.EIO, "I/O error"),
+        OSError("unclassified error"),
+    ):
+
+        def _fail(_p: Any, follow_symlinks: bool = False, _err: OSError = err) -> list[str]:
+            raise _err
+
+        monkeypatch.setattr(os, "listxattr", _fail)
+        check = kvm_stage.inspect_live_dir(stage, images_root, uid, gid)
+        assert check.state == "mismatch"
+        assert "unable to inspect POSIX ACLs" in check.detail
+        assert check.acl_only_mismatch is False
+
+        st = kvm_stage.run_status(
+            {"HOME": str(home), "PATH": ""},
+            stage_dir=str(stage),
+            images_root=str(images_root),
+            group=group,
+            state_file=str(state_file),
+        )
+        assert st.exit_code == EXIT_DRIFT
+        assert "unable to inspect POSIX ACLs" in st.lines[0]
+
+        called: list[Any] = []
+        monkeypatch.setattr(kvm_stage, "_resolve_sudo", lambda _env: "/usr/bin/sudo")
+        monkeypatch.setattr(kvm_stage, "_resolve_setfacl", lambda: "/usr/bin/setfacl")
+        monkeypatch.setattr(kvm_stage, "_verify_images_root_ancestors", lambda _root: None)
+
+        def _record_call(*args: Any, _sink: list[Any] = called, **_kwargs: Any) -> Any:
+            _sink.append(args)
+            return SimpleNamespace(returncode=0)
+
+        res_en = kvm_stage.run_enable(
+            {"HOME": str(home), "PATH": "/usr/bin"},
+            stage_dir=str(stage),
+            images_root=str(images_root),
+            group=group,
+            state_file=str(state_file),
+            apply=True,
+            runner=_record_call,
+        )
+        res_dis = kvm_stage.run_disable(
+            {"HOME": str(home), "PATH": "/usr/bin"},
+            stage_dir=str(stage),
+            images_root=str(images_root),
+            group=group,
+            state_file=str(state_file),
+            apply=True,
+            runner=_record_call,
+        )
+        assert res_en.exit_code == EXIT_DRIFT
+        assert res_dis.exit_code == EXIT_DRIFT
+        assert called == []
+
+    # Unsupported-xattr errnos (ENOTSUP, EOPNOTSUPP, ENOSYS) degrade cleanly to normal stat check.
+    for ok_errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+
+        def _unsupported(_p: Any, follow_symlinks: bool = False, _code: int = ok_errno) -> list[str]:
+            raise OSError(_code, "Operation not supported")
+
+        monkeypatch.setattr(os, "listxattr", _unsupported)
+        check_ok = kvm_stage.inspect_live_dir(stage, images_root, uid, gid)
+        assert check_ok.state == "enabled"
+
+
+def test_r2_2_acl_only_mismatch_repairs_via_apply_and_keeps_failing_closed_on_foreign_owner_or_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _make_private_home(tmp_path)
+    images_root = tmp_path / "images"
+    stage = _make_enabled_dir(images_root, "acl-repair-stage")
+    state_file = home / ".local" / "state" / "safo" / "kvm-stage.json"
+    gid, group = _current_group()
+    uid, _ = _current_user()
+
+    monkeypatch.setattr(kvm_stage, "_resolve_sudo", lambda _env: "/usr/bin/sudo")
+    monkeypatch.setattr(kvm_stage, "_resolve_setfacl", lambda: "/usr/bin/setfacl")
+    monkeypatch.setattr(kvm_stage, "_verify_images_root_ancestors", lambda _root: None)
+
+    # 1. Enabled-stat dir with unexpected ACL: run_enable --apply strips ACL via resolved setfacl and verifies clean.
+    acl_attrs: list[str] = ["system.posix_acl_access"]
+    disabled_state = {"done": False}
+    real_lstat = os.lstat
+
+    def stub_listxattr(_p: Any, follow_symlinks: bool = False) -> list[str]:
+        return list(acl_attrs)
+
+    def stub_lstat(path: os.PathLike[str] | str, *args: Any, **kwargs: Any) -> os.stat_result:
+        if disabled_state["done"] and Path(path) == stage:
+            return _fake_stat(stat.S_IFDIR | kvm_stage.DISABLED_MODE, 0, 0)
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "listxattr", stub_listxattr)
+    monkeypatch.setattr(os, "lstat", stub_lstat)
+
+    check = kvm_stage.inspect_live_dir(stage, images_root, uid, gid)
+    assert check.state == "mismatch"
+    assert check.acl_only_mismatch is True
+
+    en_seen: list[list[str]] = []
+
+    def enable_runner(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        en_seen.append(argv)
+        if argv[1] == "/usr/bin/setfacl" and argv[2] == "-b":
+            acl_attrs.clear()
+        if Path(argv[1]).name == "install":
+            disabled_state["done"] = False
+            os.chmod(stage, kvm_stage.ENABLED_MODE)
+        return SimpleNamespace(returncode=0)
+
+    res_en = kvm_stage.run_enable(
+        {"HOME": str(home), "PATH": "/usr/bin"},
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+        apply=True,
+        now=NOW,
+        runner=enable_runner,
+    )
+    assert res_en.exit_code == EXIT_OK
+    assert res_en.enabled is True
+    assert en_seen[0] == ["/usr/bin/sudo", "/usr/bin/setfacl", "-b", "--", str(stage)]
+    assert Path(en_seen[1][1]).name == "install"
+    assert json.loads(state_file.read_text(encoding="utf-8"))["enabled"] is True
+
+    # 2. Re-introduce ACL on enabled dir: run_disable --apply repairs via resolved setfacl + chown + chmod.
+    acl_attrs[:] = ["system.posix_acl_default"]
+    dis_seen: list[list[str]] = []
+
+    def disable_runner(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        dis_seen.append(argv)
+        if argv[1] == "/usr/bin/setfacl" and argv[2] == "-b":
+            acl_attrs.clear()
+        if Path(argv[1]).name == "chmod":
+            disabled_state["done"] = True
+        return SimpleNamespace(returncode=0)
+
+    res_dis = kvm_stage.run_disable(
+        {"HOME": str(home), "PATH": "/usr/bin"},
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+        apply=True,
+        now=NOW,
+        runner=disable_runner,
+    )
+    assert res_dis.exit_code == EXIT_OK
+    assert res_dis.enabled is False
+    assert any(cmd == ["/usr/bin/sudo", "/usr/bin/setfacl", "-b", "--", str(stage)] for cmd in dis_seen)
+    assert json.loads(state_file.read_text(encoding="utf-8"))["enabled"] is False
+
+    # 3. Disabled-stat dir (0700 root:root) with unexpected ACL: run_enable --apply strips ACL first then sets 2770.
+    acl_attrs[:] = ["system.posix_acl_access"]
+    disabled_state["done"] = True
+    en_seen.clear()
+    res_en2 = kvm_stage.run_enable(
+        {"HOME": str(home), "PATH": "/usr/bin"},
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+        apply=True,
+        now=NOW,
+        runner=enable_runner,
+    )
+    assert res_en2.exit_code == EXIT_OK
+    assert res_en2.enabled is True
+    assert en_seen[0] == ["/usr/bin/sudo", "/usr/bin/setfacl", "-b", "--", str(stage)]
+
+    # 4. Without trusted setfacl, ACL-only mismatch MUST fail closed and never invoke sudo.
+    acl_attrs[:] = ["system.posix_acl_access"]
+    monkeypatch.setattr(kvm_stage, "_resolve_setfacl", lambda: None)
+    called: list[Any] = []
+    res_no_setfacl = kvm_stage.run_enable(
+        {"HOME": str(home), "PATH": "/usr/bin"},
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+        apply=True,
+        runner=lambda *a, **kw: called.append(a),
+    )
+    assert res_no_setfacl.exit_code == EXIT_DRIFT
+    assert "setfacl" in res_no_setfacl.lines[0]
+    assert called == []
+
+    # 5. Foreign owner with ACL MUST still fail closed (acl_only_mismatch is False).
+    monkeypatch.setattr(kvm_stage, "_resolve_setfacl", lambda: "/usr/bin/setfacl")
+
+    def foreign_lstat(path: os.PathLike[str] | str, *args: Any, **kwargs: Any) -> os.stat_result:
+        if Path(path) == stage:
+            return _fake_stat(stat.S_IFDIR | kvm_stage.ENABLED_MODE, uid + 999, gid)
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", foreign_lstat)
+    foreign_check = kvm_stage.inspect_live_dir(stage, images_root, uid, gid)
+    assert foreign_check.state == "mismatch"
+    assert foreign_check.acl_only_mismatch is False
+    res_foreign_en = kvm_stage.run_enable(
+        {"HOME": str(home), "PATH": "/usr/bin"},
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+        apply=True,
+        runner=lambda *a, **kw: called.append(a),
+    )
+    res_foreign_dis = kvm_stage.run_disable(
+        {"HOME": str(home), "PATH": "/usr/bin"},
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+        apply=True,
+        runner=lambda *a, **kw: called.append(a),
+    )
+    assert res_foreign_en.exit_code == EXIT_DRIFT
+    assert res_foreign_dis.exit_code == EXIT_DRIFT
+    assert called == []
+
+
+def test_r2_3_canonical_state_path_uses_pwd_dir_ignoring_home_env_with_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_owner_home = tmp_path / "pwd-owner"
+    real_owner_home.mkdir(mode=0o700)
+    real_owner_home.chmod(0o700)
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir(mode=0o700)
+    empty_home.chmod(0o700)
+    images_root = tmp_path / "images"
+    stage = _make_enabled_dir(images_root, "pwd-stage")
+    _gid, group = _current_group()
+    uid, user = _current_user()
+
+    real_getpwuid = pwd.getpwuid
+
+    def owner_getpwuid(target_uid: int) -> pwd.struct_passwd:
+        entry = real_getpwuid(target_uid)
+        if target_uid in (os.getuid(), uid):
+            return pwd.struct_passwd(
+                (
+                    entry.pw_name,
+                    entry.pw_passwd,
+                    entry.pw_uid,
+                    entry.pw_gid,
+                    entry.pw_gecos,
+                    str(real_owner_home),
+                    entry.pw_shell,
+                )
+            )
+        return entry
+
+    monkeypatch.setattr(pwd, "getpwuid", owner_getpwuid)
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: empty_home))
+
+    # canonical_state_path() MUST derive from pwd.getpwuid(os.getuid()).pw_dir, NOT os.environ["HOME"] or Path.home().
+    expected_canonical = real_owner_home / ".local" / "state" / "safo" / "kvm-stage.json"
+    assert kvm_stage.canonical_state_path() == expected_canonical
+
+    kvm_stage.write_state(
+        expected_canonical,
+        kvm_stage.StageState(1, True, str(stage), str(images_root), group, user, "2026-12-28T06:00:00Z"),
+    )
+
+    rem = kvm_stage.session_reminder({"HOME": str(empty_home), "PATH": ""})
+    assert rem == f"KVM staging: ENABLED ({stage}) -- run 'safo kvm-stage disable' when KVM testing is done."
+
+    # Fallback to Path.home() only when pwd lookup fails with KeyError.
+    def missing_getpwuid(_uid: int) -> pwd.struct_passwd:
+        raise KeyError(_uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", missing_getpwuid)
+    assert kvm_stage.canonical_state_path() == empty_home / ".local" / "state" / "safo" / "kvm-stage.json"
+
+
+def test_r2_4_scan_error_reported_in_status_without_false_alarm_in_session_reminder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _make_private_home(tmp_path)
+    images_root = tmp_path / "images-0711"
+    images_root.mkdir()
+    images_root.chmod(0o711)
+    gid, group = _current_group()
+    uid, _ = _current_user()
+    stage = images_root / kvm_stage.DEFAULT_STAGE_NAME
+    state_file = home / ".local" / "state" / "safo" / "kvm-stage.json"
+
+    # Listable empty root -> scan_error is False.
+    assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False, False)
+
+    # Simulate 0711 root-owned /var/lib/libvirt/images where scandir raises PermissionError but lstat works.
+    real_scandir = os.scandir
+
+    def deny_scandir(path: os.PathLike[str] | str = ".") -> Any:
+        if Path(path) == images_root:
+            raise PermissionError("Permission denied")
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", deny_scandir)
+    assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False, True)
+
+    env = {
+        "HOME": str(home),
+        "PATH": "",
+        kvm_stage.ENV_IMAGES_ROOT: str(images_root),
+        kvm_stage.ENV_GROUP: group,
+    }
+
+    # Normal disabled 0711 root: session_reminder MUST NOT emit a false-positive MISMATCH alarm.
+    assert kvm_stage.session_reminder(env, state_file=state_file, images_root=images_root, group=group) == ""
+
+    # run_status clearly reports that images root was not listable and only configured stage dir was checked.
+    st_dis = kvm_stage.run_status(
+        env,
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+    )
+    assert st_dis.exit_code == EXIT_OK
+    assert st_dis.enabled is False
+    assert f"KVM staging: disabled ({stage})" in st_dis.lines[0]
+    assert "note: images root not listable; checked configured stage dir only" in st_dis.lines
+
+    # When configured stage dir IS enabled under 0711 root, both status and session_reminder detect it.
+    stage.mkdir()
+    os.chmod(stage, kvm_stage.ENABLED_MODE)
+    st_en = kvm_stage.run_status(
+        env,
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+    )
+    assert st_en.exit_code == EXIT_OK
+    assert st_en.enabled is True
+    assert f"KVM staging: ENABLED ({stage})" in st_en.lines[0]
+    assert "note: images root not listable; checked configured stage dir only" in st_en.lines
+    assert (
+        kvm_stage.session_reminder(env, state_file=state_file, images_root=images_root, group=group)
+        == f"KVM staging: ENABLED ({stage}) -- run 'safo kvm-stage disable' when KVM testing is done."
+    )
+
+
+def test_r2_5_apply_uses_resolved_absolute_system_binary_paths_while_copy_paste_stays_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _make_private_home(tmp_path)
+    images_root = tmp_path / "images"
+    images_root.mkdir()
+    stage = images_root / "abs-bin-stage"
+    state_file = home / ".local" / "state" / "safo" / "kvm-stage.json"
+    _gid, group = _current_group()
+    _uid, user = _current_user()
+
+    real_lstat = os.lstat
+    real_access = os.access
+    trusted_bins = {
+        Path("/usr/bin/sudo"): _fake_stat(stat.S_IFREG | 0o4755, 0, 0),
+        Path("/usr/bin/install"): _fake_stat(stat.S_IFREG | 0o755, 0, 0),
+        Path("/usr/bin/chown"): _fake_stat(stat.S_IFREG | 0o755, 0, 0),
+        Path("/usr/bin/chmod"): _fake_stat(stat.S_IFREG | 0o755, 0, 0),
+        Path("/usr/bin/setfacl"): _fake_stat(stat.S_IFREG | 0o755, 0, 0),
+    }
+    trusted_dirs = {
+        Path("/"): _fake_stat(stat.S_IFDIR | 0o755, 0, 0),
+        Path("/usr"): _fake_stat(stat.S_IFDIR | 0o755, 0, 0),
+        Path("/usr/bin"): _fake_stat(stat.S_IFDIR | 0o755, 0, 0),
+    }
+    locked = {"done": False}
+
+    def stub_lstat(path: os.PathLike[str] | str, *args: Any, **kwargs: Any) -> os.stat_result:
+        p = Path(path)
+        if p in trusted_bins:
+            return trusted_bins[p]
+        if p in trusted_dirs:
+            return trusted_dirs[p]
+        if locked["done"] and p == stage:
+            return _fake_stat(stat.S_IFDIR | kvm_stage.DISABLED_MODE, 0, 0)
+        return real_lstat(path, *args, **kwargs)
+
+    def stub_access(path: os.PathLike[str] | str, mode: int, *args: Any, **kwargs: Any) -> bool:
+        if Path(path) in trusted_bins:
+            return True
+        return real_access(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", stub_lstat)
+    monkeypatch.setattr(os, "access", stub_access)
+    monkeypatch.setattr(kvm_stage, "_verify_images_root_ancestors", lambda _root: None)
+
+    # Copy-paste output (apply=False) stays clean and readable.
+    plan_en = kvm_stage.run_enable(
+        {"HOME": str(home), "PATH": ""},
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+        apply=False,
+        now=NOW,
+    )
+    plan_text = "\n".join(plan_en.lines)
+    assert f"sudo install -d -m 2770 -o {user} -g {group} -- {stage}" in plan_text
+    assert f"sudo setfacl -b -- {stage}" in plan_text
+
+    # --apply passes resolved absolute paths for sudo, install, and setfacl.
+    en_seen: list[list[str]] = []
+
+    def en_runner(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        en_seen.append(argv)
+        if argv[1] == "/usr/bin/install":
+            stage.mkdir()
+            os.chmod(stage, kvm_stage.ENABLED_MODE)
+        return SimpleNamespace(returncode=0)
+
+    res_en = kvm_stage.run_enable(
+        {"HOME": str(home), "PATH": ""},
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+        apply=True,
+        now=NOW,
+        runner=en_runner,
+    )
+    assert res_en.exit_code == EXIT_OK
+    assert en_seen == [
+        ["/usr/bin/sudo", "/usr/bin/install", "-d", "-m", "2770", "-o", user, "-g", group, "--", str(stage)],
+        ["/usr/bin/sudo", "/usr/bin/setfacl", "-b", "--", str(stage)],
+    ]
+
+    # Copy-paste output for disable stays clean and readable.
+    plan_dis = kvm_stage.run_disable(
+        {"HOME": str(home), "PATH": ""},
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+        apply=False,
+        now=NOW,
+    )
+    dis_plan_text = "\n".join(plan_dis.lines)
+    assert f"sudo chown -h root:root -- {stage}" in dis_plan_text
+    assert f"sudo setfacl -b -- {stage}" in dis_plan_text
+    assert f"sudo chmod u=rwx,go=,ug-s,o-t -- {stage}" in dis_plan_text
+
+    # --apply for disable passes resolved absolute paths for sudo, chown, setfacl, and chmod.
+    dis_seen: list[list[str]] = []
+
+    def dis_runner(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        dis_seen.append(argv)
+        if argv[1] == "/usr/bin/chmod":
+            locked["done"] = True
+        return SimpleNamespace(returncode=0)
+
+    res_dis = kvm_stage.run_disable(
+        {"HOME": str(home), "PATH": ""},
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+        apply=True,
+        now=NOW,
+        runner=dis_runner,
+    )
+    assert res_dis.exit_code == EXIT_OK
+    assert dis_seen == [
+        ["/usr/bin/sudo", "/usr/bin/chown", "-h", "root:root", "--", str(stage)],
+        ["/usr/bin/sudo", "/usr/bin/setfacl", "-b", "--", str(stage)],
+        ["/usr/bin/sudo", "/usr/bin/chmod", "u=rwx,go=,ug-s,o-t", "--", str(stage)],
+    ]

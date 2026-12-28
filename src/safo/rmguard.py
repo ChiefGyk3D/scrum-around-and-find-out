@@ -520,31 +520,181 @@ def _trusted_root_node(path: str, *, expect_dir: bool, _hops: int = 8) -> str | 
     return cur if expect_dir else None
 
 
-def _trusted_path_executable(command: str) -> bool:
-    """Resolve bare `command` along PATH, rejecting any untrusted directory before or at the binary."""
+def _path_in_blocked_zone(path: str, *, zones: Zones | None = None, blocked_base: str | None = None) -> bool:
+    """Return True if `path` lies inside an agent folder, a dev work zone, or `blocked_base`."""
+    normalized = norm(path)
+    if zones is not None and zones.roots(normalized) is not None:
+        return True
+    if blocked_base is not None:
+        base_norm = norm(blocked_base)
+        if normalized == base_norm or normalized.startswith(base_norm + "/"):
+            return True
+        real_base = os.path.realpath(blocked_base)
+        if normalized == real_base or normalized.startswith(real_base + "/"):
+            return True
+    return False
+
+
+def _inspect_path_dir(
+    path: str,
+    *,
+    allowed_uids: frozenset[int],
+    zones: Zones | None = None,
+    blocked_base: str | None = None,
+    _hops: int = 8,
+) -> tuple[str, bool] | None:
+    """Verify a PATH directory entry before resolving a binary in it.
+
+    Returns `(resolved_dir, exists)` when `path` is absolute, free of `..`/empty segments, outside
+    `blocked_base` and any dev/agent zone, and every existing ancestor (plus the directory itself
+    if present) is owned by `allowed_uids`, not group/world-writable, and free of untrusted
+    symlinks. Missing PATH directories (such as `~/.local/bin` on a fresh runner) return
+    `(resolved_path, False)` only after every existing ancestor passes the same checks and the
+    target lies outside blocked zones. Any failure returns None (fail closed).
+    """
+    if _hops < 0 or not path or "\0" in path or not path.startswith("/") or path.startswith("//"):
+        return None
+    trimmed = path[:-1] if len(path) > 1 and path.endswith("/") else path
+    if trimmed == "/":
+        parts: list[str] = []
+    else:
+        parts = trimmed[1:].split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            return None
+    if _path_in_blocked_zone(trimmed, zones=zones, blocked_base=blocked_base):
+        return None
+    try:
+        root_st = os.lstat("/")
+    except OSError:
+        return None
+    if not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid not in allowed_uids or (root_st.st_mode & 0o022):
+        return None
+    cur = "/"
+    for idx, part in enumerate(parts):
+        nxt = posixpath.join(cur, part)
+        if _path_in_blocked_zone(nxt, zones=zones, blocked_base=blocked_base):
+            return None
+        try:
+            st = os.lstat(nxt)
+        except FileNotFoundError:
+            return trimmed, False
+        except OSError:
+            return None
+        if st.st_uid not in allowed_uids:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            if _hops <= 0:
+                return None
+            try:
+                target = os.readlink(nxt)
+            except OSError:
+                return None
+            resolved_target = _resolve_trusted_symlink(cur, target)
+            if resolved_target is None:
+                return None
+            remaining = parts[idx + 1 :]
+            if remaining:
+                resolved_target = posixpath.join(resolved_target, *remaining)
+            return _inspect_path_dir(
+                resolved_target,
+                allowed_uids=allowed_uids,
+                zones=zones,
+                blocked_base=blocked_base,
+                _hops=_hops - 1,
+            )
+        if st.st_mode & 0o022:
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        cur = nxt
+    return cur, True
+
+
+def _trusted_path_executable(
+    command: str,
+    *,
+    allow_missing: bool = False,
+    zones: Zones | None = None,
+    blocked_base: str | None = None,
+    created: set[str] | None = None,
+) -> bool:
+    """Resolve bare `command` along PATH, rejecting any untrusted directory before or at the binary.
+
+    A preceding PATH directory where `command` does not exist (or a missing PATH directory) may be
+    skipped only when it lies outside any agent/dev work zone and every existing ancestor (and the
+    directory itself, if present) is owned by root or the effective UID, not group/world-writable,
+    and free of untrusted symlinks. Once `command` is found in a PATH directory, that binary and
+    every ancestor leading to it must be strictly root-owned, non-group/world-writable, and
+    executable. When `allow_missing` is True, a command absent from every PATH directory is
+    accepted only if every PATH directory passes the skip check.
+    """
     if not command or "/" in command or "\0" in command or command in (".", ".."):
         return False
     raw_path = os.environ.get("PATH")
-    if raw_path is None:
-        raw_path = os.defpath
     if not raw_path:
         return False
+    if zones is None:
+        env_home = os.environ.get("HOME")
+        if env_home and env_home.startswith("/"):
+            zones = Zones(env_home)
+    allowed_uids = frozenset({0, os.geteuid()})
+    created_targets = {t for p in created for t in (norm(p), os.path.realpath(p))} if created else set()
     for entry in raw_path.split(os.pathsep):
-        resolved_dir = _trusted_root_node(entry, expect_dir=True)
-        if resolved_dir is None:
+        inspected = _inspect_path_dir(entry, allowed_uids=allowed_uids, zones=zones, blocked_base=blocked_base)
+        if inspected is None:
             return False
+        resolved_dir, exists = inspected
+        entry_trimmed = entry[:-1] if len(entry) > 1 and entry.endswith("/") else entry
+        if not exists:
+            if created_targets and any(
+                t == path or path.startswith(t + "/") or t.startswith(path + "/")
+                for path in (entry_trimmed, resolved_dir)
+                for t in created_targets
+            ):
+                return False
+            continue
         candidate = posixpath.join(resolved_dir, command)
+        lexical_candidate = posixpath.join(entry_trimmed, command)
+        if created_targets and (candidate in created_targets or lexical_candidate in created_targets):
+            return False
         try:
             os.lstat(candidate)
         except FileNotFoundError:
             continue
         except OSError:
             return False
-        resolved_bin = _trusted_root_node(candidate, expect_dir=False)
+        resolved_bin = _trusted_root_node(lexical_candidate, expect_dir=False)
         if resolved_bin is None:
             return False
         return os.access(resolved_bin, os.X_OK)
-    return False
+    return allow_missing
+
+
+def _trusted_absolute_executable(path: str, *, allow_missing: bool = False) -> bool:
+    """Verify an absolute helper binary path and all ancestors are root-owned and non-writable."""
+    if (
+        not path
+        or "\0" in path
+        or not path.startswith("/")
+        or path.startswith("//")
+        or path == "/"
+        or path.endswith("/")
+    ):
+        return False
+    resolved_parent = _trusted_root_node(posixpath.dirname(path), expect_dir=True)
+    if resolved_parent is None:
+        return False
+    candidate = posixpath.join(resolved_parent, posixpath.basename(path))
+    try:
+        os.lstat(candidate)
+    except FileNotFoundError:
+        return allow_missing
+    except OSError:
+        return False
+    resolved_bin = _trusted_root_node(candidate, expect_dir=False)
+    if resolved_bin is None:
+        return False
+    return os.access(resolved_bin, os.X_OK)
 
 
 def names_zone_outside_agents(text: str, home: str) -> bool:
@@ -2082,14 +2232,21 @@ class Checker:
             name = assign.text.partition("=")[0]
             if name == "PATH" or _GIT_ENV.match(name) or name in _GIT_EXEC_ENV or _GIT_RISK_ENV.fullmatch(name):
                 return False
+        blocked_base = folder or base
         for name, value in os.environ.items():
             if name in _GIT_EXEC_ENV or name in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR") or _GIT_ENV.fullmatch(name):
                 allowed = _GIT_BENIGN_AMBIENT_ENV.get(name)
                 if allowed is None or value not in allowed:
                     return False
-                if value and not _trusted_path_executable(value):
+                if value and not _trusted_path_executable(
+                    value, zones=self.zones, blocked_base=blocked_base, created=self.created
+                ):
                     return False
-        return _safe_path_env(folder or base) and self.git_home_ok() and self.git_repo_ok(base, skip_hooks=skip_hooks)
+        return (
+            _safe_path_env(blocked_base)
+            and self.git_home_ok()
+            and self.git_repo_ok(base, skip_hooks=skip_hooks, folder=folder)
+        )
 
     def git_home_ok(self) -> bool:
         """git reads the global configuration from `$HOME` and `$XDG_CONFIG_HOME`; an inherited value that differs from
@@ -2215,7 +2372,17 @@ class Checker:
             return False
 
     @staticmethod
-    def git_entry_bad(section: str, sub_section: str, key: str, value: str, repo: bool) -> bool:
+    def git_entry_bad(
+        section: str,
+        sub_section: str,
+        key: str,
+        value: str,
+        repo: bool,
+        *,
+        zones: Zones | None = None,
+        blocked_base: str | None = None,
+        created: set[str] | None = None,
+    ) -> bool:
         """The parser folds dotted and quoted subsections into the same base section."""
         if section in ("include", "includeif") or key in GIT_CONFIG_BAD_KEYS or key.startswith("recurse"):
             return True
@@ -2226,14 +2393,31 @@ class Checker:
                 return value != "true"
             if value.startswith('"') and value.endswith('"'):
                 value = value[1:-1]
-            return (key, value) not in GIT_LFS_FILTERS
+            if (key, value) not in GIT_LFS_FILTERS:
+                return True
+            return not _trusted_path_executable(
+                "git-lfs", allow_missing=True, zones=zones, blocked_base=blocked_base, created=created
+            )
         if (section, key) in GIT_CONFIG_BAD_PAIRS:
             return True
         if section == "credential" and key == "helper":
-            return repo or value not in GIT_CREDENTIAL_HELPERS
+            if repo or value not in GIT_CREDENTIAL_HELPERS:
+                return True
+            if value in ("", '""'):
+                return False
+            if value.startswith("!"):
+                binary = value[1:].split(None, 1)[0]
+                return not _trusted_absolute_executable(binary, allow_missing=True)
+            return not _trusted_path_executable(
+                f"git-credential-{value}",
+                allow_missing=True,
+                zones=zones,
+                blocked_base=blocked_base,
+                created=created,
+            )
         return repo and section == "url"
 
-    def git_repo_ok(self, base: str, *, skip_hooks: bool = False) -> bool:
+    def git_repo_ok(self, base: str, *, skip_hooks: bool = False, folder: str | None = None) -> bool:
         """The checks every agent root git command gets: the hooks folders (unless strictly read-only) and every
         configuration file. `pull_remote_ok` judges the remote URLs on top of this."""
         if self.unknown_write:
@@ -2252,12 +2436,22 @@ class Checker:
             for target in (created_path, os.path.realpath(created_path)):
                 if target in cfg_targets or any(target == g or target.startswith(g + "/") for g in dir_targets):
                     return False
+        blocked_base = folder or self.agent_folder(base) or base
         for path, repo in paths:
             entries = self.git_config_file(path)
             if entries is None:
                 return False
             for section, sub_section, key, value in entries:
-                if self.git_entry_bad(section, sub_section, key, value, repo):
+                if self.git_entry_bad(
+                    section,
+                    sub_section,
+                    key,
+                    value,
+                    repo,
+                    zones=self.zones,
+                    blocked_base=blocked_base,
+                    created=self.created,
+                ):
                     return False
         return True
 
@@ -2446,12 +2640,22 @@ class Checker:
             return False
         remotes: dict[str, list[str]] = {}
         branch_remotes: list[str] = []
+        blocked_base = self.agent_folder(base) or base
         for path, repo in paths:
             entries = self.git_config_file(path)
             if entries is None:
                 return False
             for section, sub_section, key, value in entries:
-                if self.git_entry_bad(section, sub_section, key, value, repo):
+                if self.git_entry_bad(
+                    section,
+                    sub_section,
+                    key,
+                    value,
+                    repo,
+                    zones=self.zones,
+                    blocked_base=blocked_base,
+                    created=self.created,
+                ):
                     return False
                 if section == "url":
                     if key not in ("insteadof", "pushinsteadof") or not sub_section.startswith(GIT_SAFE_URL_PREFIXES):

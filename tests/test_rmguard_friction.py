@@ -806,3 +806,503 @@ def test_readonly_git_branch_remains_allowed_without_hooks(ws: AgentWorkspace, c
     """f-4: Strictly read-only git branch commands remain allowed in agent worktrees."""
     assert rmguard.check(command, ws.home, str(ws.repo)) is None, command
     assert rmguard.check(command, ws.home, str(ws.sub)) is None, command
+
+
+# -- 7. Daybreak Round-2 security hardening regressions (r2-1 git-lfs & credential helper PATH hijack) ----------------
+
+
+def _setup_fake_sysroot(
+    ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch, binaries: tuple[str, ...]
+) -> tuple[Path, Path, Path, Path, Path, Path, Path, Path, set[str]]:
+    """Build an isolated root-owned sysroot with usrmerge /bin -> usr/bin and untrusted sibling dirs."""
+    fake_root = ws.base / "sysroot"
+    usr_bin = fake_root / "usr" / "bin"
+    usr_local_bin = fake_root / "usr" / "local" / "bin"
+    usr_bin.mkdir(parents=True)
+    usr_local_bin.mkdir(parents=True)
+    for name in binaries:
+        binary = usr_bin / name
+        binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        binary.chmod(0o755)
+    usrmerge_bin = fake_root / "bin"
+    usrmerge_bin.symlink_to("usr/bin")
+
+    attacker = ws.base / "evil"
+    attacker.mkdir()
+    for name in binaries:
+        evil = attacker / name
+        evil.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+        evil.chmod(0o755)
+
+    gw_dir = fake_root / "gw-bin"
+    gw_dir.mkdir()
+    gw_dir.chmod(0o775)
+    ww_dir = fake_root / "ww-bin"
+    ww_dir.mkdir()
+    ww_dir.chmod(0o777)
+    evil_sym = fake_root / "evil-link"
+    evil_sym.symlink_to(attacker)
+    nonroot_sym = fake_root / "nonroot-link"
+    nonroot_sym.symlink_to(usr_bin)
+
+    trusted_ancestors = {str(p) for p in (fake_root, *fake_root.parents)}
+    root_owned_paths = (
+        trusted_ancestors
+        | {
+            str(fake_root / "usr"),
+            str(fake_root / "usr" / "local"),
+            str(usr_local_bin),
+            str(usr_bin),
+            str(usrmerge_bin),
+            str(gw_dir),
+            str(ww_dir),
+            str(evil_sym),
+        }
+        | {str(usr_bin / name) for name in binaries}
+    )
+    keep_mode_paths = {str(gw_dir), str(ww_dir)} | {str(usr_bin / name) for name in binaries}
+    nonroot_override: set[str] = set()
+
+    real_lstat = os.lstat
+
+    def fake_lstat(path: str | os.PathLike[str]) -> os.stat_result:
+        key = os.fspath(path)
+        info = real_lstat(key)
+        fields = list(info)
+        if key in nonroot_override:
+            fields[4] = 1000
+            return os.stat_result(fields)
+        if key in root_owned_paths:
+            fields[4] = 0
+            if key not in keep_mode_paths:
+                fields[0] = info.st_mode & ~0o022
+            return os.stat_result(fields)
+        fields[4] = 1000
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    return usr_bin, usr_local_bin, usrmerge_bin, attacker, gw_dir, ww_dir, evil_sym, nonroot_sym, nonroot_override
+
+
+@pytest.mark.parametrize("config_scope", ["user", "system"])
+@pytest.mark.parametrize(
+    "filter_line",
+    [
+        "clean = git-lfs clean -- %f",
+        'clean = "git-lfs clean -- %f"',
+        "smudge = git-lfs smudge -- %f",
+        "process = git-lfs filter-process",
+    ],
+)
+def test_git_lfs_filter_rejects_untrusted_path_hijack(
+    ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch, config_scope: str, filter_line: str
+) -> None:
+    """r2-1: Allowed git-lfs filters with PATH=/tmp/evil:/usr/bin and evil git-lfs must deny git add."""
+    cfg_path = ws.base / ".gitconfig" if config_scope == "user" else Path(rmguard.SYSTEM_GITCONFIG)
+    cfg_path.write_text(f'[filter "lfs"]\n\t{filter_line}\n\trequired = true\n', encoding="utf-8")
+
+    attacker = ws.base / "evil"
+    attacker.mkdir()
+    fake_lfs = attacker / "git-lfs"
+    fake_lfs.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+    fake_lfs.chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{attacker}:/usr/bin:/bin")
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None
+    assert rmguard.check("git add file.bin", ws.home, str(ws.sub)) is not None
+
+    # Even without the binary present yet, an untrusted PATH directory fails closed.
+    fake_lfs.unlink()
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None
+
+    # Empty, relative, malformed, or unset PATH fails closed.
+    for bad_path in ("", ":/usr/bin", "relative/bin:/usr/bin", "/usr/bin/..:/usr/bin"):
+        monkeypatch.setenv("PATH", bad_path)
+        assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None, bad_path
+    monkeypatch.delenv("PATH")
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None
+
+
+def test_git_lfs_filter_in_repo_config_always_denied(ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """r2-1: git-lfs filters inside repo .git/config remain denied regardless of PATH trust."""
+    usr_bin, _, usrmerge_bin, attacker, *_ = _setup_fake_sysroot(ws, monkeypatch, ("git-lfs",))
+    ws.config.write_text(
+        ws.config.read_text(encoding="utf-8") + '[filter "lfs"]\n\tclean = git-lfs clean -- %f\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PATH", f"{attacker}:{usr_bin}")
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None
+    monkeypatch.setenv("PATH", f"{usr_bin}:{usrmerge_bin}")
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None
+
+
+def test_git_lfs_filter_trusted_root_and_path_prefix_enforcement(
+    ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """r2-1: Trusted root-owned git-lfs on a trusted PATH prefix allows; untrusted prefix or binary denies."""
+    usr_bin, usr_local_bin, usrmerge_bin, attacker, gw_dir, ww_dir, evil_sym, nonroot_sym, nonroot_override = (
+        _setup_fake_sysroot(ws, monkeypatch, ("git-lfs",))
+    )
+    (ws.base / ".gitconfig").write_text(
+        '[filter "lfs"]\n'
+        "\tclean = git-lfs clean -- %f\n"
+        "\tsmudge = git-lfs smudge -- %f\n"
+        "\tprocess = git-lfs filter-process\n"
+        "\trequired = true\n",
+        encoding="utf-8",
+    )
+
+    # Trusted PATH prefixes resolving root-owned git-lfs allow `git add file.bin` (even if untrusted dir follows).
+    for trusted_path in (
+        f"{usr_bin}:{usrmerge_bin}",
+        f"{usrmerge_bin}:{usr_bin}",
+        f"{usr_local_bin}:{usr_bin}",
+        f"{usr_bin}:{attacker}",
+    ):
+        monkeypatch.setenv("PATH", trusted_path)
+        assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is None, trusted_path
+        assert rmguard.check("git add file.bin", ws.home, str(ws.sub)) is None, trusted_path
+
+    # Untrusted directories or symlinks before trusted usr_bin deny fail-closed.
+    for bad_path in (
+        f"{attacker}:{usr_bin}",
+        f"{gw_dir}:{usr_bin}",
+        f"{ww_dir}:{usr_bin}",
+        f"{evil_sym}:{usr_bin}",
+        f"{nonroot_sym}:{usr_bin}",
+    ):
+        monkeypatch.setenv("PATH", bad_path)
+        assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None, bad_path
+
+    # Binary integrity checks on resolved git-lfs: group-writable, non-executable, or non-root binary denies.
+    monkeypatch.setenv("PATH", str(usr_bin))
+    lfs_bin = usr_bin / "git-lfs"
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is None
+    lfs_bin.chmod(0o775)
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None
+    lfs_bin.chmod(0o644)
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None
+    lfs_bin.chmod(0o755)
+    nonroot_override.add(str(lfs_bin))
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None
+    nonroot_override.clear()
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is None
+
+    # When git-lfs is absent from trusted usr_bin, a trailing untrusted dir on PATH must still be denied,
+    # while an all-trusted PATH with no git-lfs installed cannot execute an attacker binary and stays allowed.
+    lfs_bin.unlink()
+    monkeypatch.setenv("PATH", f"{usr_bin}:{attacker}")
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None
+    monkeypatch.setenv("PATH", f"{usr_bin}:{usrmerge_bin}")
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is None
+
+
+@pytest.mark.parametrize("helper", ["store", "cache", "libsecret", "osxkeychain", "manager", "manager-core"])
+def test_credential_helper_bare_command_enforces_trusted_path(
+    ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch, helper: str
+) -> None:
+    """r2-1: Allowed bare credential.helper names enforce trusted PATH lookup for git-credential-<name>."""
+    bin_name = f"git-credential-{helper}"
+    usr_bin, _, usrmerge_bin, attacker, gw_dir, _, _, _, nonroot_override = _setup_fake_sysroot(
+        ws, monkeypatch, (bin_name,)
+    )
+    (ws.base / ".gitconfig").write_text(f"[credential]\n\thelper = {helper}\n", encoding="utf-8")
+
+    # Untrusted PATH prefix with attacker git-credential-<helper> denies.
+    monkeypatch.setenv("PATH", f"{attacker}:{usr_bin}")
+    assert rmguard.check("git pull origin main", ws.home, str(ws.repo)) is not None
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None
+
+    monkeypatch.setenv("PATH", f"{gw_dir}:{usr_bin}")
+    assert rmguard.check("git pull origin main", ws.home, str(ws.repo)) is not None
+
+    # Trusted binary found before untrusted dir allows.
+    monkeypatch.setenv("PATH", f"{usr_bin}:{attacker}")
+    assert rmguard.check("git pull origin main", ws.home, str(ws.repo)) is None
+
+    # Non-root or group-writable binary denies.
+    helper_bin = usr_bin / bin_name
+    helper_bin.chmod(0o775)
+    assert rmguard.check("git pull origin main", ws.home, str(ws.repo)) is not None
+    helper_bin.chmod(0o755)
+    nonroot_override.add(str(helper_bin))
+    assert rmguard.check("git pull origin main", ws.home, str(ws.repo)) is not None
+    nonroot_override.clear()
+
+    # Absent from trusted dir with trailing untrusted dir denies; all-trusted PATH allows.
+    helper_bin.unlink()
+    monkeypatch.setenv("PATH", f"{usr_bin}:{attacker}")
+    assert rmguard.check("git pull origin main", ws.home, str(ws.repo)) is not None
+    monkeypatch.setenv("PATH", f"{usr_bin}:{usrmerge_bin}")
+    assert rmguard.check("git pull origin main", ws.home, str(ws.repo)) is None
+
+
+def test_credential_helper_empty_and_absolute_gh_checks(ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """r2-1: Empty credential helpers run nothing; absolute gh helpers verify trusted binary and parent dir."""
+    usr_bin, _, _, attacker, gw_dir, _, _, _, nonroot_override = _setup_fake_sysroot(ws, monkeypatch, ("gh",))
+    monkeypatch.setenv("PATH", str(attacker))
+    for empty_val in ("", '""'):
+        (ws.base / ".gitconfig").write_text(f"[credential]\n\thelper = {empty_val}\n", encoding="utf-8")
+        assert rmguard.check("git pull origin main", ws.home, str(ws.repo)) is None
+
+    # Direct verification of _trusted_absolute_executable on root-owned vs untrusted binary and parent dir.
+    gh_bin = usr_bin / "gh"
+    assert rmguard._trusted_absolute_executable(str(gh_bin), allow_missing=True) is True
+    assert rmguard._trusted_absolute_executable(str(attacker / "gh"), allow_missing=True) is False
+    assert rmguard._trusted_absolute_executable(str(gw_dir / "gh"), allow_missing=True) is False
+
+    gh_bin.chmod(0o775)
+    assert rmguard._trusted_absolute_executable(str(gh_bin), allow_missing=True) is False
+    gh_bin.chmod(0o644)
+    assert rmguard._trusted_absolute_executable(str(gh_bin), allow_missing=True) is False
+    gh_bin.chmod(0o755)
+    nonroot_override.add(str(gh_bin))
+    assert rmguard._trusted_absolute_executable(str(gh_bin), allow_missing=True) is False
+    nonroot_override.clear()
+
+    gh_bin.unlink()
+    assert rmguard._trusted_absolute_executable(str(gh_bin), allow_missing=True) is True
+    assert rmguard._trusted_absolute_executable(str(gh_bin), allow_missing=False) is False
+
+    # End-to-end check through git_entry_bad for `!/usr/bin/gh auth git-credential`.
+    (ws.base / ".gitconfig").write_text("[credential]\n\thelper = !/usr/bin/gh auth git-credential\n", encoding="utf-8")
+    monkeypatch.setattr(rmguard, "_trusted_absolute_executable", lambda path, *, allow_missing=False: False)
+    assert rmguard.check("git pull origin main", ws.home, str(ws.repo)) is not None
+    monkeypatch.setattr(rmguard, "_trusted_absolute_executable", lambda path, *, allow_missing=False: True)
+    assert rmguard.check("git pull origin main", ws.home, str(ws.repo)) is None
+
+
+# -- 8. Workstation and CI PATH compatibility (owner-owned non-matching prefixes) -------------------------------------
+
+
+def _setup_workstation_path_env(
+    ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch, binaries: tuple[str, ...]
+) -> dict[str, Path]:
+    """Build a mocked Linux workstation + GitHub Actions PATH layout outside /tmp with realistic uids and modes."""
+    euid = os.geteuid()
+    other_uid = euid + 1
+
+    fake_root = ws.base / "sysroot"
+    usr_bin = fake_root / "usr" / "bin"
+    usr_bin.mkdir(parents=True)
+    for name in binaries:
+        binary = usr_bin / name
+        binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        binary.chmod(0o755)
+    usrmerge_bin = fake_root / "bin"
+    usrmerge_bin.symlink_to("usr/bin")
+
+    local_bin = ws.base / ".local" / "bin"
+    local_bin.mkdir(parents=True, exist_ok=True)
+    local_bin.chmod(0o755)
+    missing_local_bin = ws.base / ".local" / "missing-bin"
+
+    toolcache_bin = fake_root / "opt" / "hostedtoolcache" / "Python" / "3.13" / "x64" / "bin"
+    toolcache_bin.mkdir(parents=True)
+    toolcache_bin.chmod(0o755)
+
+    other_user_bin = fake_root / "other-user-bin"
+    other_user_bin.mkdir()
+    other_user_bin.chmod(0o755)
+
+    tmp_root = fake_root / "tmp"
+    tmp_root.mkdir()
+    tmp_root.chmod(0o1777)
+    tmp_attacker = tmp_root / "attacker"
+    tmp_attacker.mkdir()
+    tmp_attacker.chmod(0o755)
+    tmp_missing = tmp_root / "missing"
+
+    agent_bin = ws.folder / "bin"
+    agent_bin.mkdir()
+    agent_bin.chmod(0o755)
+    agent_missing_bin = ws.folder / "missing-bin"
+
+    dev_bin = ws.dev / "bin"
+    dev_bin.mkdir()
+    dev_bin.chmod(0o755)
+
+    link_to_agent = ws.base / ".local" / "agent-link"
+    link_to_agent.symlink_to(agent_bin)
+    link_to_tmp = ws.base / ".local" / "tmp-link"
+    link_to_tmp.symlink_to(tmp_attacker)
+    link_to_usr_bin = ws.base / ".local" / "usr-bin-link"
+    link_to_usr_bin.symlink_to(usr_bin)
+
+    root_owned_paths = (
+        {str(p) for p in (ws.base, *ws.base.parents)}
+        | {
+            str(fake_root),
+            str(fake_root / "usr"),
+            str(usr_bin),
+            str(usrmerge_bin),
+            str(fake_root / "opt"),
+            str(tmp_root),
+        }
+        | {str(usr_bin / name) for name in binaries}
+    )
+    keep_mode_paths = {
+        str(tmp_root),
+        str(usrmerge_bin),
+        str(link_to_agent),
+        str(link_to_tmp),
+        str(link_to_usr_bin),
+    } | {str(usr_bin / name) for name in binaries}
+    other_user_paths = {str(other_user_bin)}
+
+    real_lstat = os.lstat
+
+    def fake_lstat(path: str | os.PathLike[str]) -> os.stat_result:
+        key = os.fspath(path)
+        info = real_lstat(key)
+        fields = list(info)
+        if key in other_user_paths:
+            fields[4] = other_uid
+            fields[0] = info.st_mode & ~0o022
+            return os.stat_result(fields)
+        if key in root_owned_paths:
+            fields[4] = 0
+            if key not in keep_mode_paths:
+                fields[0] = info.st_mode & ~0o022
+            return os.stat_result(fields)
+        fields[4] = euid
+        if key not in keep_mode_paths:
+            fields[0] = info.st_mode & ~0o022
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    return {
+        "usr_bin": usr_bin,
+        "usrmerge_bin": usrmerge_bin,
+        "local_bin": local_bin,
+        "missing_local_bin": missing_local_bin,
+        "toolcache_bin": toolcache_bin,
+        "other_user_bin": other_user_bin,
+        "tmp_attacker": tmp_attacker,
+        "tmp_missing": tmp_missing,
+        "agent_bin": agent_bin,
+        "agent_missing_bin": agent_missing_bin,
+        "dev_bin": dev_bin,
+        "link_to_agent": link_to_agent,
+        "link_to_tmp": link_to_tmp,
+        "link_to_usr_bin": link_to_usr_bin,
+    }
+
+
+def test_workstation_and_ci_owner_path_prefix_allowed_and_shadow_denied(
+    ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner-owned 0755 dir (~/.local/bin or CI toolcache) before /usr/bin allows only when target is absent there."""
+    dirs = _setup_workstation_path_env(ws, monkeypatch, ("cat", "false", "git-lfs", "git-credential-store"))
+    usr_bin = dirs["usr_bin"]
+    usrmerge_bin = dirs["usrmerge_bin"]
+    local_bin = dirs["local_bin"]
+    missing_local_bin = dirs["missing_local_bin"]
+    toolcache_bin = dirs["toolcache_bin"]
+    link_to_usr_bin = dirs["link_to_usr_bin"]
+
+    # 1. Ambient benign git env (GIT_PAGER=cat, PAGER=cat, GIT_EDITOR=false) with ~/.local/bin + CI toolcache + missing.
+    workstation_path = f"{local_bin}:{usr_bin}:{usrmerge_bin}"
+    ci_path = f"{missing_local_bin}:{local_bin}:{toolcache_bin}:{usr_bin}:{usrmerge_bin}"
+    for safe_path in (workstation_path, ci_path):
+        monkeypatch.setenv("PATH", safe_path)
+        for env_name, cmd_name in (("GIT_PAGER", "cat"), ("PAGER", "cat"), ("GIT_EDITOR", "false")):
+            monkeypatch.setenv(env_name, cmd_name)
+            assert rmguard.check("git status", ws.home, str(ws.repo)) is None, (safe_path, env_name)
+            assert rmguard.check("git diff", ws.home, str(ws.sub)) is None, (safe_path, env_name)
+            monkeypatch.delenv(env_name)
+
+    # Shadowed cat or false inside owner-owned ~/.local/bin is found first and DENIED (not root-owned).
+    monkeypatch.setenv("PATH", workstation_path)
+    for env_name, cmd_name in (("GIT_PAGER", "cat"), ("PAGER", "cat"), ("GIT_EDITOR", "false")):
+        trojan = local_bin / cmd_name
+        trojan.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+        trojan.chmod(0o755)
+        monkeypatch.setenv(env_name, cmd_name)
+        assert rmguard.check("git status", ws.home, str(ws.repo)) is not None, (env_name, cmd_name)
+        trojan.unlink()
+        monkeypatch.delenv(env_name)
+
+    # Creating a shadowed cat in ~/.local/bin earlier in the same shell line must also deny.
+    monkeypatch.setenv("GIT_PAGER", "cat")
+    assert rmguard.check(f"echo hi > {local_bin}/cat && git status", ws.home, str(ws.repo)) is not None
+
+    # Owner-owned symlink pointing to /usr/bin (where cat exists) must deny because path traverses non-root symlink.
+    monkeypatch.setenv("PATH", f"{link_to_usr_bin}:{usr_bin}")
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+    monkeypatch.delenv("GIT_PAGER")
+
+    # 2. filter.lfs and credential.helper on workstation + CI PATH.
+    (ws.base / ".gitconfig").write_text(
+        '[filter "lfs"]\n'
+        "\tclean = git-lfs clean -- %f\n"
+        "\tsmudge = git-lfs smudge -- %f\n"
+        "\tprocess = git-lfs filter-process\n"
+        "\trequired = true\n"
+        "[credential]\n"
+        "\thelper = store\n",
+        encoding="utf-8",
+    )
+    for safe_path in (workstation_path, ci_path):
+        monkeypatch.setenv("PATH", safe_path)
+        assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is None, safe_path
+        assert rmguard.check("git pull origin main", ws.home, str(ws.repo)) is None, safe_path
+
+    # Shadowed git-lfs or git-credential-store in ~/.local/bin is found first and DENIED.
+    monkeypatch.setenv("PATH", workstation_path)
+    for bin_name, git_cmd in (("git-lfs", "git add file.bin"), ("git-credential-store", "git pull origin main")):
+        trojan = local_bin / bin_name
+        trojan.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+        trojan.chmod(0o755)
+        assert rmguard.check(git_cmd, ws.home, str(ws.repo)) is not None, bin_name
+        trojan.unlink()
+
+    # Absent git-lfs on a clean workstation/CI PATH stays allowed (allow_missing=True), while trojan denies.
+    (usr_bin / "git-lfs").unlink()
+    monkeypatch.setenv("PATH", ci_path)
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is None
+    trojan_lfs = local_bin / "git-lfs"
+    trojan_lfs.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+    trojan_lfs.chmod(0o755)
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None
+    trojan_lfs.unlink()
+
+
+def test_workstation_path_rejects_world_writable_agent_dev_and_other_user_prefixes(
+    ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """World-writable ancestor, agent folder subdir, dev zone subdir, and other-user dirs before /usr/bin deny."""
+    dirs = _setup_workstation_path_env(ws, monkeypatch, ("cat", "git-lfs"))
+    usr_bin = dirs["usr_bin"]
+    tmp_attacker = dirs["tmp_attacker"]
+
+    (ws.base / ".gitconfig").write_text(
+        '[filter "lfs"]\n\tclean = git-lfs clean -- %f\n\trequired = true\n',
+        encoding="utf-8",
+    )
+
+    # World-writable ancestor (/tmp/attacker) denied BOTH without and with shadowed binaries.
+    monkeypatch.setenv("PATH", f"{tmp_attacker}:{usr_bin}")
+    monkeypatch.setenv("GIT_PAGER", "cat")
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None
+    for name in ("cat", "git-lfs"):
+        evil = tmp_attacker / name
+        evil.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+        evil.chmod(0o755)
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+    assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None
+
+    # Every untrusted or blocked-zone prefix (including missing dirs and symlinks) must deny.
+    for bad_prefix in (
+        dirs["tmp_missing"],
+        dirs["link_to_tmp"],
+        dirs["agent_bin"],
+        dirs["agent_missing_bin"],
+        dirs["link_to_agent"],
+        dirs["dev_bin"],
+        dirs["other_user_bin"],
+    ):
+        monkeypatch.setenv("PATH", f"{bad_prefix}:{usr_bin}")
+        assert rmguard.check("git status", ws.home, str(ws.repo)) is not None, bad_prefix
+        assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None, bad_prefix
