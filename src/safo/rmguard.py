@@ -94,10 +94,11 @@ def _names(text: str) -> frozenset[str]:
 
 
 # Git subcommands that cannot change a work tree: anything not here is judged by the tree it runs in (that covers
-# `clean`, `reset`, `checkout`, `restore`, `rm`, `stash`, `switch`, `merge`, `rebase`, `pull`, `worktree`, an alias).
+# `clean`, `reset`, `checkout`, `restore`, `rm`, `stash`, `switch`, `merge`, `rebase`, `pull`, `worktree`, mutating
+# `branch`, an alias). Read-only `git branch` forms are routed to `git_safe` only after `_git_branch_readonly` passes.
 GIT_SAFE = _names(
     """
-    add archive blame branch bundle cat-file check-attr check-ignore check-ref-format cherry clone commit
+    add archive blame bundle cat-file check-attr check-ignore check-ref-format cherry clone commit
     config count-objects describe diff diff-files diff-index diff-tree fetch for-each-ref format-patch fsck
     get-tar-commit-id grep hash-object help init log ls-files ls-remote ls-tree merge-base merge-tree name-rev
     notes push range-diff reflog remote rev-list rev-parse shortlog show show-branch show-ref status symbolic-
@@ -428,6 +429,122 @@ def _safe_path_env(base: str) -> bool:
         if resolved == base or resolved.startswith(base + "/"):
             return False
     return True
+
+
+def _resolve_trusted_symlink(base_dir: str, target: str) -> str | None:
+    """Resolve a root-owned symlink `target` relative to symlink-free `base_dir` without collapsing unverified `..`."""
+    if not target or "\0" in target or target.startswith("//"):
+        return None
+    trimmed = target[:-1] if len(target) > 1 and target.endswith("/") else target
+    if trimmed.startswith("/"):
+        parts = [] if trimmed == "/" else trimmed[1:].split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            return None
+        return trimmed
+    cur_parts = [] if base_dir == "/" else base_dir[1:].split("/")
+    seen_real = False
+    for part in trimmed.split("/"):
+        if part == "":
+            return None
+        if part == ".":
+            if seen_real:
+                return None
+            continue
+        if part == "..":
+            if seen_real:
+                return None
+            if cur_parts:
+                cur_parts.pop()
+            continue
+        seen_real = True
+        cur_parts.append(part)
+    return "/" + "/".join(cur_parts)
+
+
+def _trusted_root_node(path: str, *, expect_dir: bool, _hops: int = 8) -> str | None:
+    """Verify `path` and every ancestor are root-owned and not group/world-writable.
+
+    Root-owned symlinks inside verified root-owned directories (such as usrmerge `/bin -> usr/bin`
+    or packaged binary symlinks) are followed up to `_hops` times with every target component verified
+    by the same rule. Any other symlink, relative/malformed path, non-root owner, writable directory,
+    or missing/unreadable node fails closed (returns None).
+    """
+    if _hops < 0 or not path or "\0" in path or not path.startswith("/") or path.startswith("//"):
+        return None
+    trimmed = path[:-1] if len(path) > 1 and path.endswith("/") else path
+    if trimmed == "/":
+        parts: list[str] = []
+    else:
+        parts = trimmed[1:].split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            return None
+    try:
+        root_st = os.lstat("/")
+    except OSError:
+        return None
+    if not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid != 0 or (root_st.st_mode & 0o022):
+        return None
+    cur = "/"
+    for idx, part in enumerate(parts):
+        is_last = idx == len(parts) - 1
+        nxt = posixpath.join(cur, part)
+        try:
+            st = os.lstat(nxt)
+        except OSError:
+            return None
+        if st.st_uid != 0:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            if _hops <= 0:
+                return None
+            try:
+                target = os.readlink(nxt)
+            except OSError:
+                return None
+            resolved_target = _resolve_trusted_symlink(cur, target)
+            if resolved_target is None:
+                return None
+            remaining = parts[idx + 1 :]
+            if remaining:
+                resolved_target = posixpath.join(resolved_target, *remaining)
+            return _trusted_root_node(resolved_target, expect_dir=expect_dir, _hops=_hops - 1)
+        if st.st_mode & 0o022:
+            return None
+        if is_last and not expect_dir:
+            if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o111):
+                return None
+            return nxt
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        cur = nxt
+    return cur if expect_dir else None
+
+
+def _trusted_path_executable(command: str) -> bool:
+    """Resolve bare `command` along PATH, rejecting any untrusted directory before or at the binary."""
+    if not command or "/" in command or "\0" in command or command in (".", ".."):
+        return False
+    raw_path = os.environ.get("PATH")
+    if raw_path is None:
+        raw_path = os.defpath
+    if not raw_path:
+        return False
+    for entry in raw_path.split(os.pathsep):
+        resolved_dir = _trusted_root_node(entry, expect_dir=True)
+        if resolved_dir is None:
+            return False
+        candidate = posixpath.join(resolved_dir, command)
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        resolved_bin = _trusted_root_node(candidate, expect_dir=False)
+        if resolved_bin is None:
+            return False
+        return os.access(resolved_bin, os.X_OK)
+    return False
 
 
 def names_zone_outside_agents(text: str, home: str) -> bool:
@@ -1580,7 +1697,7 @@ class Checker:
             )
             if repo_root is None or not self.agent_git_context_ok(repo_root, folder=folder, skip_hooks=skip_hooks):
                 return Finding(f"`git {sub}` in an agent worktree with an unverified repository or environment", "")
-        if not unknown and sub in GIT_SAFE:
+        if not unknown and (sub in GIT_SAFE or (sub == "branch" and self._git_branch_readonly(rest))):
             return self.git_safe(sub, rest, base, lost)
         if not unknown and not lost and not moved_git and self.agent_git_ok(sub, rest, base, real_base, c_parent):
             return None
@@ -1969,6 +2086,8 @@ class Checker:
             if name in _GIT_EXEC_ENV or name in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR") or _GIT_ENV.fullmatch(name):
                 allowed = _GIT_BENIGN_AMBIENT_ENV.get(name)
                 if allowed is None or value not in allowed:
+                    return False
+                if value and not _trusted_path_executable(value):
                     return False
         return _safe_path_env(folder or base) and self.git_home_ok() and self.git_repo_ok(base, skip_hooks=skip_hooks)
 

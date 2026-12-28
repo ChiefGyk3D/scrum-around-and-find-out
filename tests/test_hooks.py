@@ -3867,3 +3867,49 @@ def test_hooks_probe_emits_kvm_mismatch_and_stays_clean_when_settings_absent(
         assert "SAFO routing guard degraded" not in context2
     finally:
         os.chmod(agy_settings, 0o600)
+
+
+def test_hooks_probe_bounds_slow_kvm_and_allowlist_notices(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo import agysync, kvm_stage
+    from safo.modes import hooks as hooks_mode
+
+    release = threading.Event()
+
+    def slow_kvm(_env: Any) -> str:
+        release.wait(5.0)
+        return "KVM staging: ENABLED (/var/lib/libvirt/images/slow)"
+
+    def slow_allowlist(*_args: Any, **_kwargs: Any) -> str:
+        release.wait(5.0)
+        return "Antigravity allowlist drift: slow-repo"
+
+    monkeypatch.setattr(hooks_mode, "PROBE_NOTICE_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(kvm_stage, "session_reminder", slow_kvm)
+    monkeypatch.setattr(agysync, "missing_allowlist_notice", slow_allowlist)
+
+    try:
+        started = time.monotonic()
+        code, out, _ = hooks("probe", "--agents", str(agents), home=_private_home)
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+
+    assert code == 0
+    assert elapsed < 1.5, f"SessionStart hung for {elapsed:.2f}s on slow optional notices"
+    context = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "Local LLM:" in context
+    assert "KVM staging:" not in context
+    assert "Antigravity allowlist drift:" not in context
+
+
+def test_session_message_sanitizes_control_ansi_and_bidi_chars_in_optional_notices() -> None:
+    doc = parse_agents(agents_dict())
+    dirty_kvm = "KVM staging: ENABLED\n\r\x1b[31m\u202e\x00 (<custom-stage-dir>)"
+    dirty_agy = "Antigravity allowlist drift:\t\x07\u200b demo-repo"
+    msg = safo_hooks.session_message(doc, {"reachable": True}, kvm_reminder=dirty_kvm, allowlist_notice=dirty_agy)
+    assert "\n" not in msg and "\r" not in msg and "\x00" not in msg and "\x1b" not in msg
+    assert "\u202e" not in msg and "\u200b" not in msg and "\x07" not in msg
+    assert "KVM staging: ENABLED (<custom-stage-dir>)" in msg
+    assert "Antigravity allowlist drift: demo-repo" in msg

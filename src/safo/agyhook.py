@@ -16,6 +16,7 @@ import json
 import math
 import os
 import pwd
+import re
 import selectors
 import shlex
 import signal
@@ -607,13 +608,56 @@ def needs_host_client(payload: dict[str, Any]) -> bool:
     return antigravity.action(payload).kind in ("dispatch", "model_switch")
 
 
+def _coord_private_terms() -> tuple[re.Pattern[str], ...]:
+    """Load private terms strictly from fixed locations (never $HOME) for coordination screening."""
+    from safo import gemini
+
+    loc = gemini.fixed_locations()
+    return gemini.load_private_terms(gemini.load_config(loc.config, loc.home).private_terms, loc.terms)
+
+
+def _screen_coord_text(text: str | None, *, deadline: float | None = None) -> None:
+    """Screen `send_message` Message and `schedule` Prompt text with the brief guard (`prose=True`).
+
+    Prevents paid CLI flags or unapproved material commands from being smuggled across agent
+    boundaries or via scheduled prompts, while allowing benign status replies and timer prompts.
+    Any recipient or scheduled tool execution remains gated by PreToolUse `safo-agy-hook`.
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise PayloadError("missing coordination text")
+    check_deadline = deadline if deadline is not None else time.monotonic() + DEFAULT_TIMEOUT
+    try:
+        from safo import gemini, geminibrief
+
+        found = geminibrief.findings(
+            text,
+            gemini.PaidOnlyThroughBroker(),
+            _coord_private_terms,
+            check_deadline,
+            prose=True,
+        )
+    except Exception as err:
+        raise PayloadError("coordination text check failed") from err
+    if found:
+        summary = "; ".join(f"{rule}: {why}" for rule, why in found)
+        raise PayloadError(f"coordination text blocked ({summary})")
+
+
 def translate_payload(
-    event: EventMode, payload: dict[str, Any], env: Mapping[str, str], *, pool_guard: bool = False
+    event: EventMode,
+    payload: dict[str, Any],
+    env: Mapping[str, str],
+    *,
+    pool_guard: bool = False,
+    deadline: float | None = None,
 ) -> dict[str, Any] | None:
     """Translate an Antigravity stdin event into a Claude-compatible SAFO guard stdin event.
 
-    Returns None for allowlisted read-only PreToolUse tools (allowed immediately without invoking the inner guard).
-    Raises PayloadError for malformed events, ambiguous multi-path writes, or unmapped PreToolUse tools.
+    Returns None for allowlisted read-only PreToolUse tools and for validated `kind="coord"`
+    (`send_message`, bounded one-shot `schedule`) calls after screening their text with the brief
+    guard (recipient/scheduled tool calls remain gated by PreToolUse `safo-agy-hook`).
+    Raises PayloadError for malformed events, blocked coordination text, ambiguous multi-path writes,
+    or unmapped PreToolUse tools.
     """
     if not isinstance(payload, dict):
         raise PayloadError("stdin is not a JSON object")
@@ -679,6 +723,11 @@ def translate_payload(
     args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
 
     if act.kind == "read_only":
+        return None
+    if act.kind == "coord":
+        # Never treated as read_only: screen Message / Prompt with the brief guard before allowing.
+        # Any tool calls later executed by the recipient or scheduled turn remain gated by PreToolUse safo-agy-hook.
+        _screen_coord_text(act.coord_text, deadline=deadline)
         return None
     if act.kind == "unknown":
         if tool_name == "run_workflow" and args.get("ScriptPath") is not None:
@@ -1346,7 +1395,7 @@ def main(
         if isinstance(payload, dict):
             continuation_active = payload.get("continuationActive") is True
         pool_guard = event == "pre-tool" and Path(options.guard_argv[0]).name == "safo-pool-guard"
-        translated = translate_payload(event, payload, proc_env, pool_guard=pool_guard)
+        translated = translate_payload(event, payload, proc_env, pool_guard=pool_guard, deadline=deadline)
         if translated is None:
             response: dict[str, Any] = {"decision": "allow"}
         else:

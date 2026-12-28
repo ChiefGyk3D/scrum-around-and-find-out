@@ -131,7 +131,7 @@ def test_check_dry_run_and_apply_preserve_deny_and_ask_with_0600_backup(tmp_path
     assert settings_path.read_bytes() == original_bytes
     assert not backup_dir.exists()
 
-    # --dry-run prints unified diff without modifying settings.json or creating backups
+    # --dry-run prints only added allowlist entries without modifying settings.json or creating backups
     out_dry = io.StringIO()
     code_dry = main(
         [
@@ -150,12 +150,11 @@ def test_check_dry_run_and_apply_preserve_deny_and_ask_with_0600_backup(tmp_path
         now=NOW,
     )
     assert code_dry == EXIT_OK
-    assert f'+      "{expected_alpha}"' in out_dry.getvalue()
-    assert f'+      "{expected_beta}"' in out_dry.getvalue()
+    assert out_dry.getvalue().splitlines() == [f"+ {expected_alpha}", f"+ {expected_beta}"]
     assert settings_path.read_bytes() == original_bytes
     assert not backup_dir.exists()
 
-    # --apply creates 0700 backup dir, 0600 timestamped backup, prints diff, updates settings.json with 0600
+    # --apply creates 0700 backup dir, 0600 backup, prints added entries only, updates settings.json with 0600
     out_apply = io.StringIO()
     code_apply = main(
         [
@@ -177,7 +176,8 @@ def test_check_dry_run_and_apply_preserve_deny_and_ask_with_0600_backup(tmp_path
     )
     assert code_apply == EXIT_OK
     assert "backup written to" in out_apply.getvalue()
-    assert f'+      "{expected_alpha}"' in out_apply.getvalue()
+    assert f"+ {expected_alpha}" in out_apply.getvalue()
+    assert f"+ {expected_beta}" in out_apply.getvalue()
 
     assert stat.S_IMODE(os.lstat(backup_dir).st_mode) == 0o700
     backups = list(backup_dir.glob("agy-settings-*.json"))
@@ -593,3 +593,105 @@ def test_backup_refuses_symlink_dir_and_closes_fd_on_fchmod_error(
         agysync._write_timestamped_backup(real_dir, b"{}\n", NOW)
     assert len(closed_fds) == 1
     assert list(real_dir.iterdir()) == []
+
+
+def test_dry_run_and_apply_never_leak_neighboring_secrets_from_settings_json(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    home.chmod(0o700)
+    secret_settings = {
+        "apiKey": "SECRET-API-KEY-987654",
+        "permissions": {
+            "allow": ["command(git status)"],
+            "ask": ["command(ssh)"],
+            "deny": ["command(sudo)"],
+        },
+        "authToken": "SECRET-TOKEN-XYZ",
+    }
+    settings_path = _write_settings(home / ".gemini" / "antigravity-cli" / "settings.json", secret_settings)
+    backup_dir = home / ".local" / "share" / "safo-dev" / "backups"
+    env = {"HOME": str(home), "PATH": ""}
+
+    # plan_sync diff contains ONLY added allowlist lines, zero surrounding JSON context.
+    plan = agysync.plan_sync(settings_path, ["alpha-app"], home)
+    expected = f"write_file({home.resolve() / '.local' / 'share' / 'alpha-app-dev'})"
+    assert plan.diff == f"+ {expected}\n"
+    for forbidden in (
+        "SECRET-API-KEY-987654",
+        "SECRET-TOKEN-XYZ",
+        "apiKey",
+        "authToken",
+        "command(git status)",
+        "sudo",
+    ):
+        assert forbidden not in plan.diff
+
+    # --dry-run stdout leaks zero surrounding JSON or secret values.
+    out_dry = io.StringIO()
+    code_dry = main(
+        ["agy-sync", "--repo", "alpha-app", "--settings", str(settings_path), "--home", str(home), "--dry-run"],
+        env=env,
+        out=out_dry,
+        err=io.StringIO(),
+        now=NOW,
+    )
+    assert code_dry == EXIT_OK
+    assert out_dry.getvalue() == f"+ {expected}\n"
+    assert "SECRET-API-KEY-987654" not in out_dry.getvalue()
+    assert "SECRET-TOKEN-XYZ" not in out_dry.getvalue()
+
+    # --apply stdout leaks zero surrounding JSON or secret values while preserving them in settings.json.
+    out_apply = io.StringIO()
+    code_apply = main(
+        [
+            "agy-sync",
+            "--repo",
+            "alpha-app",
+            "--settings",
+            str(settings_path),
+            "--home",
+            str(home),
+            "--backup-dir",
+            str(backup_dir),
+            "--apply",
+        ],
+        env=env,
+        out=out_apply,
+        err=io.StringIO(),
+        now=NOW,
+    )
+    assert code_apply == EXIT_OK
+    assert f"+ {expected}" in out_apply.getvalue()
+    for forbidden in ("SECRET-API-KEY-987654", "SECRET-TOKEN-XYZ", "apiKey", "authToken", "command(git status)"):
+        assert forbidden not in out_apply.getvalue()
+    saved = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert saved["apiKey"] == "SECRET-API-KEY-987654"
+    assert saved["authToken"] == "SECRET-TOKEN-XYZ"
+
+
+def test_apply_sync_detects_content_hash_change_even_with_identical_stat_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    home.chmod(0o700)
+    settings_path = _write_settings(home / ".gemini" / "antigravity-cli" / "settings.json", _sample_settings())
+    backup_dir = home / ".local" / "share" / "safo-dev" / "backups"
+
+    fixed_ident = agysync._file_identity(settings_path)
+    original_text = settings_path.read_text(encoding="utf-8")
+    same_len_mutated = original_text.replace("dark", "lite")
+    assert len(same_len_mutated) == len(original_text)
+
+    real_write_text = guard_write_text
+
+    def mutating_write_text(path: Path, text: str, **kwargs: Any) -> None:
+        path.write_text(same_len_mutated, encoding="utf-8")
+        # Simulate coarse filesystem mtime / identical stat tuple while content hash changed.
+        monkeypatch.setattr(agysync, "_file_identity", lambda _p: fixed_ident)
+        real_write_text(path, text, **kwargs)
+
+    monkeypatch.setattr(agysync, "write_text", mutating_write_text)
+    with pytest.raises(ConfigError, match="changed concurrently"):
+        agysync.apply_sync(settings_path, ["alpha-app"], home, backup_dir=backup_dir, now=NOW)
+    assert settings_path.read_text(encoding="utf-8") == same_len_mutated

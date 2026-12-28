@@ -602,3 +602,207 @@ def test_nested_repo_rebase_resume_checks_todo_and_allows_safe_commands(ws: Agen
     (rebase_merge / "git-rebase-todo").write_text("pick deadbeef msg\nexec id\n", encoding="utf-8")
     assert rmguard.check("git rebase --continue", ws.home, str(ws.repo)) is not None
     assert rmguard.check("git rebase --continue", ws.home, str(ws.sub)) is not None
+
+
+# -- 6. Daybreak security hardening regressions (f-3 ambient PATH hijack, f-4 mutating git branch) --------------------
+
+
+@pytest.mark.parametrize(
+    ("env_name", "cmd_name"),
+    [
+        ("GIT_PAGER", "cat"),
+        ("PAGER", "cat"),
+        ("GIT_EDITOR", "false"),
+    ],
+)
+def test_ambient_benign_git_env_rejects_untrusted_path_hijack(
+    ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch, env_name: str, cmd_name: str
+) -> None:
+    """f-3: Untrusted PATH entry before /usr/bin (with or without attacker binary) must be denied."""
+    attacker = ws.base / "attacker"
+    attacker.mkdir()
+    fake_bin = attacker / cmd_name
+    fake_bin.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    monkeypatch.setenv(env_name, cmd_name)
+    monkeypatch.setenv("PATH", f"{attacker}:/usr/bin:/bin")
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+    assert rmguard.check("git diff", ws.home, str(ws.sub)) is not None
+
+    # Even without the binary present in the attacker dir, an untrusted dir earlier in PATH fails closed.
+    fake_bin.unlink()
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+
+    # Empty, relative, or empty-segment PATH entries fail closed.
+    for bad_path in ("", ":/usr/bin", "relative/bin:/usr/bin", "/usr/bin/..:/usr/bin"):
+        monkeypatch.setenv("PATH", bad_path)
+        assert rmguard.check("git status", ws.home, str(ws.repo)) is not None, bad_path
+
+
+def test_ambient_empty_pager_requires_no_path_executable(ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty GIT_PAGER/PAGER executes no binary, so it does not require PATH lookup for an executable."""
+    empty_dir = ws.base / "empty-bin"
+    empty_dir.mkdir()
+    monkeypatch.setenv("PATH", str(empty_dir))
+    for env_name in ("GIT_PAGER", "PAGER"):
+        monkeypatch.setenv(env_name, "")
+        assert rmguard.check("git status", ws.home, str(ws.repo)) is None
+        monkeypatch.delenv(env_name)
+
+
+def test_ambient_benign_git_env_trusted_root_and_usrmerge_symlink(
+    ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """f-3: Root-owned non-writable dirs and usrmerge symlinks allow; non-root/writable/untrusted symlinks deny."""
+    fake_root = ws.base / "sysroot"
+    usr_bin = fake_root / "usr" / "bin"
+    usr_local_bin = fake_root / "usr" / "local" / "bin"
+    usr_bin.mkdir(parents=True)
+    usr_local_bin.mkdir(parents=True)
+    for name in ("cat", "false"):
+        binary = usr_bin / name
+        binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        binary.chmod(0o755)
+    usrmerge_bin = fake_root / "bin"
+    usrmerge_bin.symlink_to("usr/bin")
+
+    attacker = ws.base / "attacker"
+    attacker.mkdir()
+    for name in ("cat", "false"):
+        evil = attacker / name
+        evil.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        evil.chmod(0o755)
+
+    gw_dir = fake_root / "gw-bin"
+    gw_dir.mkdir()
+    gw_dir.chmod(0o775)
+    ww_dir = fake_root / "ww-bin"
+    ww_dir.mkdir()
+    ww_dir.chmod(0o777)
+    evil_sym = fake_root / "evil-link"
+    evil_sym.symlink_to(attacker)
+    nonroot_sym = fake_root / "nonroot-link"
+    nonroot_sym.symlink_to(usr_bin)
+
+    trusted_ancestors = {str(p) for p in (fake_root, *fake_root.parents)}
+    root_owned_paths = trusted_ancestors | {
+        str(fake_root / "usr"),
+        str(fake_root / "usr" / "local"),
+        str(usr_local_bin),
+        str(usr_bin),
+        str(usr_bin / "cat"),
+        str(usr_bin / "false"),
+        str(usrmerge_bin),
+        str(gw_dir),
+        str(ww_dir),
+        str(evil_sym),
+    }
+    keep_mode_paths = {str(gw_dir), str(ww_dir), str(usr_bin / "cat"), str(usr_bin / "false")}
+    nonroot_override: set[str] = set()
+
+    real_lstat = os.lstat
+
+    def fake_lstat(path: str | os.PathLike[str]) -> os.stat_result:
+        key = os.fspath(path)
+        info = real_lstat(key)
+        fields = list(info)
+        if key in nonroot_override:
+            fields[4] = 1000
+            return os.stat_result(fields)
+        if key in root_owned_paths:
+            fields[4] = 0
+            if key not in keep_mode_paths:
+                fields[0] = info.st_mode & ~0o022
+            return os.stat_result(fields)
+        # Keep non-trusted paths as non-root (uid 1000).
+        fields[4] = 1000
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+
+    # Trusted root dir, usrmerge root-owned symlink /bin -> usr/bin, and empty root-owned dir before usr/bin allow.
+    for trusted_path in (
+        f"{usr_bin}:{usrmerge_bin}",
+        f"{usrmerge_bin}:{usr_bin}",
+        f"{usr_local_bin}:{usr_bin}",
+    ):
+        monkeypatch.setenv("PATH", trusted_path)
+        for env_name, cmd_name in (("GIT_PAGER", "cat"), ("PAGER", "cat"), ("GIT_EDITOR", "false")):
+            monkeypatch.setenv(env_name, cmd_name)
+            assert rmguard.check("git status", ws.home, str(ws.repo)) is None, (trusted_path, env_name)
+            monkeypatch.delenv(env_name)
+
+    # Untrusted dirs or symlinks before trusted usr_bin are denied.
+    for bad_path in (
+        f"{attacker}:{usr_bin}",
+        f"{gw_dir}:{usr_bin}",
+        f"{ww_dir}:{usr_bin}",
+        f"{evil_sym}:{usr_bin}",
+        f"{nonroot_sym}:{usr_bin}",
+        f"{usr_local_bin}",
+    ):
+        monkeypatch.setenv("PATH", bad_path)
+        for env_name, cmd_name in (("GIT_PAGER", "cat"), ("PAGER", "cat"), ("GIT_EDITOR", "false")):
+            monkeypatch.setenv(env_name, cmd_name)
+            assert rmguard.check("git status", ws.home, str(ws.repo)) is not None, (bad_path, env_name)
+            monkeypatch.delenv(env_name)
+
+    # Binary integrity checks: group/world-writable, non-executable, or non-root binary must be denied.
+    monkeypatch.setenv("PATH", str(usr_bin))
+    monkeypatch.setenv("GIT_PAGER", "cat")
+    cat_bin = usr_bin / "cat"
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is None
+
+    cat_bin.chmod(0o775)
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+    cat_bin.chmod(0o644)
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+    cat_bin.chmod(0o755)
+    nonroot_override.add(str(cat_bin))
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+    nonroot_override.clear()
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git branch -D shared-topic",
+        "git branch -d shared-topic",
+        "git branch --delete shared-topic",
+        "git branch -m old-topic new-topic",
+        "git branch -M old-topic new-topic",
+        "git branch -c old-topic new-topic",
+        "git branch -C old-topic new-topic",
+        "git branch -f main HEAD",
+        "git branch new-topic",
+        "git branch -- new-topic",
+    ],
+)
+def test_mutating_git_branch_blocked_without_hooks_in_agent_worktree(ws: AgentWorkspace, command: str) -> None:
+    """f-4: Mutating git branch must NOT pass GIT_SAFE even when no git hooks exist."""
+    assert not (ws.repo / ".git" / "hooks").exists()
+    assert rmguard.check(command, ws.home, str(ws.repo)) is not None, command
+    assert rmguard.check(command, ws.home, str(ws.sub)) is not None, command
+
+    # Also verify at the agent folder root itself (no hooks).
+    (ws.folder / ".git").mkdir(exist_ok=True)
+    assert rmguard.check(command, ws.home, str(ws.folder)) is not None, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git branch",
+        "git branch --list",
+        "git branch --list 'feat/*'",
+        "git branch -a",
+        "git branch -v",
+        "git branch --show-current",
+    ],
+)
+def test_readonly_git_branch_remains_allowed_without_hooks(ws: AgentWorkspace, command: str) -> None:
+    """f-4: Strictly read-only git branch commands remain allowed in agent worktrees."""
+    assert rmguard.check(command, ws.home, str(ws.repo)) is None, command
+    assert rmguard.check(command, ws.home, str(ws.sub)) is None, command

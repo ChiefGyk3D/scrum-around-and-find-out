@@ -6,13 +6,21 @@ Derives `write_file(<home>/.local/share/<repo>-dev)` for each tracked repository
 malformed JSON, or non-list `permissions.allow`), and on `--apply` writes a 0600 timestamped
 backup in a 0700 backup directory, asserts `permissions.deny` and `permissions.ask` are strictly
 unchanged, and atomically replaces the settings file with mode 0600.
+
+Default dry-run and apply output lists only the added allowlist entries (`+ write_file(...)`)
+with zero surrounding JSON context so neighboring keys or secrets in settings.json cannot leak.
+
+Concurrency note: `file_lock` + `before_replace` serializes concurrent `safo` writers and detects
+mid-flight external edits (via stat identity and SHA-256 content hash) immediately before
+`os.replace`, while non-cooperating external editors writing inside the atomic replace window
+remain outside `safo`'s advisory lock.
 """
 
 from __future__ import annotations
 
 import copy
 import datetime as dt
-import difflib
+import hashlib
 import json
 import os
 import re
@@ -229,6 +237,11 @@ def _assert_security_invariants(
         raise ConfigError("internal invariant failed: added permissions.allow entries do not match expected set")
 
 
+def format_added_entries(entries: Sequence[str]) -> str:
+    """Format only the added allowlist entries with zero surrounding JSON context."""
+    return "\n".join(f"+ {entry}" for entry in entries) + ("\n" if entries else "")
+
+
 def _compute_update(
     settings_path: Path,
     raw: bytes,
@@ -252,17 +265,10 @@ def _compute_update(
     updated["permissions"]["allow"] = [*allow_list, *missing_entries]
     _assert_security_invariants(data, updated, missing_entries)
 
-    original_text = raw.decode("utf-8")
     updated_text = json.dumps(updated, indent=2) + "\n"
     if len(updated_text.encode("utf-8")) > bounded.MAX_BYTES:
         raise ConfigError(f"{settings_path}: updated settings exceed size limit ({bounded.MAX_BYTES} bytes)")
-    diff_lines = difflib.unified_diff(
-        original_text.splitlines(keepends=True),
-        updated_text.splitlines(keepends=True),
-        fromfile=f"a/{settings_path.name}",
-        tofile=f"b/{settings_path.name}",
-    )
-    diff = "".join(diff_lines)
+    diff = format_added_entries(missing_entries)
     plan = SyncPlan(settings_path, tuple(repos), expected_entries, missing_entries, missing_repos, diff)
     return plan, updated, updated_text
 
@@ -328,6 +334,13 @@ def apply_sync(
     backup_dir: Path | None = None,
     now: dt.datetime | None = None,
 ) -> ApplyResult:
+    """Apply missing allowlist entries with a 0600 backup and atomic replace.
+
+    `file_lock` + `before_replace` protects against concurrent `safo` writers and detects
+    mid-flight external edits (checking stat identity and SHA-256 content hash) immediately
+    before `os.replace`. Non-cooperating external editors writing during the narrow atomic
+    replace window remain outside `safo`'s advisory lock.
+    """
     validated = _validate_repos(repos)
     resolved_root = resolve_work_root(home, work_root)
     target_backup_dir = backup_dir if backup_dir is not None else default_backup_dir(home)
@@ -339,6 +352,7 @@ def apply_sync(
         with file_lock(lock_path):
             _validate_settings_parent(settings_path.parent)
             raw, data, ident = read_settings_strict(settings_path)
+            raw_digest = hashlib.sha256(raw).digest()
             plan, updated, updated_text = _compute_update(settings_path, raw, data, validated, resolved_root)
             if not plan.missing_entries:
                 return ApplyResult(False, None, "", ())
@@ -350,7 +364,10 @@ def apply_sync(
 
             def verify_unchanged() -> None:
                 _validate_settings_parent(settings_path.parent)
-                if _file_identity(settings_path) != ident or bounded_read(settings_path, bounded.MAX_BYTES) != raw:
+                if _file_identity(settings_path) != ident:
+                    raise ConfigError("settings file changed concurrently; refusing to overwrite")
+                current_raw = bounded_read(settings_path, bounded.MAX_BYTES)
+                if hashlib.sha256(current_raw).digest() != raw_digest or current_raw != raw:
                     raise ConfigError("settings file changed concurrently; refusing to overwrite")
 
             verify_unchanged()

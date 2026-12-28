@@ -127,6 +127,7 @@ NOTICES_SKIPPED = "notices skipped: state folder slow"  # fixed text: learning i
 MODE_SLOW_NOTICE = "state folder slow: mode file skipped"  # the mode read did not finish: fail closed (block)
 STATE_SLOW_NOTICE = "state folder slow: probe state skipped"  # a pre-decision state operation did not finish
 OUTAGE_REMINDER_BUDGET_SECONDS = 1.5
+PROBE_NOTICE_TIMEOUT_SECONDS = 0.5  # optional SessionStart notices never stall startup on a wedged mount
 NOTICE_IO_CAP_SECONDS = 1.0  # first-notice flag and marker inspection together get at most this long before the emit
 MAX_SIDE_OBJECTS = 8  # `.log-failed.junk.*` entries kept in the state folder; at the cap nothing more is moved aside
 SIDE_PREFIX = ".log-failed.junk."
@@ -1330,6 +1331,20 @@ def terminal_without_event(ctx: LocalContext) -> bool:
         return False
 
 
+def _bounded_probe_notice(work: Callable[[], str], *, on_error: str = "") -> str:
+    """Run an optional SessionStart notice lookup under a short wall-clock bound.
+
+    A stalled filesystem or mount times out cleanly and returns empty string instead of blocking SessionStart.
+    """
+    try:
+        done, result = run_bounded(work, PROBE_NOTICE_TIMEOUT_SECONDS)
+    except Exception:
+        return on_error
+    if not done or result is None:
+        return ""
+    return result
+
+
 def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
     if terminal_without_event(ctx):
         ctx.say(PROBE_USAGE)  # a usage line, not a fault: no log entry, so it cannot count toward degraded health
@@ -1373,24 +1388,28 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
         code = "state-write"
         prune_state(folder, ctx.now.timestamp())
         runner_state, runner_backends = probe_runner_detail(ctx.env)
-        kvm_reminder = ""
-        try:
+
+        def _kvm_notice() -> str:
             from safo import kvm_stage
 
-            kvm_reminder = kvm_stage.session_reminder(ctx.env)
-        except Exception:
-            kvm_reminder = "KVM staging: MISMATCH (probe check failed) -- inspect 'safo kvm-stage status'."
-        allowlist_notice = ""
-        try:
+            # No state_file/images_root override passed: session_reminder always checks canonical owner state first.
+            return kvm_stage.session_reminder(ctx.env)
+
+        kvm_reminder = _bounded_probe_notice(
+            _kvm_notice,
+            on_error="KVM staging: MISMATCH (probe check failed) -- inspect 'safo kvm-stage status'.",
+        )
+
+        def _allowlist_notice() -> str:
             from safo import agysync
 
-            allowlist_notice = agysync.missing_allowlist_notice(
+            return agysync.missing_allowlist_notice(
                 agysync.default_settings_path(ctx.home),
                 doc.hooks.tracking_repos,
                 ctx.home,
             )
-        except Exception:
-            allowlist_notice = ""
+
+        allowlist_notice = _bounded_probe_notice(_allowlist_notice)
         message = session_message(
             doc,
             state,

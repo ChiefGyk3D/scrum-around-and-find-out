@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""kvm-stage: enable, disable, or inspect a toggleable KVM staging directory."""
+"""kvm-stage: enable, disable, or inspect a toggleable KVM staging directory.
+
+Passing `--apply` invokes system `sudo` directly (governed by workstation sudo policy, not an
+owner authorization gate). Without `--apply`, commands are printed for manual execution.
+"""
 
 from __future__ import annotations
 
@@ -46,7 +50,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     enable.add_argument(
         "--apply",
         action="store_true",
-        help="invoke sudo directly as the owner instead of only printing the copy-paste command",
+        help=(
+            "invoke system sudo directly (governed by workstation sudo policy, not an owner auth gate) "
+            "instead of only printing the copy-paste command"
+        ),
     )
 
     disable = sub.add_parser("disable", help="disable (or print copy-paste sudo command for) KVM staging directory")
@@ -54,7 +61,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     disable.add_argument(
         "--apply",
         action="store_true",
-        help="invoke sudo directly as the owner instead of only printing the copy-paste command",
+        help=(
+            "invoke system sudo directly (governed by workstation sudo policy, not an owner auth gate) "
+            "instead of only printing the copy-paste command"
+        ),
     )
 
     status = sub.add_parser("status", help="verify live directory permissions and state file (fail-closed)")

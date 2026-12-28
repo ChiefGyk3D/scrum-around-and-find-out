@@ -2,9 +2,10 @@
 """Toggleable KVM staging directory manager (`safo kvm-stage`) and SessionStart reminder.
 
 Manages a dedicated staging directory under a libvirt images root (mode 2770, current-user:kvm
-when enabled; 0700 root:root or absent when disabled) with fail-closed `os.lstat` verification
-and atomic 0600 state persistence. Never grants sudo to agents and never invokes sudo unless the
-owner explicitly passes `--apply`.
+when enabled; 0700 root:root or absent when disabled) with fail-closed `os.lstat` and POSIX ACL
+xattr verification plus atomic 0600 state persistence. Does not invoke sudo unless `--apply` is
+explicitly passed; `--apply` invokes system sudo (governed by the workstation's sudo policy,
+not an owner authorization gate).
 """
 
 from __future__ import annotations
@@ -16,7 +17,6 @@ import os
 import pwd
 import re
 import shlex
-import shutil
 import stat
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
@@ -29,6 +29,7 @@ from safo.errors import EXIT_DRIFT, EXIT_OK, ConfigError
 from safo.guardlog import bounded_read, file_lock, trusted_dir, write_text
 
 DEFAULT_IMAGES_ROOT = Path("/var/lib/libvirt/images")
+DEFAULT_STATE_RELPATH = Path(".local") / "state" / "safo" / "kvm-stage.json"
 DEFAULT_STAGE_NAME = "safo-stage"
 DEFAULT_GROUP = "kvm"
 ENABLED_MODE = 0o2770
@@ -44,6 +45,9 @@ ENV_GROUP = "SAFO_KVM_STAGE_GROUP"
 
 _POSIX_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,31}$")
 _STAGE_BASENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SAFE_DISPLAY_PATH = re.compile(r"^[A-Za-z0-9._/-]+$")
+_CUSTOM_STAGE_PLACEHOLDER = "<custom-stage-dir>"
+_POSIX_ACL_XATTRS = frozenset({"system.posix_acl_access", "system.posix_acl_default"})
 _STATE_KEYS = frozenset({"version", "enabled", "dir", "images_root", "group", "owner", "updated_at"})
 
 
@@ -74,6 +78,10 @@ class StageResult:
     enabled: bool
 
 
+def canonical_state_path() -> Path:
+    return Path.home() / DEFAULT_STATE_RELPATH
+
+
 def default_state_file(env: Mapping[str, str]) -> Path:
     xdg = env.get("XDG_STATE_HOME", "")
     if xdg and Path(xdg).is_absolute():
@@ -82,6 +90,11 @@ def default_state_file(env: Mapping[str, str]) -> Path:
         home = env.get("HOME", "")
         base = (Path(home) if home else Path.home()) / ".local" / "state"
     return base / "safo" / "kvm-stage.json"
+
+
+def _safe_display_path(target: str | Path) -> str:
+    text = str(target)
+    return text if _SAFE_DISPLAY_PATH.fullmatch(text) else _CUSTOM_STAGE_PLACEHOLDER
 
 
 def _check_path_chars(raw: str, label: str) -> str:
@@ -217,6 +230,23 @@ def write_state(path: Path, state: StageState) -> None:
         raise ConfigError(f"could not save state file: {exc}") from exc
 
 
+def _unexpected_posix_acls(stage_dir: Path) -> tuple[str, ...]:
+    """Return any POSIX ACL extended attribute names present on stage_dir without following symlinks."""
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is None:
+        return ()
+    try:
+        attrs = listxattr(stage_dir, follow_symlinks=False)
+    except (OSError, AttributeError):
+        return ()
+    matched: list[str] = []
+    for attr in attrs:
+        name = attr.decode("utf-8", "replace") if isinstance(attr, bytes) else str(attr)
+        if name in _POSIX_ACL_XATTRS:
+            matched.append(name)
+    return tuple(sorted(matched))
+
+
 def inspect_live_dir(
     stage_dir: Path,
     images_root: Path,
@@ -246,6 +276,15 @@ def inspect_live_dir(
         return LiveCheck("not_dir", f"{stage_dir} is not a directory")
 
     mode = stat.S_IMODE(st.st_mode)
+    acls = _unexpected_posix_acls(stage_dir)
+    if acls:
+        return LiveCheck(
+            "mismatch",
+            f"mode={mode:04o} uid={st.st_uid} gid={st.st_gid} (unexpected POSIX ACLs present: {', '.join(acls)})",
+            mode,
+            st.st_uid,
+            st.st_gid,
+        )
     if expected_gid is not None and st.st_uid == expected_uid and st.st_gid == expected_gid and mode == ENABLED_MODE:
         return LiveCheck("enabled", f"mode={mode:04o} uid={st.st_uid} gid={st.st_gid}", mode, st.st_uid, st.st_gid)
     if st.st_uid == 0 and st.st_gid == 0 and mode == DISABLED_MODE:
@@ -261,24 +300,26 @@ def inspect_live_dir(
     )
 
 
-def scan_live_stage_dirs(images_root: Path, expected_uid: int, expected_gid: int | None) -> list[Path]:
+def scan_live_stage_dirs(images_root: Path, expected_uid: int, expected_gid: int | None) -> tuple[list[Path], bool]:
     """Read-only scan of direct subdirectories under images_root for mode-2770 user:group directories.
 
-    Ignores PermissionError and FileNotFoundError and never follows symlinks.
+    Returns (matches, truncated). Ignores PermissionError and FileNotFoundError and never follows symlinks.
     """
     if expected_gid is None:
-        return []
+        return [], False
     try:
         root_st = os.lstat(images_root)
     except OSError:
-        return []
+        return [], False
     if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
-        return []
+        return [], False
     found: list[Path] = []
+    truncated = False
     try:
         with os.scandir(images_root) as entries:
             for count, entry in enumerate(entries):
                 if count >= SCAN_ENTRY_LIMIT:
+                    truncated = True
                     break
                 try:
                     st = entry.stat(follow_symlinks=False)
@@ -293,12 +334,19 @@ def scan_live_stage_dirs(images_root: Path, expected_uid: int, expected_gid: int
                 ):
                     found.append(Path(entry.path))
     except OSError:
-        return []
-    return sorted(found)
+        return [], False
+    return sorted(found), truncated
 
 
 def enable_command(stage_dir: Path, owner: str, group: str) -> list[str]:
     return ["sudo", "install", "-d", "-m", "2770", "-o", owner, "-g", group, "--", str(stage_dir)]
+
+
+def enable_commands(stage_dir: Path, owner: str, group: str, *, include_setfacl: bool = False) -> list[list[str]]:
+    cmds = [enable_command(stage_dir, owner, group)]
+    if include_setfacl:
+        cmds.append(["sudo", "setfacl", "-b", "--", str(stage_dir)])
+    return cmds
 
 
 def disable_commands(stage_dir: Path, *, include_setfacl: bool = False) -> list[list[str]]:
@@ -321,49 +369,118 @@ def enabled_reminder(target: str | Sequence[Path]) -> str:
 
 
 _TRUSTED_SUDO_PATHS: tuple[Path, ...] = (Path("/usr/bin/sudo"), Path("/bin/sudo"))
+_TRUSTED_SETFACL_PATHS: tuple[Path, ...] = (Path("/usr/bin/setfacl"), Path("/bin/setfacl"))
 
 
-def _is_trusted_root_dir(folder: Path) -> bool:
-    if not folder.is_absolute():
-        return False
+def _verify_root_owned_ancestors(
+    path: Path,
+    *,
+    allow_root_symlinks: bool = False,
+    _depth: int = 0,
+) -> str | None:
+    """Verify every directory from '/' down to `path` (inclusive) is root-owned and not group/world writable.
+
+    When `allow_root_symlinks=False` (used for --images-root), any symlink component fails closed.
+    When `allow_root_symlinks=True` (used for fixed system binary paths such as usrmerge /bin -> usr/bin),
+    root-owned symlinks are followed and their resolved target ancestors are verified recursively.
+    """
+    if not path.is_absolute():
+        return f"path {path} is not absolute"
+    if _depth > 8:
+        return f"symlink resolution depth exceeded for {path}"
+    norm = Path(os.path.normpath(str(path)))
+    current = Path("/")
+    ancestors: list[Path] = [current]
+    for part in norm.parts[1:]:
+        current = current / part
+        ancestors.append(current)
+
+    for ancestor in ancestors:
+        try:
+            lst = os.lstat(ancestor)
+        except OSError as exc:
+            return f"cannot stat ancestor {ancestor}: {exc}"
+        if stat.S_ISLNK(lst.st_mode):
+            if not allow_root_symlinks:
+                return f"ancestor {ancestor} is a symlink"
+            if lst.st_uid != 0:
+                return f"symlink ancestor {ancestor} is not owned by root (uid={lst.st_uid})"
+            try:
+                raw_target = os.readlink(ancestor)
+            except OSError as exc:
+                return f"cannot readlink ancestor {ancestor}: {exc}"
+            target_path = Path(raw_target)
+            if not target_path.is_absolute():
+                target_path = Path(os.path.normpath(str(ancestor.parent / target_path)))
+            err = _verify_root_owned_ancestors(target_path, allow_root_symlinks=True, _depth=_depth + 1)
+            if err is not None:
+                return err
+            continue
+        if not stat.S_ISDIR(lst.st_mode):
+            return f"ancestor {ancestor} is not a directory"
+        if lst.st_uid != 0:
+            return f"ancestor {ancestor} is not owned by root (uid={lst.st_uid})"
+        if lst.st_mode & 0o022:
+            return f"ancestor {ancestor} is group/world writable (mode={stat.S_IMODE(lst.st_mode):04o})"
+    return None
+
+
+def _verify_images_root_ancestors(images_root: Path) -> str | None:
+    """Strictly verify every ancestor from '/' through images_root is a root-owned non-writable directory."""
+    return _verify_root_owned_ancestors(images_root, allow_root_symlinks=False)
+
+
+def _verify_stage_dir_not_symlink(stage_dir: Path, *, must_exist: bool) -> str | None:
+    """Re-verify immediately before a privileged step that stage_dir is not a symlink."""
     try:
-        st = os.stat(folder)
-    except OSError:
+        st = os.lstat(stage_dir)
+    except FileNotFoundError:
+        return f"{stage_dir} does not exist" if must_exist else None
+    except OSError as exc:
+        return f"cannot stat {stage_dir}: {exc}"
+    if stat.S_ISLNK(st.st_mode):
+        return f"{stage_dir} is a symlink"
+    if not stat.S_ISDIR(st.st_mode):
+        return f"{stage_dir} is not a directory"
+    return None
+
+
+def _is_trusted_system_binary(candidate: Path, _depth: int = 0) -> bool:
+    if not candidate.is_absolute() or _depth > 8:
         return False
-    return stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not (st.st_mode & 0o022)
-
-
-def _is_trusted_sudo_binary(candidate: Path) -> bool:
-    if not candidate.is_absolute() or not _is_trusted_root_dir(candidate.parent):
+    if _verify_root_owned_ancestors(candidate.parent, allow_root_symlinks=True, _depth=_depth) is not None:
         return False
     try:
         lst = os.lstat(candidate)
-        if stat.S_ISLNK(lst.st_mode) and lst.st_uid != 0:
-            return False
-        st = os.stat(candidate)
-        resolved_parent = candidate.resolve().parent
     except OSError:
         return False
-    if not _is_trusted_root_dir(resolved_parent):
-        return False
-    return stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not (st.st_mode & 0o022) and os.access(candidate, os.X_OK)
+    if stat.S_ISLNK(lst.st_mode):
+        if lst.st_uid != 0:
+            return False
+        try:
+            raw_target = os.readlink(candidate)
+        except OSError:
+            return False
+        target = Path(raw_target)
+        if not target.is_absolute():
+            target = Path(os.path.normpath(str(candidate.parent / target)))
+        return _is_trusted_system_binary(target, _depth=_depth + 1)
+    return stat.S_ISREG(lst.st_mode) and lst.st_uid == 0 and not (lst.st_mode & 0o022) and os.access(candidate, os.X_OK)
 
 
-def _resolve_sudo(env: Mapping[str, str]) -> str | None:
+def _resolve_sudo(env: Mapping[str, str] | None = None) -> str | None:
+    """Resolve sudo strictly from fixed trusted system paths (never PATH)."""
+    del env
     for candidate in _TRUSTED_SUDO_PATHS:
-        if _is_trusted_sudo_binary(candidate):
+        if _is_trusted_system_binary(candidate):
             return str(candidate)
-    path_val = env.get("PATH", "")
-    if not path_val:
-        return None
-    for raw_entry in path_val.split(os.pathsep):
-        if not raw_entry:
-            continue
-        entry = Path(raw_entry)
-        if not _is_trusted_root_dir(entry):
-            continue
-        candidate = entry / "sudo"
-        if _is_trusted_sudo_binary(candidate):
+    return None
+
+
+def _resolve_setfacl() -> str | None:
+    """Resolve setfacl strictly from fixed trusted system paths (never PATH)."""
+    for candidate in _TRUSTED_SETFACL_PATHS:
+        if _is_trusted_system_binary(candidate):
             return str(candidate)
     return None
 
@@ -450,42 +567,67 @@ def run_enable(
             )
         return StageResult(EXIT_OK, (enabled_reminder(str(target_dir)),), True)
 
-    cmd = enable_command(target_dir, owner_name, chosen_group)
+    has_setfacl = _resolve_setfacl() is not None
+    cmds = enable_commands(target_dir, owner_name, chosen_group, include_setfacl=has_setfacl)
     if not apply or dry_run:
+        joined = " && ".join(format_command(c) for c in cmds)
         return StageResult(
             EXIT_OK,
             (
                 f"KVM staging is not enabled yet for {target_dir}.",
                 "Run as owner to enable, then re-run 'safo kvm-stage enable' to record state:",
-                f"  {format_command(cmd)}",
+                f"  {joined}",
             ),
+            False,
+        )
+
+    root_err = _verify_images_root_ancestors(root)
+    if root_err is not None:
+        return StageResult(
+            EXIT_DRIFT,
+            (f"error: refusing privileged apply on untrusted images root {root}: {root_err}; state unchanged",),
             False,
         )
 
     sudo_bin = _resolve_sudo(env)
     if sudo_bin is None:
         raise ConfigError("sudo executable not found")
-    exec_cmd = [sudo_bin, *cmd[1:]]
-    try:
-        proc = runner(exec_cmd, check=False, stdin=subprocess.DEVNULL, timeout=APPLY_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        return StageResult(
-            EXIT_DRIFT,
-            (f"error: enable command timed out after {APPLY_TIMEOUT_SECONDS}s; state unchanged",),
-            False,
-        )
-    except OSError as exc:
-        return StageResult(
-            EXIT_DRIFT,
-            (f"error: enable command failed to execute ({exc}); state unchanged",),
-            False,
-        )
-    if getattr(proc, "returncode", 1) != 0:
-        return StageResult(
-            EXIT_DRIFT,
-            (f"error: enable command failed with exit code {getattr(proc, 'returncode', 1)}; state unchanged",),
-            False,
-        )
+    for idx, cmd in enumerate(cmds):
+        root_err = _verify_images_root_ancestors(root)
+        if root_err is not None:
+            return StageResult(
+                EXIT_DRIFT,
+                (f"error: refusing privileged apply on untrusted images root {root}: {root_err}; state unchanged",),
+                False,
+            )
+        stage_err = _verify_stage_dir_not_symlink(target_dir, must_exist=idx > 0)
+        if stage_err is not None:
+            return StageResult(
+                EXIT_DRIFT,
+                (f"error: refusing privileged apply on {target_dir}: {stage_err}; state unchanged",),
+                False,
+            )
+        exec_cmd = [sudo_bin, *cmd[1:]]
+        try:
+            proc = runner(exec_cmd, check=False, stdin=subprocess.DEVNULL, timeout=APPLY_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            return StageResult(
+                EXIT_DRIFT,
+                (f"error: enable command timed out after {APPLY_TIMEOUT_SECONDS}s; state unchanged",),
+                False,
+            )
+        except OSError as exc:
+            return StageResult(
+                EXIT_DRIFT,
+                (f"error: enable command failed to execute ({exc}); state unchanged",),
+                False,
+            )
+        if getattr(proc, "returncode", 1) != 0:
+            return StageResult(
+                EXIT_DRIFT,
+                (f"error: enable command failed with exit code {getattr(proc, 'returncode', 1)}; state unchanged",),
+                False,
+            )
 
     after = inspect_live_dir(target_dir, root, owner_uid, group_gid)
     if after.state != "enabled":
@@ -541,8 +683,7 @@ def run_disable(
             )
         return StageResult(EXIT_OK, (f"KVM staging: disabled ({target_dir})",), False)
 
-    path_val = env.get("PATH", "")
-    has_setfacl = bool(path_val and shutil.which("setfacl", path=path_val))
+    has_setfacl = _resolve_setfacl() is not None
     cmds = disable_commands(target_dir, include_setfacl=has_setfacl)
     if not apply or dry_run:
         joined = " && ".join(format_command(c) for c in cmds)
@@ -556,10 +697,32 @@ def run_disable(
             True,
         )
 
+    root_err = _verify_images_root_ancestors(root)
+    if root_err is not None:
+        return StageResult(
+            EXIT_DRIFT,
+            (f"error: refusing privileged apply on untrusted images root {root}: {root_err}; state unchanged",),
+            True,
+        )
+
     sudo_bin = _resolve_sudo(env)
     if sudo_bin is None:
         raise ConfigError("sudo executable not found")
     for cmd in cmds:
+        root_err = _verify_images_root_ancestors(root)
+        if root_err is not None:
+            return StageResult(
+                EXIT_DRIFT,
+                (f"error: refusing privileged apply on untrusted images root {root}: {root_err}; state unchanged",),
+                True,
+            )
+        stage_err = _verify_stage_dir_not_symlink(target_dir, must_exist=True)
+        if stage_err is not None:
+            return StageResult(
+                EXIT_DRIFT,
+                (f"error: refusing privileged apply on {target_dir}: {stage_err}; state unchanged",),
+                True,
+            )
         exec_cmd = [sudo_bin, *cmd[1:]]
         try:
             proc = runner(exec_cmd, check=False, stdin=subprocess.DEVNULL, timeout=APPLY_TIMEOUT_SECONDS)
@@ -616,7 +779,7 @@ def run_status(
     owner_uid, _ = current_user(uid)
     group_gid = gid if gid is not None else resolve_group_gid(chosen_group)
     live = inspect_live_dir(target_dir, root, owner_uid, group_gid)
-    scanned = scan_live_stage_dirs(root, owner_uid, group_gid)
+    scanned, truncated = scan_live_stage_dirs(root, owner_uid, group_gid)
     extra = [p for p in scanned if p != target_dir]
 
     if live.state in ("symlink", "not_dir", "mismatch", "unreadable"):
@@ -661,7 +824,72 @@ def run_status(
     if extra:
         return StageResult(EXIT_OK, (enabled_reminder(extra),), True)
 
+    if truncated:
+        return StageResult(EXIT_DRIFT, ("KVM staging: MISMATCH (images root scan truncated)",), False)
+
     return StageResult(EXIT_OK, (f"KVM staging: disabled ({target_dir})",), False)
+
+
+def _check_state_entry(
+    state: StageState,
+    owner_uid: int,
+    chosen_group: str,
+    gid: int | None,
+    checked_dirs: set[tuple[Path, int | None]],
+) -> str:
+    state_root = Path(state.images_root)
+    state_dir = Path(state.directory)
+    shown_dir = _safe_display_path(state.directory)
+    state_gid = gid if (gid is not None and state.group == chosen_group) else resolve_group_gid(state.group)
+    checked_dirs.add((state_dir, state_gid))
+    live = inspect_live_dir(state_dir, state_root, owner_uid, state_gid)
+    if state.enabled:
+        if live.state == "enabled":
+            return enabled_reminder(shown_dir)
+        return (
+            f"KVM staging: MISMATCH ({shown_dir}: state enabled, live {live.state}) -- inspect 'safo kvm-stage status'."
+        )
+    if live.state == "enabled":
+        return (
+            f"KVM staging: ENABLED ({shown_dir}) (state says disabled; live mismatch) -- "
+            "run 'safo kvm-stage disable' when KVM testing is done."
+        )
+    if live.state in ("symlink", "not_dir", "mismatch"):
+        return f"KVM staging: MISMATCH ({shown_dir}: live {live.state}) -- inspect 'safo kvm-stage status'."
+    return ""
+
+
+def _check_root_dirs(
+    root: Path,
+    owner_uid: int,
+    root_gid: int | None,
+    checked_dirs: set[tuple[Path, int | None]],
+    *,
+    extra_dir: Path | None = None,
+) -> str:
+    candidates: list[Path] = []
+    if extra_dir is not None:
+        candidates.append(extra_dir)
+    candidates.append(root / DEFAULT_STAGE_NAME)
+
+    for candidate in candidates:
+        key = (candidate, root_gid)
+        if key in checked_dirs:
+            continue
+        checked_dirs.add(key)
+        live = inspect_live_dir(candidate, root, owner_uid, root_gid)
+        shown = _safe_display_path(candidate)
+        if live.state == "enabled":
+            return enabled_reminder(shown)
+        if live.state in ("symlink", "not_dir", "mismatch"):
+            return f"KVM staging: MISMATCH ({shown}: live {live.state}) -- inspect 'safo kvm-stage status'."
+
+    scanned, truncated = scan_live_stage_dirs(root, owner_uid, root_gid)
+    if scanned:
+        return enabled_reminder(", ".join(_safe_display_path(p) for p in scanned))
+    if truncated:
+        return "KVM staging: MISMATCH (images root scan truncated) -- inspect 'safo kvm-stage status'."
+    return ""
 
 
 def session_reminder(
@@ -673,84 +901,85 @@ def session_reminder(
     uid: int | None = None,
     gid: int | None = None,
 ) -> str:
-    """SessionStart reminder checking BOTH the state file AND live os.lstat plus direct subdirs of images_root."""
+    """SessionStart reminder checking canonical owner state, live os.lstat, and direct subdirs of images_root.
+
+    When state_file / images_root are omitted, always checks canonical owner state path
+    (Path.home() / '.local/state/safo/kvm-stage.json') and canonical DEFAULT_IMAGES_ROOT
+    first so inherited environment variables can never suppress a live reminder.
+    """
     try:
         owner_uid, _ = current_user(uid)
         chosen_group = validate_posix_name(group or env.get(ENV_GROUP) or DEFAULT_GROUP, "group")
         group_gid = gid if gid is not None else resolve_group_gid(chosen_group)
-        root = validate_images_root(images_root or env.get(ENV_IMAGES_ROOT) or DEFAULT_IMAGES_ROOT)
-        sfile = (
-            state_file
-            if state_file is not None
-            else (
-                Path(_check_path_chars(env[ENV_STATE_FILE], ENV_STATE_FILE))
-                if env.get(ENV_STATE_FILE)
-                else default_state_file(env)
-            )
-        )
-    except ConfigError as exc:
-        return f"KVM staging: MISMATCH ({exc}) -- inspect 'safo kvm-stage status'."
+    except ConfigError:
+        return "KVM staging: MISMATCH (invalid configuration) -- inspect 'safo kvm-stage status'."
 
-    try:
-        state = read_state(sfile)
-    except ConfigError as exc:
-        return f"KVM staging: MISMATCH ({exc}) -- inspect 'safo kvm-stage status'."
+    state_files: list[Path] = []
+    if state_file is not None:
+        state_files.append(state_file)
+    else:
+        canonical = canonical_state_path()
+        state_files.append(canonical)
+        env_default = default_state_file(env)
+        if env_default not in state_files:
+            state_files.append(env_default)
+        if env.get(ENV_STATE_FILE):
+            try:
+                env_sfile = Path(_check_path_chars(env[ENV_STATE_FILE], ENV_STATE_FILE))
+            except ConfigError:
+                return "KVM staging: MISMATCH (invalid state file configuration) -- inspect 'safo kvm-stage status'."
+            if env_sfile not in state_files:
+                state_files.append(env_sfile)
 
-    checked_dirs: set[Path] = set()
-    if state is not None:
-        state_root = Path(state.images_root)
-        state_dir = Path(state.directory)
-        checked_dirs.add(state_dir)
-        state_gid = gid if (gid is not None and state.group == chosen_group) else resolve_group_gid(state.group)
-        live = inspect_live_dir(state_dir, state_root, owner_uid, state_gid)
-        if state.enabled:
-            if live.state == "enabled":
-                return enabled_reminder(state.directory)
-            return (
-                f"KVM staging: MISMATCH ({state.directory}: state enabled, live {live.state}: {live.detail}) -- "
-                "inspect 'safo kvm-stage status'."
-            )
-        if live.state == "enabled":
-            return (
-                f"KVM staging: ENABLED ({state.directory}) (state says disabled; live mismatch) -- "
-                "run 'safo kvm-stage disable' when KVM testing is done."
-            )
-        if live.state in ("symlink", "not_dir", "mismatch"):
-            return (
-                f"KVM staging: MISMATCH ({state.directory}: live {live.state}: {live.detail}) -- "
-                "inspect 'safo kvm-stage status'."
-            )
+    checked_dirs: set[tuple[Path, int | None]] = set()
+    for sfile in state_files:
+        try:
+            state = read_state(sfile)
+        except ConfigError:
+            return "KVM staging: MISMATCH (invalid state file) -- inspect 'safo kvm-stage status'."
+        if state is not None:
+            notice = _check_state_entry(state, owner_uid, chosen_group, gid, checked_dirs)
+            if notice:
+                return notice
+
+    roots_to_check: list[tuple[Path, int | None]] = []
+    if images_root is not None:
+        try:
+            explicit_root = validate_images_root(images_root)
+        except ConfigError:
+            return "KVM staging: MISMATCH (invalid images root) -- inspect 'safo kvm-stage status'."
+        roots_to_check.append((explicit_root, group_gid))
+        env_dir_root = explicit_root
+    else:
+        canonical_gid = gid if (gid is not None and chosen_group == DEFAULT_GROUP) else resolve_group_gid(DEFAULT_GROUP)
+        roots_to_check.append((DEFAULT_IMAGES_ROOT, canonical_gid))
+        if group_gid != canonical_gid:
+            roots_to_check.append((DEFAULT_IMAGES_ROOT, group_gid))
+        env_dir_root = DEFAULT_IMAGES_ROOT
+        if env.get(ENV_IMAGES_ROOT):
+            try:
+                env_root = validate_images_root(env[ENV_IMAGES_ROOT])
+            except ConfigError:
+                return "KVM staging: MISMATCH (invalid images root) -- inspect 'safo kvm-stage status'."
+            env_dir_root = env_root
+            if (env_root, group_gid) not in roots_to_check:
+                roots_to_check.append((env_root, group_gid))
 
     env_dir_raw = env.get(ENV_STAGE_DIR, "")
+    env_dir: Path | None = None
+    env_dir_invalid = False
     if env_dir_raw:
         try:
-            env_dir = validate_stage_dir(env_dir_raw, root)
-        except ConfigError as exc:
-            return f"KVM staging: MISMATCH ({exc}) -- inspect 'safo kvm-stage status'."
-        if env_dir not in checked_dirs:
-            checked_dirs.add(env_dir)
-            live = inspect_live_dir(env_dir, root, owner_uid, group_gid)
-            if live.state == "enabled":
-                return enabled_reminder(str(env_dir))
-            if live.state in ("symlink", "not_dir", "mismatch"):
-                return (
-                    f"KVM staging: MISMATCH ({env_dir}: live {live.state}: {live.detail}) -- "
-                    "inspect 'safo kvm-stage status'."
-                )
+            env_dir = validate_stage_dir(env_dir_raw, env_dir_root)
+        except ConfigError:
+            env_dir_invalid = True
 
-    default_dir = root / DEFAULT_STAGE_NAME
-    if default_dir not in checked_dirs:
-        checked_dirs.add(default_dir)
-        live = inspect_live_dir(default_dir, root, owner_uid, group_gid)
-        if live.state == "enabled":
-            return enabled_reminder(str(default_dir))
-        if live.state in ("symlink", "not_dir", "mismatch"):
-            return (
-                f"KVM staging: MISMATCH ({default_dir}: live {live.state}: {live.detail}) -- "
-                "inspect 'safo kvm-stage status'."
-            )
+    for root, root_gid in roots_to_check:
+        extra = env_dir if (env_dir is not None and root == env_dir_root) else None
+        notice = _check_root_dirs(root, owner_uid, root_gid, checked_dirs, extra_dir=extra)
+        if notice:
+            return notice
 
-    scanned = scan_live_stage_dirs(root, owner_uid, group_gid)
-    if scanned:
-        return enabled_reminder(scanned)
+    if env_dir_invalid:
+        return "KVM staging: MISMATCH (invalid stage dir configuration) -- inspect 'safo kvm-stage status'."
     return ""

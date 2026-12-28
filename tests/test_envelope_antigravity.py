@@ -825,9 +825,10 @@ def test_define_subagent_fails_closed_for_non_reserved_names() -> None:
 def test_send_message_valid_and_fail_closed() -> None:
     for recipient in (ROOT_ID, ROOT_ID.upper(), "a1b2c3d4-e5f6-4a7b-8c9d-0123456789ef"):
         act = action(pre_tool_fixture("send_message", {"Recipient": recipient, "Message": "Task complete."}))
-        assert (act.event, act.kind) == ("pre_action", "read_only"), recipient
+        assert (act.event, act.kind, act.coord_text) == ("pre_action", "coord", "Task complete."), recipient
     max_msg = "x" * antigravity.MAX_SCRIPT_BYTES
-    assert action(pre_tool_fixture("send_message", {"Recipient": ROOT_ID, "Message": max_msg})).kind == "read_only"
+    max_act = action(pre_tool_fixture("send_message", {"Recipient": ROOT_ID, "Message": max_msg}))
+    assert (max_act.kind, max_act.coord_text) == ("coord", max_msg)
 
     # Missing args key or malformed non-dict args fail closed.
     no_args = pre_tool_fixture("send_message", {})
@@ -874,7 +875,7 @@ def test_schedule_valid_and_fail_closed() -> None:
     )
     for good in valid_cases:
         act = action(pre_tool_fixture("schedule", good))
-        assert (act.event, act.kind) == ("pre_action", "read_only"), good
+        assert (act.event, act.kind, act.coord_text) == ("pre_action", "coord", good["Prompt"]), good
 
     no_args = pre_tool_fixture("schedule", {})
     del no_args["toolCall"]["args"]

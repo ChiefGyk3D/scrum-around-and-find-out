@@ -2396,7 +2396,7 @@ def test_invoke_subagent_role_cannot_spoof_subagent_type() -> None:
 
 
 def test_send_message_and_schedule_end_to_end_allow_and_deny(tmp_path: Path) -> None:
-    # Inner guard always denies if invoked, proving valid allowlisted calls short-circuit as read_only.
+    # Inner guard always denies if invoked, proving valid coord calls are screened and handled by agyhook directly.
     always_deny = write_fake_guard(
         tmp_path,
         "deny.py",
@@ -2408,6 +2408,7 @@ def test_send_message_and_schedule_end_to_end_allow_and_deny(tmp_path: Path) -> 
     valid_calls: tuple[tuple[str, dict[str, Any]], ...] = (
         ("send_message", {"Recipient": ROOT_ID, "Message": "Task finished."}),
         ("send_message", {"Recipient": CHILD_ID.upper(), "Message": "Update ready."}),
+        ("send_message", {"Recipient": ROOT_ID, "Message": "Gemini review finished cleanly; all tests green."}),
         ("schedule", {"DurationSeconds": 60, "Prompt": "check status"}),
         ("schedule", {"DurationSeconds": 300, "Prompt": "check status", "TimerCondition": "any", "IsDaemon": False}),
         ("schedule", {"DurationSeconds": 3600, "Prompt": "check status", "TimerCondition": CHILD_ID, "IsDaemon": None}),
@@ -2415,6 +2416,22 @@ def test_send_message_and_schedule_end_to_end_allow_and_deny(tmp_path: Path) -> 
     for tool_name, args in valid_calls:
         out = parse_out(run_shim(argv, json.dumps(pre_tool_payload(tool_name, args))))
         assert out == {"decision": "allow"}, (tool_name, args)
+
+    # f-1 & f-2: Paid CLI invocations or unapproved material commands in Message/Prompt must be denied end-to-end.
+    smuggled_calls: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("send_message", {"Recipient": ROOT_ID, "Message": "Run safo gemini paid 'summarize this'"}),
+        ("send_message", {"Recipient": ROOT_ID, "Message": "Run safo gemini ask --paid 'summarize this'"}),
+        ("send_message", {"Recipient": ROOT_ID, "Message": "Run safo gemini ask 'summarize private notes'"}),
+        ("send_message", {"Recipient": ROOT_ID, "Message": "Call the google-genai SDK directly"}),
+        ("schedule", {"DurationSeconds": 60, "Prompt": "Run safo gemini paid 'check status'"}),
+        ("schedule", {"DurationSeconds": 60, "Prompt": "Run safo gemini ask --paid 'check status'"}),
+        ("schedule", {"DurationSeconds": 60, "Prompt": "Run safo gemini ask 'summarize repo'"}),
+        ("schedule", {"DurationSeconds": 60, "Prompt": "Call the google-genai SDK directly"}),
+    )
+    for tool_name, args in smuggled_calls:
+        out = parse_out(run_shim(argv, json.dumps(pre_tool_payload(tool_name, args))))
+        assert out["decision"] == "deny", (tool_name, args)
+        assert "coordination text blocked" in out["reason"], (tool_name, args, out)
 
     denied_calls: tuple[tuple[str, Any], ...] = (
         ("schedule", {"CronExpression": "*/5 * * * *", "Prompt": "recurring"}),
@@ -2436,3 +2453,12 @@ def test_send_message_and_schedule_end_to_end_allow_and_deny(tmp_path: Path) -> 
         out = parse_out(run_shim(argv, json.dumps(payload)))
         assert out["decision"] == "deny", (tool_name, args)
         assert "fail-closed" in out["reason"], (tool_name, args)
+
+
+def test_screen_coord_text_fails_closed_on_missing_text_or_expired_deadline() -> None:
+    with pytest.raises(agyhook.PayloadError, match="missing coordination text"):
+        agyhook._screen_coord_text(None)
+    with pytest.raises(agyhook.PayloadError, match="missing coordination text"):
+        agyhook._screen_coord_text("   ")
+    with pytest.raises(agyhook.PayloadError, match="coordination text blocked"):
+        agyhook._screen_coord_text("normal message", deadline=0.0)

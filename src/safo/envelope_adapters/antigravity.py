@@ -30,8 +30,9 @@ from safo.envelope import (
 
 # Explicit allowlist of tools declared read-only. Anything else unmapped is kind "unknown" (strict path).
 # Validated send_message (strict UUID Recipient, bounded Message) and bounded one-shot schedule
-# (DurationSeconds 1..3600, no CronExpression, IsDaemon absent/None/False) are handled by dedicated
-# helpers below; manage_subagents kill and malformed calls still fail closed to unknown.
+# (DurationSeconds 1..3600, no CronExpression, IsDaemon absent/None/False) are classified as kind "coord"
+# (never read_only) with coord_text populated for policy screening in safo-agy-hook; manage_subagents kill
+# and malformed calls still fail closed to unknown.
 READ_ONLY_TOOLS = (
     "read_file",
     "view_file",
@@ -137,9 +138,10 @@ def _send_message(args: dict[str, Any], malformed: bool, cwd: str | None) -> Act
     recipient = args["Recipient"]
     if not isinstance(recipient, str) or _UUID_RE.fullmatch(recipient) is None:
         return unknown
-    if not _bounded_text(args["Message"]):
+    message = args["Message"]
+    if not isinstance(message, str) or not _bounded_text(message):
         return unknown
-    return Action(event="pre_action", kind="read_only", cwd=cwd)
+    return Action(event="pre_action", kind="coord", cwd=cwd, coord_text=message)
 
 
 def _schedule(args: dict[str, Any], malformed: bool, cwd: str | None) -> Action:
@@ -152,11 +154,12 @@ def _schedule(args: dict[str, Any], malformed: bool, cwd: str | None) -> Action:
     is_daemon = args.get("IsDaemon")
     if is_daemon is not None and is_daemon is not False:
         return unknown
-    if not _bounded_text(args.get("Prompt")):
+    prompt = args.get("Prompt")
+    if not isinstance(prompt, str) or not _bounded_text(prompt):
         return unknown
     if not _valid_timer_condition(args.get("TimerCondition")):
         return unknown
-    return Action(event="pre_action", kind="read_only", cwd=cwd)
+    return Action(event="pre_action", kind="coord", cwd=cwd, coord_text=prompt)
 
 
 def _host_model(host_model: str | None) -> str:

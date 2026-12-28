@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""agy-sync: sync Antigravity CLI work-directory allowlist entries for tracked repositories."""
+"""agy-sync: sync Antigravity CLI work-directory allowlist entries for tracked repositories.
+
+Default `--dry-run` and `--apply` output prints only the added allowlist entries (`+ write_file(...)`)
+with zero surrounding JSON context so neighboring keys or secrets in settings.json cannot leak.
+
+Concurrency note: `file_lock` + `before_replace` protects against concurrent `safo` writers and
+detects mid-flight external edits (via stat identity and SHA-256 content hash) immediately before
+`os.replace`; non-cooperating external editors writing during the atomic replace window remain
+outside `safo`'s advisory lock.
+"""
 
 from __future__ import annotations
 
@@ -60,12 +69,15 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--dry-run",
         dest="sync_dry_run",
         action="store_true",
-        help="print unified diff without modifying the settings file",
+        help="print added allowlist entries without modifying the settings file",
     )
     mode_group.add_argument(
         "--apply",
         action="store_true",
-        help="create 0600 backup, verify deny/ask invariants, and atomically update settings.json",
+        help=(
+            "create 0600 backup, verify deny/ask invariants, and atomically update settings.json "
+            "(serializes concurrent safo writers)"
+        ),
     )
 
 
