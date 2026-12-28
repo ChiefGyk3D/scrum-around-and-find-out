@@ -164,6 +164,9 @@ def test_1297_quoted_ci_result_prose_is_not_a_gemini_step(result_suffix: str, pr
     [
         # Bypasses inside or beside ;<digits> suffixes MUST stay blocked
         "`$BIN --pa`;7failed",
+        "$BIN `--bar`;7failed",
+        "$BIN `cat --bar`;7failed",
+        "echo --foo; `x`; `--bar`;7failed",
         "allow `foo` and `$BIN --pa`;7failed",
         "allow `foo` and `--pa''id`;7failed",
         "allow `foo` and `--pa'x'd`;7failed",
