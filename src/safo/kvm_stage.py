@@ -553,7 +553,7 @@ def _resolve_apply_command(
     cmd: Sequence[str],
     *,
     setfacl_bin: str | None = None,
-) -> list[str]:
+) -> list[str] | None:
     """Build the privileged argv for --apply using verified absolute system binary paths."""
     if len(cmd) < 2:
         raise ConfigError("invalid privileged command")
@@ -561,12 +561,30 @@ def _resolve_apply_command(
     if tool == "setfacl":
         resolved = setfacl_bin or _resolve_setfacl()
         if resolved is None:
-            raise ConfigError("trusted setfacl executable not found")
+            return None
         return [sudo_bin, resolved, *cmd[2:]]
     if os.path.isabs(tool):
-        return [sudo_bin, *cmd[1:]]
-    resolved_tool = _resolve_system_binary(tool) or tool
+        return [sudo_bin, *cmd[1:]] if _is_trusted_system_binary(Path(tool)) else None
+    resolved_tool = _resolve_system_binary(tool)
+    if resolved_tool is None:
+        return None
     return [sudo_bin, resolved_tool, *cmd[2:]]
+
+
+def _resolve_apply_commands(
+    sudo_bin: str,
+    cmds: Sequence[Sequence[str]],
+    *,
+    setfacl_bin: str | None = None,
+) -> tuple[list[list[str]], str | None]:
+    """Resolve every privileged command upfront so apply never runs partial sudo steps on missing binaries."""
+    resolved: list[list[str]] = []
+    for cmd in cmds:
+        exec_cmd = _resolve_apply_command(sudo_bin, cmd, setfacl_bin=setfacl_bin)
+        if exec_cmd is None:
+            return [], cmd[1]
+        resolved.append(exec_cmd)
+    return resolved, None
 
 
 def _resolve_target(
@@ -690,7 +708,14 @@ def run_enable(
     sudo_bin = _resolve_sudo(env)
     if sudo_bin is None:
         raise ConfigError("sudo executable not found")
-    for idx, cmd in enumerate(cmds):
+    exec_cmds, missing_tool = _resolve_apply_commands(sudo_bin, cmds, setfacl_bin=setfacl_bin)
+    if missing_tool is not None:
+        return StageResult(
+            EXIT_DRIFT,
+            (f"error: cannot resolve trusted system binary: {missing_tool}; state unchanged",),
+            False,
+        )
+    for idx, exec_cmd in enumerate(exec_cmds):
         root_err = _verify_images_root_ancestors(root)
         if root_err is not None:
             return StageResult(
@@ -705,7 +730,6 @@ def run_enable(
                 (f"error: refusing privileged apply on {target_dir}: {stage_err}; state unchanged",),
                 False,
             )
-        exec_cmd = _resolve_apply_command(sudo_bin, cmd, setfacl_bin=setfacl_bin)
         try:
             proc = runner(exec_cmd, check=False, stdin=subprocess.DEVNULL, timeout=APPLY_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
@@ -814,7 +838,14 @@ def run_disable(
     sudo_bin = _resolve_sudo(env)
     if sudo_bin is None:
         raise ConfigError("sudo executable not found")
-    for cmd in cmds:
+    exec_cmds, missing_tool = _resolve_apply_commands(sudo_bin, cmds, setfacl_bin=setfacl_bin)
+    if missing_tool is not None:
+        return StageResult(
+            EXIT_DRIFT,
+            (f"error: cannot resolve trusted system binary: {missing_tool}; state unchanged",),
+            True,
+        )
+    for exec_cmd in exec_cmds:
         root_err = _verify_images_root_ancestors(root)
         if root_err is not None:
             return StageResult(
@@ -829,7 +860,6 @@ def run_disable(
                 (f"error: refusing privileged apply on {target_dir}: {stage_err}; state unchanged",),
                 True,
             )
-        exec_cmd = _resolve_apply_command(sudo_bin, cmd, setfacl_bin=setfacl_bin)
         try:
             proc = runner(exec_cmd, check=False, stdin=subprocess.DEVNULL, timeout=APPLY_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
@@ -936,7 +966,14 @@ def run_status(
     if truncated:
         return StageResult(EXIT_DRIFT, ("KVM staging: MISMATCH (images root scan truncated)",), False)
 
-    return StageResult(EXIT_OK, (f"KVM staging: disabled ({target_dir})", *note_lines), False)
+    if scan_error:
+        return StageResult(
+            EXIT_OK,
+            (f"KVM staging: disabled for {target_dir} (indeterminate for other subdirs: images root not listable)",),
+            False,
+        )
+
+    return StageResult(EXIT_OK, (f"KVM staging: disabled ({target_dir})",), False)
 
 
 def _check_state_entry(

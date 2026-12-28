@@ -1112,6 +1112,13 @@
    "expect": "deny",
    "why": "quote-spliced option in the leading (head) slash-joined code span stays blocked (#1261, D-2)",
    "text": "$BIN `--pa'i'd`/`-h`\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1285-material-line-smuggled-cmd",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "smuggled Gemini CLI command after a gemini-material declaration on the same line is still scanned and blocked (#1285, R3-3)",
+   "text": "gemini-material: public; safo gemini ask --paid --model m --prompt-file private.md\n"
   }
  ]
 }

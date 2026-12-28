@@ -612,8 +612,15 @@ def _scan_line(
     norm, clean, low, pre_low, pre_raw = _views(line)
     found = MATERIAL.match(clean)
     if found:
-        materials.append(found.group("value").lower())
-        return
+        value = found.group("value").lower()
+        raw_found = MATERIAL.match(pre_raw)
+        # Only accept "public" when the folded line itself is a standalone material declaration
+        # (no shell separators, substitutions, quotes, or link targets); always continue scanning
+        # so any command or config smuggled onto the same line is still caught.
+        if value == "public" and (raw_found is None or raw_found.group("value") != "public"):
+            materials.append("invalid")
+        else:
+            materials.append(value)
     declared = DECLARATION.match(clean)
     if declared:
         step = _declared(declared.group("rest"), number)

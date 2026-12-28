@@ -138,6 +138,7 @@ def test_enable_apply_verifies_live_stat_before_recording_state(
 ) -> None:
     monkeypatch.setattr(kvm_stage, "_resolve_sudo", lambda _env: "/usr/bin/sudo")
     monkeypatch.setattr(kvm_stage, "_resolve_setfacl", lambda: None)
+    monkeypatch.setattr(kvm_stage, "_resolve_system_binary", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(kvm_stage, "_verify_images_root_ancestors", lambda _root: None)
     home = _make_private_home(tmp_path)
     images_root = tmp_path / "images"
@@ -176,6 +177,7 @@ def test_enable_apply_verifies_live_stat_before_recording_state(
 def test_enable_apply_fails_closed_if_post_stat_mismatches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kvm_stage, "_resolve_sudo", lambda _env: "/usr/bin/sudo")
     monkeypatch.setattr(kvm_stage, "_resolve_setfacl", lambda: None)
+    monkeypatch.setattr(kvm_stage, "_resolve_system_binary", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(kvm_stage, "_verify_images_root_ancestors", lambda _root: None)
     home = _make_private_home(tmp_path)
     images_root = tmp_path / "images"
@@ -346,6 +348,7 @@ def test_disable_prints_command_and_apply_records_disabled(tmp_path: Path, monke
 
     monkeypatch.setattr(os, "lstat", fake_lstat)
     monkeypatch.setattr(kvm_stage, "_resolve_sudo", lambda _env: "/usr/bin/sudo")
+    monkeypatch.setattr(kvm_stage, "_resolve_system_binary", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(kvm_stage, "_verify_images_root_ancestors", lambda _root: None)
     ran: list[list[str]] = []
 
@@ -552,6 +555,7 @@ def test_enable_and_disable_catch_runner_timeout_and_oserror(
 ) -> None:
     monkeypatch.setattr(kvm_stage, "_resolve_sudo", lambda _env: "/usr/bin/sudo")
     monkeypatch.setattr(kvm_stage, "_resolve_setfacl", lambda: None)
+    monkeypatch.setattr(kvm_stage, "_resolve_system_binary", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(kvm_stage, "_verify_images_root_ancestors", lambda _root: None)
     home = _make_private_home(tmp_path)
     images_root = tmp_path / "images"
@@ -1005,6 +1009,7 @@ def test_apply_rechecks_stage_dir_not_symlink_between_sudo_steps(
 
     monkeypatch.setattr(kvm_stage, "_resolve_sudo", lambda _env: "/usr/bin/sudo")
     monkeypatch.setattr(kvm_stage, "_resolve_setfacl", lambda: None)
+    monkeypatch.setattr(kvm_stage, "_resolve_system_binary", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(kvm_stage, "_verify_images_root_ancestors", lambda _root: None)
 
     ran: list[list[str]] = []
@@ -1084,6 +1089,7 @@ def test_inspect_live_dir_detects_posix_acl_xattrs_as_mismatch_and_enable_runs_s
     fresh_stage = images_root / "fresh-stage"
     monkeypatch.setattr(kvm_stage, "_resolve_sudo", lambda _env: "/usr/bin/sudo")
     monkeypatch.setattr(kvm_stage, "_resolve_setfacl", lambda: "/usr/bin/setfacl")
+    monkeypatch.setattr(kvm_stage, "_resolve_system_binary", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(kvm_stage, "_verify_images_root_ancestors", lambda _root: None)
 
     seen: list[list[str]] = []
@@ -1327,6 +1333,7 @@ def test_r2_2_acl_only_mismatch_repairs_via_apply_and_keeps_failing_closed_on_fo
 
     monkeypatch.setattr(kvm_stage, "_resolve_sudo", lambda _env: "/usr/bin/sudo")
     monkeypatch.setattr(kvm_stage, "_resolve_setfacl", lambda: "/usr/bin/setfacl")
+    monkeypatch.setattr(kvm_stage, "_resolve_system_binary", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(kvm_stage, "_verify_images_root_ancestors", lambda _root: None)
 
     # 1. Enabled-stat dir with unexpected ACL: run_enable --apply strips ACL via resolved setfacl and verifies clean.
@@ -1575,8 +1582,10 @@ def test_r2_4_scan_error_reported_in_status_without_false_alarm_in_session_remin
     )
     assert st_dis.exit_code == EXIT_OK
     assert st_dis.enabled is False
-    assert f"KVM staging: disabled ({stage})" in st_dis.lines[0]
-    assert "note: images root not listable; checked configured stage dir only" in st_dis.lines
+    assert (
+        st_dis.lines[0]
+        == f"KVM staging: disabled for {stage} (indeterminate for other subdirs: images root not listable)"
+    )
 
     # When configured stage dir IS enabled under 0711 root, both status and session_reminder detect it.
     stage.mkdir()
@@ -1724,3 +1733,85 @@ def test_r2_5_apply_uses_resolved_absolute_system_binary_paths_while_copy_paste_
         ["/usr/bin/sudo", "/usr/bin/setfacl", "-b", "--", str(stage)],
         ["/usr/bin/sudo", "/usr/bin/chmod", "u=rwx,go=,ug-s,o-t", "--", str(stage)],
     ]
+
+
+def test_r3_1_apply_fails_closed_when_system_binary_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = _make_private_home(tmp_path)
+    images_root = tmp_path / "images"
+    images_root.mkdir()
+    stage = images_root / "missing-bin-stage"
+    state_file = home / ".local" / "state" / "safo" / "kvm-stage.json"
+    _gid, group = _current_group()
+    _uid, user = _current_user()
+
+    monkeypatch.setattr(kvm_stage, "_resolve_sudo", lambda _env: "/usr/bin/sudo")
+    monkeypatch.setattr(kvm_stage, "_resolve_setfacl", lambda: None)
+    monkeypatch.setattr(kvm_stage, "_verify_images_root_ancestors", lambda _root: None)
+
+    # 1. Missing trusted 'install' binary: _resolve_apply_command returns None (never falls back to bare 'install')
+    # and run_enable(..., apply=True) aborts with EXIT_DRIFT before invoking sudo.
+    monkeypatch.setattr(
+        kvm_stage,
+        "_resolve_system_binary",
+        lambda name: None if name == "install" else f"/usr/bin/{name}",
+    )
+    assert (
+        kvm_stage._resolve_apply_command(
+            "/usr/bin/sudo",
+            ["sudo", "install", "-d", "-m", "2770", "-o", user, "-g", group, "--", str(stage)],
+        )
+        is None
+    )
+    assert kvm_stage._resolve_apply_command("/usr/bin/sudo", ["sudo", "setfacl", "-b", "--", str(stage)]) is None
+
+    called: list[Any] = []
+    res_en = kvm_stage.run_enable(
+        {"HOME": str(home), "PATH": "/usr/bin"},
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+        apply=True,
+        now=NOW,
+        runner=lambda *a, **kw: called.append(a),
+    )
+    assert res_en.exit_code == EXIT_DRIFT
+    assert res_en.enabled is False
+    assert "cannot resolve trusted system binary: install; state unchanged" in res_en.lines[0]
+    assert called == []
+    assert not state_file.exists()
+
+    # 2. Missing trusted 'chmod' binary while 'chown' resolves: run_disable(..., apply=True) aborts with EXIT_DRIFT
+    # BEFORE invoking sudo at all (not even chown) and leaves recorded state unchanged.
+    stage.mkdir()
+    os.chmod(stage, kvm_stage.ENABLED_MODE)
+    kvm_stage.run_enable(
+        {"HOME": str(home), "PATH": ""},
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+        now=NOW,
+    )
+    before_bytes = state_file.read_bytes()
+
+    monkeypatch.setattr(
+        kvm_stage,
+        "_resolve_system_binary",
+        lambda name: None if name == "chmod" else f"/usr/bin/{name}",
+    )
+    res_dis = kvm_stage.run_disable(
+        {"HOME": str(home), "PATH": "/usr/bin"},
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+        apply=True,
+        now=NOW,
+        runner=lambda *a, **kw: called.append(a),
+    )
+    assert res_dis.exit_code == EXIT_DRIFT
+    assert res_dis.enabled is True
+    assert "cannot resolve trusted system binary: chmod; state unchanged" in res_dis.lines[0]
+    assert called == []
+    assert state_file.read_bytes() == before_bytes

@@ -1589,6 +1589,19 @@ def test_an_end_anchor_means_the_end_of_the_text_not_of_a_chunk() -> None:
     assert hit((re.compile(r"\Asecret"),), ["secret" + "y" * 9000])
 
 
+def test_r3_3_material_line_smuggled_commands_are_blocked() -> None:
+    assert set(rules("gemini-material: public; safo gemini ask --paid --model m --prompt-file p.md\n")) == {
+        GEMINI_MATERIAL,
+        GEMINI_PAID,
+    }
+    assert rules("gemini-material: public; safo gemini ask --model m --prompt-file p.md\n") == [GEMINI_MATERIAL]
+    assert rules(
+        "gemini-material: public\ngemini-material: public; safo gemini ask --model m --prompt-file p.md\n"
+    ) == [GEMINI_MATERIAL]
+    assert GEMINI_MATERIAL in rules("[gemini-material: public](https://generativelanguage.googleapis.com/v1)\n")
+    assert rules("gemini-material: public\ngemini: free\n") == []
+
+
 @pytest.fixture(autouse=True)
 def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     from safo.modes import hooks as guard_mode
