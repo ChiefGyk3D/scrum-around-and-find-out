@@ -12,7 +12,9 @@ Source = Literal["launcher", "host", "inferred", "none"]
 Event = Literal["session_start", "pre_action", "stop"]
 # "unknown" is an unclassified tool: controls take their strict path. "read_only" is only what an adapter allowlists.
 # "model_switch" changes a running worker's model: no brief, but never read-only (the guards still see it).
-Kind = Literal["shell", "file_write", "dispatch", "model_switch", "read_only", "unknown"]
+# "coord" is bounded agent coordination (`send_message`, one-shot `schedule`): carries text for content screening,
+# never treated as read-only; recipient/scheduled tool calls remain gated by PreToolUse `safo-agy-hook`.
+Kind = Literal["shell", "file_write", "dispatch", "model_switch", "coord", "read_only", "unknown"]
 
 RUN_ID = re.compile(r"[0-9a-f]{32}")
 TASK_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -53,6 +55,7 @@ class Action:
     last_message: str | None = None
     transcript_ref: str | None = None
     extra_models: tuple[str, ...] = ()
+    coord_text: str | None = None
 
 
 def string(value: object) -> str | None:

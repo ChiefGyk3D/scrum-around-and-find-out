@@ -820,3 +820,129 @@ def test_define_subagent_rejects_reserved_readonly_names(name: object) -> None:
 
 def test_define_subagent_fails_closed_for_non_reserved_names() -> None:
     assert action(pre_tool_fixture("define_subagent", {"Name": "custom-helper"})).kind == "unknown"
+
+
+def test_send_message_valid_and_fail_closed() -> None:
+    for recipient in (ROOT_ID, ROOT_ID.upper(), "a1b2c3d4-e5f6-4a7b-8c9d-0123456789ef"):
+        act = action(pre_tool_fixture("send_message", {"Recipient": recipient, "Message": "Task complete."}))
+        assert (act.event, act.kind, act.coord_text) == ("pre_action", "coord", "Task complete."), recipient
+    max_msg = "x" * antigravity.MAX_SCRIPT_BYTES
+    max_act = action(pre_tool_fixture("send_message", {"Recipient": ROOT_ID, "Message": max_msg}))
+    assert (max_act.kind, max_act.coord_text) == ("coord", max_msg)
+
+    # Missing args key or malformed non-dict args fail closed.
+    no_args = pre_tool_fixture("send_message", {})
+    del no_args["toolCall"]["args"]
+    assert action(no_args).kind == "unknown"
+    for malformed in ("bad", 7, [ROOT_ID], True):
+        assert action(pre_tool_fixture("send_message", malformed)).kind == "unknown", malformed
+
+    bad_cases: tuple[dict[str, Any], ...] = (
+        {},
+        {"Recipient": ROOT_ID},
+        {"Message": "hi"},
+        {"Recipient": ROOT_ID, "Message": "hi", "Extra": 1},
+        {"Recipient": "", "Message": "hi"},
+        {"Recipient": f" {ROOT_ID} ", "Message": "hi"},
+        {"Recipient": f"{ROOT_ID}\n", "Message": "hi"},
+        {"Recipient": "not-a-uuid", "Message": "hi"},
+        {"Recipient": ROOT_ID[:-1] + "g", "Message": "hi"},
+        {"Recipient": ROOT_ID + "a", "Message": "hi"},
+        {"Recipient": None, "Message": "hi"},
+        {"Recipient": 123, "Message": "hi"},
+        {"Recipient": ROOT_ID, "Message": ""},
+        {"Recipient": ROOT_ID, "Message": "   \t\n"},
+        {"Recipient": ROOT_ID, "Message": "ok\x00hidden"},
+        {"Recipient": ROOT_ID, "Message": "x" * (antigravity.MAX_SCRIPT_BYTES + 1)},
+        {"Recipient": ROOT_ID, "Message": "\u00e9" * (antigravity.MAX_SCRIPT_BYTES // 2 + 1)},
+        {"Recipient": ROOT_ID, "Message": "\ud800"},
+        {"Recipient": ROOT_ID, "Message": None},
+        {"Recipient": ROOT_ID, "Message": ["hi"]},
+    )
+    for bad in bad_cases:
+        assert action(pre_tool_fixture("send_message", bad)).kind == "unknown", bad
+
+
+def test_schedule_valid_and_fail_closed() -> None:
+    valid_cases: tuple[dict[str, Any], ...] = (
+        {"DurationSeconds": 1, "Prompt": "check status"},
+        {"DurationSeconds": 60, "Prompt": "check status", "TimerCondition": "never"},
+        {"DurationSeconds": 300, "Prompt": "check status", "TimerCondition": "any", "IsDaemon": False},
+        {"DurationSeconds": 3600, "Prompt": "check status", "TimerCondition": None, "IsDaemon": None},
+        {"DurationSeconds": 120, "Prompt": "check status", "TimerCondition": CHILD_ID},
+        {"DurationSeconds": 120, "Prompt": "check status", "TimerCondition": "task_123:bg-1"},
+        {"DurationSeconds": 30, "Prompt": "x" * antigravity.MAX_SCRIPT_BYTES},
+    )
+    for good in valid_cases:
+        act = action(pre_tool_fixture("schedule", good))
+        assert (act.event, act.kind, act.coord_text) == ("pre_action", "coord", good["Prompt"]), good
+
+    no_args = pre_tool_fixture("schedule", {})
+    del no_args["toolCall"]["args"]
+    assert action(no_args).kind == "unknown"
+    for malformed in ("bad", 7, [60], False):
+        assert action(pre_tool_fixture("schedule", malformed)).kind == "unknown", malformed
+
+    base: dict[str, Any] = {"DurationSeconds": 60, "Prompt": "check status"}
+    bad_cases: tuple[dict[str, Any], ...] = (
+        {},
+        {"DurationSeconds": 60},
+        {"Prompt": "check status"},
+        {"CronExpression": "*/5 * * * *", "Prompt": "tick"},
+        {**base, "CronExpression": "*/5 * * * *"},
+        {**base, "CronExpression": None},
+        {**base, "ExactTiming": False},
+        {**base, "ExactTiming": True},
+        {**base, "MaxIterations": 1},
+        {**base, "MaxIterations": None},
+        {**base, "Extra": "x"},
+        {**base, "IsDaemon": True},
+        {**base, "IsDaemon": 0},
+        {**base, "IsDaemon": "false"},
+        {"DurationSeconds": True, "Prompt": "bool rejected"},
+        {"DurationSeconds": False, "Prompt": "bool rejected"},
+        {"DurationSeconds": 0, "Prompt": "too short"},
+        {"DurationSeconds": -5, "Prompt": "negative"},
+        {"DurationSeconds": 3601, "Prompt": "too long"},
+        {"DurationSeconds": 60.0, "Prompt": "float rejected"},
+        {"DurationSeconds": "60", "Prompt": "str rejected"},
+        {"DurationSeconds": None, "Prompt": "none rejected"},
+        {"DurationSeconds": 60, "Prompt": ""},
+        {"DurationSeconds": 60, "Prompt": "  \n\t"},
+        {"DurationSeconds": 60, "Prompt": "ok\x00bad"},
+        {"DurationSeconds": 60, "Prompt": "x" * (antigravity.MAX_SCRIPT_BYTES + 1)},
+        {"DurationSeconds": 60, "Prompt": "\ud800"},
+        {"DurationSeconds": 60, "Prompt": 42},
+        {**base, "TimerCondition": ""},
+        {**base, "TimerCondition": "   "},
+        {**base, "TimerCondition": "sender with space"},
+        {**base, "TimerCondition": "sender\nid"},
+        {**base, "TimerCondition": "sender\x00id"},
+        {**base, "TimerCondition": "sender\x1bid"},
+        {**base, "TimerCondition": "sender\x7fid"},
+        {**base, "TimerCondition": "sender\x80id"},
+        {**base, "TimerCondition": "sender\u200bid"},
+        {**base, "TimerCondition": "sender\u202eid"},
+        {**base, "TimerCondition": "\ufeffsender"},
+        {**base, "TimerCondition": "sender\u200did"},
+        {**base, "TimerCondition": "a" * 257},
+        {**base, "TimerCondition": "\ud800"},
+        {**base, "TimerCondition": 123},
+        {**base, "TimerCondition": ["any"]},
+    )
+    for bad in bad_cases:
+        assert action(pre_tool_fixture("schedule", bad)).kind == "unknown", bad
+
+
+def test_bounded_text_rejects_overlong_before_strip_or_encode() -> None:
+    class GuardedStr(str):
+        def strip(self, chars: str | None = None) -> str:
+            raise AssertionError("strip() must not be called on overlong text")
+
+        def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
+            raise AssertionError("encode() must not be called on overlong text")
+
+    oversized = GuardedStr("x" * (antigravity.MAX_SCRIPT_BYTES + 1))
+    assert antigravity._bounded_text(oversized) is False
+    assert action(pre_tool_fixture("send_message", {"Recipient": ROOT_ID, "Message": oversized})).kind == "unknown"
+    assert action(pre_tool_fixture("schedule", {"DurationSeconds": 10, "Prompt": oversized})).kind == "unknown"

@@ -7,6 +7,7 @@ import ast
 import os
 import re
 import stat
+import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -28,8 +29,10 @@ from safo.envelope import (
 )
 
 # Explicit allowlist of tools declared read-only. Anything else unmapped is kind "unknown" (strict path).
-# The swarm comments below refer to older coordination rules. Neither send_message nor
-# manage_subagents kill qualifies as read-only under the current policy.
+# Validated send_message (strict UUID Recipient, bounded Message) and bounded one-shot schedule
+# (DurationSeconds 1..3600, no CronExpression, IsDaemon absent/None/False) are classified as kind "coord"
+# (never read_only) with coord_text populated for policy screening in safo-agy-hook; manage_subagents kill
+# and malformed calls still fail closed to unknown.
 READ_ONLY_TOOLS = (
     "read_file",
     "view_file",
@@ -89,10 +92,74 @@ _MODEL_KEYS = frozenset({"model", "Model"})
 SWARM_ADD_KEYS = frozenset({"action", "name", "brief", "model", "tasks", "n", "fork", "workspace"})
 SWARM_MODEL_KEYS = frozenset({"action", "name", "model"})
 SWARM_WORKSPACES = frozenset({"inherit", "share", "branch"})
+SEND_MESSAGE_KEYS = frozenset({"Recipient", "Message"})
+SCHEDULE_KEYS = frozenset({"DurationSeconds", "Prompt", "TimerCondition", "IsDaemon"})
+SCHEDULE_MAX_SECONDS = 3600
+MAX_TIMER_CONDITION_CHARS = 256
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", re.ASCII)
 
 
 def _nonempty(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _bounded_text(value: object, max_bytes: int = MAX_SCRIPT_BYTES) -> bool:
+    """Non-empty UTF-8 string with no NUL bytes and encoded byte length within `max_bytes`."""
+    if not isinstance(value, str) or len(value) > max_bytes or not value.strip() or "\x00" in value:
+        return False
+    try:
+        return len(value.encode("utf-8")) <= max_bytes
+    except UnicodeEncodeError:
+        return False
+
+
+def _valid_timer_condition(value: object) -> bool:
+    """None, 'never', 'any', or a bounded non-whitespace sender ID string with no NUL/control/format characters."""
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    if value in ("never", "any"):
+        return True
+    if not 1 <= len(value) <= MAX_TIMER_CONDITION_CHARS:
+        return False
+    if any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F or c.isspace() or unicodedata.category(c) == "Cf" for c in value):
+        return False
+    try:
+        return len(value.encode("utf-8")) <= MAX_TIMER_CONDITION_CHARS
+    except UnicodeEncodeError:
+        return False
+
+
+def _send_message(args: dict[str, Any], malformed: bool, cwd: str | None) -> Action:
+    unknown = Action(event="pre_action", kind="unknown", cwd=cwd)
+    if malformed or set(args) != SEND_MESSAGE_KEYS:
+        return unknown
+    recipient = args["Recipient"]
+    if not isinstance(recipient, str) or _UUID_RE.fullmatch(recipient) is None:
+        return unknown
+    message = args["Message"]
+    if not isinstance(message, str) or not _bounded_text(message):
+        return unknown
+    return Action(event="pre_action", kind="coord", cwd=cwd, coord_text=message)
+
+
+def _schedule(args: dict[str, Any], malformed: bool, cwd: str | None) -> Action:
+    unknown = Action(event="pre_action", kind="unknown", cwd=cwd)
+    if malformed or not set(args) <= SCHEDULE_KEYS:
+        return unknown
+    duration = args.get("DurationSeconds")
+    if type(duration) is not int or not 1 <= duration <= SCHEDULE_MAX_SECONDS:
+        return unknown
+    is_daemon = args.get("IsDaemon")
+    if is_daemon is not None and is_daemon is not False:
+        return unknown
+    prompt = args.get("Prompt")
+    if not isinstance(prompt, str) or not _bounded_text(prompt):
+        return unknown
+    if not _valid_timer_condition(args.get("TimerCondition")):
+        return unknown
+    return Action(event="pre_action", kind="coord", cwd=cwd, coord_text=prompt)
 
 
 def _host_model(host_model: str | None) -> str:
@@ -513,6 +580,10 @@ def action(payload: dict[str, Any], host_model: str | None = None) -> Action:
         return _swarm_action(args, cwd, host_model)
     if tool == "run_workflow":
         return _run_workflow(args, args_malformed, cwd, host_model)
+    if tool == "send_message":
+        return _send_message(args, args_malformed, cwd)
+    if tool == "schedule":
+        return _schedule(args, args_malformed, cwd)
 
     if tool == "run_command":
         return Action(event="pre_action", kind="shell", cwd=cwd, command=string(args.get("CommandLine")))

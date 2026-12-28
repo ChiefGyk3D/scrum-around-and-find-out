@@ -110,5 +110,9 @@ rows:
 
 - piece: '`write-surface` (which client write tools SAFO can read as one path, old, new shape and which are reported unsupported; see [`docs/write-surface.md`](docs/write-surface.md))'
   state: 'Built for #1104; in review, not yet merged on `main`'
+- piece: '`kvm-stage` (toggleable KVM staging directory manager with fail-closed `lstat` verification, 0600 state file, copy-paste sudo output by default, and SessionStart reminder)'
+  state: 'Built for #1285; unreleased (after v0.2.0)'
+- piece: '`agy-sync` (syncs tracked-repo work-dir allowlist entries in Antigravity settings with 0600 backups, unified diff, while keeping deny and prompt rules intact)'
+  state: 'Built for #1285; unreleased (after v0.2.0)'
 - piece: 'Approval broker design for complete-brief gated model approval'
   state: 'Proposed for #993; not implemented'

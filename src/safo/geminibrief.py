@@ -612,8 +612,15 @@ def _scan_line(
     norm, clean, low, pre_low, pre_raw = _views(line)
     found = MATERIAL.match(clean)
     if found:
-        materials.append(found.group("value").lower())
-        return
+        value = found.group("value").lower()
+        raw_found = MATERIAL.match(pre_raw)
+        # Only accept "public" when the folded line itself is a standalone material declaration
+        # (no shell separators, substitutions, quotes, or link targets); always continue scanning
+        # so any command or config smuggled onto the same line is still caught.
+        if value == "public" and (raw_found is None or raw_found.group("value") != "public"):
+            materials.append("invalid")
+        else:
+            materials.append(value)
     declared = DECLARATION.match(clean)
     if declared:
         step = _declared(declared.group("rest"), number)
@@ -1496,6 +1503,51 @@ def _action_after(text: str, end: int) -> bool:
     return _action_at(text, _separator_ends(text)[end])
 
 
+def _codespan_body_safe(text: str) -> bool:
+    """True when a Markdown code-span body holds no shell wild/expansion/escape/splice markers."""
+    if any(ch in SHELL_WILD for ch in text) or "\\" in text or "''" in text or '""' in text:
+        return False
+    return not ("--" in text and ("'" in text or '"' in text))
+
+
+def _unwrap_slash_codespan_option(norm: str, start: int, text: str) -> str | None:
+    """When `text` (`--...`) begins inside an opened Markdown code span and is slash-joined to one or more
+    benign Markdown code spans (`--help`/`-h`, `-c`/`--ext-diff`/`--output`, `foo --bar`/`baz --qux`), return
+    only the leading option token (`--help`). Fail closed (return None) if the opening span prefix, head,
+    any slash-joined span, or trailing suffix holds shell wildcards, expansions, escapes, splices, unclosed
+    ticks, or non-punctuation characters."""
+    open_idx = norm.rfind("`", 0, start)
+    if open_idx < 0:
+        return None
+    span_prefix = norm[open_idx + 1 : start]
+    if not _codespan_body_safe(span_prefix):
+        return None
+    tick = text.find("`")
+    if tick < 2:
+        return None
+    head = text[:tick]
+    if not head.startswith("--") or not _codespan_body_safe(head):
+        return None
+    pos = start + tick + 1
+    seen = 0
+    while norm.startswith("/`", pos):
+        close_idx = norm.find("`", pos + 2)
+        if close_idx < 0:
+            return None
+        inner = norm[pos + 2 : close_idx]
+        if not inner or not _codespan_body_safe(inner):
+            return None
+        seen += 1
+        pos = close_idx + 1
+    if seen == 0:
+        return None
+    while pos < len(norm) and not norm[pos].isspace():
+        if norm[pos] not in ".,;:!?)]":
+            return None
+        pos += 1
+    return head
+
+
 def _adjacent_length(norm: str) -> int:
     """The length of a built word that makes the line a risk line, or 0 (#1059). Judged from the line alone, so a quote
     marker, a list bullet, a fence or a lead-in cannot hide it. Only a length is returned, never any text."""
@@ -1566,6 +1618,7 @@ def _adjacent_length(norm: str) -> int:
     # a built or spliced `--` word is a possible option, but only beside a built word that is not that word itself
     # #1177: the backtick count and the escaped-backtick test are kept incrementally, so the scan stays linear.
     has_escaped_tick = "\\`" in norm
+    total_ticks = norm.count("`")
     ticks_before = 0
     cursor = 0
     for word in re.finditer(r"(?<![\w-])--\S*", norm):
@@ -1586,6 +1639,10 @@ def _adjacent_length(norm: str) -> int:
             has_bracket = ")" in closing.group(2) or "]" in closing.group(2)
             if not (has_bracket and any(ch in SHELL_WILD for ch in span_prefix)):
                 text = closing.group(1)
+        elif opened and total_ticks % 2 == 0 and "`/`" in text:
+            unwrapped = _unwrap_slash_codespan_option(norm, word.start(), text)
+            if unwrapped is not None:
+                text = unwrapped
         if re.fullmatch(_ANCHORED_REGEX_TEXT, text):
             continue
         if not re.search(_SPLICED_OPTION_TEXT, text):

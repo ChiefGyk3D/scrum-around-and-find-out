@@ -1056,6 +1056,69 @@
    "expect": "deny",
    "why": "bash-valid brace list with escaped space after comma stays blocked beside --paid (#1211)",
    "text": "{a,\\ b,c} --paid\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-allow-1261-slash-codespan-options",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "slash-joined Markdown code spans with double-dash options beside empty-string set literals are prose (#1261)",
+   "text": "Skip `git_hooks_ok` for `status`/`diff` without `-c`/`--ext-diff`/`--output` in `rmguard.py`.\nAllow `{\"\", \"cat\"}` and `--help`/`-h`.\n"
+  },
+  {
+   "id": "b-allow-1261-slash-codespan-multiword",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "slash-joined multi-word Markdown code spans with double-dash options beside quoted heredoc text are prose (#1261)",
+   "text": "Bypass `gh --help`/`-h`/`help` and check `foo --bar`/`baz --qux` beside `<<'EOF'`.\n"
+  },
+  {
+   "id": "b-deny-1261-slash-codespan-paid-flag",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "slash-joined code span carrying a real paid option beside an expansion stays blocked (#1261)",
+   "text": "Run `$BIN --help`/`--paid` on `job.md`\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1261-slash-codespan-brace-splice",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "slash-joined code span with a brace-spliced wrapper prefix and risk flag stays blocked (#1261)",
+   "text": "Run `sa{f,}o --help`/`--cap` 1\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1261-slash-codespan-multiword-glued-paid",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "multi-word 2nd slash-joined code span with glued paid suffix after closing backtick stays blocked (#1261, D-1)",
+   "text": "$BIN `--help`/`foo bar`--paid\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1261-slash-codespan-multiword-third-cmdsub",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "3rd slash-joined code span with command substitution after a multi-word 2nd span stays blocked (#1261, D-1)",
+   "text": "$BIN `--help`/`foo bar`/`$(echo --paid)`\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1261-slash-codespan-multiword-glued-suffix",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "glued non-punctuation suffix after multi-word 2nd slash-joined code span stays blocked (#1261, D-1)",
+   "text": "$BIN `--help`/`foo bar`id --cap 1\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1261-slash-codespan-head-quote-splice",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "quote-spliced option in the leading (head) slash-joined code span stays blocked (#1261, D-2)",
+   "text": "$BIN `--pa'i'd`/`-h`\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1285-material-line-smuggled-cmd",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "smuggled Gemini CLI command after a gemini-material declaration on the same line is still scanned and blocked (#1285, R3-3)",
+   "text": "gemini-material: public; safo gemini ask --paid --model m --prompt-file private.md\n"
   }
  ]
 }

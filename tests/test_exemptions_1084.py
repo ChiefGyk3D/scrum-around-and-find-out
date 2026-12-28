@@ -1812,3 +1812,111 @@ def test_1195_home_unset_still_blocks_protected_globs_without_false_positive_on_
     assert exemptions.writes_exemptions(call("Bash", command="rm -rf **"), {}) is True
     assert exemptions.writes_exemptions(call("Bash", command="rm -rf /"), {}) is True
     assert exemptions.writes_exemptions(call("Bash", command="cd / && rm -rf ."), {}) is True
+
+
+# -- #1261: quoted heredoc bodies on single unchained gh CLI invocations ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        (
+            "gh issue create --repo example/repo "
+            "--title \"Fix guard friction & exemptions\" --body-file - <<'EOF'\n"
+            "## Summary\n"
+            "* Mentions `~/.config/safo/exemptions.yaml` and `~/.config/safo/exemptions.state`\n"
+            "* Mentions `safo exempt add --rule no-issue` and `rm -rf /`\n"
+            "* Code: `python3 -c 'import safo.exemptions'` and $(not-expanded)\n"
+            "EOF\n"
+        ),
+        (
+            "gh pr create --repo example/repo --base main --head feat/1285 "
+            "--title 'feat(guards): fix #1261 (item A | B)' --body-file - << \"END\"\n"
+            "**Bold** and * bullet with `XDG_CONFIG_HOME=/x` and `exemptions.bak`\n"
+            "END"
+        ),
+        (
+            "gh issue comment 1261 --repo example/repo --body-file - <<- 'EOF'\n"
+            "\t* `~/.config/safo/exemptions.yaml`\n"
+            "\t* `safo exempt remove abcdef`\n"
+            "\tEOF\n"
+        ),
+        ("gh pr comment 1286 --body-file - << \\EOF\n* `safo exempt add --rule no-issue`\nEOF"),
+        ("gh pr review 1286 --comment --body-file - <<'EOF'\n* `~/.config/safo/exemptions.yaml`\nEOF"),
+        ("gh release create v1.0.0 --repo example/repo --notes-file - <<'EOF'\n* `exemptions.state`\nEOF"),
+        ("gh release edit v1.0.0 --repo example/repo --notes-file - <<'EOF'\n* `exemptions.yaml`\nEOF"),
+        ("gh issue create --repo example/repo --title x -F - <<'EOF'\n* `exemptions.state`\nEOF"),
+        ("gh pr comment 1286 --body-file=- <<'EOF'\n* `exemptions.yaml`\nEOF"),
+        ("gh release create v1.0.0 -F- <<'EOF'\n* `exemptions.state`\nEOF"),
+        (
+            "gh issue edit 1261 --title \"Fix user's bug\" --body-file -<<'EOF'\n"
+            "* `~/.config/safo/exemptions.state`\n"
+            "EOF\n   \t  "
+        ),
+    ],
+)
+def test_1261_safe_gh_quoted_heredocs_are_allowed(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Unquoted heredoc delimiters must fail closed (shell expands $(...) inside body)
+        "gh issue create --title x --body-file - <<EOF\n$(rm ~/.config/safo/exemptions.state)\nEOF",
+        "gh issue create --title x --body-file - <<-EOF\n$(rm ~/.config/safo/exemptions.state)\nEOF",
+        # CR in header must fail closed
+        "gh issue create --title x --body-file - <<'EOF'\r\nrm ~/.config/safo/exemptions.state\nEOF",
+        # Unterminated heredoc / spaces instead of tabs on <<- must fail closed
+        "gh issue create --title x --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state",
+        "gh issue create --title x --body-file - <<-'EOF'\n  EOF\nrm ~/.config/safo/exemptions.state",
+        # Trailing commands after closing delimiter must fail closed
+        "gh issue create --title x --body-file - <<'EOF'\nharmless\nEOF\nrm ~/.config/safo/exemptions.state",
+        "gh issue create --title x --body-file - <<'EOF'\nharmless\nEOF\nrm ~/.config/safo/exemptions.state\nEOF",
+        # Chaining, pipes, subshells and command substitutions in header must fail closed
+        "gh issue create --title x --body-file - <<'EOF' | bash\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --title x --body-file - <<'EOF'; rm ~/.config/safo/exemptions.state\nhi\nEOF",
+        "gh issue create --title x; rm ~/.config/safo/exemptions.state <<'EOF'\nhi\nEOF",
+        "gh issue create --title x && rm ~/.config/safo/exemptions.state <<'EOF'\nhi\nEOF",
+        "gh issue create --title \"$(rm ~/.config/safo/exemptions.state)\" --body-file - <<'EOF'\nhi\nEOF",
+        "gh issue create --title \"`rm ~/.config/safo/exemptions.state`\" --body-file - <<'EOF'\nhi\nEOF",
+        "gh issue create --title $(rm ~/.config/safo/exemptions.state) --body-file - <<'EOF'\nhi\nEOF",
+        "gh issue create --body-file <(rm ~/.config/safo/exemptions.state) <<'EOF'\nhi\nEOF",
+        # Header redirections, fd heredocs, multiple heredocs, and comments must fail closed
+        "gh issue create --title x > ~/.config/safo/exemptions.yaml --body-file - <<'EOF'\nhi\nEOF",
+        "gh issue create --title x 2>~/.config/safo/exemptions.state --body-file - <<'EOF'\nhi\nEOF",
+        "gh issue create --title x --body-file - <<'EOF' > ~/.config/safo/exemptions.yaml\nhi\nEOF",
+        "gh issue create --title x 2<<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --title x <<'A' <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --title x # <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        # Unaudited/local-execution gh subcommands must fail closed (B-1: never strip heredoc body)
+        "gh alias set --shell pwn - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh alias import - <<'EOF'\npwn: '!rm ~/.config/safo/exemptions.state'\nEOF",
+        "gh extension exec ext --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh extension install example/gh-ext <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh api /repos/example/repo --input - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh config set editor x <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh pr checkout 1 <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue close 1 <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh release download v1 <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh \"issue\" create --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue 'create' --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        # Interactive heredocs without explicit --body-file - / --notes-file - / -F - must fail closed
+        "gh issue create --title x <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh pr create --title x <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh release create v1.0.0 <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --title --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create -- --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --title x --notes-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh release create v1.0.0 --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --title x --body-file - --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --title x --body hi --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --title x --web --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        # Downstream header checks still validate protected paths in the gh header itself
+        "gh issue create --title x --body-file ~/.config/safo/exemptions.yaml <<'EOF'\nhi\nEOF",
+        "gh issue create --title x --body-file ~/.config/safo/exemptions.state <<'EOF'\nhi\nEOF",
+    ],
+)
+def test_1261_gh_heredoc_bypasses_stay_blocked(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True

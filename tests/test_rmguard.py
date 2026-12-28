@@ -1194,7 +1194,34 @@ def test_daybreak_r3_default_key_command(tree: Tree, section: str, repo: bool) -
         "!/usr/local/bin/gh auth git-credential",
     ],
 )
-def test_daybreak_r3_only_trusted_config_may_set_helper(tree: Tree, helper: str) -> None:
+def test_daybreak_r3_only_trusted_config_may_set_helper(
+    tree: Tree, helper: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Isolate host runner permissions (for example, writable /usr/local/bin on CI runners)
+    # while exercising the real _trusted_path_executable and _trusted_absolute_executable logic.
+    real_lstat = os.lstat
+    real_access = os.access
+    trusted_dirs = {"/", "/usr", "/usr/bin", "/bin", "/usr/local", "/usr/local/bin"}
+    trusted_bins = {"/usr/bin/gh", "/usr/local/bin/gh"}
+
+    def fake_lstat(path: str | os.PathLike[str], *args: Any, **kwargs: Any) -> os.stat_result:
+        key = os.fspath(path)
+        if key in trusted_dirs:
+            return os.stat_result((0o040755, 1, 1, 2, 0, 0, 0, 0, 0, 0))
+        if key in trusted_bins:
+            return os.stat_result((0o100755, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+        if key.startswith(("/usr/bin/git-credential-", "/bin/git-credential-")):
+            raise FileNotFoundError(key)
+        return real_lstat(path, *args, **kwargs)
+
+    def fake_access(path: str | os.PathLike[str], mode: int, *args: Any, **kwargs: Any) -> bool:
+        if os.fspath(path) in trusted_bins:
+            return True
+        return real_access(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "access", fake_access)
+
     block = f"[credential]\n helper = {helper}\n"
     (Path(tree.home) / ".gitconfig").write_text(block)
     assert tree.check("git pull") is None

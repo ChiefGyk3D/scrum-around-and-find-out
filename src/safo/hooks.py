@@ -481,11 +481,34 @@ def runner_message(runner: str, backends: Sequence[str] = ()) -> str:
     return ""
 
 
+_ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_MAX_SESSION_NOTICE_CHARS = 320
+
+
+def _sanitize_session_notice(notice: str) -> str:
+    """Strip ANSI escapes, control/format/bidi characters, and collapse whitespace for SessionStart notices."""
+    if not isinstance(notice, str) or not notice:
+        return ""
+    stripped = _ANSI_CSI.sub("", notice)
+    filtered = "".join(
+        " "
+        if ch.isspace()
+        else ("" if (ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in ("Cc", "Cf", "Cs")) else ch)
+        for ch in stripped
+    )
+    cleaned = " ".join(filtered.split())
+    if len(cleaned) > _MAX_SESSION_NOTICE_CHARS:
+        cleaned = cleaned[: _MAX_SESSION_NOTICE_CHARS - 3].rstrip() + "..."
+    return cleaned
+
+
 def session_message(
     doc: AgentsFile | None,
     state: dict[str, Any],
     runner: str = RUNNER_NA,
     runner_backends: Sequence[str] = (),
+    kvm_reminder: str = "",
+    allowlist_notice: str = "",
 ) -> str:
     """The one line the session starts with: whether the local LLM and the runner are there, and what the briefs must
     then say. A thing not seen is reported to the owner with four choices; a hook line never approves a workaround."""
@@ -512,7 +535,12 @@ def session_message(
         _, routing = routing_health.current_routing_status()
     except Exception:
         routing = "ROUTING FAIL: the routing check itself failed to run"
-    return f"{prefix} {routing}"
+    parts = [f"{prefix} {routing}"]
+    for notice in (kvm_reminder, allowlist_notice):
+        cleaned = _sanitize_session_notice(notice)
+        if cleaned:
+            parts.append(cleaned)
+    return " ".join(parts)
 
 
 def session_output(message: str) -> str:

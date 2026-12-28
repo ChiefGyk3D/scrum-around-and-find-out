@@ -94,10 +94,11 @@ def _names(text: str) -> frozenset[str]:
 
 
 # Git subcommands that cannot change a work tree: anything not here is judged by the tree it runs in (that covers
-# `clean`, `reset`, `checkout`, `restore`, `rm`, `stash`, `switch`, `merge`, `rebase`, `pull`, `worktree`, an alias).
+# `clean`, `reset`, `checkout`, `restore`, `rm`, `stash`, `switch`, `merge`, `rebase`, `pull`, `worktree`, mutating
+# `branch`, an alias). Read-only `git branch` forms are routed to `git_safe` only after `_git_branch_readonly` passes.
 GIT_SAFE = _names(
     """
-    add archive blame branch bundle cat-file check-attr check-ignore check-ref-format cherry clone commit
+    add archive blame bundle cat-file check-attr check-ignore check-ref-format cherry clone commit
     config count-objects describe diff diff-files diff-index diff-tree fetch for-each-ref format-patch fsck
     get-tar-commit-id grep hash-object help init log ls-files ls-remote ls-tree merge-base merge-tree name-rev
     notes push range-diff reflog remote rev-list rev-parse shortlog show show-branch show-ref status symbolic-
@@ -254,6 +255,24 @@ _GIT_EXEC_ENV = frozenset(
         "VISUAL",
     }
 )
+# Ambient defaults commonly inherited from IDE/terminal environments that never run arbitrary user helpers.
+# Inline command assignments/exports are still denied; only exact ambient os.environ matches pass.
+_GIT_BENIGN_AMBIENT_ENV: dict[str, frozenset[str]] = {
+    "GIT_PAGER": frozenset({"", "cat"}),
+    "PAGER": frozenset({"", "cat"}),
+    "GIT_EDITOR": frozenset({"false"}),
+}
+GIT_HOOK_SKIP_SUBCOMMANDS = _names("status diff rev-parse log branch")
+GIT_BRANCH_READONLY_SHORT = frozenset("avrqil")
+GIT_BRANCH_READONLY_NOARG = _names(
+    """
+    all remotes verbose no-verbose quiet no-quiet ignore-case no-ignore-case omit-empty no-omit-empty
+    show-current no-color no-abbrev no-column
+    """
+)
+GIT_BRANCH_READONLY_OPT_EQ = _names("color abbrev column")
+GIT_BRANCH_READONLY_REQVAL = _names("sort format")
+GIT_BRANCH_READONLY_QUERY = _names("contains no-contains merged no-merged points-at")
 # `find -exec <tool>` is not a delete when the tool is one of these (after any wrapper such as env or nice).
 READ_ONLY = frozenset(
     {"ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "file", "stat", "du", "echo", "printf", "test", "["}
@@ -410,6 +429,272 @@ def _safe_path_env(base: str) -> bool:
         if resolved == base or resolved.startswith(base + "/"):
             return False
     return True
+
+
+def _resolve_trusted_symlink(base_dir: str, target: str) -> str | None:
+    """Resolve a root-owned symlink `target` relative to symlink-free `base_dir` without collapsing unverified `..`."""
+    if not target or "\0" in target or target.startswith("//"):
+        return None
+    trimmed = target[:-1] if len(target) > 1 and target.endswith("/") else target
+    if trimmed.startswith("/"):
+        parts = [] if trimmed == "/" else trimmed[1:].split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            return None
+        return trimmed
+    cur_parts = [] if base_dir == "/" else base_dir[1:].split("/")
+    seen_real = False
+    for part in trimmed.split("/"):
+        if part == "":
+            return None
+        if part == ".":
+            if seen_real:
+                return None
+            continue
+        if part == "..":
+            if seen_real:
+                return None
+            if cur_parts:
+                cur_parts.pop()
+            continue
+        seen_real = True
+        cur_parts.append(part)
+    return "/" + "/".join(cur_parts)
+
+
+def _trusted_root_node(path: str, *, expect_dir: bool, _hops: int = 8) -> str | None:
+    """Verify `path` and every ancestor are root-owned and not group/world-writable.
+
+    Root-owned symlinks inside verified root-owned directories (such as usrmerge `/bin -> usr/bin`
+    or packaged binary symlinks) are followed up to `_hops` times with every target component verified
+    by the same rule. Any other symlink, relative/malformed path, non-root owner, writable directory,
+    or missing/unreadable node fails closed (returns None).
+    """
+    if _hops < 0 or not path or "\0" in path or not path.startswith("/") or path.startswith("//"):
+        return None
+    trimmed = path[:-1] if len(path) > 1 and path.endswith("/") else path
+    if trimmed == "/":
+        parts: list[str] = []
+    else:
+        parts = trimmed[1:].split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            return None
+    try:
+        root_st = os.lstat("/")
+    except OSError:
+        return None
+    if not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid != 0 or (root_st.st_mode & 0o022):
+        return None
+    cur = "/"
+    for idx, part in enumerate(parts):
+        is_last = idx == len(parts) - 1
+        nxt = posixpath.join(cur, part)
+        try:
+            st = os.lstat(nxt)
+        except OSError:
+            return None
+        if st.st_uid != 0:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            if _hops <= 0:
+                return None
+            try:
+                target = os.readlink(nxt)
+            except OSError:
+                return None
+            resolved_target = _resolve_trusted_symlink(cur, target)
+            if resolved_target is None:
+                return None
+            remaining = parts[idx + 1 :]
+            if remaining:
+                resolved_target = posixpath.join(resolved_target, *remaining)
+            return _trusted_root_node(resolved_target, expect_dir=expect_dir, _hops=_hops - 1)
+        if st.st_mode & 0o022:
+            return None
+        if is_last and not expect_dir:
+            if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o111):
+                return None
+            return nxt
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        cur = nxt
+    return cur if expect_dir else None
+
+
+def _path_in_blocked_zone(path: str, *, zones: Zones | None = None, blocked_base: str | None = None) -> bool:
+    """Return True if `path` lies inside an agent folder, a dev work zone, or `blocked_base`."""
+    normalized = norm(path)
+    if zones is not None and zones.roots(normalized) is not None:
+        return True
+    if blocked_base is not None:
+        base_norm = norm(blocked_base)
+        if normalized == base_norm or normalized.startswith(base_norm + "/"):
+            return True
+        real_base = os.path.realpath(blocked_base)
+        if normalized == real_base or normalized.startswith(real_base + "/"):
+            return True
+    return False
+
+
+def _inspect_path_dir(
+    path: str,
+    *,
+    allowed_uids: frozenset[int],
+    zones: Zones | None = None,
+    blocked_base: str | None = None,
+    _hops: int = 8,
+) -> tuple[str, bool] | None:
+    """Verify a PATH directory entry before resolving a binary in it.
+
+    Returns `(resolved_dir, exists)` when `path` is absolute, free of `..`/empty segments, outside
+    `blocked_base` and any dev/agent zone, and every existing ancestor (plus the directory itself
+    if present) is owned by `allowed_uids`, not group/world-writable, and free of untrusted
+    symlinks. Missing PATH directories (such as `~/.local/bin` on a fresh runner) return
+    `(resolved_path, False)` only after every existing ancestor passes the same checks and the
+    target lies outside blocked zones. Any failure returns None (fail closed).
+    """
+    if _hops < 0 or not path or "\0" in path or not path.startswith("/") or path.startswith("//"):
+        return None
+    trimmed = path[:-1] if len(path) > 1 and path.endswith("/") else path
+    if trimmed == "/":
+        parts: list[str] = []
+    else:
+        parts = trimmed[1:].split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            return None
+    if _path_in_blocked_zone(trimmed, zones=zones, blocked_base=blocked_base):
+        return None
+    try:
+        root_st = os.lstat("/")
+    except OSError:
+        return None
+    if not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid not in allowed_uids or (root_st.st_mode & 0o022):
+        return None
+    cur = "/"
+    for idx, part in enumerate(parts):
+        nxt = posixpath.join(cur, part)
+        if _path_in_blocked_zone(nxt, zones=zones, blocked_base=blocked_base):
+            return None
+        try:
+            st = os.lstat(nxt)
+        except FileNotFoundError:
+            return trimmed, False
+        except OSError:
+            return None
+        if st.st_uid not in allowed_uids:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            if _hops <= 0:
+                return None
+            try:
+                target = os.readlink(nxt)
+            except OSError:
+                return None
+            resolved_target = _resolve_trusted_symlink(cur, target)
+            if resolved_target is None:
+                return None
+            remaining = parts[idx + 1 :]
+            if remaining:
+                resolved_target = posixpath.join(resolved_target, *remaining)
+            return _inspect_path_dir(
+                resolved_target,
+                allowed_uids=allowed_uids,
+                zones=zones,
+                blocked_base=blocked_base,
+                _hops=_hops - 1,
+            )
+        if st.st_mode & 0o022:
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        cur = nxt
+    return cur, True
+
+
+def _trusted_path_executable(
+    command: str,
+    *,
+    allow_missing: bool = False,
+    zones: Zones | None = None,
+    blocked_base: str | None = None,
+    created: set[str] | None = None,
+) -> bool:
+    """Resolve bare `command` along PATH, rejecting any untrusted directory before or at the binary.
+
+    A preceding PATH directory where `command` does not exist (or a missing PATH directory) may be
+    skipped only when it lies outside any agent/dev work zone and every existing ancestor (and the
+    directory itself, if present) is owned by root or the effective UID, not group/world-writable,
+    and free of untrusted symlinks. Once `command` is found in a PATH directory, that binary and
+    every ancestor leading to it must be strictly root-owned, non-group/world-writable, and
+    executable. When `allow_missing` is True, a command absent from every PATH directory is
+    accepted only if every PATH directory passes the skip check.
+    """
+    if not command or "/" in command or "\0" in command or command in (".", ".."):
+        return False
+    raw_path = os.environ.get("PATH")
+    if not raw_path:
+        return False
+    if zones is None:
+        env_home = os.environ.get("HOME")
+        if env_home and env_home.startswith("/"):
+            zones = Zones(env_home)
+    allowed_uids = frozenset({0, os.geteuid()})
+    created_targets = {t for p in created for t in (norm(p), os.path.realpath(p))} if created else set()
+    for entry in raw_path.split(os.pathsep):
+        inspected = _inspect_path_dir(entry, allowed_uids=allowed_uids, zones=zones, blocked_base=blocked_base)
+        if inspected is None:
+            return False
+        resolved_dir, exists = inspected
+        entry_trimmed = entry[:-1] if len(entry) > 1 and entry.endswith("/") else entry
+        if not exists:
+            if created_targets and any(
+                t == path or path.startswith(t + "/") or t.startswith(path + "/")
+                for path in (entry_trimmed, resolved_dir)
+                for t in created_targets
+            ):
+                return False
+            continue
+        candidate = posixpath.join(resolved_dir, command)
+        lexical_candidate = posixpath.join(entry_trimmed, command)
+        if created_targets and (candidate in created_targets or lexical_candidate in created_targets):
+            return False
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        resolved_bin = _trusted_root_node(lexical_candidate, expect_dir=False)
+        if resolved_bin is None:
+            return False
+        return os.access(resolved_bin, os.X_OK)
+    return allow_missing
+
+
+def _trusted_absolute_executable(path: str, *, allow_missing: bool = False) -> bool:
+    """Verify an absolute helper binary path and all ancestors are root-owned and non-writable."""
+    if (
+        not path
+        or "\0" in path
+        or not path.startswith("/")
+        or path.startswith("//")
+        or path == "/"
+        or path.endswith("/")
+    ):
+        return False
+    resolved_parent = _trusted_root_node(posixpath.dirname(path), expect_dir=True)
+    if resolved_parent is None:
+        return False
+    candidate = posixpath.join(resolved_parent, posixpath.basename(path))
+    try:
+        os.lstat(candidate)
+    except FileNotFoundError:
+        return allow_missing
+    except OSError:
+        return False
+    resolved_bin = _trusted_root_node(candidate, expect_dir=False)
+    if resolved_bin is None:
+        return False
+    return os.access(resolved_bin, os.X_OK)
 
 
 def names_zone_outside_agents(text: str, home: str) -> bool:
@@ -1544,12 +1829,34 @@ class Checker:
                     return found
         rest = args[i + 1 :]
         folder = self.agent_folder(base)
-        if folder and (lost or moved_git or c_parent or real_base != base or not self.agent_git_context_ok(folder)):
-            return Finding(f"`git {sub}` in an agent worktree with an unverified repository or environment", "")
-        if not unknown and sub in GIT_SAFE:
+        repo_root: str | None = None
+        if folder:
+            repo_root = (
+                None
+                if (lost or moved_git or c_parent or base is None or real_base != base)
+                else self.agent_repo_root(base, folder)
+            )
+            skip_hooks = self.git_readonly_skip_hooks_ok(
+                sub,
+                rest,
+                unknown=unknown,
+                configs=configs,
+                env_configs=env_configs,
+                moved_git=moved_git,
+                redirected=redirected,
+            )
+            if repo_root is None or not self.agent_git_context_ok(repo_root, folder=folder, skip_hooks=skip_hooks):
+                return Finding(f"`git {sub}` in an agent worktree with an unverified repository or environment", "")
+        if not unknown and (sub in GIT_SAFE or (sub == "branch" and self._git_branch_readonly(rest))):
             return self.git_safe(sub, rest, base, lost)
         if not unknown and not lost and not moved_git and self.agent_git_ok(sub, rest, base, real_base, c_parent):
             return None
+        if (
+            folder
+            and repo_root is not None
+            and (unknown or (sub not in ("clean", "worktree") and not self._agent_git_sub_ok(sub, rest, repo_root)))
+        ):
+            return Finding(f"`git {sub}` in an agent worktree with unvetted subcommand or arguments", "")
         creating = sub == "worktree" and rest and rest[0].text == "add" and self.agent_folder(self.cwd) is None
         if not creating and self.escapes_agent_folder(
             lost or redirected or base != self.cwd, redirected or lost, real_base
@@ -1703,6 +2010,174 @@ class Checker:
             return None
         return posixpath.join(root, "agents", parts[1])
 
+    def agent_repo_root(self, base: str, folder: str) -> str | None:
+        """Walk upward from `base` to `folder` (inclusive) without following symlinks to find the nearest enclosing
+        `.git` directory or file. Returns None (fail closed) on symlinks, escapes, pending writes, or missing `.git`."""
+        if self.unknown_write:
+            return None
+        try:
+            folder_st = os.lstat(folder)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(folder_st.st_mode):
+            return None
+        real_folder = os.path.realpath(folder)
+        if real_folder != folder:
+            return None
+        if base == folder:
+            parts: list[str] = []
+        elif base.startswith(folder + "/"):
+            parts = base[len(folder) + 1 :].split("/")
+        else:
+            return None
+        cur = folder
+        for part in parts:
+            if part in ("", ".", ".."):
+                return None
+            cur = posixpath.join(cur, part)
+            try:
+                st = os.lstat(cur)
+            except OSError:
+                return None
+            if not stat.S_ISDIR(st.st_mode):
+                return None
+            resolved = os.path.realpath(cur)
+            if resolved != cur or not resolved.startswith(real_folder + "/"):
+                return None
+        cur = base
+        while True:
+            if cur != folder and not cur.startswith(folder + "/"):
+                return None
+            dot = posixpath.join(cur, ".git")
+            if any(
+                target == dot or target.startswith(dot + "/")
+                for path in self.created
+                for target in (path, os.path.realpath(path))
+            ):
+                return None
+            try:
+                dot_st = os.lstat(dot)
+            except FileNotFoundError:
+                if cur == folder:
+                    return None
+                cur = posixpath.dirname(cur)
+                continue
+            except OSError:
+                return None
+            if stat.S_ISLNK(dot_st.st_mode) or not (stat.S_ISDIR(dot_st.st_mode) or stat.S_ISREG(dot_st.st_mode)):
+                return None
+            resolved = os.path.realpath(cur)
+            if resolved != cur or not (resolved == real_folder or resolved.startswith(real_folder + "/")):
+                return None
+            return cur
+
+    @staticmethod
+    def _git_branch_readonly(rest: list[Word]) -> bool:
+        """Allow only pure listing/query forms of `git branch`; fail closed on unknown or mutating flags."""
+        list_mode = False
+        positionals = 0
+        after_dd = False
+        k = 0
+        while k < len(rest):
+            a = rest[k]
+            t = a.text
+            if a.expands or a.redir or "\0" in t:
+                return False
+            if not after_dd and not a.quoted and t == "--":
+                after_dd = True
+                k += 1
+                continue
+            if not after_dd and a.glob is not None:
+                return False
+            if not after_dd and t.startswith("--"):
+                name, eq, val = t[2:].partition("=")
+                if not name:
+                    return False
+                if name == "list":
+                    if eq:
+                        return False
+                    list_mode = True
+                elif name in GIT_BRANCH_READONLY_QUERY:
+                    if eq and not val:
+                        return False
+                    list_mode = True
+                elif name in GIT_BRANCH_READONLY_NOARG:
+                    if eq:
+                        return False
+                elif name in GIT_BRANCH_READONLY_OPT_EQ:
+                    if eq and not val:
+                        return False
+                elif name in GIT_BRANCH_READONLY_REQVAL:
+                    if eq:
+                        if not val:
+                            return False
+                    else:
+                        if k + 1 >= len(rest):
+                            return False
+                        nxt = rest[k + 1]
+                        if nxt.expands or nxt.redir or nxt.glob is not None or "\0" in nxt.text:
+                            return False
+                        k += 1
+                else:
+                    return False
+            elif not after_dd and t.startswith("-") and len(t) > 1:
+                if any(ch not in GIT_BRANCH_READONLY_SHORT for ch in t[1:]):
+                    return False
+                if "l" in t[1:]:
+                    list_mode = True
+            else:
+                positionals += 1
+            k += 1
+        return positionals == 0 or list_mode
+
+    @staticmethod
+    def _opt_without_eq(word: Word | None) -> bool:
+        """True when `word` is an option without `=` that may consume a following `--` as its value."""
+        if word is None:
+            return False
+        t = word.text
+        return t.startswith("-") and t != "--" and "=" not in t
+
+    @classmethod
+    def git_readonly_skip_hooks_ok(
+        cls,
+        sub: str,
+        rest: list[Word],
+        *,
+        unknown: bool,
+        configs: list[Word],
+        env_configs: list[str],
+        moved_git: bool,
+        redirected: bool,
+    ) -> bool:
+        """Return True only when `git_hooks_ok` may be skipped for a strictly read-only inspection command.
+        All repository config, environment, PATH and symlink checks still run."""
+        if unknown or configs or env_configs or moved_git or redirected:
+            return False
+        if sub not in GIT_HOOK_SKIP_SUBCOMMANDS:
+            return False
+        if sub == "branch":
+            return cls._git_branch_readonly(rest)
+        for idx, a in enumerate(rest):
+            t = a.text
+            if not a.quoted and t == "--":
+                if not cls._opt_without_eq(rest[idx - 1] if idx > 0 else None):
+                    break
+                continue
+            if a.expands or a.redir or "\0" in t:
+                return False
+            if a.glob is not None and (a.glob == 0 or t.startswith("-")):
+                return False
+            if t.startswith("--"):
+                name = t[2:].split("=", 1)[0]
+                if not name:
+                    return False
+                if (len(name) >= 2 and ("ext-diff".startswith(name) or "output".startswith(name))) or name.startswith(
+                    ("ext-diff", "output")
+                ):
+                    return False
+        return True
+
     def escapes_agent_folder(self, moved: bool, hard: bool, real_base: str | None) -> bool:
         """A redirected git (`-C`, `--work-tree`, `--git-dir`, `--namespace`, `--super-prefix`) run from inside a shared
         zone that does not end up, for real, inside the caller's own agent folder. It would be judged by the
@@ -1720,6 +2195,21 @@ class Checker:
             return True
         return not (real_base == folder or real_base.startswith(folder + "/"))
 
+    def _agent_git_sub_ok(self, sub: str, rest: list[Word], repo_root: str) -> bool:
+        """Vet a mutating git subcommand (args, strategy, rebase state, pull remotes) against `repo_root`."""
+        if sub not in GIT_AGENT_ROOT_OK:
+            return False
+        skip = self.git_strategy_skip(sub, rest)
+        if skip is None or not self.agent_git_args(sub, rest):
+            return False
+        if sub == "rebase":
+            if (self.assigns or not self.standalone) and any(
+                self.long_is(a.text, action, 1) for a in rest for action in GIT_REBASE_RESUME
+            ):
+                return False
+            return self.git_rebase_ok(repo_root)
+        return self.pull_remote_ok(repo_root, rest, skip) if sub == "pull" else True
+
     def agent_git_ok(
         self, sub: str, rest: list[Word], base: str | None, real_base: str | None = None, c_parent: bool = False
     ) -> bool:
@@ -1732,18 +2222,9 @@ class Checker:
         root = self.zones.roots(base)
         if root is None or not self.zones.is_agent_root(base, root):
             return False
-        skip = self.git_strategy_skip(sub, rest)
-        if skip is None or not self.agent_git_args(sub, rest):
-            return False
-        if sub == "rebase":
-            if (self.assigns or not self.standalone) and any(
-                self.long_is(a.text, action, 1) for a in rest for action in GIT_REBASE_RESUME
-            ):
-                return False
-            return self.git_rebase_ok(base)
-        return self.pull_remote_ok(base, rest, skip) if sub == "pull" else True
+        return self._agent_git_sub_ok(sub, rest, base)
 
-    def agent_git_context_ok(self, base: str) -> bool:
+    def agent_git_context_ok(self, base: str, *, folder: str | None = None, skip_hooks: bool = False) -> bool:
         """Even read-only commands can invoke helpers or fetch missing objects at an agent root."""
         if self.git_env or self.exec_env:
             return False
@@ -1751,12 +2232,21 @@ class Checker:
             name = assign.text.partition("=")[0]
             if name == "PATH" or _GIT_ENV.match(name) or name in _GIT_EXEC_ENV or _GIT_RISK_ENV.fullmatch(name):
                 return False
-        if any(
-            name in _GIT_EXEC_ENV or name in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR") or _GIT_ENV.fullmatch(name)
-            for name in os.environ
-        ):
-            return False
-        return _safe_path_env(base) and self.git_home_ok() and self.git_repo_ok(base)
+        blocked_base = folder or base
+        for name, value in os.environ.items():
+            if name in _GIT_EXEC_ENV or name in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR") or _GIT_ENV.fullmatch(name):
+                allowed = _GIT_BENIGN_AMBIENT_ENV.get(name)
+                if allowed is None or value not in allowed:
+                    return False
+                if value and not _trusted_path_executable(
+                    value, zones=self.zones, blocked_base=blocked_base, created=self.created
+                ):
+                    return False
+        return (
+            _safe_path_env(blocked_base)
+            and self.git_home_ok()
+            and self.git_repo_ok(base, skip_hooks=skip_hooks, folder=folder)
+        )
 
     def git_home_ok(self) -> bool:
         """git reads the global configuration from `$HOME` and `$XDG_CONFIG_HOME`; an inherited value that differs from
@@ -1882,7 +2372,17 @@ class Checker:
             return False
 
     @staticmethod
-    def git_entry_bad(section: str, sub_section: str, key: str, value: str, repo: bool) -> bool:
+    def git_entry_bad(
+        section: str,
+        sub_section: str,
+        key: str,
+        value: str,
+        repo: bool,
+        *,
+        zones: Zones | None = None,
+        blocked_base: str | None = None,
+        created: set[str] | None = None,
+    ) -> bool:
         """The parser folds dotted and quoted subsections into the same base section."""
         if section in ("include", "includeif") or key in GIT_CONFIG_BAD_KEYS or key.startswith("recurse"):
             return True
@@ -1893,32 +2393,70 @@ class Checker:
                 return value != "true"
             if value.startswith('"') and value.endswith('"'):
                 value = value[1:-1]
-            return (key, value) not in GIT_LFS_FILTERS
+            if (key, value) not in GIT_LFS_FILTERS:
+                return True
+            return not _trusted_path_executable(
+                "git-lfs", allow_missing=True, zones=zones, blocked_base=blocked_base, created=created
+            )
         if (section, key) in GIT_CONFIG_BAD_PAIRS:
             return True
         if section == "credential" and key == "helper":
-            return repo or value not in GIT_CREDENTIAL_HELPERS
+            if repo or value not in GIT_CREDENTIAL_HELPERS:
+                return True
+            if value in ("", '""'):
+                return False
+            if value.startswith("!"):
+                binary = value[1:].split(None, 1)[0]
+                return not _trusted_absolute_executable(binary, allow_missing=True)
+            return not _trusted_path_executable(
+                f"git-credential-{value}",
+                allow_missing=True,
+                zones=zones,
+                blocked_base=blocked_base,
+                created=created,
+            )
         return repo and section == "url"
 
-    def git_repo_ok(self, base: str) -> bool:
-        """The checks every agent root git command gets: the hooks folders and every configuration file.
-        `pull_remote_ok` judges the remote URLs on top of this."""
-        if not self.git_hooks_ok(base):
+    def git_repo_ok(self, base: str, *, skip_hooks: bool = False, folder: str | None = None) -> bool:
+        """The checks every agent root git command gets: the hooks folders (unless strictly read-only) and every
+        configuration file. `pull_remote_ok` judges the remote URLs on top of this."""
+        if self.unknown_write:
+            return False
+        dirs = self.git_dirs(base)
+        if dirs is None:
+            return False
+        if not skip_hooks and not self.git_hooks_ok(base):
             return False
         paths = self.git_config_paths(base)
         if paths is None:
             return False
+        cfg_targets = {target for config_path, _ in paths for target in (config_path, os.path.realpath(config_path))}
+        dir_targets = {target for gdir in dirs for target in (gdir, os.path.realpath(gdir))}
+        for created_path in self.created:
+            for target in (created_path, os.path.realpath(created_path)):
+                if target in cfg_targets or any(target == g or target.startswith(g + "/") for g in dir_targets):
+                    return False
+        blocked_base = folder or self.agent_folder(base) or base
         for path, repo in paths:
             entries = self.git_config_file(path)
             if entries is None:
                 return False
             for section, sub_section, key, value in entries:
-                if self.git_entry_bad(section, sub_section, key, value, repo):
+                if self.git_entry_bad(
+                    section,
+                    sub_section,
+                    key,
+                    value,
+                    repo,
+                    zones=self.zones,
+                    blocked_base=blocked_base,
+                    created=self.created,
+                ):
                     return False
         return True
 
-    @staticmethod
-    def git_strategy_skip(sub: str, rest: list[Word]) -> set[int] | None:
+    @classmethod
+    def git_strategy_skip(cls, sub: str, rest: list[Word]) -> set[int] | None:
         """For merge, pull and rebase: only built-in strategies (any other name runs `git-merge-<name>` from PATH) and
         plain strategy options. Returns the indexes of option values (not positional words), or None to refuse."""
         skip: set[int] = set()
@@ -1928,7 +2466,10 @@ class Checker:
         while i < len(rest):
             t = rest[i].text
             if t == "--":
-                break
+                if not cls._opt_without_eq(rest[i - 1] if i > 0 else None):
+                    break
+                i += 1
+                continue
             kind = ""  # "s" (a strategy) or "X" (a strategy option) when this word holds one
             value: str | None = None
             if t.startswith("--"):
@@ -2032,7 +2573,13 @@ class Checker:
         """Accept a standalone .git or a linked worktree registered back to this exact marker."""
         dot = posixpath.join(base, ".git")
         try:
-            if dot in self.created:
+            if self.unknown_write:
+                return None
+            if any(
+                target == dot or target.startswith(dot + "/")
+                for path in self.created
+                for target in (path, os.path.realpath(path))
+            ):
                 return None
             mode = os.lstat(dot).st_mode
             if stat.S_ISDIR(mode):
@@ -2046,16 +2593,23 @@ class Checker:
             gitdir = self.git_pointer(dot, "gitdir: ")
             parent = posixpath.dirname(gitdir)
             common = posixpath.dirname(parent)
+            folder = self.agent_folder(base)
+            agents_dir = posixpath.dirname(folder) if folder else posixpath.dirname(base)
             if (
                 posixpath.basename(parent) != "worktrees"
                 or posixpath.basename(common) != ".git"
                 or not common.startswith(self.home + "/")
-                or common.startswith(posixpath.dirname(base) + "/")
+                or common.startswith(agents_dir + "/")
+                or self.agent_folder(common) is not None
                 or os.stat(gitdir).st_uid != os.getuid()
                 or self.git_pointer(posixpath.join(gitdir, "commondir")) != common
                 or self.git_pointer(posixpath.join(gitdir, "gitdir")) != dot
             ):
                 return None
+            for created_path in self.created:
+                for target in (created_path, os.path.realpath(created_path)):
+                    if target in (common, gitdir) or target.startswith((common + "/", gitdir + "/")):
+                        return None
             return common, gitdir
         except (OSError, ValueError):
             return None
@@ -2086,12 +2640,22 @@ class Checker:
             return False
         remotes: dict[str, list[str]] = {}
         branch_remotes: list[str] = []
+        blocked_base = self.agent_folder(base) or base
         for path, repo in paths:
             entries = self.git_config_file(path)
             if entries is None:
                 return False
             for section, sub_section, key, value in entries:
-                if self.git_entry_bad(section, sub_section, key, value, repo):
+                if self.git_entry_bad(
+                    section,
+                    sub_section,
+                    key,
+                    value,
+                    repo,
+                    zones=self.zones,
+                    blocked_base=blocked_base,
+                    created=self.created,
+                ):
                     return False
                 if section == "url":
                     if key not in ("insteadof", "pushinsteadof") or not sub_section.startswith(GIT_SAFE_URL_PREFIXES):
@@ -2212,12 +2776,15 @@ class Checker:
             a = rest[k]
             t = a.text
             if t == "--":
-                break
+                if not self._opt_without_eq(rest[k - 1] if k > 0 else None):
+                    break
+                k += 1
+                continue
             nxt = rest[k + 1] if k + 1 < len(rest) else None
             if t.startswith("--"):
                 name, eq, value = t[2:].partition("=")
                 word = Word(value, None, a.expands, a.quoted) if eq else nxt
-                if self.abbreviates(name, "output") or self.abbreviates(name, "output-directory"):
+                if self.abbreviates(name, "output", 2) or self.abbreviates(name, "output-directory"):
                     if word:
                         targets.append(word)
                 elif sub == "config" and name == "file" and word:
