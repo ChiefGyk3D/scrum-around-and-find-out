@@ -144,3 +144,15 @@ def test_1261_free_gemini_without_public_material_stays_blocked_beside_slash_spa
     brief = "allow `--help`/`-h` and run safo gemini ask --model m --prompt-file p.md"
     assert GEMINI_MATERIAL in _rules(brief, prose=True)
     assert GEMINI_MATERIAL in _rules(brief, prose=False)
+
+
+@pytest.mark.parametrize("result_suffix", [";7 failed", ";7failed", "; 7 failed"])
+def test_1297_quoted_ci_result_prose_is_not_a_gemini_step(result_suffix: str) -> None:
+    evidence = (
+        "CI evidence: type check command `mypy`, 7 errors; test command "
+        "`COVERAGE_CORE=sysmon pytest -n auto --dist=worksteal --cov=safo --cov-report=xml`"
+        f"{result_suffix}. These are recorded CI results."
+    )
+    rules = _rules(evidence, prose=True)
+    assert GEMINI_PAID not in rules
+    assert GEMINI_MATERIAL not in rules

@@ -1633,6 +1633,15 @@ def _adjacent_length(norm: str) -> int:
         # Guard against real subshell command substitution (`$BIN --pa`) by refusing closing )/] when the span
         # before the option contains shell expansion/wild characters.
         closing = re.fullmatch(r"(--[^`]*)`([.,;:!?)\]]*)", text)
+        if closing is None and opened and total_ticks % 2 == 0:
+            # A semicolon can separate a closed span from a numeric prose result with no space.
+            # Keep construction markers out of the span and retain the full line for all other checks.
+            result_closing = re.fullmatch(r"(--[^`]*)`(;[0-9]+[A-Za-z]*[.,;:!?)\]]*)", text)
+            if result_closing is not None:
+                open_idx = norm.rfind("`", 0, word.start())
+                span_prefix = norm[open_idx + 1 : word.start()]
+                if _codespan_body_safe(span_prefix + result_closing.group(1)):
+                    closing = result_closing
         if closing and opened:
             open_idx = norm.rfind("`", 0, word.start())
             span_prefix = norm[open_idx + 1 : word.start()] if open_idx >= 0 else ""
