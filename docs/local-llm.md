@@ -13,11 +13,14 @@ The Claude Code plugin for Ollama is covered on [Claude Code plugins](plugins.md
 
 On 2026-10-07 the maintainer noticed the local server had sat idle all day while paid quotas were burning. The standing
 local-first policy (updated 2026-12-18) separates confidentiality from cost savings: private and sensitive material
-always stays on the local model (`LOCAL_ONLY`, see [Configuration](configuration.md)), and bulk or repetitive
-text-in/text-out work (CI and log digests, issue triage, bulk summaries, repetitive drafts) goes to the local model
-first with an independent reviewer checking the result. Code, security review, state-changing work, and non-sensitive
-work where frontier quality matters more (complex specs, architecture/security prose, tight user-facing copy) or tiny
-mechanical edits may route directly to Antigravity or Codex with a concrete `local-llm: n/a - <reason>` line.
+stays on the local model (`LOCAL_ONLY`, see [Configuration](configuration.md)) -- repository-bound session hooks fail
+closed to `LOCAL_ONLY` for `private`, `sensitive`, or unlisted repositories, while headless CLI wrappers
+(`safo-codex-run`, `safo-agy-run`, `safo-claude-run`) follow an explicit `--data-class` flag (guarded by secret-shape
+and private-term scans plus one-way prompt downgrade to `private`/`sensitive`). Bulk or repetitive text-in/text-out work
+(CI and log digests, issue triage, bulk summaries, repetitive drafts) goes to the local model first with an independent
+reviewer checking the result. Code, security review, state-changing work, and non-sensitive work where frontier quality
+matters more (complex specs, architecture/security prose, tight user-facing copy) or tiny mechanical edits may route
+directly to Antigravity or Codex with a concrete `local-llm: n/a - <reason>` line.
 
 ## What it is good at
 
