@@ -2205,15 +2205,70 @@ def _loose_command(command: str) -> str:
     return re.sub(r"/(?:\.?/)+", "/", loose)
 
 
+_LINK_CMD = re.compile(r"(?<![\w.-])(?:ln|symlink)(?![\w-])")
+# Strictly literal, single-token paths under `/tmp/<subdir>/...` with no parent traversal, expansions, quotes or globs.
+_ISOLATED_TMP_TOKEN = re.compile(
+    r"(?P<prefix>(?:^|[\s;&|<>()=]))"
+    r"(?P<q>['\"]?)"
+    r"(?P<path>/tmp/[A-Za-z0-9._-]+/[A-Za-z0-9._/@:+-]+)"
+    r"(?P=q)"
+    r"(?=$|[\s;&|<>()])"
+)
+
+
+_TMP_ROOT = "/tmp"  # noqa: S108 - static path prefix check only, never opens or creates temp files
+_TMP_PREFIX = f"{_TMP_ROOT}/"
+
+
+def _path_under_tmp(path: Path | str) -> bool:
+    text = str(path)
+    if text == _TMP_ROOT or text.startswith(_TMP_PREFIX):
+        return True
+    try:
+        real = os.path.realpath(text)
+    except (OSError, ValueError):
+        return True
+    return real == _TMP_ROOT or real.startswith(_TMP_PREFIX)
+
+
+def _tmp_isolation_safe(files: list[Path], folder: Path | None, home: str) -> bool:
+    """True only when every real protected path and HOME are absolute and strictly outside `/tmp`."""
+    if not home or not os.path.isabs(home) or _path_under_tmp(home):
+        return False
+    if not files or folder is None:
+        return False
+    return all(path.is_absolute() and not _path_under_tmp(path) for path in (*files, folder, folder.parent))
+
+
+def _mask_isolated_tmp_paths(command: str) -> str:
+    """Replace literal `/tmp/<subdir>/...` tokens (no `..`, no expansions, no globs) with a neutral placeholder
+    so unit/runtime tests exercising temporary copies under `/tmp` do not trip protected-name or `.config/safo` checks
+    while real config paths, `XDG_CONFIG_HOME`, `SAFO_EXEMPTIONS`, and traversals remain untouched."""
+
+    def replace(match: re.Match[str]) -> str:
+        path = match.group("path")
+        parts = path.split("/")
+        if len(parts) < 4 or parts[2] in ("", ".", "..") or any(part == ".." for part in parts):
+            return match.group(0)
+        q = match.group("q")
+        return f"{match.group('prefix')}{q}{_TMP_PREFIX}{parts[2]}/__tmp_copy__{q}"
+
+    return _ISOLATED_TMP_TOKEN.sub(replace, command)
+
+
 def command_writes(command: str, files: list[Path], folder: Path | None, home: str = "~") -> bool:
     """The Bash text check on one command string (see writes_exemptions)."""
     command = _strip_quoted_heredoc_body(command)
+    raw_loose = _loose_command(command)
+    raw_squeezed = _CONCAT.sub("", raw_loose)
+    if _changes_exemptions(command, raw_squeezed):
+        return True
+    if "exempt" in raw_squeezed and _INTERPRETER_CODE.search(raw_loose):
+        return True
+    if _tmp_isolation_safe(files, folder, home) and _LINK_CMD.search(raw_loose) is None:
+        command = _mask_isolated_tmp_paths(command)
     loose = _loose_command(command)
     squeezed = _CONCAT.sub("", loose)
-    if _changes_exemptions(command, squeezed):
-        return True
-    if "exempt" in squeezed and _INTERPRETER_CODE.search(loose):
-        return True
     words = {"XDG_CONFIG_HOME", ENV_PATH, *_PROTECTED_NAMES}
     directories = {".config/safo"}
     if folder is not None and folder.parent.name:

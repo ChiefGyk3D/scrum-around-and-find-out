@@ -1931,3 +1931,50 @@ def test_1261_safe_gh_quoted_heredocs_are_allowed(command: str) -> None:
 )
 def test_1261_gh_heredoc_bypasses_stay_blocked(command: str) -> None:
     assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+# -- #1298 item 11: isolated /tmp test copies allowed; real ~/.config/safo and XDG_CONFIG_HOME stay blocked ----------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "mkdir -p /tmp/test-123/.config/safo && cp agents.yaml /tmp/test-123/.config/safo/agents.yaml",
+        "rm -rf /tmp/test-123/.config/safo",
+        "cd /tmp/test-123/.config/safo && ls",
+        "cp /tmp/test-123/a.yaml /tmp/test-123/exemptions.yaml",
+        "rm -f /tmp/test-123/exemptions.yaml /tmp/test-123/exemptions.state",
+        'rm "/tmp/test-123/.config/safo/exemptions.yaml"',
+        "cat > /tmp/test-123/exemptions.yaml <<'EOF'\nversion: 1\nEOF",
+        "python3 tests/smoke.py /tmp/tmp_abc/.config/safo/exemptions.yaml",
+    ],
+)
+def test_1298_isolated_tmp_test_copies_are_allowed(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "XDG_CONFIG_HOME=/tmp/test-123/.config pytest tests/test_hooks.py",
+        "SAFO_EXEMPTIONS=/tmp/test-123/exemptions.yaml safo exempt list",
+        "rm /tmp/test-123/../../home/owner/.config/safo/exemptions.state",
+        "cp /tmp/test-123/exemptions.yaml ~/.config/safo/exemptions.yaml",
+        "rm /tmp/test-123/exemptions.yaml; rm ~/.config/safo/exemptions.state",
+        "ln -s ~/.config/safo /tmp/test-123 && rm /tmp/test-123/exemptions.state",
+        "rm /tmp/test-123/exempt'ions'.state",
+        "cd /tmp/test-123 && rm exemptions.state",
+        "python3 -c 'import os; os.unlink(\"/tmp/test-123/exemptions.state\")'",
+        "rm /tmp/exemptions.state",
+    ],
+)
+def test_1298_tmp_narrowing_keeps_real_config_and_bypasses_blocked(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+def test_1298_tmp_narrowing_fails_closed_when_protected_paths_live_in_tmp() -> None:
+    tmp_home = {"HOME": "/tmp/real-home"}
+    assert exemptions.writes_exemptions(call("Bash", command="rm /tmp/test-123/exemptions.state"), tmp_home) is True
+    tmp_exempt = {"HOME": "/home/owner", "SAFO_EXEMPTIONS": "/tmp/real/exemptions.yaml"}
+    assert exemptions.writes_exemptions(call("Bash", command="rm /tmp/test-123/exemptions.state"), tmp_exempt) is True
+    assert exemptions.writes_exemptions(call("Bash", command="rm /tmp/test-123/exemptions.state"), {}) is True

@@ -187,6 +187,11 @@ safo-agy-hook --generate-config --tools-dir /path/to/tools --include-review-gate
           },
           {
             "type": "command",
+            "command": "/opt/safo/bin/safo-agy-hook --event pre-tool --timeout 10 --silent-allow -- /opt/safo/bin/safo-clone-guard",
+            "timeout": 15
+          },
+          {
+            "type": "command",
             "command": "/opt/safo/bin/safo-agy-hook --event pre-tool --timeout 10 --silent-allow -- /opt/safo/bin/safo-detachguard",
             "timeout": 15
           },
@@ -221,8 +226,9 @@ An explicit `--settings PATH` takes priority. Otherwise `safo hooks status` and
 
 1. Workspace `.agents/hooks.json`
 2. `~/.agents/hooks.json`
-3. `~/.gemini/config/hooks.json`
-4. `~/.gemini/config/plugins/safo/hooks.json`
+3. `~/.gemini/antigravity-cli/hooks.json`
+4. `~/.gemini/config/hooks.json`
+5. `~/.gemini/config/plugins/safo/hooks.json`
 
 An unreadable file stops the search. Auto mode also reports `~/.claude/settings.json` when present
 and defaults to Claude when no Antigravity file exists. Status reads commands without running them and checks

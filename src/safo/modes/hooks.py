@@ -2695,13 +2695,14 @@ def _hook_status(ctx: LocalContext, args: argparse.Namespace) -> None:
     candidates = (
         Path.cwd() / ".agents/hooks.json",
         ctx.home / ".agents/hooks.json",
+        ctx.home / ".gemini/antigravity-cli/hooks.json",
         ctx.home / ".gemini/config/hooks.json",
         ctx.home / ".gemini/config/plugins/safo/hooks.json",
     )
     detected = next((p for p in candidates if os.path.lexists(p)), None)
     if client == "antigravity" or detected is not None:
         ctx.say("  client: antigravity")
-        _antigravity_status(ctx, detected or candidates[1])
+        _antigravity_status(ctx, detected or candidates[2])
         if client == "antigravity" or not os.path.lexists(ctx.home / ".claude" / "settings.json"):
             return
         ctx.say("  client: claude")

@@ -2320,6 +2320,7 @@ def test_generate_full_config(tmp_path: Path) -> None:
             (f"{tools}/commit-check", 5),
             (f"{tools}/lead-text-guard", 5),
             (f"{bin_dir}/safo-rmguard", 10),
+            (f"{bin_dir}/safo-clone-guard", 10),
             (f"{bin_dir}/safo-detachguard", 10),
             (f"{bin_dir}/safo-merge-hint", 10),
         ],
@@ -2358,6 +2359,23 @@ def test_invoke_subagent_inherits_host(host: str, target: str, kind: str | None)
         payload["modelName"] = "flash" if env else host
         event = agyhook.translate_payload("pre-tool", payload, env)
         assert event is not None and event["tool_input"]["model"] == target
+
+
+def test_clone_guard_is_allowlisted_and_generated_for_pre_tool(tmp_path: Path) -> None:
+    assert ("safo-clone-guard",) in agyhook._GUARD_COMMANDS["pre-tool"]
+    assert ("safo-clone-guard",) not in agyhook._GUARD_COMMANDS["session-start"]
+    assert ("safo-clone-guard",) not in agyhook._GUARD_COMMANDS["stop"]
+    cfg = agyhook.generate_config("/opt/safo/bin")
+    shell = next(g for g in cfg["safo"]["PreToolUse"] if g["matcher"] == "run_command")
+    cmds = [h["command"] for h in shell["hooks"]]
+    assert any("-- /opt/safo/bin/safo-clone-guard" in c and "--silent-allow" in c for c in cmds)
+    fake_bin = tmp_path / "safo-clone-guard"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o700)
+    resolved = agyhook._validate_guard_argv("pre-tool", (str(fake_bin),), {})
+    assert resolved == (str(fake_bin.resolve()),)
+    with pytest.raises(agyhook.PayloadError, match="unsupported guard command"):
+        agyhook._validate_guard_argv("pre-tool", (str(fake_bin), "--allow-local"), {})
 
 
 def test_workflow_path_denial_and_inner_models(tmp_path: Path) -> None:
