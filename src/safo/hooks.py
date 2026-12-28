@@ -531,7 +531,6 @@ def session_message(
     extra = runner_message(runner, runner_backends)
     from safo import routing_health
 
-    prefix = f"{local} {extra}" if extra else local
     try:
         _, routing = routing_health.current_routing_status()
     except Exception:
@@ -543,11 +542,12 @@ def session_message(
         else "Repo policy: unbound (fail-closed data_class=private)"
     )
     parts = [
-        f"{prefix} {routing}",
+        local,
         policy,
         "local-llm: n/a - examples: quality: <detail> (e.g., user-facing copy); "
         "mechanical: <detail> (e.g., one-line correction); "
         "code and implementation work; read-only local inspection.",
+        f"{extra} {routing}" if extra else routing,
     ]
     for notice in (kvm_reminder, allowlist_notice):
         cleaned = _sanitize_session_notice(notice)

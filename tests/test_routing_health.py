@@ -49,14 +49,19 @@ def test_session_and_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(routing_health, "current_routing_status", lambda: (True, "Routing: PASS mode=normal"))
     message = hooks.session_message(None, {})
     assert message.startswith("Local LLM: not checked")
-    assert "Routing: PASS mode=normal Repo policy:" in message
+    assert message.endswith("Routing: PASS mode=normal")
+    assert message.index("Repo policy:") < message.index("Routing: PASS mode=normal")
+    assert message.index("local-llm: n/a - examples:") < message.index("Routing: PASS mode=normal")
 
     def broken() -> tuple[bool, str]:
         raise RuntimeError("private")
 
     monkeypatch.setattr(routing_health, "current_routing_status", broken)
     failed = hooks.session_message(None, {})
-    assert "ROUTING FAIL: the routing check itself failed to run Repo policy:" in failed
+    failure = "ROUTING FAIL: the routing check itself failed to run"
+    assert failed.endswith(failure)
+    assert failed.index("Repo policy:") < failed.index(failure)
+    assert failed.index("local-llm: n/a - examples:") < failed.index(failure)
 
 
 def test_current_and_hook(monkeypatch: pytest.MonkeyPatch) -> None:
