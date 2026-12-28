@@ -32,7 +32,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from safo import gemini, geminisign, keyapproval, pace, paceroute, tracking
 from safo.agentsfile import CLOUD_DATA_CLASSES, DATA_CLASSES, REPO_SLUG, Agent, AgentsFile, Endpoint, Hooks
@@ -538,7 +538,7 @@ def session_message(
         routing = "ROUTING FAIL: the routing check itself failed to run"
     bound_repo = _canonical_repo(bound_repo)
     policy = (
-        f"Repo policy: {bound_repo} (data_class={_trusted_data_class(doc, bound_repo, None)})"
+        f"Repo policy: {bound_repo} (data_class={_data_class_label(_trusted_data_class(doc, bound_repo, None))})"
         if doc is not None and bound_repo
         else "Repo policy: unbound (fail-closed data_class=private)"
     )
@@ -1130,6 +1130,20 @@ def _step_negated(rest: str) -> bool:
     return any(_LOCAL_NEGATION.match(clause) for clause in _LOCAL_CLAUSE_SPLIT.split(rest)[1:])
 
 
+def _data_class_label(value: object) -> Literal["public", "internal", "sensitive", "private"]:
+    """Render classification with literal labels, never text from the policy document."""
+    label: Literal["public", "internal", "sensitive", "private"]
+    if value == "public":
+        label = "public"
+    elif value == "internal":
+        label = "internal"
+    elif value == "sensitive":
+        label = "sensitive"
+    else:
+        label = "private"
+    return label
+
+
 def _trusted_data_class(doc: AgentsFile, bound_repo: str | None, data_class: str | None) -> str:
     """Resolve trusted boundary classification; absence or unknown values fail closed to private."""
     if data_class is not None:
@@ -1289,7 +1303,7 @@ def check_dispatch(
     note = notes[0].strip(" \t") if len(notes) == 1 else ""
     na, direct = _local_reason(note.lower()) if note.partition(":")[0].isascii() else (False, False)
     bound_repo = _canonical_repo(repo())
-    trusted_class = _trusted_data_class(doc, bound_repo, data_class)
+    trusted_class = _data_class_label(_trusted_data_class(doc, bound_repo, data_class))
     prompt_local_only = (
         re.search(
             r"(?im)^[ \t]*(?:data[-_ ]class|sensitivity|classification)[ \t]*:[ \t]*(?:private|sensitive)\b",

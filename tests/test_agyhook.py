@@ -2473,7 +2473,9 @@ def test_session_start_preserves_explicit_source_and_defaults_only_missing_root_
     expected = "startup" if source is None else source if isinstance(source, str) and source else None
     assert translated.get("source") == expected
     payload.pop("source")
-    assert agyhook.translate_payload("session-start", payload, {})["source"] == "startup"
+    translated_default = agyhook.translate_payload("session-start", payload, {})
+    assert translated_default is not None
+    assert translated_default["source"] == "startup"
 
 
 @pytest.mark.parametrize("source", [None, "resume", "compact"])
@@ -2505,7 +2507,13 @@ def test_real_session_start_probe_binds_repo_before_invoke_subagent(
     data = agents_dict()
     data["hooks"]["tracking_exempt_repos"] = []
     data["repos"] = {"acme/widgets": {"stage": "development", "data_class": data_class}}
-    config = tmp_path / "agents.yaml"
+    config_dir = _private_home / ".config" / "safo"
+    config_dir.mkdir(mode=0o700, parents=True)
+    config_dir.parent.chmod(0o700)
+    config = config_dir / "agents.yaml"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    assert not config.is_relative_to(workspace)
     config.write_text(yaml.safe_dump(data))
     config.chmod(0o600)
     set_mode(_private_home, "block")
@@ -2516,7 +2524,7 @@ def test_real_session_start_probe_binds_repo_before_invoke_subagent(
     git = git_dir / "git"
     git.write_text(f"#!{sys.executable}\nprint('https://github.com/acme/widgets.git')\n")
     git.chmod(0o700)
-    env = {"SAFO_AGENTS": str(config), "PATH": str(git_dir)}
+    env = {"PATH": str(git_dir), "GITHUB_ACTIONS": "true", "GITHUB_WORKSPACE": str(workspace)}
     payload = {**session_start_payload(), "cwd": str(tmp_path)}
     if source is not None:
         payload["source"] = source

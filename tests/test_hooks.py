@@ -18,7 +18,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -4010,7 +4010,7 @@ def test_mid_session_policy_edit_reclassifies_the_persisted_binding(_private_hom
 def test_session_probe_explicit_startup_with_agent_identity_cannot_create_binding(
     _private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_id: object
 ) -> None:
-    from types import SimpleNamespace
+    from argparse import Namespace
 
     from safo.context import LocalContext
     from safo.modes import hooks as hooks_mode
@@ -4034,7 +4034,7 @@ def test_session_probe_explicit_startup_with_agent_identity_cannot_create_bindin
     monkeypatch.setattr(hooks_mode, "probe_all", lambda doc: [])
     monkeypatch.setattr(hooks_mode, "probe_runner_detail", lambda env: (safo_hooks.RUNNER_NA, ()))
     monkeypatch.setattr(hooks_mode, "_bounded_probe_notice", lambda *args, **kwargs: "")
-    args = SimpleNamespace(agents=str(path), agents_local="")
+    args = Namespace(agents=str(path), agents_local="")
     assert hooks_mode.run_probe(ctx, args) == 0
     binding = safo_hooks.session_repo_path(state_folder(_private_home), "session-child")
     assert not safo_hooks.repo_path(binding).exists()
@@ -4046,7 +4046,7 @@ def test_session_probe_explicit_startup_with_agent_identity_cannot_create_bindin
 def test_session_probe_resume_reads_existing_binding_without_rewriting(
     _private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
-    from types import SimpleNamespace
+    from argparse import Namespace
 
     from safo.context import LocalContext
     from safo.modes import hooks as hooks_mode
@@ -4070,7 +4070,7 @@ def test_session_probe_resume_reads_existing_binding_without_rewriting(
     monkeypatch.setattr(hooks_mode, "probe_all", lambda doc: [])
     monkeypatch.setattr(hooks_mode, "probe_runner_detail", lambda env: (safo_hooks.RUNNER_NA, ()))
     monkeypatch.setattr(hooks_mode, "_bounded_probe_notice", lambda *args, **kwargs: "")
-    assert hooks_mode.run_probe(ctx, SimpleNamespace(agents=str(path), agents_local="")) == 0
+    assert hooks_mode.run_probe(ctx, Namespace(agents=str(path), agents_local="")) == 0
     assert safo_hooks.repo_path(binding).read_bytes() == original
     assert safo_hooks.read_bound_repo(binding) == "test/public"
     assert "Repo policy: test/public (data_class=public)" in output.getvalue()
@@ -4094,7 +4094,7 @@ def test_noncanonical_stored_repository_is_unbound_and_never_rendered(_private_h
     safo_hooks.repo_path(binding).write_text(json.dumps({"repo": stored_repo}))
     assert safo_hooks.read_bound_repo(binding) is None
     doc = parse_agents(agents_dict())
-    context = safo_hooks.session_message(doc, {"reachable": True}, bound_repo=stored_repo)
+    context = safo_hooks.session_message(doc, {"reachable": True}, bound_repo=cast(str, stored_repo))
     assert "Repo policy: unbound (fail-closed data_class=private)" in context
     if isinstance(stored_repo, str):
         assert stored_repo not in context
@@ -4102,7 +4102,7 @@ def test_noncanonical_stored_repository_is_unbound_and_never_rendered(_private_h
         doc,
         {"model": "sonnet", "prompt": "local-llm: n/a - code and implementation work"},
         True,
-        repo=lambda: stored_repo,
+        repo=lambda: cast(str, stored_repo),
     )
     assert safo_hooks.LOCAL_ONLY in verdict.rules
     assert safo_hooks.decide(verdict, "warn") == "deny"
@@ -4112,7 +4112,7 @@ def test_noncanonical_stored_repository_is_unbound_and_never_rendered(_private_h
 def test_session_probe_with_tracking_exemption_reports_unbound_policy_without_granting_exemption(
     _private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
-    from types import SimpleNamespace
+    from argparse import Namespace
 
     from safo.agentsfile import load_agents
     from safo.context import LocalContext
@@ -4134,7 +4134,7 @@ def test_session_probe_with_tracking_exemption_reports_unbound_policy_without_gr
     monkeypatch.setattr(hooks_mode, "probe_all", lambda doc: [])
     monkeypatch.setattr(hooks_mode, "probe_runner_detail", lambda env: (safo_hooks.RUNNER_NA, ()))
     monkeypatch.setattr(hooks_mode, "_bounded_probe_notice", lambda *args, **kwargs: "")
-    assert hooks_mode.run_probe(ctx, SimpleNamespace(agents=str(path), agents_local="")) == 0
+    assert hooks_mode.run_probe(ctx, Namespace(agents=str(path), agents_local="")) == 0
     context = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
     binding = safo_hooks.session_repo_path(state_folder(_private_home), "session-a")
     repository = safo_hooks.read_bound_repo(binding)
