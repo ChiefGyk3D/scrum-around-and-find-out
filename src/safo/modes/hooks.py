@@ -101,6 +101,7 @@ from safo.hooks import (
     save_state,
     session_message,
     session_output,
+    session_repo_path,
     state_health,
     state_path,
     write_text,
@@ -1378,13 +1379,15 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
         found = None
         if isinstance(cwd, str):
             found = ctx.repo_lookup(cwd) if ctx.repo_lookup else tracking.cwd_repo(ctx.run, ctx.env, cwd)
-        bound = bind_repo(path, found, payload.get("source"))
+        binding_path = session_repo_path(folder, session)
+        # Child startup events may read an existing root binding, but cannot create one.
+        source = payload.get("source") if payload.get("agent_id") is None else None
+        bound = bind_repo(binding_path, found, source)
         if bound == "changed":
             code = "repo-changed"
             raise ValueError("the session's repository changed after it was bound")
-        if bound == "unbound" and doc.hooks.tracking_exempt_repos:
-            code = "repo-unbound"  # a resumed session whose binding is gone: no exemption until a fresh startup
-            raise ValueError("the session has no bound repository")
+        # A missing binding is an expected fail-closed state on resume/compact,
+        # even when exemptions are configured. The guard grants none while unbound.
         code = "state-write"
         prune_state(folder, ctx.now.timestamp())
         runner_state, runner_backends = probe_runner_detail(ctx.env)
@@ -1417,6 +1420,7 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
             runner_backends,
             kvm_reminder=kvm_reminder,
             allowlist_notice=allowlist_notice,
+            bound_repo=read_bound_repo(binding_path, refresh=False),
         )
         if start_warning:
             response = json.loads(session_output(f"{message} {start_warning}"))
@@ -1793,6 +1797,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     # the usual rules for a brief that could not be verified.
     over_budget = time.monotonic() > deadline
     path = state_path(folder, session, doc) if folder else None
+    binding_path = session_repo_path(folder, session) if folder else None
     now = ctx.now.timestamp()
 
     # The verdict never depends on state writes: probe state, the re-probe's lock and .attempt marker, the save of the
@@ -1801,7 +1806,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     # exemption), no more state work is done in this dispatch, and the verdict is computed from the config alone.
     def read_phase() -> tuple[dict[str, Any] | None, bool, str | None]:
         attempted_before = path is not None and os.path.lexists(attempt_path(path))
-        return read_state(path), attempted_before, read_bound_repo(path, refresh=False)  # a pure read
+        return read_state(path), attempted_before, read_bound_repo(binding_path, refresh=False)  # a pure read
 
     done, got = run_bounded(read_phase, io_budget(run), run)
     slow = not done or got is None
@@ -1962,7 +1967,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         note,
         marker[1] if marker else None,
         path if seen.first else None,
-        path if bound else None,
+        binding_path if bound else None,
         after_emit=(lambda: store_cache(folder, cache_writes)) if folder is not None and cache_writes else None,
     )
 
@@ -2006,11 +2011,12 @@ def lead_wait(
     effective = mode if setting.mode == "follow" else setting.mode
     folder = state_dir(ctx.env)
     path = state_path(folder, session, doc) if folder else None
+    binding_path = session_repo_path(folder, session) if folder else None
     # Two exemptions, both with a stated reason: a comment on the call itself, or a repository listed with its reason in
     # agents.yaml (matched against the repository bound at SessionStart, never the working tree).
     # The bound-repository read (it also touches the file) runs under a bound. If it does not finish the repository
     # counts as not bound, the existing fallback: no exemption, so the wait is judged by the rule.
-    done, bound_repo = run_bounded(lambda: read_bound_repo(path, refresh=False), io_budget(run), run)
+    done, bound_repo = run_bounded(lambda: read_bound_repo(binding_path, refresh=False), io_budget(run), run)
     slow = not done
     exempt = bool(leadwait.marker_reason(command, deadline)) or tracking.exempt(
         bound_repo if done else None, tuple(e.repo for e in setting.exempt_repos)
@@ -2042,7 +2048,16 @@ def lead_wait(
     health = "degraded" if mode_state != "healthy" else "healthy"
     record = log_record(when, decision, effective, verdict, False, health, notices[0][1] if notices else "")
     finish(
-        ctx, run, folder, output, notices, record, "", marker[1] if marker else None, None, path if bound_repo else None
+        ctx,
+        run,
+        folder,
+        output,
+        notices,
+        record,
+        "",
+        marker[1] if marker else None,
+        None,
+        binding_path if bound_repo else None,
     )
 
 

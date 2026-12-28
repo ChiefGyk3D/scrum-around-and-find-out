@@ -15,12 +15,12 @@ from typing import Any
 
 import pytest
 
-from hooksdata import agents_file, hooks, probe_file, read_log, set_mode, set_probe
+from hooksdata import agents_file, hooks, read_log, set_mode, set_probe, state_folder
 from safo import leadwait
 from safo.agentsfile import load_agents
 from safo.cli import HookSafeParser
 from safo.errors import ConfigError
-from safo.hooks import bind_repo
+from safo.hooks import bind_repo, session_repo_path
 
 THRESHOLD = leadwait.DEFAULT_SLEEP_THRESHOLD_SECONDS
 
@@ -252,7 +252,7 @@ def test_a_repository_exemption_needs_a_reason_and_applies_to_the_bound_reposito
     set_mode(_private_home, "block")
     set_probe(_private_home, agents=exempt, repo=None)
     assert guard(_private_home, exempt, bash("gh run watch 1"))[1] != ""  # not bound: never exempt
-    assert bind_repo(probe_file(_private_home, exempt), "Acme/Scratch", "startup") == "bound"
+    assert bind_repo(session_repo_path(state_folder(_private_home), "session-a"), "Acme/Scratch", "startup") == "bound"
     assert guard(_private_home, exempt, bash("gh run watch 1")) == (0, "", "")
     assert read_log(_private_home)[-1]["decision"] == "allow"
 

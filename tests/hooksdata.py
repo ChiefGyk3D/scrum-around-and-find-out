@@ -17,7 +17,7 @@ from agentsdata import agents_dict
 from meterdata import NOW
 from safo.agentsfile import load_agents, parse_agents
 from safo.cli import main
-from safo.hooks import attempt_path, bind_repo, state_path
+from safo.hooks import attempt_path, bind_repo, session_repo_path, state_path
 from safo.modes import hooks as hooks_mode
 
 GUARD_KEY = "GUARD_TIMEOUT_SECONDS"  # by name: the module imports it, so it is not an exported attribute
@@ -159,7 +159,7 @@ def set_probe(
     pfile = probe_file(home, agents, session)
     pfile.write_text(json.dumps(state))
     if repo is not None:
-        bind_repo(pfile, repo, "startup")
+        bind_repo(session_repo_path(folder, session), repo, "startup")
 
 
 def block_reprobe(home: Path, agents: Path | None = None, age: float = 1.0) -> None:

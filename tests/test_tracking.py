@@ -22,7 +22,6 @@ from hooksdata import (
     assert_allow_output,
     dispatch,
     hooks,
-    probe_file,
     read_log,
     set_mode,
     set_probe,
@@ -31,7 +30,7 @@ from hooksdata import (
 from safo import tracking
 from safo.agentsfile import parse_agents
 from safo.errors import ConfigError
-from safo.hooks import check_dispatch, prune_state, repo_path
+from safo.hooks import check_dispatch, prune_state, repo_path, session_repo_path
 from safo.tracking import Ref, State
 
 GOOD = "acme/widgets#12"
@@ -637,7 +636,7 @@ def test_a_binding_is_written_once_and_a_later_change_is_refused_and_logged(
 
 
 def repo_file(home: Path, agents: Path, session: str = "session-a") -> Path:
-    return repo_path(probe_file(home, agents, session))
+    return repo_path(session_repo_path(state_folder(home), session))
 
 
 def test_the_guard_keeps_an_active_sessions_binding_out_of_the_prune(_private_home: Path, tmp_path: Path) -> None:
@@ -685,7 +684,7 @@ def test_only_a_fresh_start_creates_a_binding(_private_home: Path, tmp_path: Pat
     here = tmp_path / "work"
     here.mkdir()
     code, out, _ = start_session(_private_home, exempt, here, bin_dir, source=source)
-    assert code == 0 and "degraded" in out and read_log(_private_home)[-1]["diagnostic"] == "repo-unbound"
+    assert code == 0 and "Repo policy: unbound (fail-closed data_class=private)" in out
     assert not repo_file(_private_home, exempt).exists()
     assert denied(
         run_guard(
