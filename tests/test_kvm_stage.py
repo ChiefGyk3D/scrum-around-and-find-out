@@ -768,7 +768,7 @@ def test_session_reminder_detects_default_stage_dir_under_traverse_only_root(
     # Real traverse-only permissions (0o111 blocks owner scandir while allowing lstat on known child).
     images_root.chmod(0o111)
     try:
-        assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False, True)
+        assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False, "unreadable_root")
         rem = kvm_stage.session_reminder(env)
         assert rem == (
             f"KVM staging: ENABLED ({default_stage}) -- run 'safo kvm-stage disable' when KVM testing is done."
@@ -787,7 +787,7 @@ def test_session_reminder_detects_default_stage_dir_under_traverse_only_root(
         return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", deny_root_scandir)
-    assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False, True)
+    assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False, "unreadable_root")
     rem2 = kvm_stage.session_reminder(env)
     assert rem2 == f"KVM staging: ENABLED ({default_stage}) -- run 'safo kvm-stage disable' when KVM testing is done."
 
@@ -1142,7 +1142,7 @@ def test_scan_truncation_emits_mismatch_in_session_reminder_and_status(
     matches, truncated, scan_error = kvm_stage.scan_live_stage_dirs(images_root, uid, gid)
     assert matches == []
     assert truncated is True
-    assert scan_error is False
+    assert scan_error is None
 
     env = {"HOME": str(home), "PATH": "", kvm_stage.ENV_IMAGES_ROOT: str(images_root), kvm_stage.ENV_GROUP: group}
     rem = kvm_stage.session_reminder(env, state_file=home / "absent.json", images_root=images_root, group=group)
@@ -1556,8 +1556,8 @@ def test_r2_4_scan_error_reported_in_status_without_false_alarm_in_session_remin
     stage = images_root / kvm_stage.DEFAULT_STAGE_NAME
     state_file = home / ".local" / "state" / "safo" / "kvm-stage.json"
 
-    # Listable empty root -> scan_error is False.
-    assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False, False)
+    # Listable empty root -> scan_error is None.
+    assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False, None)
 
     # Simulate 0711 root-owned /var/lib/libvirt/images where scandir raises PermissionError but lstat works.
     real_scandir = os.scandir
@@ -1568,7 +1568,7 @@ def test_r2_4_scan_error_reported_in_status_without_false_alarm_in_session_remin
         return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", deny_scandir)
-    assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False, True)
+    assert kvm_stage.scan_live_stage_dirs(images_root, uid, gid) == ([], False, "unreadable_root")
 
     env = {
         "HOME": str(home),
@@ -1828,13 +1828,16 @@ def test_r3_1_apply_fails_closed_when_system_binary_missing(tmp_path: Path, monk
     assert state_file.read_bytes() == before_bytes
 
 
-def test_scan_live_stage_dirs_sets_scan_error_when_entry_stat_fails(
+def test_scan_live_stage_dirs_sets_stat_failed_and_status_distinguishes_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    home = _make_private_home(tmp_path)
     images_root = tmp_path / "images"
     images_root.mkdir()
+    stage = images_root / kvm_stage.DEFAULT_STAGE_NAME
+    state_file = home / ".local" / "state" / "safo" / "kvm-stage.json"
     uid, _ = _current_user()
-    gid, _ = _current_group()
+    gid, group = _current_group()
 
     class _FailingEntry:
         path = str(images_root / "unreadable-entry")
@@ -1854,7 +1857,58 @@ def test_scan_live_stage_dirs_sets_scan_error_when_entry_stat_fails(
     matches, truncated, scan_error = kvm_stage.scan_live_stage_dirs(images_root, uid, gid)
     assert matches == []
     assert truncated is False
-    assert scan_error is True
+    assert scan_error == "stat_failed"
+
+    env = {"HOME": str(home), "PATH": "", kvm_stage.ENV_IMAGES_ROOT: str(images_root), kvm_stage.ENV_GROUP: group}
+    # When stage dir is absent/disabled and a sibling entry stat failed, status reports the exact stat_failed reason.
+    st_dis = kvm_stage.run_status(
+        env,
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+    )
+    assert st_dis.exit_code == EXIT_OK
+    assert st_dis.enabled is False
+    assert st_dis.lines[0] == (
+        f"KVM staging: disabled for {stage} "
+        "(indeterminate for other subdirs: one or more sibling entries could not be inspected)"
+    )
+    assert "images root not listable" not in "\n".join(st_dis.lines)
+
+    # When stage dir IS enabled and a sibling entry stat failed, status emits the stat_failed note.
+    stage.mkdir()
+    _set_enabled_mode(stage)
+    st_en = kvm_stage.run_status(
+        env,
+        stage_dir=str(stage),
+        images_root=str(images_root),
+        group=group,
+        state_file=str(state_file),
+    )
+    assert st_en.exit_code == EXIT_OK
+    assert st_en.enabled is True
+    assert f"KVM staging: ENABLED ({stage})" in st_en.lines[0]
+    assert "note: one or more sibling entries could not be inspected" in st_en.lines
+    assert "images root not listable" not in "\n".join(st_en.lines)
+
+    # Mid-iteration FileNotFoundError after an earlier child stat failure MUST keep scan_error="stat_failed" (DB-03).
+    class _MidIterVanishingScandir:
+        def __enter__(self) -> Any:
+            def _gen() -> Any:
+                yield _FailingEntry()
+                raise FileNotFoundError(errno.ENOENT, "root vanished mid-scan")
+
+            return _gen()
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    monkeypatch.setattr(os, "scandir", lambda _p: _MidIterVanishingScandir())
+    matches2, truncated2, scan_error2 = kvm_stage.scan_live_stage_dirs(images_root, uid, gid)
+    assert matches2 == []
+    assert truncated2 is False
+    assert scan_error2 == "stat_failed"
 
 
 def test_resolve_apply_command_validates_caller_supplied_setfacl_bin(
@@ -1908,15 +1962,112 @@ def test_read_state_rejects_non_0600_and_foreign_owner_state_file(
     )
     assert rem == "KVM staging: MISMATCH (invalid state file) -- inspect 'safo kvm-stage status'."
 
-    # Restore 0600 and verify foreign owner is rejected.
+    # Restore 0600 and verify foreign owner is rejected via fstat on the open fd (eliminating lstat TOCTOU).
     state_file.chmod(0o600)
-    real_lstat = os.lstat
+    target_ino = os.lstat(state_file).st_ino
+    real_fstat = os.fstat
 
-    def foreign_lstat(path: os.PathLike[str] | str, *args: Any, **kwargs: Any) -> os.stat_result:
-        if Path(path) == state_file:
+    def foreign_fstat(fd: int) -> os.stat_result:
+        info = real_fstat(fd)
+        if info.st_ino == target_ino:
             return _fake_stat(stat.S_IFREG | 0o600, os.geteuid() + 999, os.getegid())
-        return real_lstat(path, *args, **kwargs)
+        return info
 
-    monkeypatch.setattr(os, "lstat", foreign_lstat)
+    monkeypatch.setattr(os, "fstat", foreign_fstat)
     with pytest.raises(ConfigError, match="owned by current user"):
         kvm_stage.read_state(state_file)
+
+
+def test_read_state_rejects_untrusted_ancestors_symlink_ancestors_and_toctou_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _make_private_home(tmp_path)
+    images_root = tmp_path / "images"
+    images_root.mkdir()
+    stage = images_root / "demo-stage"
+    _gid, group = _current_group()
+    _uid, user = _current_user()
+    sample_state = kvm_stage.StageState(1, False, str(stage), str(images_root), group, user, "2026-12-28T06:00:00Z")
+
+    # 1. World-writable grandparent ancestor (even when immediate parent is 0700) MUST be rejected.
+    grandparent = home / "gp-writable"
+    grandparent.mkdir(mode=0o700)
+    parent = grandparent / "safo"
+    parent.mkdir(mode=0o700)
+    state_in_gp = parent / "kvm-stage.json"
+    kvm_stage.write_state(state_in_gp, sample_state)
+    grandparent.chmod(0o777)
+    try:
+        with pytest.raises(ConfigError, match="writable by its group or by others"):
+            kvm_stage.read_state(state_in_gp)
+    finally:
+        grandparent.chmod(0o700)
+    assert kvm_stage.read_state(state_in_gp) is not None
+
+    # 2. Group-writable grandparent ancestor MUST be rejected.
+    grandparent.chmod(0o770)
+    try:
+        with pytest.raises(ConfigError, match="writable by its group or by others"):
+            kvm_stage.read_state(state_in_gp)
+    finally:
+        grandparent.chmod(0o700)
+
+    # 3. Symlinked ancestor directory MUST be rejected.
+    alias = home / "gp-symlink"
+    alias.symlink_to(grandparent)
+    with pytest.raises(ConfigError, match="ancestor cannot be opened safely"):
+        kvm_stage.read_state(alias / "safo" / "kvm-stage.json")
+
+    # 4. Symlinked leaf state file MUST be rejected.
+    link_state = parent / "link-state.json"
+    link_state.symlink_to(state_in_gp)
+    with pytest.raises(ConfigError, match="without following symlinks"):
+        kvm_stage.read_state(link_state)
+
+    # 5. Immediate parent with sticky root-owned /tmp-like permissions MUST be rejected
+    #    (sticky root is tolerated only for higher ancestors, never as the state file's own directory).
+    parent_ino = os.lstat(parent).st_ino
+    real_fstat = os.fstat
+
+    def sticky_root_parent(fd: int) -> os.stat_result:
+        info = real_fstat(fd)
+        if info.st_ino == parent_ino:
+            return _fake_stat(stat.S_IFDIR | 0o1777, 0, 0)
+        return info
+
+    monkeypatch.setattr(os, "fstat", sticky_root_parent)
+    with pytest.raises(ConfigError, match="state file directory is not trusted"):
+        kvm_stage.read_state(state_in_gp)
+    monkeypatch.setattr(os, "fstat", real_fstat)
+
+    # 6. Higher ancestor owned by another non-root user MUST be rejected.
+    gp_ino = os.lstat(grandparent).st_ino
+
+    def foreign_grandparent(fd: int) -> os.stat_result:
+        info = real_fstat(fd)
+        if info.st_ino == gp_ino:
+            return _fake_stat(stat.S_IFDIR | 0o700, os.geteuid() + 777, os.getegid())
+        return info
+
+    monkeypatch.setattr(os, "fstat", foreign_grandparent)
+    with pytest.raises(ConfigError, match="not owned by this user or root"):
+        kvm_stage.read_state(state_in_gp)
+    monkeypatch.setattr(os, "fstat", real_fstat)
+
+    # 7. File modified concurrently between open fstat and post-read fstat MUST fail closed.
+    state_ino = os.lstat(state_in_gp).st_ino
+    fstat_calls = {"n": 0}
+
+    def mutating_fstat(fd: int) -> os.stat_result:
+        info = real_fstat(fd)
+        if info.st_ino == state_ino:
+            fstat_calls["n"] += 1
+            if fstat_calls["n"] >= 2:
+                fields = list(info)
+                fields[8] = info.st_mtime + 10
+                return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(os, "fstat", mutating_fstat)
+    with pytest.raises(ConfigError, match="changed while it was being read"):
+        kvm_stage.read_state(state_in_gp)

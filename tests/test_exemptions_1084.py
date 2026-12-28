@@ -1853,6 +1853,7 @@ def test_1195_home_unset_still_blocks_protected_globs_without_false_positive_on_
             "* `~/.config/safo/exemptions.state`\n"
             "EOF\n   \t  "
         ),
+        ("gh issue create --title \"hello world\" --body-file - <<'EOF'\n* `~/.config/safo/exemptions.state`\nEOF"),
     ],
 )
 def test_1261_safe_gh_quoted_heredocs_are_allowed(command: str) -> None:
@@ -1913,6 +1914,16 @@ def test_1261_safe_gh_quoted_heredocs_are_allowed(command: str) -> None:
         "gh issue create --title x --body-file - --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
         "gh issue create --title x --body hi --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
         "gh issue create --title x --web --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        # Quoted conflicting flags and quoted '--' must fail closed (never bypass flag inspection)
+        "gh issue create --title x --b'ody' hi --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --title x --w''eb --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --title x --e'ditor' --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --title x '--web' --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create '--' --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --body-file - '--' --web <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --title x '-b' hi --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --title x '-F' - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
+        "gh issue create --t'itle' --body-file - <<'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",
         # Downstream header checks still validate protected paths in the gh header itself
         "gh issue create --title x --body-file ~/.config/safo/exemptions.yaml <<'EOF'\nhi\nEOF",
         "gh issue create --title x --body-file ~/.config/safo/exemptions.state <<'EOF'\nhi\nEOF",

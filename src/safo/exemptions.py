@@ -931,10 +931,33 @@ _GH_HEREDOC_VALUE_FLAGS: frozenset[str] = frozenset(
 )
 
 
+def _unquote_gh_token(word: str) -> str:
+    """Remove shell single/double quote delimiters from a validated gh header token.
+
+    `_parse_gh_heredoc_header` already rejects unquoted and double-quoted backslashes, so single
+    and double quotes delimit literal spans without escape ambiguity.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(word)
+    while i < n:
+        ch = word[i]
+        if ch in ("'", '"'):
+            end = word.find(ch, i + 1)
+            if end < 0:
+                return word
+            out.append(word[i + 1 : end])
+            i = end + 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def _has_explicit_gh_stdin_flag(resource: str, args: list[tuple[str, bool]]) -> bool:
     """Return True only when `args` contains one explicit unquoted stdin body/notes-file option (`-`)
-    for `resource`, before any `--`, not consumed as the value of another flag, and without conflicting
-    body/notes/editor/web flags."""
+    for `resource`, before any `--`, not consumed as the value of another flag, with no quoted
+    option-like tokens, and without conflicting body/notes/editor/web flags."""
     long_flag = _GH_HEREDOC_STDIN_FLAG[resource]
     other_file_flag = "--notes-file" if long_flag == "--body-file" else "--body-file"
     stdin_matches = 0
@@ -946,34 +969,42 @@ def _has_explicit_gh_stdin_flag(resource: str, args: list[tuple[str, bool]]) -> 
             expect_value = False
             i += 1
             continue
-        if not has_quote and word == "--":
+        if has_quote:
+            # Fail closed on any quoted option-like token (e.g. '--web', --b'ody', --w''eb,
+            # --e'ditor', '--', '-b', '-F', --t'itle') while still allowing quoted positional args.
+            if _unquote_gh_token(word).startswith("-"):
+                return False
+            i += 1
+            continue
+        if word == "--":
             break
-        if not has_quote:
-            if word in _GH_HEREDOC_DISALLOWED_FLAGS or any(
-                word.startswith(f"{flag}=") for flag in _GH_HEREDOC_DISALLOWED_FLAGS
-            ):
+        if (
+            word in _GH_HEREDOC_DISALLOWED_FLAGS
+            or any(word.startswith(f"{flag}=") for flag in _GH_HEREDOC_DISALLOWED_FLAGS)
+            or word.startswith(("-b", "-n", "-e", "-w"))
+        ):
+            return False
+        if word == other_file_flag or word.startswith(f"{other_file_flag}="):
+            return False
+        if word in (long_flag, "-F"):
+            if i + 1 >= len(args):
                 return False
-            if word == other_file_flag or word.startswith(f"{other_file_flag}="):
+            val, val_quoted = args[i + 1]
+            if val_quoted or val != "-":
                 return False
-            if word in (long_flag, "-F"):
-                if i + 1 >= len(args):
-                    return False
-                val, val_quoted = args[i + 1]
-                if val_quoted or val != "-":
-                    return False
-                stdin_matches += 1
-                i += 2
-                continue
-            if word in (f"{long_flag}=-", "-F-"):
-                stdin_matches += 1
-                i += 1
-                continue
-            if word.startswith(f"{long_flag}=") or word.startswith("-F"):
-                return False
-            if word in _GH_HEREDOC_VALUE_FLAGS:
-                expect_value = True
+            stdin_matches += 1
+            i += 2
+            continue
+        if word in (f"{long_flag}=-", "-F-"):
+            stdin_matches += 1
+            i += 1
+            continue
+        if word.startswith(f"{long_flag}=") or word.startswith("-F"):
+            return False
+        if word in _GH_HEREDOC_VALUE_FLAGS:
+            expect_value = True
         i += 1
-    return stdin_matches == 1
+    return stdin_matches == 1 and not expect_value
 
 
 def _parse_gh_heredoc_header(head: str) -> tuple[str, bool, str] | None:

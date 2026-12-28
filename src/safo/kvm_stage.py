@@ -25,9 +25,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safo import bounded
+from safo import bounded, trust
 from safo.errors import EXIT_DRIFT, EXIT_OK, ConfigError
-from safo.guardlog import bounded_read, file_lock, trusted_dir, write_text
+from safo.guardlog import file_lock, write_text
 
 DEFAULT_IMAGES_ROOT = Path("/var/lib/libvirt/images")
 DEFAULT_STATE_RELPATH = Path(".local") / "state" / "safo" / "kvm-stage.json"
@@ -168,23 +168,114 @@ def resolve_group_gid(group: str) -> int | None:
         return None
 
 
-def read_state(path: Path) -> StageState | None:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise ConfigError(f"state file cannot be inspected: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+def _check_state_ancestor_dir(fd: int, *, is_immediate_parent: bool) -> None:
+    info = os.fstat(fd)
+    euid = trust.effective_uid()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ConfigError("state file ancestor is not a directory")
+    if is_immediate_parent:
+        if info.st_uid != euid or (info.st_mode & trust.GROUP_OR_OTHER_WRITE):
+            raise ConfigError(
+                "state file directory is not trusted (must be owned by user and not group/world writable)"
+            )
+        return
+    if info.st_uid not in (euid, 0):
+        raise ConfigError("a directory above the state file is not owned by this user or root")
+    sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
+    if info.st_mode & trust.GROUP_OR_OTHER_WRITE and not sticky_root:
+        raise ConfigError("a directory above the state file is writable by its group or by others")
+
+
+def _open_trusted_state_file(path: Path) -> tuple[int, os.stat_result] | None:
+    """Walk every ancestor component from `/` without following symlinks and open `path` safely.
+
+    Returns `(fd, fstat_result)` when the state file exists and passes ancestor, ownership, regular-file,
+    and 0600 checks on the opened descriptors. Returns None when the state file (or a missing private
+    subdirectory below trusted ancestors) does not exist. Raises ConfigError on any untrusted ancestor,
+    symlink, non-regular file, wrong owner, or wrong permissions.
+    """
+    if ".." in path.parts:
+        raise ConfigError("state file path must not contain '..'")
+    parts = Path(os.path.abspath(path)).parts
+    if len(parts) < 2:
         raise ConfigError("state file must be a regular file, not a symlink")
-    if st.st_uid != os.geteuid():
-        raise ConfigError("state file must be owned by current user")
-    if stat.S_IMODE(st.st_mode) != 0o600:
-        raise ConfigError(f"state file permissions must be 0600 (got {stat.S_IMODE(st.st_mode):04o})")
-    if not trusted_dir(path.parent):
-        raise ConfigError("state file directory is not trusted (must be owned by user and not group/world writable)")
+    parents = parts[1:-1]
+    leaf = parts[-1]
+    dir_fd: int | None = None
     try:
-        raw = bounded_read(path, STATE_MAX_BYTES)
+        try:
+            dir_fd = os.open(parts[0], trust._DIR_FLAGS)
+        except OSError as exc:
+            raise ConfigError(f"state file root cannot be opened safely: {exc}") from exc
+        _check_state_ancestor_dir(dir_fd, is_immediate_parent=(len(parents) == 0))
+        for idx, part in enumerate(parents):
+            try:
+                nxt = os.open(part, trust._DIR_FLAGS, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise ConfigError(f"state file ancestor cannot be opened safely: {exc}") from exc
+            os.close(dir_fd)
+            dir_fd = nxt
+            _check_state_ancestor_dir(dir_fd, is_immediate_parent=(idx == len(parents) - 1))
+        try:
+            file_fd = os.open(leaf, trust._FILE_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ConfigError(f"state file cannot be opened without following symlinks: {exc}") from exc
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+    try:
+        info = os.fstat(file_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigError("state file must be a regular file, not a symlink")
+        if info.st_uid != trust.effective_uid():
+            raise ConfigError("state file must be owned by current user")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            raise ConfigError(f"state file permissions must be 0600 (got {stat.S_IMODE(info.st_mode):04o})")
+    except BaseException:
+        os.close(file_fd)
+        raise
+    return file_fd, info
+
+
+def _read_fd_bounded(fd: int, before: os.stat_result, limit: int) -> bytes:
+    """Read up to `limit` bytes directly from the validated descriptor and verify its snapshot."""
+    try:
+        if before.st_size > limit:
+            raise ConfigError(f"state file exceeds {limit} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65_536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise ConfigError(f"state file exceeds {limit} bytes")
+        after = os.fstat(fd)
+    except ConfigError:
+        raise
+    except OSError as exc:
+        raise ConfigError(f"state file is unreadable or malformed: {exc}") from exc
+    finally:
+        os.close(fd)
+    if trust._snapshot(before) != trust._snapshot(after) or total != before.st_size:
+        raise ConfigError("state file changed while it was being read")
+    return b"".join(chunks)
+
+
+def read_state(path: Path) -> StageState | None:
+    opened = _open_trusted_state_file(path)
+    if opened is None:
+        return None
+    fd, before = opened
+    raw = _read_fd_bounded(fd, before, STATE_MAX_BYTES)
+    try:
         data = bounded.loads(raw, limit=STATE_MAX_BYTES)
     except (OSError, ValueError, UnicodeError) as exc:
         raise ConfigError(f"state file is unreadable or malformed: {exc}") from exc
@@ -341,26 +432,27 @@ def inspect_live_dir(
 
 def scan_live_stage_dirs(
     images_root: Path, expected_uid: int, expected_gid: int | None
-) -> tuple[list[Path], bool, bool]:
+) -> tuple[list[Path], bool, str | None]:
     """Read-only scan of direct subdirectories under images_root for mode-2770 user:group directories.
 
-    Returns (matches, truncated, scan_error). Never follows symlinks. `scan_error` is True when
-    images_root cannot be listed (e.g., PermissionError on a 0711 traverse-only root), any entry
-    fails `stat()`, or inspection fails with an OSError other than FileNotFoundError on images_root.
+    Returns (matches, truncated, scan_error). Never follows symlinks. `scan_error` is None on a
+    clean scan, "unreadable_root" when images_root cannot be inspected or listed (e.g.,
+    PermissionError on a 0711 traverse-only root), or "stat_failed" when an individual child
+    entry fails `stat()`.
     """
     if expected_gid is None:
-        return [], False, False
+        return [], False, None
     try:
         root_st = os.lstat(images_root)
     except FileNotFoundError:
-        return [], False, False
+        return [], False, None
     except OSError:
-        return [], False, True
+        return [], False, "unreadable_root"
     if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
-        return [], False, False
+        return [], False, None
     found: list[Path] = []
     truncated = False
-    scan_error = False
+    scan_error: str | None = None
     try:
         with os.scandir(images_root) as entries:
             for count, entry in enumerate(entries):
@@ -370,7 +462,7 @@ def scan_live_stage_dirs(
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError:
-                    scan_error = True
+                    scan_error = "stat_failed"
                     continue
                 if (
                     not stat.S_ISLNK(st.st_mode)
@@ -381,9 +473,11 @@ def scan_live_stage_dirs(
                 ):
                     found.append(Path(entry.path))
     except FileNotFoundError:
-        return [], False, False
+        if found or scan_error is not None:
+            return sorted(found), truncated, scan_error or "unreadable_root"
+        return [], False, None
     except OSError:
-        return [], False, True
+        return sorted(found), truncated, "unreadable_root"
     return sorted(found), truncated, scan_error
 
 
@@ -927,9 +1021,15 @@ def run_status(
     live = inspect_live_dir(target_dir, root, owner_uid, group_gid)
     scanned, truncated, scan_error = scan_live_stage_dirs(root, owner_uid, group_gid)
     extra = [p for p in scanned if p != target_dir]
-    note_lines: tuple[str, ...] = (
-        ("note: images root not listable; checked configured stage dir only",) if scan_error else ()
-    )
+    if scan_error == "unreadable_root":
+        note_lines: tuple[str, ...] = ("note: images root not listable; checked configured stage dir only",)
+        indeterminate_reason = "images root not listable"
+    elif scan_error == "stat_failed":
+        note_lines = ("note: one or more sibling entries could not be inspected",)
+        indeterminate_reason = "one or more sibling entries could not be inspected"
+    else:
+        note_lines = ()
+        indeterminate_reason = ""
 
     if live.state in ("symlink", "not_dir", "mismatch", "unreadable"):
         return StageResult(
@@ -971,7 +1071,7 @@ def run_status(
         return StageResult(EXIT_OK, (enabled_reminder(all_enabled), *note_lines), True)
 
     if extra:
-        return StageResult(EXIT_OK, (enabled_reminder(extra),), True)
+        return StageResult(EXIT_OK, (enabled_reminder(extra), *note_lines), True)
 
     if truncated:
         return StageResult(EXIT_DRIFT, ("KVM staging: MISMATCH (images root scan truncated)",), False)
@@ -979,7 +1079,7 @@ def run_status(
     if scan_error:
         return StageResult(
             EXIT_OK,
-            (f"KVM staging: disabled for {target_dir} (indeterminate for other subdirs: images root not listable)",),
+            (f"KVM staging: disabled for {target_dir} (indeterminate for other subdirs: {indeterminate_reason})",),
             False,
         )
 
