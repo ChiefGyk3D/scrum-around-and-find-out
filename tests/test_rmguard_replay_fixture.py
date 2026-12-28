@@ -29,7 +29,7 @@ rmguard_replay = load_tool("rmguard_replay")
 
 FIXTURE_DIR = ROOT / "tests" / "data" / "rmguard_replay"
 FAKE_HOME = "/home/dev"
-FIXTURE_FLOOR = 13  # lines in the fixture; the same number is pinned in tools/guard_fix_gate.json
+FIXTURE_FLOOR = 15  # lines in the fixture; the same number is pinned in tools/guard_fix_gate.json
 
 # Private-looking text that must never be committed in a fixture. Each entry is (name, pattern).
 PRIVATE = {
@@ -92,7 +92,16 @@ def test_replay_counts_and_blocks_over_the_fixture(
     for name in list(os.environ):
         if name.startswith("GIT_") or name in {"EDITOR", "VISUAL", "PAGER", "SSH_ASKPASS"}:
             monkeypatch.delenv(name)
+    monkeypatch.setenv("GIT_PAGER", "cat")
+    monkeypatch.setenv("PAGER", "cat")
+    monkeypatch.setenv("GIT_EDITOR", "false")
     (home / ".local/share/example-dev/agents/worker-a/.git").mkdir(parents=True)
+    nested_hooks = home / ".local/share/example-dev/agents/worker-d/repo/.git/hooks"
+    nested_hooks.mkdir(parents=True)
+    hook = nested_hooks / "pre-commit"
+    hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hook.chmod(0o755)
+    (home / ".local/share/example-dev/agents/worker-d/repo/sub").mkdir(parents=True)
     projects = home / "projects"
     for path in fixture_files():
         copy = projects / path.relative_to(FIXTURE_DIR)
@@ -101,11 +110,13 @@ def test_replay_counts_and_blocks_over_the_fixture(
 
     assert rmguard_replay.main(["--projects", str(projects)]) == 0
     out = capsys.readouterr().out
-    assert "total Bash commands: 10\n" in out
-    assert "evaluated (a delete word, a character that can build one, or a zone): 8\n" in out
-    assert "blocked: 5 (5 distinct)\n" in out
+    assert "total Bash commands: 12\n" in out
+    assert "evaluated (a delete word, a character that can build one, or a zone): 10\n" in out
+    assert "blocked: 6 (6 distinct)\n" in out
     assert "switch -c feat/test" not in out
     assert "worktree add -b feat/new" not in out
+    assert "diff --stat" not in out
+    assert "branch -D feat/old" in out
     assert "worktree remove" in out
     assert "gpg.ssh.defaultKeyCommand" in out
     assert "internal errors: 0 " in out

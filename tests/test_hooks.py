@@ -3725,3 +3725,145 @@ def test_private_terms_config_error_fails_closed(tmp_path: Path, monkeypatch: py
         data_class="public",
     )
     assert safo_hooks.LOCAL_ONLY in malformed_verdict.rules and safo_hooks.decide(malformed_verdict, "warn") == "deny"
+
+
+def test_session_message_appends_optional_kvm_and_allowlist_notices() -> None:
+    doc = parse_agents(agents_dict())
+    base = safo_hooks.session_message(doc, {"reachable": True})
+    assert "KVM staging:" not in base
+    assert "Antigravity allowlist drift:" not in base
+
+    with_notices = safo_hooks.session_message(
+        doc,
+        {"reachable": True},
+        kvm_reminder=(
+            "KVM staging: ENABLED (/var/lib/libvirt/images/demo) -- "
+            "run 'safo kvm-stage disable' when KVM testing is done."
+        ),
+        allowlist_notice=(
+            "Antigravity allowlist drift: missing work-dir entries for demo-repo -- run 'safo agy-sync --apply'."
+        ),
+    )
+    assert with_notices.startswith(base + " ")
+    assert "KVM staging: ENABLED (/var/lib/libvirt/images/demo)" in with_notices
+    assert "Antigravity allowlist drift: missing work-dir entries for demo-repo" in with_notices
+    assert "\n" not in with_notices
+
+
+def test_hooks_probe_emits_kvm_stage_and_allowlist_notices(_private_home: Path, tmp_path: Path) -> None:
+    import grp
+
+    from safo import kvm_stage
+
+    gid = os.getegid()
+    group = grp.getgrgid(gid).gr_name
+    images_root = tmp_path / "libvirt-images"
+    images_root.mkdir()
+    stage_dir = images_root / "demo-stage"
+    stage_dir.mkdir()
+    os.chmod(stage_dir, kvm_stage.ENABLED_MODE)
+
+    agy_settings = _private_home / ".gemini" / "antigravity-cli" / "settings.json"
+    agy_settings.parent.mkdir(parents=True, exist_ok=True)
+    agy_settings.write_text(json.dumps({"permissions": {"allow": []}}) + "\n", encoding="utf-8")
+    os.chmod(agy_settings, 0o600)
+
+    data = agents_dict()
+    data["hooks"] = {"tracking_repos": ["example-org/demo-repo"]}
+    agents_file = _private_home / "agents-with-tracking.yaml"
+    agents_file.write_text(yaml.safe_dump(data), encoding="utf-8")
+    os.chmod(agents_file, 0o600)
+
+    out = io.StringIO()
+    env = {
+        "HOME": str(_private_home),
+        "PATH": "",
+        kvm_stage.ENV_IMAGES_ROOT: str(images_root),
+        kvm_stage.ENV_GROUP: group,
+    }
+    code = main(
+        ["hooks", "probe", "--agents", str(agents_file)],
+        env=env,
+        out=out,
+        err=io.StringIO(),
+        now=NOW,
+        stdin=io.StringIO(SESSION_START),
+    )
+    assert code == 0
+    context = json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"]
+    assert f"KVM staging: ENABLED ({stage_dir}) -- run 'safo kvm-stage disable' when KVM testing is done." in context
+    assert "Antigravity allowlist drift: missing work-dir entries for demo-repo" in context
+
+
+def test_hooks_probe_emits_kvm_mismatch_and_stays_clean_when_settings_absent(
+    _private_home: Path, tmp_path: Path
+) -> None:
+    import grp
+    import pwd
+
+    from safo import kvm_stage
+
+    gid = os.getegid()
+    group = grp.getgrgid(gid).gr_name
+    user = pwd.getpwuid(os.geteuid()).pw_name
+    images_root = tmp_path / "libvirt-images"
+    images_root.mkdir()
+    missing_stage = images_root / "missing-stage"
+
+    state_file = _private_home / ".local" / "state" / "safo" / "kvm-stage.json"
+    kvm_stage.write_state(
+        state_file,
+        kvm_stage.StageState(1, True, str(missing_stage), str(images_root), group, user, "2026-12-28T06:00:00Z"),
+    )
+
+    data = agents_dict()
+    data["hooks"] = {"tracking_repos": ["example-org/demo-repo"]}
+    agents_file = _private_home / "agents-with-tracking.yaml"
+    agents_file.write_text(yaml.safe_dump(data), encoding="utf-8")
+    os.chmod(agents_file, 0o600)
+
+    # settings.json is absent (simulating sandbox-hidden or unconfigured Antigravity CLI)
+    out = io.StringIO()
+    env = {
+        "HOME": str(_private_home),
+        "PATH": "",
+        kvm_stage.ENV_IMAGES_ROOT: str(images_root),
+        kvm_stage.ENV_GROUP: group,
+        kvm_stage.ENV_STATE_FILE: str(state_file),
+    }
+    code = main(
+        ["hooks", "probe", "--agents", str(agents_file)],
+        env=env,
+        out=out,
+        err=io.StringIO(),
+        now=NOW,
+        stdin=io.StringIO(SESSION_START),
+    )
+    assert code == 0
+    context = json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"]
+    assert "KVM staging: MISMATCH" in context
+    assert "Antigravity allowlist drift:" not in context
+    assert "SAFO routing guard degraded" not in context
+
+    # Also verify unreadable settings.json (sandbox permission denied) stays clean.
+    agy_settings = _private_home / ".gemini" / "antigravity-cli" / "settings.json"
+    agy_settings.parent.mkdir(parents=True, exist_ok=True)
+    agy_settings.write_text(json.dumps({"permissions": {"allow": []}}) + "\n", encoding="utf-8")
+    os.chmod(agy_settings, 0o000)
+    try:
+        out2 = io.StringIO()
+        code2 = main(
+            ["hooks", "probe", "--agents", str(agents_file)],
+            env=env,
+            out=out2,
+            err=io.StringIO(),
+            now=NOW,
+            stdin=io.StringIO(SESSION_START),
+        )
+        assert code2 == 0
+        context2 = json.loads(out2.getvalue())["hookSpecificOutput"]["additionalContext"]
+        assert "KVM staging: MISMATCH" in context2
+        assert "Antigravity allowlist drift:" not in context2
+        assert "SAFO routing guard degraded" not in context2
+    finally:
+        os.chmod(agy_settings, 0o600)

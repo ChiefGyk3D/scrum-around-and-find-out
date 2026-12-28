@@ -59,3 +59,88 @@ def test_an_option_closed_by_a_code_span_backtick_is_prose(sentence: str) -> Non
 )
 def test_spliced_or_risk_options_stay_blocked(brief: str) -> None:
     assert GEMINI_PAID in _rules(brief)
+
+
+@pytest.mark.parametrize("prose", [True, False])
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        # Plan Section 0 item 8 exact failing patterns (#1261)
+        (
+            "3. `safo rmguard` (`rmguard.py`): allow benign ambient `GIT_PAGER=cat`/`PAGER=cat`/`GIT_EDITOR=false`, "
+            "resolve nested repo root inside `agents/<name>`, skip `git_hooks_ok` only for read-only "
+            "`status`/`diff`/`rev-parse`/`log`/`branch` without `-c`/`--ext-diff`/`--output`"
+        ),
+        (
+            "4. `lead-text-guard`: bypass `gh --help`/`-h`/`help`; measure actual stdin heredoc length "
+            "for `--body-file - <<'EOF'` instead of placeholder `401`"
+        ),
+        'Reproduce with `rmguard.py` set literal `{"", "cat"}` / `<<\'EOF\'` / `--help`/`-h`',
+        'allow `{"", "cat"}` and `--help`/`-h`',
+        'allow `{"", "cat"}` in `rmguard.py` (no `--ext-diff`/`--output`)',
+        "strip quoted heredoc (`<<'EOF'`, `<<\"EOF\"`, `<<\\EOF`) on `--help`/`-h`",
+        "Use `--help`/`-h` or `--version`/`-v`.",
+        "check `--help`/`--version`, then `foo`",
+        "check `foo --bar`/`baz --qux` and `x`",
+        "check `a` and (`--foo`/`--bar`): done",
+        'Read `$HOME/notes.txt`, allow `{"", "cat"}`, and support `--help`/`-h`',
+    ],
+)
+def test_1261_slash_joined_codespan_options_are_prose(sentence: str, prose: bool) -> None:
+    rules = _rules(sentence, prose=prose)
+    assert GEMINI_PAID not in rules
+    assert GEMINI_MATERIAL not in rules
+
+
+@pytest.mark.parametrize(
+    "brief",
+    [
+        # Spliced options, expansions, and wildcards inside slash-joined spans MUST stay blocked
+        "`$BIN --pa`/`x`",
+        "(`$BIN --pa`/`x`)",
+        "allow `foo` and `$BIN --pa`/`-h`",
+        "allow `foo` and `sa{f,}o --pa`/`-h`",
+        "allow `foo` and `--help`/`--$OPT`",
+        "allow `foo` and `--help`/`--paid`",
+        "allow `foo` and `--help`/`--pa''id`",
+        r"allow `foo` and `--help`/`--pa\id`",
+        "allow `foo` and `--help`/`--pa{i,}d`",
+        "allow `foo` and `--help`/`--pa'x'd`",
+        'allow `foo` and `--help`/`--pa"x"d`',
+        "allow `foo` and `--$OPT`/`-h`",
+        "allow `foo` and `--pa''id`/`-h`",
+        r"allow `foo` and `--pa\id`/`-h`",
+        "allow `foo` and `--help`/`$(echo id)`",
+        "allow `foo` and `bar --baz`/`$BIN --qux`",
+        "allow `foo` and `bar --baz`/`qux --$OPT`",
+        "allow `foo` and `--help`/`-h`id",
+        "allow `foo` and `--help`/id",
+        "allow `foo` and `--help`/`-h",  # unclosed trailing code span
+        # D-1: multi-word 2nd span with glued paid suffix, 3rd span cmdsub, or glued non-punctuation suffix
+        "allow `foo` and `--pa`/`foo bar`paid_opt",
+        "allow `foo` and `--pa`/`foo bar`paid",
+        "$BIN `--help`/`foo bar`--paid",
+        "allow `foo` and `--help`/`foo bar`/`$(echo id)`",
+        "$BIN `--help`/`foo bar`/`$(echo --paid)`",
+        "allow `foo` and `--help`/`foo bar`id",
+        "allow `foo` and `--help`/`foo bar`/id",
+        # D-2: quote-spliced option in the first (head) span
+        "allow `foo` and `--pa'x'd`/`-h`",
+        'allow `foo` and `--pa"x"d`/`-h`',
+        "allow `foo` and `--pa'i'd`/`-h`",
+        "$BIN `--pa'i'd`/`-h`",
+        "`x` $BIN --pa`/`id`",  # not opened before --pa
+        r"echo \`; $BIN `--help`/`-h`",  # escaped backtick on line
+        # Real Gemini invocations beside slash-joined spans stay blocked
+        "allow `--help`/`-h` and run safo gemini paid --model m --prompt-file p.md\ngemini-material: public",
+        "allow `--help`/`-h` and run safo-gemini ask --paid --model m\ngemini-material: public",
+    ],
+)
+def test_1261_slash_codespan_bypasses_stay_blocked(brief: str) -> None:
+    assert GEMINI_PAID in _rules(brief, prose=True)
+
+
+def test_1261_free_gemini_without_public_material_stays_blocked_beside_slash_spans() -> None:
+    brief = "allow `--help`/`-h` and run safo gemini ask --model m --prompt-file p.md"
+    assert GEMINI_MATERIAL in _rules(brief, prose=True)
+    assert GEMINI_MATERIAL in _rules(brief, prose=False)

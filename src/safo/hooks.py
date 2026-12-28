@@ -486,6 +486,8 @@ def session_message(
     state: dict[str, Any],
     runner: str = RUNNER_NA,
     runner_backends: Sequence[str] = (),
+    kvm_reminder: str = "",
+    allowlist_notice: str = "",
 ) -> str:
     """The one line the session starts with: whether the local LLM and the runner are there, and what the briefs must
     then say. A thing not seen is reported to the owner with four choices; a hook line never approves a workaround."""
@@ -512,7 +514,12 @@ def session_message(
         _, routing = routing_health.current_routing_status()
     except Exception:
         routing = "ROUTING FAIL: the routing check itself failed to run"
-    return f"{prefix} {routing}"
+    parts = [f"{prefix} {routing}"]
+    for notice in (kvm_reminder, allowlist_notice):
+        cleaned = " ".join(notice.split())
+        if cleaned:
+            parts.append(cleaned)
+    return " ".join(parts)
 
 
 def session_output(message: str) -> str:

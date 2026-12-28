@@ -1156,6 +1156,7 @@ GLOBAL_VALUE_OPTIONS = ("--board", "--gh-user")  # the top-level options that ta
 # compares this tuple with load_all().
 TOP_LEVEL_COMMANDS = (
     "agents-status",
+    "agy-sync",
     "approve",
     "audit",
     "bootstrap",
@@ -1168,6 +1169,7 @@ TOP_LEVEL_COMMANDS = (
     "hooks",
     "idlealarm",
     "kind",
+    "kvm-stage",
     "lead-curve",
     "local",
     "merge",
@@ -1371,7 +1373,32 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
         code = "state-write"
         prune_state(folder, ctx.now.timestamp())
         runner_state, runner_backends = probe_runner_detail(ctx.env)
-        message = session_message(doc, state, runner_state, runner_backends)
+        kvm_reminder = ""
+        try:
+            from safo import kvm_stage
+
+            kvm_reminder = kvm_stage.session_reminder(ctx.env)
+        except Exception:
+            kvm_reminder = "KVM staging: MISMATCH (probe check failed) -- inspect 'safo kvm-stage status'."
+        allowlist_notice = ""
+        try:
+            from safo import agysync
+
+            allowlist_notice = agysync.missing_allowlist_notice(
+                agysync.default_settings_path(ctx.home),
+                doc.hooks.tracking_repos,
+                ctx.home,
+            )
+        except Exception:
+            allowlist_notice = ""
+        message = session_message(
+            doc,
+            state,
+            runner_state,
+            runner_backends,
+            kvm_reminder=kvm_reminder,
+            allowlist_notice=allowlist_notice,
+        )
         if start_warning:
             response = json.loads(session_output(f"{message} {start_warning}"))
             response["systemMessage"] = start_warning
