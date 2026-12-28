@@ -468,3 +468,8 @@ def test_repo_public_brand_assets_requires_bool_and_defaults_false() -> None:
         d["repos"]["acme/site"]["public_brand_assets"] = bad
         with pytest.raises(ConfigError, match=r"repos\.acme/site\.public_brand_assets: expected true or false"):
             parse_agents(d)
+    d["repos"]["acme/site"] = {"stage": "development", "data_class": "sensitive", "public_brand_assets": True}
+    with pytest.raises(
+        ConfigError, match=r"repos\.acme/site\.public_brand_assets: cannot be enabled on a sensitive repository"
+    ):
+        parse_agents(d)

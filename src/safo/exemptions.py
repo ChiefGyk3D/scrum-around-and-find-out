@@ -2205,7 +2205,10 @@ def _loose_command(command: str) -> str:
     return re.sub(r"/(?:\.?/)+", "/", loose)
 
 
-_LINK_CMD = re.compile(r"(?<![\w.-])(?:ln|symlink)(?![\w-])")
+_LINK_CMD = re.compile(
+    r"(?<![\w.-])(?:ln|symlink|tar|unzip|rsync|mount)(?![\w-])"
+    r"|(?<![\w.-])cp\b[^\n;|&]*(?:\s-[A-Za-z]*s\b|\s--symbolic-link\b)"
+)
 # Strictly literal, single-token paths under `/tmp/<subdir>/...` with no parent traversal, expansions, quotes or globs.
 _ISOLATED_TMP_TOKEN = re.compile(
     r"(?P<prefix>(?:^|[\s;&|<>()=]))"
@@ -2240,15 +2243,43 @@ def _tmp_isolation_safe(files: list[Path], folder: Path | None, home: str) -> bo
     return all(path.is_absolute() and not _path_under_tmp(path) for path in (*files, folder, folder.parent))
 
 
+def _existing_tmp_components_safe(parts: list[str], tmp_real: str) -> bool:
+    """Walk every existing prefix under `/tmp` without following symlinks; fail closed on any symlink or escape."""
+    tmp_real_prefix = tmp_real.rstrip("/") + "/"
+    current = Path(_TMP_ROOT)
+    for part in parts[2:]:
+        if not part:
+            continue
+        current = current / part
+        try:
+            if not os.path.lexists(current):
+                return True
+            if os.path.islink(current):
+                return False
+            resolved = os.path.realpath(current)
+        except (OSError, ValueError):
+            return False
+        if not resolved.startswith(tmp_real_prefix):
+            return False
+    return True
+
+
 def _mask_isolated_tmp_paths(command: str) -> str:
-    """Replace literal `/tmp/<subdir>/...` tokens (no `..`, no expansions, no globs) with a neutral placeholder
-    so unit/runtime tests exercising temporary copies under `/tmp` do not trip protected-name or `.config/safo` checks
-    while real config paths, `XDG_CONFIG_HOME`, `SAFO_EXEMPTIONS`, and traversals remain untouched."""
+    """Replace literal `/tmp/<subdir>/...` tokens (no `..`, no expansions, no globs, no on-disk symlinks) with a
+    neutral placeholder so unit/runtime tests exercising temporary copies under `/tmp` do not trip protected-name or
+    `.config/safo` checks while real config paths, `XDG_CONFIG_HOME`, `SAFO_EXEMPTIONS`, symlinks, and traversals
+    remain untouched."""
+    try:
+        tmp_real = os.path.realpath(_TMP_ROOT)
+    except (OSError, ValueError):
+        return command
 
     def replace(match: re.Match[str]) -> str:
         path = match.group("path")
         parts = path.split("/")
         if len(parts) < 4 or parts[2] in ("", ".", "..") or any(part == ".." for part in parts):
+            return match.group(0)
+        if not _existing_tmp_components_safe(parts, tmp_real):
             return match.group(0)
         q = match.group("q")
         return f"{match.group('prefix')}{q}{_TMP_PREFIX}{parts[2]}/__tmp_copy__{q}"

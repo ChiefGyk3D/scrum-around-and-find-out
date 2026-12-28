@@ -4160,7 +4160,7 @@ def test_session_probe_with_tracking_exemption_reports_unbound_policy_without_gr
     [
         "image-generator: render public hero banner PNG",
         "image generation: website header artwork",
-        "visual: raster asset composition for public landing page",
+        "visual assets: raster asset composition for public landing page",
         "binary/visual image generation with Nano Banana",
         "pillow/raster asset composition for social card",
         "raster asset composition with Pillow",
@@ -4191,6 +4191,8 @@ def test_1298_image_generation_local_llm_na_reasons_are_accepted(tmp_path: Path,
     [
         "image-generator",
         "visual",
+        "visual summary of logs",
+        "visual: summary of logs",
         "image-generator: faster",
         "visual: stuff",
         "image-generator: no reason",
@@ -4298,6 +4300,27 @@ def test_1298_public_brand_assets_trusted_classification_for_image_generator_onl
         data_class="private",
     )
     assert safo_hooks.LOCAL_ONLY in cli_private.rules
+    # Defense in depth: even a programmatically constructed sensitive RepoSetting cannot be upgraded.
+    import dataclasses
+
+    from safo.agentsfile import RepoSetting
+
+    sens_doc = dataclasses.replace(
+        doc,
+        repos=(
+            *doc.repos,
+            RepoSetting("test/brand-sens", "development", data_class="sensitive", public_brand_assets=True),
+        ),
+    )
+    sens = safo_hooks.check_dispatch(
+        sens_doc,
+        {"model": "gemini-4-neon-high", "subagent_type": "image-generator", "prompt": prompt},
+        True,
+        resolve=lambda ref: "open",
+        repo=lambda: "test/brand-sens",
+        client=safo_hooks.ANTIGRAVITY_CLIENT,
+    )
+    assert safo_hooks.LOCAL_ONLY in sens.rules
 
 
 def test_1298_public_repo_research_and_self_subagents_resolve_without_false_local_only(tmp_path: Path) -> None:

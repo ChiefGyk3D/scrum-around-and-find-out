@@ -1039,7 +1039,8 @@ _LOCAL_REASON = re.compile(
     r"(?:code|implementation|security|architecture|spec(?:ification)?|copy|state-change|credentials|"
     r"exact-owner-text|tiny|mechanical|(?:a[ \t]+)?(?:one-line[ \t]+)?(?:rename|tiny edit)|"
     r"independent[ \t]+code[ \t]+review|unit test|test scripts|read-only local inspection|"
-    r"image-generator|image[ \t]+generation|(?:binary[/-])?visual(?:[ \t]+(?:image[ \t]+generation|assets?|artwork))?|"
+    r"image-generator|image[ \t]+generation|"
+    r"(?:binary[/-]visual|visual[ \t]+(?:image[ \t]+generation|assets?|artwork|graphics?|illustrations?))|"
     r"nano[ \t]+banana|pillow(?:/raster)?(?:[ \t]+(?:asset|image|artwork)(?:[ \t]+composition)?)?|"
     r"raster[ \t]+(?:asset|image|artwork)(?:[ \t]+composition)?)\b",
     re.ASCII,
@@ -1325,7 +1326,7 @@ def check_dispatch(
     na, direct = _local_reason(note.lower()) if note.partition(":")[0].isascii() else (False, False)
     bound_repo = _canonical_repo(repo())
     trusted_class = _data_class_label(_trusted_data_class(doc, bound_repo, data_class))
-    if trusted_class not in CLOUD_DATA_CLASSES and _approved_public_brand_asset_dispatch(
+    if trusted_class == "private" and _approved_public_brand_asset_dispatch(
         doc, bound_repo, client, tool_input, data_class
     ):
         trusted_class = "public"

@@ -1962,6 +1962,10 @@ def test_1298_isolated_tmp_test_copies_are_allowed(command: str) -> None:
         "cp /tmp/test-123/exemptions.yaml ~/.config/safo/exemptions.yaml",
         "rm /tmp/test-123/exemptions.yaml; rm ~/.config/safo/exemptions.state",
         "ln -s ~/.config/safo /tmp/test-123 && rm /tmp/test-123/exemptions.state",
+        "cp -s ~/.config /tmp/x/c && truncate -s 0 /tmp/x/c/safo/exemptions.yaml",
+        "cp -as /foo /tmp/x/c && rm /tmp/x/c/safo/exemptions.yaml",
+        "cp --symbolic-link /foo /tmp/x/c && rm /tmp/x/c/safo/exemptions.yaml",
+        "tar -xf evil.tar -C /tmp/x && rm /tmp/x/.config/safo/exemptions.yaml",
         "rm /tmp/test-123/exempt'ions'.state",
         "cd /tmp/test-123 && rm exemptions.state",
         "python3 -c 'import os; os.unlink(\"/tmp/test-123/exemptions.state\")'",
@@ -1970,6 +1974,19 @@ def test_1298_isolated_tmp_test_copies_are_allowed(command: str) -> None:
 )
 def test_1298_tmp_narrowing_keeps_real_config_and_bypasses_blocked(command: str) -> None:
     assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+def test_1298_tmp_narrowing_refuses_preexisting_symlink_under_tmp() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="safo-1298-sym-") as d:
+        link = Path(d) / "cfg"
+        link.symlink_to("/home/owner/.config")
+        assert exemptions.writes_exemptions(call("Bash", command=f"echo evil > {link}/safo/exemptions.yaml"), HOME)
+        assert exemptions.writes_exemptions(call("Bash", command=f"rm {link}/safo/exemptions.state"), HOME)
+        plain = Path(d) / "real"
+        plain.mkdir()
+        assert not exemptions.writes_exemptions(call("Bash", command=f"rm {plain}/exemptions.yaml"), HOME)
 
 
 def test_1298_tmp_narrowing_fails_closed_when_protected_paths_live_in_tmp() -> None:

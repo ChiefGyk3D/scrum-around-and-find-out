@@ -725,6 +725,8 @@ def _repos(r: Reader, value: object) -> tuple[RepoSetting, ...]:
         public_brand_assets = m.get("public_brand_assets", False)
         if not isinstance(public_brand_assets, bool):
             raise r.fail(f"{path}.public_brand_assets", "expected true or false")
+        if public_brand_assets and data_class == "sensitive":
+            raise r.fail(f"{path}.public_brand_assets", "cannot be enabled on a sensitive repository")
         out.append(RepoSetting(name, stage, gate, True, app_id, data_class, public_brand_assets))
     return tuple(out)
 

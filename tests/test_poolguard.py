@@ -2467,8 +2467,9 @@ def test_1299_quoted_heredoc_bodies_are_stripped_before_launcher_scan(command: s
 @pytest.mark.parametrize(
     "command",
     [
-        # Trailing launcher command after closing delimiter MUST still be caught
+        # Trailing launcher or script execution after closing delimiter MUST fail closed
         "cat > /tmp/notes.md <<'EOF'\nharmless\nEOF\nsafo-codex-run --class implementer",
+        "cat > /tmp/run.sh <<'EOF'\nsafo-codex-run --class implementer\nEOF\nbash /tmp/run.sh",
         # Unquoted heredoc expands $(...) -> MUST fail closed
         "cat > /tmp/notes.md <<EOF\n$(safo-codex-run --class implementer)\nEOF",
         "gh issue create --title x --body-file - <<EOF\n$(safo-codex-run --class implementer)\nEOF",

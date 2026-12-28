@@ -1686,9 +1686,8 @@ def _strip_quoted_heredoc_body(command: str) -> str:
             break
     if end is None:
         return command
-    trailing = lines[end + 1 :]
-    if any(line.strip(" \t") != "" for line in trailing):
-        return "\n".join([outer, *trailing])
+    if any(line.strip(" \t") != "" for line in lines[end + 1 :]):
+        return command
     return outer
 
 
