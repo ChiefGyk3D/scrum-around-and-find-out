@@ -20,13 +20,13 @@ any earlier PRs in the queue that are already merged), it stops and prints the e
 safo merge <PR> --repo <OWNER/REPO> --head <40-char-sha>
 ```
 
-The `--merge-dev` flag is opt-in and merges sequentially (via `safo.leadmerge.merge`, squash, `--match-head-commit`,
+The `--merge-dev` flag is opt-in and merges sequentially (via `src/safo/leadmerge.py`, squash, `--match-head-commit`,
 read-back verified, never `--admin` or `--auto`) **only** when every condition holds:
 
 1. The repository is explicitly marked `stage: development` in the owner's fixed `~/.config/safo/agents.yaml` (unlisted
    repositories are production and refuse with exit 10).
 2. `data_class` is not `public` in `agents.yaml`.
-3. GitHub's live pull request API reports `base.repo.private == true`.
+3. GitHub's live pull request API reports `private == true` on the base repository.
 
 Any production or public repository refuses `--merge-dev` without calling `gh pr merge`.
 
@@ -40,7 +40,7 @@ Any production or public repository refuses `--merge-dev` without calling `gh pr
 3. **CI gate and mergeability:** waits boundedly (`--wait`, 0 to 3600 seconds, hard deadline `--wait + 60s`, 15-second
    interval) until the repo's configured gate check (default `CI green`, app-pinned when `gate_app_id` is set) concludes
    `success` on the exact 40-char head SHA and GitHub reports `mergeable == true` and `mergeable_state == "clean"`.
-4. **Unresolved review threads:** calls `safo.threads.fetch_threads` (including outdated threads, paginated). Any
+4. **Unresolved review threads:** calls `fetch_threads` in `src/safo/threads.py` (including outdated threads, paginated). Any
    unresolved thread refuses with exit 17.
 5. **Daybreak review gate (`safo-review-gate`):** reads the head commit's tree SHA from GitHub and verifies a matching
    `S1`/`S2` receipt bound to `(head_sha, tree_hash)` in `~/.local/state/safo/review-receipts/` against

@@ -14,7 +14,7 @@ safo revert-proof [--repo DIR] [--base REF] [--head REF] [--commit SHA]
 ## How it works
 
 1. Resolves `--head` (default `HEAD`) and either the merge-base with `--base` (default `origin/main`) or the parent of
-   `--commit` via `safo.safegit` (so untrusted repository config cannot run hooks, filters, or monitors).
+   `--commit` via `src/safo/safegit.py` (so untrusted repository config cannot run hooks, filters, or monitors).
 2. Identifies production files to revert:
    - With `--target PATH` (repeatable): verifies each target changed in the selected range and reverts only those files.
    - Without `--target`: automatically selects every changed non-test file while keeping test files (`tests/`, `test/`,
@@ -51,7 +51,7 @@ safo revert-proof [--repo DIR] [--base REF] [--head REF] [--commit SHA]
 - **Confidentiality:** Runs tests with a minimal allowlisted environment (zero ambient tokens) inside a private `0o700`
   worktree root.
 - **Integrity:** Mechanically proves tests fail without the production fix, pins `PYTHONPATH` to the throwaway worktree,
-  rejects vacuous pytest exits (3/4/5), and runs all git commands through `safo.safegit`.
+  rejects vacuous pytest exits (3/4/5), and runs all git commands through `src/safo/safegit.py`.
 - **Availability:** Never mutates the caller's checkout, bounds test runtime with `--timeout` and process-group kill,
   and unconditionally cleans up throwaway worktrees.
 
