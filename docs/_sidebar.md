@@ -119,6 +119,7 @@
 - [Brief scan](brief-scan.md)
 - [Instruction scan](instruction-scan.md)
 - [Pre-clone check](precheck.md)
+- [Tools and registry](tools.md)
 - [Git on an untrusted checkout](git-hardening.md)
 
 ## Practice
