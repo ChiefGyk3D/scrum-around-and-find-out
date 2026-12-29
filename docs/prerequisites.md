@@ -10,7 +10,8 @@ maintainer's machine reported on 2026-10-29, not requirements.
 ## The presence check
 
 Doctor checks the three Antigravity executables on PATH without running them. It looks for a `safo-agy-hook`
-handler in `~/.gemini/config/hooks.json` and an absolute `agy` path in `~/.config/safo/agy-run.json`. The latter
+handler in `~/.gemini/antigravity-cli/hooks.json` (falling back to `~/.gemini/config/hooks.json`) and an absolute
+`agy` path in `~/.config/safo/agy-run.json`. The latter
 must be a regular file owned by the effective user with mode 0600 and one link. These checks are optional.
 Doctor reports only status and does not verify the configured binary.
 
@@ -29,7 +30,7 @@ It probes the resolved regular executable only when the file and all directories
 by root or the current user. Other users cannot have write access. Group write is accepted only for the
 current user's own files or directories in their verified private group. `llm-local` is a maintainer's wrapper with
 no version flag we may call, so it is checked for presence only and never run. Plugins and packs are read from
-`~/.claude/plugins/installed_plugins.json` and `~/.claude/skills/`; nothing there is executed.
+`~/.claude/plugins/installed_plugins.json` and `~/.agents/skills/` (falling back to `~/.claude/skills/`); nothing there is executed.
 
 A configured `safo local` route also satisfies the `llm-local` check. Doctor does not contact the model.
 
@@ -66,9 +67,17 @@ To rehearse a machine without the binary, run pytest with `SAFO_TEST_NO_SSH_KEYG
 | `codex` | optional | 0.164.0 | 0.164.0 | inferred. SAFO reads Codex's own session files and never runs it. 0.164.0 is the maintainer's recorded floor for the `--cyber-access-program` flag used for security reviews (see [Claude Code plugins](plugins.md)); older builds ignore that flag. Not found in a vendor release note |
 | `claude` | optional | none | 2.1.312 | inferred. `safo hooks` installs a `SessionStart` and a `PreToolUse` hook into Claude Code's `settings.json`; no first version that has both was looked up |
 | `agy` | optional | none | presence only | Antigravity CLI |
+| `safo` | optional | none | 0.2.0 | Installed SAFO CLI version (`safo --version`); compares against this package's `__version__` to surface older installs |
 | `safo-agy-hook` | optional | none | presence only | Antigravity hook adapter |
 | `safo-agy-run` | optional | none | presence only | Antigravity worker launcher |
 | `llm-local` | optional | none | present | The maintainer's wrapper over the Ollama box (not published with SAFO). Briefs may name it as the local step. Presence only |
+| `git-bouncer` | optional | none | presence only | Pre-clone repository scanner used with `safo-clone-guard` (`precheck.py`). Presence only |
+| `podman` | optional | none | 5.x | Rootless container runtime for Tier-2 worker isolation (`safo-podman-check`) |
+| `bwrap` | optional | none | 0.12.0 | Bubblewrap sandbox used by `safo-mcp-wrap` and broker rehearsals |
+| `ruff` | optional | none | 0.16.8 | Python linter and formatter used by local verification gates |
+| `mypy` | optional | none | 1.x | Static type checker used by local verification gates |
+| `shellcheck` | optional | none | 0.10.0 | Shell script static analyzer used by local verification gates |
+| `ssh-keygen` | optional | none | presence only | OpenSSH signing tool for hardware-key approvals and signed release tags (no `--version` flag; presence only) |
 
 Two more version facts that are not checked by `doctor`: `gh agent-task` (used by the Copilot meter) needs gh 2.80.0
 (verified: cli/cli release v2.80.0 introduces the `agent-task` command set; SAFO's own message in `safo agents-status` says

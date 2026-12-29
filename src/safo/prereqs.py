@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from safo import trust
+from safo import __version__, trust
 from safo.bounded import loads, read_bounded
 from safo.guardlog import config_dir
 
@@ -50,9 +50,17 @@ TOOLS: tuple[Tool, ...] = (
     Tool("codex", False, (0, 164, 0)),
     Tool("claude", False, None),
     Tool("agy", False, None, probe=False),
+    Tool("safo", False, None),
     Tool("safo-agy-hook", False, None, probe=False),
     Tool("safo-agy-run", False, None, probe=False),
     Tool("llm-local", False, None, probe=False),
+    Tool("git-bouncer", False, None, probe=False),
+    Tool("podman", False, None),
+    Tool("bwrap", False, None),
+    Tool("ruff", False, None),
+    Tool("mypy", False, None),
+    Tool("shellcheck", False, None),
+    Tool("ssh-keygen", False, None, probe=False),
 )
 
 PLUGINS = (
@@ -169,6 +177,12 @@ def check_tool(tool: Tool, env: Mapping[str, str], run: Callable[..., Any] = sub
         return Result(tool.name, "unreadable", tool.required, minimum=tool.minimum)
     if tool.minimum is not None and version < tool.minimum:
         return Result(tool.name, "too old", tool.required, version, tool.minimum)
+    if tool.name == "safo":
+        expected = parse_version(__version__)
+        if expected is not None and version < expected:
+            return Result(tool.name, "too old", tool.required, version, expected, note=f"package is {dotted(expected)}")
+        if expected is not None and version != expected:
+            return Result(tool.name, "present", tool.required, version, note=f"package is {dotted(expected)}")
     return Result(tool.name, "present", tool.required, version, tool.minimum)
 
 
@@ -260,9 +274,19 @@ def check_extras(home: Path | None) -> list[Result]:
     if home is None:
         results.extend(Result(name, "missing", False) for name in ("hooks.json", "agy-run.json"))
     else:
-        results.append(_agy_hooks(home / ".gemini/config/hooks.json"))
+        primary_hooks = home / ".gemini/antigravity-cli/hooks.json"
+        legacy_hooks = home / ".gemini/config/hooks.json"
+        hooks_path = (
+            primary_hooks if os.path.lexists(primary_hooks) or not os.path.lexists(legacy_hooks) else legacy_hooks
+        )
+        results.append(_agy_hooks(hooks_path))
         results.append(_agy_config(home / ".config/safo/agy-run.json"))
     for pack in PACKS:
-        skill = home / ".claude" / "skills" / pack / "SKILL.md" if home is not None else None
-        results.append(Result(pack, "present" if skill is not None and skill.is_file() else "missing", False))
+        if home is None:
+            present = False
+        else:
+            primary_skill = home / ".agents" / "skills" / pack / "SKILL.md"
+            legacy_skill = home / ".claude" / "skills" / pack / "SKILL.md"
+            present = primary_skill.is_file() or legacy_skill.is_file()
+        results.append(Result(pack, "present" if present else "missing", False))
     return results

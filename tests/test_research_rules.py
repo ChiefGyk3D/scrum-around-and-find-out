@@ -191,6 +191,26 @@ def test_the_new_rules_are_counted_by_the_status_summary(_private_home: Path, ag
     assert "research-route 1" in hooks("status", home=_private_home)[1]
 
 
+@pytest.mark.parametrize("kind", ["self", "research"])
+def test_1299_antigravity_search_types_are_client_scoped(tmp_path: Path, kind: str) -> None:
+    from safo import hooks as dispatch_hooks
+
+    doc = load_agents(agents_file(tmp_path / "agents.yaml"))
+    prompt = TUXEDO + "\n" + LADDER
+    assert dispatch_hooks.research_findings(doc.hooks, prompt, kind, client=dispatch_hooks.ANTIGRAVITY_CLIENT) == []
+    claude_rules = [rule for rule, _ in dispatch_hooks.research_findings(doc.hooks, prompt, kind, client="claude-code")]
+    assert claude_rules == [dispatch_hooks.RESEARCH_ROUTE]
+    # Explicit search_types override in agents.yaml still controls all clients.
+    custom = load_agents(agents_file(tmp_path / "custom.yaml", research={"search_types": ["oracle-agent"]}))
+    custom_rules = [
+        rule
+        for rule, _ in dispatch_hooks.research_findings(
+            custom.hooks, prompt, kind, client=dispatch_hooks.ANTIGRAVITY_CLIENT
+        )
+    ]
+    assert custom_rules == [dispatch_hooks.RESEARCH_ROUTE]
+
+
 @pytest.fixture(autouse=True)
 def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     from safo.modes import hooks as guard_mode

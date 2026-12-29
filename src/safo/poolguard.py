@@ -41,6 +41,7 @@ import json
 import math
 import os
 import pwd
+import re
 import selectors
 import shlex
 import stat
@@ -1446,11 +1447,255 @@ def _launch(kind: str, args: Sequence[str]) -> tuple[str, list[str | None]]:
     return kind, _classes_of(args)
 
 
+_HEREDOC_DEST = (
+    r"(?:'[^'\s;&|<>`$*?\[\]{}\\\r\n!]+'|\"[^\"\s;&|<>`$*?\[\]{}\\\r\n!]+\"|[^\s;&|<>`$*?\[\]{}\\\r\n!'\"`]+)"
+)
+_HEREDOC_DELIM = r"<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|\"([A-Za-z_][A-Za-z0-9_]*)\"|\\([A-Za-z_][A-Za-z0-9_]*))"
+_CAT_HEREDOC_REDIR_FIRST = re.compile(
+    rf"[ \t]*cat(?=[ \t<>])[ \t]*(>>?)[ \t]*({_HEREDOC_DEST})[ \t]*{_HEREDOC_DELIM}[ \t]*\Z"
+)
+_CAT_HEREDOC_DELIM_FIRST = re.compile(
+    rf"[ \t]*cat(?=[ \t<>])[ \t]*{_HEREDOC_DELIM}[ \t]*(>>?)[ \t]*({_HEREDOC_DEST})[ \t]*\Z"
+)
+_HEREDOC_TAIL = re.compile(rf"{_HEREDOC_DELIM}[ \t]*\Z")
+_GH_HEADER_FORBIDDEN_UNQUOTED = frozenset(";|&<>()$`\\#!*?[]{}")
+_GH_HEADER_FORBIDDEN_DQUOTE = frozenset("$`\\!")
+_GH_HEREDOC_ALLOWED_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "issue": frozenset({"create", "comment", "edit"}),
+    "pr": frozenset({"create", "comment", "edit", "review"}),
+    "release": frozenset({"create", "edit"}),
+}
+_GH_HEREDOC_STDIN_FLAG: dict[str, str] = {
+    "issue": "--body-file",
+    "pr": "--body-file",
+    "release": "--notes-file",
+}
+_GH_HEREDOC_DISALLOWED_FLAGS: frozenset[str] = frozenset(
+    {"--body", "-b", "--notes", "-n", "--editor", "-e", "--web", "-w"}
+)
+_GH_HEREDOC_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--repo",
+        "-R",
+        "--title",
+        "-t",
+        "--label",
+        "-l",
+        "--add-label",
+        "--remove-label",
+        "--assignee",
+        "-a",
+        "--add-assignee",
+        "--remove-assignee",
+        "--project",
+        "-p",
+        "--add-project",
+        "--remove-project",
+        "--milestone",
+        "-m",
+        "--base",
+        "-B",
+        "--head",
+        "-H",
+        "--reviewer",
+        "-r",
+        "--template",
+        "-T",
+        "--target",
+        "--recover",
+        "--discussion-category",
+        "--notes-start-tag",
+        "--notes-from-tag",
+        "--body-file",
+        "--notes-file",
+        "-F",
+    }
+)
+
+
+def _unquote_heredoc_token(word: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(word)
+    while i < n:
+        ch = word[i]
+        if ch in ("'", '"'):
+            end = word.find(ch, i + 1)
+            if end < 0:
+                return word
+            out.append(word[i + 1 : end])
+            i = end + 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _has_explicit_gh_stdin_flag(resource: str, args: list[tuple[str, bool]]) -> bool:
+    long_flag = _GH_HEREDOC_STDIN_FLAG[resource]
+    other_file_flag = "--notes-file" if long_flag == "--body-file" else "--body-file"
+    stdin_matches = 0
+    expect_value = False
+    i = 0
+    while i < len(args):
+        word, has_quote = args[i]
+        if expect_value:
+            expect_value = False
+            i += 1
+            continue
+        if has_quote:
+            if _unquote_heredoc_token(word).startswith("-"):
+                return False
+            i += 1
+            continue
+        if word == "--":
+            break
+        if (
+            word in _GH_HEREDOC_DISALLOWED_FLAGS
+            or any(word.startswith(f"{flag}=") for flag in _GH_HEREDOC_DISALLOWED_FLAGS)
+            or word.startswith(("-b", "-n", "-e", "-w"))
+        ):
+            return False
+        if word == other_file_flag or word.startswith(f"{other_file_flag}="):
+            return False
+        if word in (long_flag, "-F"):
+            if i + 1 >= len(args):
+                return False
+            val, val_quoted = args[i + 1]
+            if val_quoted or val != "-":
+                return False
+            stdin_matches += 1
+            i += 2
+            continue
+        if word in (f"{long_flag}=-", "-F-"):
+            stdin_matches += 1
+            i += 1
+            continue
+        if word.startswith(f"{long_flag}=") or word.startswith("-F"):
+            return False
+        if word in _GH_HEREDOC_VALUE_FLAGS:
+            expect_value = True
+        i += 1
+    return stdin_matches == 1 and not expect_value
+
+
+def _parse_gh_heredoc_header(head: str) -> tuple[str, bool, str] | None:
+    if any((ord(c) < 32 and c not in " \t") or ord(c) == 127 for c in head):
+        return None
+    n = len(head)
+    i = 0
+    while i < n and head[i] in " \t":
+        i += 1
+    if not head.startswith("gh", i):
+        return None
+    i += 2
+    if i >= n or head[i] not in " \t":
+        return None
+    tokens: list[tuple[str, bool]] = []
+    resource = ""
+    while i < n:
+        while i < n and head[i] in " \t":
+            i += 1
+        if i >= n:
+            return None
+        if head[i : i + 2] == "<<":
+            if len(tokens) < 2 or not _has_explicit_gh_stdin_flag(resource, tokens[2:]):
+                return None
+            tail = _HEREDOC_TAIL.fullmatch(head, i)
+            if tail is None:
+                return None
+            delim = tail.group(2) or tail.group(3) or tail.group(4)
+            if not delim:
+                return None
+            return head[:i].rstrip(" \t"), bool(tail.group(1)), delim
+        word_start = i
+        has_quote = False
+        while i < n and head[i] not in " \t":
+            ch = head[i]
+            if ch == "'":
+                has_quote = True
+                end = head.find("'", i + 1)
+                if end < 0:
+                    return None
+                i = end + 1
+            elif ch == '"':
+                has_quote = True
+                i += 1
+                while i < n and head[i] != '"':
+                    if head[i] in _GH_HEADER_FORBIDDEN_DQUOTE:
+                        return None
+                    i += 1
+                if i >= n:
+                    return None
+                i += 1
+            elif ch == "<" and i + 1 < n and head[i + 1] == "<":
+                if not has_quote and head[word_start:i].isdigit():
+                    return None
+                break
+            elif ch in _GH_HEADER_FORBIDDEN_UNQUOTED:
+                return None
+            else:
+                i += 1
+        word = head[word_start:i]
+        arg_count = len(tokens)
+        if arg_count == 0:
+            if has_quote or word not in _GH_HEREDOC_ALLOWED_SUBCOMMANDS:
+                return None
+            resource = word
+        elif arg_count == 1 and (has_quote or word not in _GH_HEREDOC_ALLOWED_SUBCOMMANDS[resource]):
+            return None
+        tokens.append((word, has_quote))
+    return None
+
+
+def _strip_quoted_heredoc_body(command: str) -> str:
+    """Strip the inert body of a quoted here-document (`<<'EOF'`, `<<"EOF"`, `<<\\EOF`) on an audited
+    non-executing writer/poster (`cat` redirecting to one literal path, or an audited `gh` text-body command)
+    while preserving any lines after the closing delimiter so trailing commands are still scanned. Fails closed
+    (returns `command` unchanged) for shells/interpreters, pipes, unquoted delimiters, CR headers, or unterminated
+    bodies."""
+    if "\n" not in command or "<<" not in command:
+        return command
+    lines = command.split("\n")
+    head = lines[0]
+    if "\r" in head:
+        return command
+    redir_first = _CAT_HEREDOC_REDIR_FIRST.fullmatch(head)
+    if redir_first is not None:
+        outer = f"cat {redir_first.group(1)} {redir_first.group(2)}"
+        strip_tabs = bool(redir_first.group(3))
+        delim = redir_first.group(4) or redir_first.group(5) or redir_first.group(6)
+    else:
+        delim_first = _CAT_HEREDOC_DELIM_FIRST.fullmatch(head)
+        if delim_first is not None:
+            strip_tabs = bool(delim_first.group(1))
+            delim = delim_first.group(2) or delim_first.group(3) or delim_first.group(4)
+            outer = f"cat {delim_first.group(5)} {delim_first.group(6)}"
+        else:
+            gh_parsed = _parse_gh_heredoc_header(head)
+            if gh_parsed is None:
+                return command
+            outer, strip_tabs, delim = gh_parsed
+    if not delim:
+        return command
+    end = None
+    for idx in range(1, len(lines)):
+        candidate = lines[idx].lstrip("\t") if strip_tabs else lines[idx]
+        if candidate == delim:
+            end = idx
+            break
+    if end is None:
+        return command
+    if any(line.strip(" \t") != "" for line in lines[end + 1 :]):
+        return command
+    return outer
+
+
 def launches(command: str, depth: int = 0, nest: int = 0) -> list[tuple[str, list[str | None]]]:
     """(launcher kind, every --class value) for each worker launch; kinds `unparseable`, `substitution` and `dynamic`
     fail closed."""
     found: list[tuple[str, list[str | None]]] = []
-    text = _joined(command)
+    text = _joined(_strip_quoted_heredoc_body(command))
     try:
         bodies = _substitution_bodies(text)
     except _Unbalanced:

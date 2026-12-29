@@ -446,3 +446,63 @@ def test_antigravity_hook_must_be_the_command(world: tuple[Path, Path]) -> None:
     code, out = doctor(bindir, home)
     assert code == 0 and SECRET not in out
     assert line_for(out, "hooks.json").startswith("missing")
+
+
+def test_doctor_prefers_antigravity_cli_hooks_and_agents_skills_with_legacy_fallback(world: tuple[Path, Path]) -> None:
+    bindir, home = world
+    stock(bindir)
+    # Primary Antigravity CLI hooks.json takes precedence over broken legacy .gemini/config/hooks.json.
+    legacy_hooks = home / ".gemini/config/hooks.json"
+    legacy_hooks.parent.mkdir(parents=True)
+    legacy_hooks.write_text("{broken", encoding="utf-8")
+    primary_hooks = home / ".gemini/antigravity-cli/hooks.json"
+    primary_hooks.parent.mkdir(parents=True)
+    primary_hooks.write_text(
+        json.dumps({"safo": {"PreToolUse": [{"matcher": ".*", "hooks": [{"command": "/bin/safo-agy-hook"}]}]}}),
+        encoding="utf-8",
+    )
+    # Primary ~/.agents/skills/<pack>/SKILL.md satisfies pack checks without ~/.claude/skills/.
+    agents_skill = home / ".agents" / "skills" / "pack-local-llm-routing"
+    agents_skill.mkdir(parents=True)
+    (agents_skill / "SKILL.md").write_text("---\nname: pack-local-llm-routing\n---\n", encoding="utf-8")
+    code, out = doctor(bindir, home)
+    assert code == 0
+    assert line_for(out, "hooks.json").startswith("present")
+    assert line_for(out, "pack-local-llm-routing").startswith("present")
+    # Removing primary hooks falls back to legacy hooks.json (which is unreadable).
+    primary_hooks.unlink()
+    code, out = doctor(bindir, home)
+    assert code == 0
+    assert line_for(out, "hooks.json").startswith("unreadable")
+
+
+def test_doctor_checks_runtime_and_dev_tools_and_never_runs_presence_only_binaries(world: tuple[Path, Path]) -> None:
+    bindir, home = world
+    stock(bindir)
+    probed = {
+        "safo": "safo 0.2.0",
+        "podman": "podman version 5.4.1",
+        "bwrap": "bubblewrap 0.12.0",
+        "ruff": "ruff 0.16.8",
+        "mypy": "mypy 1.15.0 (compiled: yes)",
+        "shellcheck": "ShellCheck - shell script analysis tool\nversion: 0.10.0\n",
+    }
+    for name, text in probed.items():
+        fake(bindir, name, text)
+    log = home / "presence-ran.log"
+    for name in ("git-bouncer", "ssh-keygen"):
+        fake(bindir, name, SECRET, log=log)
+    code, out = doctor(bindir, home)
+    assert code == 0 and SECRET not in out and not log.exists()
+    for name in (*probed, "git-bouncer", "ssh-keygen"):
+        assert line_for(out, name).startswith("present"), name
+        assert "optional" in line_for(out, name), name
+    assert "0.2.0" in line_for(out, "safo")
+    assert "0.12.0" in line_for(out, "bwrap")
+    assert "0.10.0" in line_for(out, "shellcheck")
+    # Older installed safo CLI is flagged against package __version__.
+    fake(bindir, "safo", "safo 0.1.0")
+    code, out = doctor(bindir, home)
+    assert code == 0
+    assert line_for(out, "safo").startswith("too old")
+    assert "package is" in line_for(out, "safo")
