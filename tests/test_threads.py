@@ -17,8 +17,8 @@ import pytest
 from safo import threads
 
 REPO = "o/r"
-FIX_DIGEST = threads.comment_digest("fix")
-GOOD_SHA = "a1b2c3d"
+GOOD_OID = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+GOOD_SHA = GOOD_OID[:7]
 GOOD_RATIONALE = "Keeping existing helper name for caller parity across repos."
 
 STUB = textwrap.dedent(
@@ -39,6 +39,9 @@ STUB = textwrap.dedent(
         text = " ".join(argv)
         if "resolveReviewThread" in text:
             reply(state["resolve"].pop(0) if len(state["resolve"]) > 1 else state["resolve"][0])
+        if "commits(first:100" in text:
+            commits = state["commits"]
+            reply(commits.pop(0) if len(commits) > 1 else commits[0])
         pages = state["pages"]
         reply(pages.pop(0) if len(pages) > 1 else pages[0])
     reply(state["reply"].pop(0) if len(state["reply"]) > 1 else state["reply"][0])
@@ -47,15 +50,25 @@ STUB = textwrap.dedent(
 
 
 def node(
-    cid: int, path: str = "a.py", *, resolved: bool = False, outdated: bool = False, body: str = "fix"
+    cid: int,
+    path: str = "a.py",
+    *,
+    resolved: bool = False,
+    outdated: bool = False,
+    body: str = "fix",
+    replies: list[tuple[int, str, str]] | None = None,
+    comments_more: bool = False,
 ) -> dict[str, Any]:
+    comment_nodes: list[dict[str, Any]] = [{"databaseId": cid, "author": {"login": "rev"}, "body": body}]
+    for rid, author, rbody in replies or ():
+        comment_nodes.append({"databaseId": rid, "author": {"login": author}, "body": rbody})
     return {
         "id": f"PRRT_{cid}",
         "isResolved": resolved,
         "isOutdated": outdated,
         "path": path,
         "line": 7,
-        "comments": {"nodes": [{"databaseId": cid, "author": {"login": "rev"}, "body": body}]},
+        "comments": {"pageInfo": {"hasNextPage": comments_more}, "nodes": comment_nodes},
     }
 
 
@@ -64,16 +77,33 @@ def page(nodes: list[dict[str, Any]], more: bool = False, cursor: str = "") -> d
     return {"data": {"repository": {"pullRequest": {"reviewThreads": block}}}}
 
 
+def commits_page(oids: list[str], more: bool = False, cursor: str = "") -> dict[str, Any]:
+    block = {
+        "nodes": [{"commit": {"oid": oid}} for oid in oids],
+        "pageInfo": {"hasNextPage": more, "endCursor": cursor},
+    }
+    return {"data": {"repository": {"pullRequest": {"commits": block}}}}
+
+
+def digest_for(cid: int, body: str = "fix", replies: list[tuple[int, str, str]] | None = None) -> str:
+    items = [threads.ThreadComment(cid, "rev", body)]
+    for rid, author, rbody in replies or ():
+        items.append(threads.ThreadComment(rid, author, rbody))
+    return threads.thread_digest(items)
+
+
 def disp(
     cid: Any = 1,
     *,
-    digest: Any = FIX_DIGEST,
+    digest: Any = None,
     severity: Any = "medium",
     action: Any = "reply_resolve",
     resolution: Any = "fix",
     body: Any = "done",
     **extra: Any,
 ) -> dict[str, Any]:
+    if digest is None:
+        digest = digest_for(cid if isinstance(cid, int) and not isinstance(cid, bool) else 1)
     row: dict[str, Any] = {
         "comment_id": cid,
         "comment_digest": digest,
@@ -102,6 +132,7 @@ class Rig:
         self.state: dict[str, Any] = {
             "calls": [],
             "pages": [{"out": json.dumps(page([node(1), node(2, "b.py")]))}],
+            "commits": [{"out": json.dumps(commits_page([GOOD_OID]))}],
             "reply": [{"rc": 0}],
             "resolve": [OK_RESOLVE],
         }
@@ -145,8 +176,8 @@ def test_list_groups_by_file_marks_outdated_shows_digest_and_drops_resolved(rig:
     code, out, _err, calls = rig.go("list", REPO, "5")
     assert code == 0
     lines = out.splitlines()
-    assert lines[0] == "a.py" and lines[1].startswith(f"  2 a.py:7 [digest:{FIX_DIGEST}] rev: fix")
-    assert lines[2].startswith(f"  4 a.py:7 [outdated] [digest:{FIX_DIGEST}] rev: fix")
+    assert lines[0] == "a.py" and lines[1].startswith(f"  2 a.py:7 [digest:{digest_for(2)}] rev: fix")
+    assert lines[2].startswith(f"  4 a.py:7 [outdated] [digest:{digest_for(4)}] rev: fix")
     assert lines[3] == "b.py" and lines[4].startswith("  1 ") and "[outdated]" not in lines[4]
     assert "  3 a.py" not in out and "3 unresolved" in out
     assert writes(calls) == []
@@ -155,7 +186,7 @@ def test_list_groups_by_file_marks_outdated_shows_digest_and_drops_resolved(rig:
 def test_list_prints_full_body_without_truncation_and_escapes_control_characters(rig: Rig) -> None:
     tail_marker = "FINAL_CRITICAL_DETAIL_PAST_200"
     body = chr(27) + "[31m\nline2 ::error::boom " + "y" * 400 + " " + tail_marker
-    expected_digest = threads.comment_digest(body)
+    expected_digest = digest_for(1, body)
     rig.state["pages"] = pages_of([node(1, body=body)])
     code, out, _err, _calls = rig.go("list", REPO, "5")
     assert code == 0
@@ -164,6 +195,34 @@ def test_list_prints_full_body_without_truncation_and_escapes_control_characters
     assert chr(27) not in out and "::error" not in out and "\\x1b" in row
     assert row.split(": ", 1)[1].count("y") == 400
     assert tail_marker in row
+
+
+def test_list_prints_all_follow_up_comments_and_digest_covers_full_transcript(rig: Rig) -> None:
+    replies = [(11, "sec", "Severity: Critical - missing auth check " + "z" * 250)]
+    rig.state["pages"] = pages_of([node(1, body="typo on line 7", replies=replies)])
+    expected_full_digest = digest_for(1, "typo on line 7", replies)
+    first_only_digest = digest_for(1, "typo on line 7")
+    assert expected_full_digest != first_only_digest
+    code, out, _err, _calls = rig.go("list", REPO, "5")
+    assert code == 0
+    lines = out.splitlines()
+    assert f"[digest:{expected_full_digest}]" in lines[1]
+    assert lines[2].startswith("    reply 11 sec: Severity: Critical - missing auth check ")
+    assert lines[2].count("z") == 250
+
+
+def test_thread_digest_uses_length_prefixed_framing_against_boundary_collisions() -> None:
+    a = threads.thread_digest([threads.ThreadComment(1, "u", "ab"), threads.ThreadComment(2, "u", "c")])
+    b = threads.thread_digest([threads.ThreadComment(1, "u", "a"), threads.ThreadComment(2, "u", "bc")])
+    assert a != b
+
+
+def test_thread_with_truncated_comments_page_fails_closed_exit_4(rig: Rig) -> None:
+    rig.state["pages"] = pages_of([node(1, comments_more=True)])
+    code, _out, err, _calls = rig.go("list", REPO, "5")
+    assert code == threads.EXIT_READ and "not read in full" in err
+    code2, _o, _e, calls2 = rig.apply([disp(1, action="skip")])
+    assert code2 == threads.EXIT_READ and writes(calls2) == []
 
 
 def test_list_paginates_and_is_bounded(rig: Rig) -> None:
@@ -191,6 +250,37 @@ def test_list_gh_failure_and_bad_shape_are_exit_4(rig: Rig) -> None:
     bad_body["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["comments"]["nodes"][0]["body"] = None
     rig.state["pages"] = [{"out": json.dumps(bad_body)}]
     assert rig.go("list", REPO, "5")[0] == threads.EXIT_READ
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],  # root not a dict
+        {"data": []},  # data not a dict
+        {"data": {"repository": []}},
+        {"data": {"repository": {"pullRequest": []}}},
+        {"data": {"repository": {"pullRequest": {"reviewThreads": []}}}},
+        # nodes is {} instead of list: must NEVER silently iterate 0 times and pass!
+        {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": {}, "pageInfo": {"hasNextPage": False}}}}}},
+        {
+            "data": {
+                "repository": {"pullRequest": {"reviewThreads": {"nodes": ["bad"], "pageInfo": {"hasNextPage": False}}}}
+            }
+        },
+        # comments.nodes is {} or empty list
+        page([{**node(1), "comments": {"pageInfo": {"hasNextPage": False}, "nodes": {}}}]),
+        page([{**node(1), "comments": {"pageInfo": {"hasNextPage": False}, "nodes": []}}]),
+        page(
+            [{**node(1), "comments": {"pageInfo": {"hasNextPage": "false"}, "nodes": [{"databaseId": 1, "body": "x"}]}}]
+        ),
+        page([{**node(1), "comments": {"pageInfo": {"hasNextPage": False}, "nodes": ["not-a-dict"]}}]),
+    ],
+)
+def test_malformed_graphql_containers_fail_closed_exit_4(rig: Rig, payload: Any) -> None:
+    rig.state["pages"] = [{"out": json.dumps(payload)}]
+    assert rig.go("list", REPO, "5")[0] == threads.EXIT_READ
+    code, _o, _e, calls = rig.apply([disp(1, action="skip")])
+    assert code == threads.EXIT_READ and writes(calls) == []
 
 
 @pytest.mark.parametrize("flag", [0, 1, "false", None, "", []])
@@ -296,13 +386,13 @@ def test_low_non_fix_records_note_and_resolves_with_rationale(rig: Rig, resoluti
     assert len(writes(calls)) == 2
 
 
-# apply: #1330 read-first digest & severity triage enforcement (adversarial negative cases)
+# apply: #1330 read-first digest, severity floor, PR commit verification, and rationale visibility
 
 
-def test_digest_mismatch_or_edited_comment_refuses_all_writes(rig: Rig) -> None:
+def test_digest_mismatch_or_edited_or_follow_up_comment_refuses_all_writes(rig: Rig) -> None:
     original_body = "Please check this edge case carefully."
     edited_body = original_body + " Also guard against None."
-    stale_digest = threads.comment_digest(original_body)
+    stale_digest = digest_for(1, original_body)
     rig.state["pages"] = pages_of([node(1, body=edited_body), node(2, body="fix")])
     code, _out, err, calls = rig.apply(
         [
@@ -310,9 +400,154 @@ def test_digest_mismatch_or_edited_comment_refuses_all_writes(rig: Rig) -> None:
             disp(1, digest=stale_digest, severity="low", action="reply_resolve", resolution="fix", body="fixed"),
         ]
     )
+    assert code == threads.EXIT_FILE and "comment_digest mismatch" in err and writes(calls) == []
+
+    # A new follow-up comment arriving after `list` also invalidates the digest and blocks writes.
+    rig.state["calls"] = []
+    rig.state["pages"] = pages_of([node(1, body=original_body, replies=[(10, "rev", "Actually critical")])])
+    code2, _o2, err2, calls2 = rig.apply(
+        [
+            disp(
+                1,
+                digest=stale_digest,
+                severity="critical",
+                action="reply_resolve",
+                resolution="fix",
+                fix_commit=GOOD_SHA,
+            )
+        ]
+    )
+    assert code2 == threads.EXIT_FILE and "comment_digest mismatch" in err2 and writes(calls2) == []
+
+
+@pytest.mark.parametrize(
+    ("body", "replies", "detected", "downgraded"),
+    [
+        ("Severity: Critical\nSQL injection here.", [], "critical", "high"),
+        ("**Severity:** High - missing check.", [], "high", "medium"),
+        ("[High | I | O1 | threads.py:10] Missing validation.", [], "high", "low"),
+        ("**Critical**: bypassable check.", [], "critical", "low"),
+        ("Medium: should document edge case.", [], "medium", "low"),
+        ("- High: missing bounds check", [], "high", "low"),
+        # Severity label in a follow-up comment also raises the floor!
+        ("Looks like a small typo.", [(12, "sec", "[Critical] Actually this skips auth.")], "critical", "low"),
+        # Invisible zero-width characters inside severity label cannot hide the marker!
+        ("Se\u200bverity: Cr\u200bitical\nFix now.", [], "critical", "low"),
+    ],
+)
+def test_severity_downgrade_below_detected_thread_marker_is_blocked(
+    rig: Rig, body: str, replies: list[tuple[int, str, str]], detected: str, downgraded: str
+) -> None:
+    rig.state["pages"] = pages_of([node(1, body=body, replies=replies)])
+    dig = digest_for(1, body, replies)
+    row = disp(
+        1,
+        digest=dig,
+        severity=downgraded,
+        action="reply_resolve",
+        resolution="note" if downgraded == "low" else "fix",
+        rationale=GOOD_RATIONALE,
+        body="trying to downgrade",
+    )
+    if downgraded in ("high", "critical"):
+        row["fix_commit"] = GOOD_SHA
+        row.pop("rationale", None)
+    code, _out, err, calls = rig.apply([row])
     assert code == threads.EXIT_FILE
-    assert "comment_digest mismatch" in err
-    assert writes(calls) == []  # pre-write validation blocks even earlier valid rows
+    assert f"below detected thread severity {detected}" in err
+    assert writes(calls) == []
+
+
+def test_ordinary_prose_words_do_not_trigger_false_severity_floor(rig: Rig) -> None:
+    body = "This is a high-level note about a critical path and medium buffer sizing; consider renaming."
+    rig.state["pages"] = pages_of([node(1, body=body)])
+    dig = digest_for(1, body)
+    code, out, _err, calls = rig.apply(
+        [disp(1, digest=dig, severity="low", action="reply_resolve", resolution="note", rationale=GOOD_RATIONALE)]
+    )
+    assert code == 0, out
+    assert len(writes(calls)) == 2
+
+
+def test_fix_commit_must_exist_uniquely_on_pr_before_any_write(rig: Rig) -> None:
+    # Missing commit on PR is refused with EXIT_FILE and zero writes.
+    rig.state["commits"] = [{"out": json.dumps(commits_page(["1111111222222233333334444444555555566666"]))}]
+    code, _out, err, calls = rig.apply(
+        [
+            disp(2, severity="low", action="reply_resolve", resolution="fix", body="ok"),
+            disp(1, severity="high", action="reply_resolve", resolution="fix", fix_commit=GOOD_SHA, body="fake sha"),
+        ]
+    )
+    assert code == threads.EXIT_FILE and "is not a commit on" in err and writes(calls) == []
+
+    # Ambiguous short SHA prefix matching two PR commits is refused with EXIT_FILE and zero writes.
+    rig.state["calls"] = []
+    rig.state["commits"] = [
+        {
+            "out": json.dumps(
+                commits_page(
+                    [
+                        "a1b2c3d000000000000000000000000000000001",
+                        "a1b2c3d000000000000000000000000000000002",
+                    ]
+                )
+            )
+        }
+    ]
+    code2, _o2, err2, calls2 = rig.apply(
+        [disp(1, severity="high", action="reply_resolve", resolution="fix", fix_commit="a1b2c3d", body="ambiguous")]
+    )
+    assert code2 == threads.EXIT_FILE and "is ambiguous on" in err2 and writes(calls2) == []
+
+    # Paginated commits across 2 pages finds the matching commit on page 2.
+    rig.state["calls"] = []
+    rig.state["commits"] = [
+        {"out": json.dumps(commits_page(["1111111222222233333334444444555555566666"], more=True, cursor="p1"))},
+        {"out": json.dumps(commits_page([GOOD_OID], more=False))},
+    ]
+    code3, _o3, _e3, calls3 = rig.apply(
+        [disp(1, severity="high", action="reply_resolve", resolution="fix", fix_commit=GOOD_SHA, body="fixed")]
+    )
+    assert code3 == 0 and len(writes(calls3)) == 2
+
+    # Malformed commits response fails closed with EXIT_READ and zero writes.
+    rig.state["calls"] = []
+    rig.state["commits"] = [
+        {
+            "out": json.dumps(
+                {
+                    "data": {
+                        "repository": {"pullRequest": {"commits": {"nodes": {}, "pageInfo": {"hasNextPage": False}}}}
+                    }
+                }
+            )
+        }
+    ]
+    code4, _o4, _e4, calls4 = rig.apply(
+        [disp(1, severity="high", action="reply_resolve", resolution="fix", fix_commit=GOOD_SHA, body="fixed")]
+    )
+    assert code4 == threads.EXIT_READ and writes(calls4) == []
+
+
+@pytest.mark.parametrize(
+    "padded",
+    [
+        "abcdef\u200b\u200b\u200b\u200b\u200b\u200b",  # ZWSP (Cf)
+        "abcdef\u2060\u2060\u2060\u2060\u2060\u2060",  # WORD JOINER (Cf)
+        "abcdef\u00ad\u00ad\u00ad\u00ad\u00ad\u00ad",  # SOFT HYPHEN (Cf)
+        "abcdef\u3164\u3164\u3164\u3164\u3164\u3164",  # HANGUL FILLER (Lo)
+        "abcdef\u2800\u2800\u2800\u2800\u2800\u2800",  # BRAILLE PATTERN BLANK (So)
+        "abcdef\ufe0f\ufe0f\ufe0f\ufe0f\ufe0f\ufe0f",  # VARIATION SELECTOR-16 (Mn)
+        "abcdef\x1b[31m123456",  # ANSI ESC (Cc)
+        "abcdef\u2028ghijkl",  # LINE SEPARATOR (Zl)
+        "abcdef       gh",  # whitespace-only padding collapsing to 9 visible chars
+    ],
+)
+def test_rationale_rejects_invisible_unicode_and_whitespace_padding(rig: Rig, padded: str) -> None:
+    code, _out, _err, calls = rig.apply(
+        [disp(1, severity="low", action="reply_resolve", resolution="note", rationale=padded, body="noted")]
+    )
+    assert code == threads.EXIT_FILE and writes(calls) == []
 
 
 @pytest.mark.parametrize("severity", ["critical", "high"])
@@ -375,14 +610,14 @@ def test_medium_non_fix_resolve_blocks_without_strict_boolean_owner_approved(rig
         # Missing required fields (read-first / triage)
         {"comment_id": 1, "action": "reply_resolve", "body": "done"},  # old legacy format refused!
         {"comment_id": 1, "severity": "low", "action": "skip"},  # missing comment_digest
-        {"comment_id": 1, "comment_digest": FIX_DIGEST, "action": "skip"},  # missing severity
-        {"comment_id": 1, "comment_digest": FIX_DIGEST, "severity": "low", "action": "reply", "body": "hi"},  # no res
+        {"comment_id": 1, "comment_digest": digest_for(1), "action": "skip"},  # missing severity
+        {"comment_id": 1, "comment_digest": digest_for(1), "severity": "low", "action": "reply", "body": "hi"},
         # Malformed digest (wrong length, uppercase, non-hex, full 64-char sha, non-string)
         disp(1, digest=""),
-        disp(1, digest=FIX_DIGEST[:6]),
-        disp(1, digest=FIX_DIGEST.upper()),
+        disp(1, digest=digest_for(1)[:6]),
+        disp(1, digest=digest_for(1).upper()),
         disp(1, digest="zzzzzzzzzzzz"),
-        disp(1, digest=FIX_DIGEST * 2),
+        disp(1, digest=digest_for(1) * 2),
         disp(1, digest=123456789012),
         # Malformed severity
         disp(1, severity="CRITICAL"),
@@ -423,8 +658,8 @@ def test_medium_non_fix_resolve_blocks_without_strict_boolean_owner_approved(rig
             1, severity="low", action="reply_resolve", resolution="note", rationale=GOOD_RATIONALE, fix_commit=GOOD_SHA
         ),
         # skip forbids policy/body fields
-        {"comment_id": 1, "comment_digest": FIX_DIGEST, "severity": "low", "action": "skip", "body": "typo"},
-        {"comment_id": 1, "comment_digest": FIX_DIGEST, "severity": "low", "action": "skip", "resolution": "fix"},
+        {"comment_id": 1, "comment_digest": digest_for(1), "severity": "low", "action": "skip", "body": "typo"},
+        {"comment_id": 1, "comment_digest": digest_for(1), "severity": "low", "action": "skip", "resolution": "fix"},
         disp(1, action="skip", fix_commit=GOOD_SHA),
         disp(1, action="skip", rationale=GOOD_RATIONALE),
         disp(1, action="skip", owner_approved=True),
@@ -446,7 +681,7 @@ def test_policy_and_schema_violations_write_nothing_and_exit_3(rig: Rig, bad_row
         [disp("1", action="reply", body="a")],
         [disp(True, action="reply", body="a")],
         [disp(1, action="reply", body="a", extra=1)],
-        [{"comment_id": 1, "comment_digest": FIX_DIGEST, "severity": "low", "action": "reply", "resolution": "fix"}],
+        [{"comment_id": 1, "comment_digest": digest_for(1), "severity": "low", "action": "reply", "resolution": "fix"}],
         [disp(1, action="reply", body="a" + chr(0) + "b")],  # NUL cannot go in argv
         [disp(1, action="reply", body="a" + chr(0xD800))],  # lone surrogate cannot be encoded
         [],
@@ -465,11 +700,12 @@ def test_body_of_exactly_2000_is_accepted(rig: Rig) -> None:
 
 
 def test_duplicate_json_keys_nan_and_depth_are_refused(rig: Rig) -> None:
+    d1 = digest_for(1)
     dup = (
-        f'[{{"comment_id":1,"comment_digest":"{FIX_DIGEST}","severity":"low",'
+        f'[{{"comment_id":1,"comment_digest":"{d1}","severity":"low",'
         f'"action":"reply","resolution":"fix","body":"a","body":"b"}}]'
     )
-    nan_row = f'[{{"comment_id":NaN,"comment_digest":"{FIX_DIGEST}","severity":"low","action":"skip"}}]'
+    nan_row = f'[{{"comment_id":NaN,"comment_digest":"{d1}","severity":"low","action":"skip"}}]'
     for raw in (dup, nan_row, "[" * 100 + "]" * 100):
         code, _o, _e, calls = rig.apply(None, raw)
         assert code == threads.EXIT_FILE and writes(calls) == []

@@ -1,27 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 """safo-threads: list the open review threads of a pull request, then reply to and resolve them from a file.
 
-`list REPO PR` prints every unresolved review thread (outdated ones marked `[outdated]`) grouped by file, one line
-each, with the first comment's id, file:line, its 12-hex SHA-256 `[digest:...]`, author, and the full sanitized body
-(never truncated to an unread summary). `apply REPO PR FILE` reads a strict JSON list of dispositions enforcing the
-standing read-first and severity triage policy (#1330):
+`list REPO PR` prints every unresolved review thread (outdated ones marked `[outdated]`) grouped by file, with the
+first comment's id, file:line, its 12-hex SHA-256 `[digest:...]` over the full ordered thread transcript, author, the
+full sanitized body, and every follow-up comment in the thread (never truncated to an unread summary). `apply REPO PR
+FILE` reads a strict JSON list of dispositions enforcing the standing read-first and severity triage policy (#1330):
 
-* every row names `comment_id`, `comment_digest` (12-hex SHA-256 prefix matching the live comment body), `severity`
-  (`critical`, `high`, `medium`, `low`), and `action` (`reply`, `reply_resolve`, `skip`);
+* every row names `comment_id`, `comment_digest` (12-hex SHA-256 prefix matching the full live thread transcript),
+  `severity` (`critical`, `high`, `medium`, `low`), and `action` (`reply`, `reply_resolve`, `skip`);
+* if any comment in the live thread carries an explicit severity label (`Severity: High`, `[Critical]`, `**High**`,
+  leading `Critical:`), `severity` cannot be downgraded below that detected minimum;
 * `reply` and `reply_resolve` rows also carry `resolution` (`fix`, `wontfix`, `ignore`, `defer`, `escalate`, `note`)
   and `body`;
 * `critical` and `high` findings cannot be dismissed (`wontfix`, `ignore`, `defer`, `note` are blocked), and
-  resolving them (`reply_resolve`) requires `resolution: "fix"` plus a valid `fix_commit` SHA;
+  resolving them (`reply_resolve`) requires `resolution: "fix"` plus a `fix_commit` SHA verified to exist uniquely on
+  the pull request;
 * `medium` findings allow `fix`, or require concrete `rationale` for `escalate`/`defer`/`wontfix` (and
   `owner_approved: true` before `reply_resolve`); `ignore` and `note` are blocked;
 * `low` findings allow `fix`, or require concrete `rationale` for `note`/`wontfix`/`defer`/`escalate` (recording the
   finding note); `ignore` is blocked.
 
-Every disposition is checked against the live thread list (including comment digest verification) and the policy rules
-before the first write, so a bad file writes nothing. After that the writes run one at a time and stop at the first
-failure (a reply is never retried: a POST whose outcome is unknown could double-post). A thread is resolved only after
-its reply was accepted. No token is read or printed: `gh` holds the credential. Separate entry point (not a `safo`
-subcommand) so that the guard's `TOP_LEVEL_COMMANDS` stays as it is.
+Every disposition is checked against the live thread list (including full transcript digest, detected severity floor,
+and PR commit verification) and the policy rules before the first write, so a bad file writes nothing. After that the
+writes run one at a time and stop at the first failure (a reply is never retried: a POST whose outcome is unknown could
+double-post). A thread is resolved only after its reply was accepted. No token is read or printed: `gh` holds the
+credential. Separate entry point (not a `safo` subcommand) so that the guard's `TOP_LEVEL_COMMANDS` stays as it is.
 
 Exit codes: 0 done; 2 usage; 3 the dispositions file is refused (nothing was written); 4 a read from GitHub failed
 (nothing was written); 5 a write failed (earlier writes in the run stand and are printed).
@@ -36,6 +39,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +57,9 @@ EXIT_WRITE = 5
 CALL_TIMEOUT = 60
 PAGE = 50
 MAX_PAGES = 20  # 1000 threads; more is refused, not silently cut
+COMMENTS_PAGE = 100
+COMMITS_PAGE = 100
+MAX_COMMIT_PAGES = 20  # 2000 commits; more is refused, not silently cut
 MAX_BODY = 2000
 MAX_RATIONALE = 1000
 MIN_RATIONALE = 12
@@ -62,6 +69,7 @@ FILE_LIMIT = 262_144
 DIGEST_LEN = 12
 ACTIONS = ("reply", "reply_resolve", "skip")
 SEVERITIES = ("critical", "high", "medium", "low")
+SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 RESOLUTIONS = ("fix", "wontfix", "ignore", "defer", "escalate", "note")
 ALLOWED_KEYS = frozenset(
     {
@@ -81,13 +89,47 @@ SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 THREAD_ID = re.compile(r"[A-Za-z0-9_=-]{1,200}")
 DIGEST_RE = re.compile(r"[0-9a-f]{12}")
 COMMIT_SHA_RE = re.compile(r"[0-9a-f]{7,40}")
+COMMIT_OID_RE = re.compile(r"[0-9a-f]{40}")
+
+# Explicit structured severity markers in review comments; avoids matching ordinary prose words like "high-level".
+_SEV_LABEL_RE = re.compile(r"(?im)(?:^|[\s(\[*_])severity\s*[:=]\s*[*_`\[\s]*(critical|high|medium|low)\b")
+_SEV_BRACKET_RE = re.compile(r"(?i)\[\s*(critical|high|medium|low)(?:\s*(?:\||:|/|severity\b)[^\]]{0,80})?\s*\]")
+_SEV_BOLD_RE = re.compile(r"(?im)(?:^|\s)\*\*(critical|high|medium|low)(?:\s+severity)?\*\*(?:\s*[:\-]|$|\s)")
+_SEV_PREFIX_RE = re.compile(
+    r"(?im)^\s*(?:[-*+>]\s+|#{1,6}\s+)?(?:\d+[.)]\s+)?(critical|high|medium)\s*(?:severity\s*)?[:\-]\s+\S"
+)
+
+# Non-Cf invisible/filler/variation-selector codepoints that could pad rationale length without visible text.
+_EXTRA_IGNORABLE = frozenset(
+    {
+        0x034F,  # COMBINING GRAPHEME JOINER
+        0x115F,  # HANGUL CHOSEONG FILLER
+        0x1160,  # HANGUL JUNGSEONG FILLER
+        0x17B4,  # KHMER VOWEL INHERENT AQ
+        0x17B5,  # KHMER VOWEL INHERENT AA
+        0x180B,
+        0x180C,
+        0x180D,
+        0x180E,  # MONGOLIAN VOWEL SEPARATOR
+        0x180F,
+        0x2800,  # BRAILLE PATTERN BLANK
+        0x3164,  # HANGUL FILLER
+        0xFFA0,  # HALFWIDTH HANGUL FILLER
+    }
+)
 
 Run = Callable[..., Any]
 
 QUERY = (
     "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name)"
     "{pullRequest(number:$number){reviewThreads(first:50,after:$cursor){pageInfo{hasNextPage endCursor}"
-    "nodes{id isResolved isOutdated path line comments(first:1){nodes{databaseId author{login} body}}}}}}}"
+    "nodes{id isResolved isOutdated path line comments(first:100){pageInfo{hasNextPage}"
+    "nodes{databaseId author{login} body}}}}}}}"
+)
+COMMITS_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name)"
+    "{pullRequest(number:$number){commits(first:100,after:$cursor){pageInfo{hasNextPage endCursor}"
+    "nodes{commit{oid}}}}}}"
 )
 MUTATION = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
 
@@ -98,9 +140,58 @@ class ThreadsError(Exception):
         self.code = code
 
 
-def comment_digest(body: str) -> str:
-    """Short 12-hex SHA-256 digest of the exact comment body, proving the full comment was read and unchanged."""
-    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:DIGEST_LEN]
+@dataclass(frozen=True)
+class ThreadComment:
+    comment_id: int
+    author: str
+    body: str
+
+
+def thread_digest(comments: Sequence[ThreadComment]) -> str:
+    """Short 12-hex SHA-256 digest over the ordered, length-prefixed transcript of every comment in a thread."""
+    hasher = hashlib.sha256()
+    for item in comments:
+        body_bytes = item.body.encode("utf-8")
+        hasher.update(f"{item.comment_id}:{len(body_bytes)}:".encode("ascii"))
+        hasher.update(body_bytes)
+        hasher.update(b"\n")
+    return hasher.hexdigest()[:DIGEST_LEN]
+
+
+def comment_digest(body: str, *, comment_id: int = 1) -> str:
+    """Convenience digest for a single-comment thread with `comment_id` and `body`."""
+    return thread_digest((ThreadComment(comment_id, "", body),))
+
+
+def _is_invisible_or_control(char: str) -> bool:
+    code = ord(char)
+    if char in (" ", "\t", "\n", "\r"):
+        return False
+    cat = unicodedata.category(char)
+    if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"):
+        return True
+    return code in _EXTRA_IGNORABLE or 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF
+
+
+def _strip_invisible_for_markers(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text)
+    return "".join(ch for ch in normalized if not _is_invisible_or_control(ch))
+
+
+def detected_min_severity(comments: Sequence[ThreadComment]) -> str | None:
+    """Return the highest explicit severity label detected across all comments in a thread, or None."""
+    best: str | None = None
+    best_rank = -1
+    for item in comments:
+        clean = _strip_invisible_for_markers(item.body)
+        for pattern in (_SEV_LABEL_RE, _SEV_BRACKET_RE, _SEV_BOLD_RE, _SEV_PREFIX_RE):
+            for match in pattern.finditer(clean):
+                sev = match.group(1).lower()
+                rank = SEVERITY_RANK[sev]
+                if rank > best_rank:
+                    best = sev
+                    best_rank = rank
+    return best
 
 
 @dataclass(frozen=True)
@@ -112,10 +203,19 @@ class Thread:
     author: str
     body: str
     outdated: bool = False
+    comments: tuple[ThreadComment, ...] = ()
+
+    @property
+    def all_comments(self) -> tuple[ThreadComment, ...]:
+        return self.comments if self.comments else (ThreadComment(self.comment_id, self.author, self.body),)
 
     @property
     def digest(self) -> str:
-        return comment_digest(self.body)
+        return thread_digest(self.all_comments)
+
+    @property
+    def min_severity(self) -> str | None:
+        return detected_min_severity(self.all_comments)
 
 
 @dataclass(frozen=True)
@@ -155,11 +255,13 @@ def _check_text(value: Any, field: str, where: str, *, max_len: int) -> str:
 
 def _check_rationale(value: Any, where: str) -> str:
     text = _check_text(value, "rationale", where, max_len=MAX_RATIONALE)
-    stripped = text.strip()
-    if len(stripped) < MIN_RATIONALE or sum(c.isalnum() for c in stripped) < MIN_RATIONALE_ALNUM:
+    if any(_is_invisible_or_control(ch) for ch in text):
+        raise ThreadsError(EXIT_FILE, f"{where} has a rationale with invisible or control characters")
+    visible = " ".join(text.split())
+    if len(visible) < MIN_RATIONALE or sum(c.isalnum() for c in visible) < MIN_RATIONALE_ALNUM:
         raise ThreadsError(
             EXIT_FILE,
-            f"{where} needs a concrete rationale of at least {MIN_RATIONALE} characters",
+            f"{where} needs a concrete rationale of at least {MIN_RATIONALE} visible characters",
         )
     return text
 
@@ -280,10 +382,43 @@ class Gh:
             raise ThreadsError(code, f"gh {args[0]} gave unreadable JSON") from error
 
 
-def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
-    """Unresolved threads of the PR, outdated ones included (the merge watcher counts them).
+def _extract_pr_block(data: Any, field: str) -> tuple[list[Any], bool, str]:
+    """Validate GraphQL root/repository/pullRequest/`field` containers and pagination strictly fail-closed."""
+    if not isinstance(data, dict):
+        raise ValueError("root")
+    if data.get("errors"):
+        raise ThreadsError(EXIT_READ, "GitHub answered with errors")
+    root = data.get("data")
+    if not isinstance(root, dict):
+        raise ValueError("data")
+    repo_obj = root.get("repository")
+    if not isinstance(repo_obj, dict):
+        raise ValueError("repository")
+    pr_obj = repo_obj.get("pullRequest")
+    if not isinstance(pr_obj, dict):
+        raise ValueError("pullRequest")
+    block = pr_obj.get(field)
+    if not isinstance(block, dict):
+        raise ValueError(field)
+    nodes = block.get("nodes")
+    if not isinstance(nodes, list):
+        raise ValueError("nodes")
+    page_info = block.get("pageInfo")
+    if not isinstance(page_info, dict):
+        raise ValueError("pageInfo")
+    more = page_info.get("hasNextPage")
+    if not isinstance(more, bool):  # "false" is truthy: never guess
+        raise ValueError("hasNextPage")
+    end_cursor = page_info.get("endCursor")
+    if end_cursor is not None and not isinstance(end_cursor, str):
+        raise ValueError("endCursor")
+    return nodes, more, end_cursor or ""
 
-    The answer is checked field by field and a bad shape is exit 4."""
+
+def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
+    """Unresolved threads of the PR, outdated ones included (the merge watcher counts them), with every comment.
+
+    The answer is checked field by field and container by container; a bad or truncated shape is exit 4."""
     owner, name = repo.split("/", 1)
     found: list[Thread] = []
     cursor = ""
@@ -292,39 +427,61 @@ def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
         args += ["-F", f"number={number}"] + (["-f", f"cursor={cursor}"] if cursor else [])
         data = gh.json(EXIT_READ, *args)
         try:
-            if data.get("errors"):
-                raise ThreadsError(EXIT_READ, "GitHub answered with errors")
-            block = data["data"]["repository"]["pullRequest"]["reviewThreads"]
-            nodes = block["nodes"]
-            more = block["pageInfo"]["hasNextPage"]
-            if not isinstance(more, bool):
-                raise ValueError("hasNextPage")
-            cursor = str(block["pageInfo"]["endCursor"] or "")
+            nodes, more, cursor = _extract_pr_block(data, "reviewThreads")
             for node in nodes:
+                if not isinstance(node, dict):
+                    raise ValueError("thread node")
                 resolved, outdated = node["isResolved"], node["isOutdated"]
-                if not isinstance(resolved, bool) or not isinstance(outdated, bool):  # "false" is truthy: never guess
+                if not isinstance(resolved, bool) or not isinstance(outdated, bool):
                     raise ValueError("thread flags")
                 if resolved:
                     continue
-                first = node["comments"]["nodes"][0]
-                comment_id, thread_id = first["databaseId"], node["id"]
-                if isinstance(comment_id, bool) or not isinstance(comment_id, int) or comment_id < 1:
-                    raise ValueError("comment id")
+                thread_id = node["id"]
                 if not isinstance(thread_id, str) or not THREAD_ID.fullmatch(thread_id):
                     raise ValueError("thread id")
-                body = first.get("body")
-                if not isinstance(body, str):
-                    raise ValueError("comment body")
-                body.encode("utf-8")
+                comments_block = node["comments"]
+                if not isinstance(comments_block, dict):
+                    raise ValueError("comments")
+                comments_pi = comments_block["pageInfo"]
+                if not isinstance(comments_pi, dict):
+                    raise ValueError("comments pageInfo")
+                comments_more = comments_pi["hasNextPage"]
+                if not isinstance(comments_more, bool):
+                    raise ValueError("comments hasNextPage")
+                if comments_more:
+                    raise ThreadsError(
+                        EXIT_READ, f"review thread has more than {COMMENTS_PAGE} comments: not read in full"
+                    )
+                comment_nodes = comments_block["nodes"]
+                if not isinstance(comment_nodes, list) or not comment_nodes:
+                    raise ValueError("comments nodes")
+                parsed_comments: list[ThreadComment] = []
+                for comment_node in comment_nodes:
+                    if not isinstance(comment_node, dict):
+                        raise ValueError("comment node")
+                    comment_id = comment_node["databaseId"]
+                    if isinstance(comment_id, bool) or not isinstance(comment_id, int) or comment_id < 1:
+                        raise ValueError("comment id")
+                    author_obj = comment_node.get("author")
+                    if author_obj is not None and not isinstance(author_obj, dict):
+                        raise ValueError("author")
+                    author = str((author_obj or {}).get("login") or "?")
+                    body = comment_node.get("body")
+                    if not isinstance(body, str):
+                        raise ValueError("comment body")
+                    body.encode("utf-8")
+                    parsed_comments.append(ThreadComment(comment_id, author, body))
+                first = parsed_comments[0]
                 found.append(
                     Thread(
                         thread_id,
-                        comment_id,
+                        first.comment_id,
                         str(node.get("path") or "?"),
                         str(node.get("line") or "?"),
-                        str((first.get("author") or {}).get("login") or "?"),
-                        body,
+                        first.author,
+                        first.body,
                         outdated,
+                        tuple(parsed_comments),
                     )
                 )
         except ThreadsError:
@@ -336,6 +493,38 @@ def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
         if not cursor:
             raise ThreadsError(EXIT_READ, "unreadable review-thread answer")
     raise ThreadsError(EXIT_READ, f"more than {PAGE * MAX_PAGES} review threads: not read in full")
+
+
+def fetch_pr_commits(gh: Gh, repo: str, number: int) -> list[str]:
+    """Return every lowercase 40-char commit OID on the PR, failing closed with exit 4 on bad shape or truncation."""
+    owner, name = repo.split("/", 1)
+    oids: list[str] = []
+    cursor = ""
+    for _ in range(MAX_COMMIT_PAGES):
+        args = ["api", "graphql", "-f", f"query={COMMITS_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}"]
+        args += ["-F", f"number={number}"] + (["-f", f"cursor={cursor}"] if cursor else [])
+        data = gh.json(EXIT_READ, *args)
+        try:
+            nodes, more, cursor = _extract_pr_block(data, "commits")
+            for node in nodes:
+                if not isinstance(node, dict):
+                    raise ValueError("commit node")
+                commit_obj = node.get("commit")
+                if not isinstance(commit_obj, dict):
+                    raise ValueError("commit")
+                oid = commit_obj.get("oid")
+                if not isinstance(oid, str) or not COMMIT_OID_RE.fullmatch(oid.lower()):
+                    raise ValueError("oid")
+                oids.append(oid.lower())
+        except ThreadsError:
+            raise
+        except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:
+            raise ThreadsError(EXIT_READ, "unreadable pull-request commits answer") from error
+        if not more:
+            return oids
+        if not cursor:
+            raise ThreadsError(EXIT_READ, "unreadable pull-request commits answer")
+    raise ThreadsError(EXIT_READ, f"more than {COMMITS_PAGE * MAX_COMMIT_PAGES} commits: not read in full")
 
 
 def parse_dispositions(path: Path) -> list[Disposition]:
@@ -435,9 +624,14 @@ def list_cmd(gh: Gh, repo: str, number: int, out: TextIO) -> int:
         for t in by_file[path]:
             mark = "[outdated] " if t.outdated else ""
             where = f"{flat(t.path, 100)}:{flat(t.line, 10)}"
+            comments = t.all_comments
+            first = comments[0]
             output.write(
-                out, f"  {t.comment_id} {where} {mark}[digest:{t.digest}] {flat(t.author, 60)}: {flat(t.body)}"
+                out,
+                f"  {t.comment_id} {where} {mark}[digest:{t.digest}] {flat(first.author, 60)}: {flat(first.body)}",
             )
+            for reply in comments[1:]:
+                output.write(out, f"    reply {reply.comment_id} {flat(reply.author, 60)}: {flat(reply.body)}")
     output.write(out, f"{len(threads)} unresolved thread(s) on {repo}#{number}")
     return EXIT_OK
 
@@ -455,8 +649,31 @@ def apply_cmd(gh: Gh, repo: str, number: int, path: Path, out: TextIO) -> int:
             raise ThreadsError(
                 EXIT_FILE,
                 f"comment_digest mismatch for comment_id {item.comment_id}; "
-                "re-run safo-threads list and read the full comment before applying",
+                "re-run safo-threads list and read the full thread before applying",
             )
+        floor = thread.min_severity
+        if floor is not None and SEVERITY_RANK[item.severity] < SEVERITY_RANK[floor]:
+            raise ThreadsError(
+                EXIT_FILE,
+                f"comment_id {item.comment_id} declares severity {item.severity} "
+                f"below detected thread severity {floor}",
+            )
+    if any(item.fix_commit for item in items):
+        pr_commits = fetch_pr_commits(gh, repo, number)
+        for item in items:
+            if not item.fix_commit:
+                continue
+            matches = [oid for oid in pr_commits if oid.startswith(item.fix_commit)]
+            if not matches:
+                raise ThreadsError(
+                    EXIT_FILE,
+                    f"fix_commit {item.fix_commit} for comment_id {item.comment_id} is not a commit on {repo}#{number}",
+                )
+            if len(matches) > 1:
+                raise ThreadsError(
+                    EXIT_FILE,
+                    f"fix_commit {item.fix_commit} for comment_id {item.comment_id} is ambiguous on {repo}#{number}",
+                )
     done = 0
     for item in items:
         if item.action == "skip":
