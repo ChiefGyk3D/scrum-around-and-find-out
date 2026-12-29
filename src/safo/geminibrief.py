@@ -756,7 +756,7 @@ _BM_LOCAL = re.compile(_BM_PY + _BM_OPTS + r"\s+(?:\S*/)?client\.py")  # a scrip
 _BM_ANY_M = re.compile(r"(?<![\w-])-[a-ln-z]*+m ?=? ?(?:\w+\.)*client(?![\w.-])")  # -m whose last part is client
 _BM_DYNAMIC = re.compile(
     # Package metadata reads are distinct from dynamic imports.
-    # Only exempt that occurrence when `_unsafe_metadata_import` verifies read-only inspection.
+    # Only exempt that occurrence when `_is_safe_metadata_inspection` verifies the closed single-line allowlist.
     r"runpy|importlib(?!\.metadata\b)"
     r"|__import__|import_module|run_module|run_path|(?<![\w-])(?:exec|eval)\s*\("
 )
@@ -773,24 +773,56 @@ _BM_METADATA_SAFE_ATTRS = frozenset(
         "packagenotfounderror",
     }
 )
+_BM_METADATA_ALLOWED_MODULES = frozenset({"importlib.metadata", "json"})
+_BM_METADATA_SAFE_CALLS = _BM_METADATA_SAFE_ATTRS | frozenset(
+    {
+        "print",
+        "str",
+        "repr",
+        "len",
+        "list",
+        "dict",
+        "bool",
+        "int",
+        "read_text",
+        "locate_file",
+        "get",
+        "items",
+        "keys",
+        "values",
+        "get_all",
+        "loads",
+        "dumps",
+    }
+)
 _BM_METADATA_UNSAFE = re.compile(
     r"(?<![a-z0-9-])(?:"
     r"entry_?points?|load|meta_?path|finder|discover|resolvers?"
-    r"|getattr|setattr|delattr|hasattr|vars|globals|locals|dir|type|compile|breakpoint"
-    r"|chr|ord|bytes|bytearray|fromhex|decode|base64|codecs|marshal|pickle|ctypes"
-    r"|builtins|operator|attrgetter|methodcaller|inspect|functools|sys|os|subprocess|shutil|pty|popen|system|spawn"
-    r"|execv|execve|execl"
+    r"|exec|eval|pydoc|pkgutil|zipimport|codeop|pdb|bdb|timeit|doctest"
+    r"|getattr|setattr|delattr|hasattr|vars|globals|locals|dir|type|compile|breakpoint|open|input"
+    r"|map|filter|reduce|apply|super|object|memoryview|chr|ord|bytes|bytearray|fromhex|decode"
+    r"|base64|codecs|marshal|pickle|ctypes|builtins|operator|attrgetter|methodcaller|inspect|functools"
+    r"|sys|os|subprocess|shutil|pty|popen|system|spawn|execv|execve|execl"
+    r"|def|class|lambda|for|while|with|try|except|finally|raise|yield|del|global|nonlocal|assert|async|await|match|case"
     r")(?![a-z0-9-])"
     r"|(?<![\w])__(?!pycache__\b)[a-z0-9_]*"
     r"|\._"
     r"|\bimport\s*\*"
 )
+_BM_METADATA_PY_CMD = re.compile(
+    r"^\s*(?:\S*/)?python[\d.]*(?:\s+-[qsSEIOu]+)*\s+-c\s+(.+?)"
+    r"(?:\s+[0-9]*>&[0-9]+|\s+[0-9]*>\s*/dev/null)*\s*$"
+)
+_BM_METADATA_NON_PY_BAD = re.compile(
+    r"[()\[\];$`@]|\b(?:import|from|python[\d.]*|runpy|eval|exec|bash|sh|zsh|dash|xargs)\b"
+)
+_BM_METADATA_PY_BAD = re.compile(r"[$`@]|<<|[)\]]\s*\(")
+_BM_METADATA_SEG_SPLIT = re.compile(r"\s*(?:&&|\|\||\|)\s*")
 _BM_IDENT = re.compile(r"[a-z_][a-z0-9_]*")
-_BM_IMPORT_ITEM = re.compile(r"\s*([a-z_][a-z0-9_.]*)(?:\s+as\s+[a-z_][a-z0-9_]*)?\s*")
-_BM_FROM_ITEM = re.compile(r"\s*([a-z_][a-z0-9_]*)(?:\s+as\s+[a-z_][a-z0-9_]*)?\s*")
-_BM_AS_ALIAS = re.compile(r"\s+as\s+([a-z_][a-z0-9_]*)(?=\s*(?:[,;\n&|]|$))")
+_BM_IMPORT_ITEM = re.compile(r"\s*([a-z_][a-z0-9_.]*)(?:\s+as\s+([a-z_][a-z0-9_]*))?\s*")
+_BM_FROM_ITEM = re.compile(r"\s*([a-z_][a-z0-9_]*)(?:\s+as\s+([a-z_][a-z0-9_]*))?\s*")
 _BM_ATTR_CALL = re.compile(r"\.([a-z_][a-z0-9_]*)\s*\(")
-_BM_STMT_SEP = re.compile(r"[;\n&|]")
+_BM_ANY_CALL = re.compile(r"([a-z_][a-z0-9_]*)\s*\(")
 _BM_IMPORT = re.compile(
     r"(?<![\w.-])(?:import|from)\s+" + _BM_DOT + r"(?![\w-])"
     r"|(?<![\w.-])from\s+safo\.broker\s+import\s+[^;\n]*?(?<![\w-])client(?![\w-])"
@@ -890,86 +922,154 @@ def has_route_hint(text: str) -> bool:
     return any(h in flat for h in _ROUTE_HINTS)
 
 
-def _unsafe_metadata_import(whole: str, tick: Callable[[], None]) -> bool:
-    """Return True when `importlib.metadata` is used outside strict read-only package inspection.
-
-    Fail closed: allow `importlib.metadata` only when no entry-point loader, reflection, private/dunder attribute,
-    or module-escape primitive appears, every `from importlib.metadata import ...` imports only read-only metadata
-    helpers, and every `import importlib.metadata` alias or direct attribute access invokes only those helpers.
-    """
+def _safe_metadata_py_body(body: str, tick: Callable[[], None]) -> bool:
+    """Validate one single-line Python `-c` body against the closed metadata inspection allowlist."""
     tick()
-    matches = list(_BM_METADATA_RE.finditer(whole))
-    if not matches:
+    if _BM_METADATA_PY_BAD.search(body):
         return False
-    if _BM_METADATA_UNSAFE.search(whole):
-        return True
-    alias_spans: dict[str, set[tuple[int, int]]] = {}
-    for match in matches:
+    depth = 0
+    for ch in body:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    if depth != 0:
+        return False
+    raw_stmts = [s.strip() for s in body.split(";") if s.strip()]
+    if not raw_stmts:
+        return False
+    meta_aliases: set[str] = set()
+    unaliased_meta = False
+    from_locals: set[str] = set()
+    non_imports: list[str] = []
+    for stmt in raw_stmts:
         tick()
-        start, end = match.start(), match.end()
-        seg_start = 0
-        for sep in _BM_STMT_SEP.finditer(whole, 0, start):
-            seg_start = sep.end()
-        prefix = whole[seg_start:start]
-        rest = whole[end:]
-        if re.search(r"(?:^|\s)from\s+$", prefix):
-            imp = re.match(r"\s+import\s+", rest)
-            if imp is None:
-                return True
-            tail = rest[imp.end() :]
-            if tail.startswith("("):
-                close = tail.find(")")
-                if close < 0:
-                    return True
-                items_text = tail[1:close]
-                after = tail[close + 1 :]
-                if after and not re.match(r"\s*(?:[;\n&|]|$)", after):
-                    return True
-            else:
-                sep_match = _BM_STMT_SEP.search(tail)
-                items_text = tail[: sep_match.start()] if sep_match else tail
+        from_match = re.fullmatch(r"from\s+importlib\.metadata\s+import\s+(.+)", stmt)
+        if from_match is not None:
+            items_text = from_match.group(1).strip()
+            if items_text.startswith("(") and items_text.endswith(")"):
+                items_text = items_text[1:-1]
             items = items_text.split(",")
             if not items:
-                return True
+                return False
             for item in items:
                 parsed = _BM_FROM_ITEM.fullmatch(item)
                 if parsed is None or parsed.group(1) not in _BM_METADATA_SAFE_ATTRS:
-                    return True
+                    return False
+                from_locals.add(parsed.group(2) or parsed.group(1))
             continue
-        imp_prefix = re.search(r"(?:^|\s)import\s+(.*)$", prefix)
-        if imp_prefix is not None:
-            before = imp_prefix.group(1)
-            if before:
-                if not before.rstrip().endswith(","):
-                    return True
-                prior_items = before.rstrip()[:-1].split(",")
-                if any(_BM_IMPORT_ITEM.fullmatch(item) is None for item in prior_items):
-                    return True
-            as_match = _BM_AS_ALIAS.match(rest)
-            if as_match is not None:
-                alias = as_match.group(1)
-                alias_spans.setdefault(alias, set()).add((end + as_match.start(1), end + as_match.end(1)))
-                continue
-            if re.match(r"\s*(?:[,;\n&|]|$)", rest):
-                continue
-            return True
-        attr = _BM_ATTR_CALL.match(rest)
-        if attr is not None and attr.group(1) in _BM_METADATA_SAFE_ATTRS:
+        imp_match = re.fullmatch(r"import\s+(.+)", stmt)
+        if imp_match is not None:
+            items = imp_match.group(1).split(",")
+            if not items:
+                return False
+            for item in items:
+                parsed = _BM_IMPORT_ITEM.fullmatch(item)
+                if parsed is None or parsed.group(1) not in _BM_METADATA_ALLOWED_MODULES:
+                    return False
+                if parsed.group(1) == "importlib.metadata":
+                    alias = parsed.group(2)
+                    if alias is not None:
+                        if alias in meta_aliases or not _BM_IDENT.fullmatch(alias):
+                            return False
+                        meta_aliases.add(alias)
+                    else:
+                        unaliased_meta = True
             continue
-        return True
-    for alias, declared in alias_spans.items():
+        if re.search(r"\b(?:import|from)\b", stmt):
+            return False
+        non_imports.append(stmt)
+    if not (meta_aliases or unaliased_meta or from_locals) or not non_imports:
+        return False
+    allowed_calls = _BM_METADATA_SAFE_CALLS | from_locals
+    alias_uses = {alias: 0 for alias in meta_aliases}
+    from_uses = {local: 0 for local in from_locals}
+    unaliased_uses = 0
+    metadata_calls = 0
+    for stmt in non_imports:
         tick()
-        if not _BM_IDENT.fullmatch(alias):
-            return True
-        pattern = re.compile(rf"(?<![\w.-]){re.escape(alias)}(?![\w])")
-        for use in pattern.finditer(whole):
-            tick()
-            if (use.start(), use.end()) in declared:
+        for idx, ch in enumerate(stmt):
+            if ch != "(":
                 continue
-            attr = _BM_ATTR_CALL.match(whole, use.end())
+            prev = stmt[:idx].rstrip()
+            if prev and prev[-1] not in "([,=:+*-" and not (prev[-1].isalnum() or prev[-1] == "_"):
+                return False
+        for call in _BM_ANY_CALL.finditer(stmt):
+            tick()
+            callee = call.group(1)
+            if callee not in allowed_calls:
+                return False
+            prefix = stmt[: call.start()].rstrip()
+            if callee in from_locals and not prefix.endswith("."):
+                from_uses[callee] += 1
+                metadata_calls += 1
+        for m in _BM_METADATA_RE.finditer(stmt):
+            tick()
+            if not unaliased_meta:
+                return False
+            attr = _BM_ATTR_CALL.match(stmt, m.end())
             if attr is None or attr.group(1) not in _BM_METADATA_SAFE_ATTRS:
-                return True
-    return False
+                return False
+            unaliased_uses += 1
+            metadata_calls += 1
+        for alias in meta_aliases:
+            tick()
+            pattern = re.compile(rf"(?<![\w.-]){re.escape(alias)}(?![\w])")
+            for use in pattern.finditer(stmt):
+                tick()
+                attr = _BM_ATTR_CALL.match(stmt, use.end())
+                if attr is None or attr.group(1) not in _BM_METADATA_SAFE_ATTRS:
+                    return False
+                alias_uses[alias] += 1
+                metadata_calls += 1
+    if metadata_calls < 1:
+        return False
+    if unaliased_meta and unaliased_uses < 1:
+        return False
+    if any(count < 1 for count in alias_uses.values()):
+        return False
+    return all(count >= 1 for count in from_uses.values())
+
+
+def _is_safe_metadata_inspection(views: Sequence[str], tick: Callable[[], None]) -> bool:
+    """Return True only when every view is a single-line command whose sole Python `-c` segment imports only
+    `importlib.metadata` (and optionally `json`), invokes at least one allowlisted metadata helper with no unused
+    imports or aliases, calls only allowlisted functions/methods, and contains no disallowed execution, reflection,
+    private/dunder, compound-statement, or broker tokens. Fail closed on any over-cap, multiline, or unrecognized form.
+    """
+    tick()
+    if not views or len(views) > 2:
+        return False
+    for v in views:
+        tick()
+        if len(v) > LINE_CAP or "\n" in v:
+            return False
+        flat = _flat_paths(_compact(_strip(v)))
+        if _BM_METADATA_UNSAFE.search(flat):
+            return False
+        if _BM_WORDS[1].search(flat) and _BM_WORDS[2].search(flat):
+            return False
+        segments = _BM_METADATA_SEG_SPLIT.split(flat)
+        py_count = 0
+        for seg in segments:
+            tick()
+            seg = seg.strip()
+            if not seg:
+                return False
+            if _BM_PY_RE.search(seg) or "importlib.metadata" in seg:
+                py_count += 1
+                if py_count > 1:
+                    return False
+                match = _BM_METADATA_PY_CMD.fullmatch(seg)
+                if match is None or not _safe_metadata_py_body(match.group(1), tick):
+                    return False
+            elif _BM_METADATA_NON_PY_BAD.search(seg):
+                return False
+        if py_count != 1:
+            return False
+    return True
 
 
 def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = None) -> bool:
@@ -1006,15 +1106,8 @@ def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = 
     if _BM_WORDS[0].search(whole) and (_BM_PY_RE.search(whole) or "runpy" in whole):
         if _BM_DYNAMIC.search(whole):
             return True  # an import decided at run time, in a command that names safo: the name may be built from parts
-        if _BM_METADATA_RE.search(whole):
-            if any_over_cap or len(views) > MAX_ROUTE_LINES:
-                return True  # fail closed when any line exceeded LINE_CAP or the route line budget
-            full_lines: list[str] = []
-            for v in views:
-                step()
-                full_lines.append(_flat_paths(_compact(_strip(v))))
-            if _unsafe_metadata_import("\n".join(full_lines), step):
-                return True
+        if _BM_METADATA_RE.search(whole) and (any_over_cap or not _is_safe_metadata_inspection(views, step)):
+            return True
     step()
     if all(w.search(whole) for w in _BM_WORDS[:2]) and any(_expanded(v) for v in short):
         return True  # `python3 -m $1$2` while `safo` and `broker` are named: the module is built at run time

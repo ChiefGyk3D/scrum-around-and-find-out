@@ -101,6 +101,23 @@ def test_metadata_inspection(command: str) -> None:
             "m.distribution('safo')\n" + "a = 1; " * 600 + "m.EntryPoint(name='x', value='y', group='z').load()()\n"
             '"'
         ),
+        (
+            'python -c "import importlib.metadata as m\n'
+            "name='.'.join(('safo','broker','client'))\n"
+            "code='import '+name\n"
+            'list(map(exec,[code]))"'
+        ),
+        (
+            "python -c \"import importlib.metadata as m; m.version('safo'); "
+            "name='.'.join(('safo','broker','client')); code='import '+name; list(map(exec,[code]))\""
+        ),
+        "python -c \"import importlib.metadata as m; m.version('safo'); list(map(eval, ['1+1']))\"",
+        "python -c \"import importlib.metadata as m; print('safo')\"",
+        "python -c \"import importlib.metadata; print('safo')\"",
+        "python -c \"from importlib.metadata import version; print('safo')\"",
+        "python -c \"import importlib.metadata as m, pydoc; print(m.version('safo'), pydoc.locate('safo'))\"",
+        "python -c \"import importlib.metadata as m, pkgutil; print(m.version('safo'), pkgutil.resolve_name('safo'))\"",
+        "python -c \"import importlib.metadata as m; print(m.version('safo')); x = '&&'; exec(x)\"",
     ],
 )
 def test_metadata_dynamic_load_and_reflection_denied(command: str) -> None:
