@@ -608,6 +608,7 @@ def _scan_line(
     materials: list[str],
     budget: list[int],
     runtime_scan: bool,
+    prose: bool,
 ) -> None:
     norm, clean, low, pre_low, pre_raw = _views(line)
     found = MATERIAL.match(clean)
@@ -648,6 +649,10 @@ def _scan_line(
     if _commands(norm, number, steps, budget):
         return
     # no plain command: a name or a command built at run time (an expansion, a glob, printf) beside an action word
+    # In a quoted guard report, the brackets around a multiword rule annotation
+    # are punctuation. Keep its entire content visible to the wild-token check.
+    if prose and "coordination text blocked (" in norm:
+        norm = re.sub(r"(?<= )\[(rule gemini-paid, matched: [a-zA-Z0-9 .,():-]+)\](?=\))", r"\1", norm)
     tokens = _lex(norm) or []
     values: list[str] = []
     raws: list[str] = []
@@ -749,7 +754,12 @@ _BM_ENTRY = re.compile(r"(?<![\w-])-[a-ln-z]*+m ?=? ?" + _BM_DOT + r"(?![\w-])")
 _BM_SCRIPT = re.compile(_BM_PY + _BM_OPTS + r"\s+\S*safo/broker/client\.py")
 _BM_LOCAL = re.compile(_BM_PY + _BM_OPTS + r"\s+(?:\S*/)?client\.py")  # a script named client.py, run beside the broker
 _BM_ANY_M = re.compile(r"(?<![\w-])-[a-ln-z]*+m ?=? ?(?:\w+\.)*client(?![\w.-])")  # -m whose last part is client
-_BM_DYNAMIC = re.compile(r"runpy|importlib|__import__|import_module|run_module|run_path|(?<![\w-])(?:exec|eval)\s*\(")
+_BM_DYNAMIC = re.compile(
+    # Package metadata reads are distinct from dynamic imports.
+    # Only exempt that occurrence. Other imports and all direct route rules still apply.
+    r"runpy|importlib(?!\.metadata\b)"
+    r"|__import__|import_module|run_module|run_path|(?<![\w-])(?:exec|eval)\s*\("
+)
 _BM_IMPORT = re.compile(
     r"(?<![\w.-])(?:import|from)\s+" + _BM_DOT + r"(?![\w-])"
     r"|(?<![\w.-])from\s+safo\.broker\s+import\s+[^;\n]*?(?<![\w-])client(?![\w-])"
@@ -1619,6 +1629,7 @@ def _adjacent_length(norm: str) -> int:
     # #1177: the backtick count and the escaped-backtick test are kept incrementally, so the scan stays linear.
     has_escaped_tick = "\\`" in norm
     total_ticks = norm.count("`")
+    bold_label = re.match(r"\s*(?:[-*+] )?\*\*`", norm) if total_ticks % 2 == 0 else None
     ticks_before = 0
     cursor = 0
     for word in re.finditer(r"(?<![\w-])--\S*", norm):
@@ -1632,6 +1643,11 @@ def _adjacent_length(norm: str) -> int:
         # Sentence punctuation or closing brackets may follow the closing backtick (`agy --help`, (`--root`)).
         # Guard against real subshell command substitution (`$BIN --pa`) by refusing closing )/] when the span
         # before the option contains shell expansion/wild characters.
+        # A bold Markdown label may end with a code span and a colon.
+        if opened and bold_label and re.fullmatch(r"--[a-zA-Z0-9-]+`:?\*\*", text):
+            open_idx = norm.rfind("`", 0, word.start())
+            if _codespan_body_safe(norm[open_idx + 1 : word.start()]):
+                text = text[:-2]
         closing = re.fullmatch(r"(--[^`]*)`([.,;:!?)\]]*)", text)
         if closing is None and opened and total_ticks % 2 == 0 and all(kind == -1 for _, _, kind in spans):
             # A semicolon can separate a closed span from a numeric prose result with no space.
@@ -2017,7 +2033,7 @@ def _findings(
                 if "generativelanguage" in line.lower() or "genai" in line.lower():
                     flags.setdefault("vendor", number)
             continue
-        _scan_line(number, line, steps, flags, materials, budget, runtime_scan)
+        _scan_line(number, line, steps, flags, materials, budget, runtime_scan, prose)
     _scan_broker_module(lines, steps, tick)
     if "vendor" in flags:
         steps.append(

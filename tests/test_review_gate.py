@@ -302,6 +302,8 @@ def test_commands(repo: Path, command: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
+        "gh api repos/o/r/commits?per_page=5",
+        "timeout 10 gh api repos/o/r/commits?per_page=5 --jq '.[].sha'",
         "gh api repos/ChiefGyk3D/scrum-around-and-find-out/pulls/1171/comments",
         "gh api repos/a/post-find/pulls -H 'X-Note: -f text'",
         "timeout 10 gh api repos/a/post-find/pulls",
@@ -323,6 +325,33 @@ def test_commands(repo: Path, command: str) -> None:
 )
 def test_unrelated(command: str) -> None:
     assert gate.evaluate_hook_event(event(Path("/missing"), command)) is None
+
+
+@pytest.mark.parametrize("prefix", ["", "timeout 10 "])
+@pytest.mark.parametrize(
+    "args",
+    [
+        "repos/o/r/commits?per_page=5 $flags",
+        "repos/o/r/commits?per_page=$limit",
+        "repos/o/r/commits?per_page=5 -X POST",
+        "repos/o/r/commits?per_page=5 -X PATCH",
+        "repos/o/r/commits?per_page=5 --method=DELETE",
+        "repos/o/r/commits?per_page=5 -X GET",
+        "repos/o/r/commits?per_page=5 -f x=y",
+        "repos/o/r/commits?per_page=5 -F x=y",
+        "repos/o/r/commits?per_page=5 --field x=y",
+        "repos/o/r/commits?per_page=5 --raw-field x=y",
+        "repos/o/r/commits?per_page=5 --input body",
+        "repos/o/r/commits?per_page=5 --jq $filter",
+        "repos/o/r/pulls?per_page=5",
+        "repos/o/r/graphql?per_page=5",
+        "repos/o/r/pulls?per_page=5 -X POST",
+        "graphql?per_page=5 --input body",
+        "repos/o/r/commits?per_page=5 --jq createPullRequest",
+    ],
+)
+def test_ambiguous_api_query(prefix: str, args: str) -> None:
+    assert decision(Path("/missing"), f"{prefix}gh api {args}") == "deny"
 
 
 @pytest.mark.parametrize("prefix", ["", "timeout -k 2 10 "])

@@ -1949,6 +1949,8 @@ class Checker:
     def new_agent_worktree(self, options: list[Word], args: list[Word]) -> bool:
         """Accept only [-C repo] worktree add [-b branch] new-agent-root [commit].
 
+        One --no-track may immediately precede or follow the -b branch pair.
+
         PreToolUse cannot prevent a same-user symlink swap between inspection and Git execution (TOCTOU).
         """
         if options and (len(options) != 2 or options[0].text != "-C" or ".." in options[1].text.split("/")):
@@ -1958,10 +1960,17 @@ class Checker:
         if any(w.expands or w.glob is not None or "\0" in w.text for w in (*options, *args)):
             return False
         operands = args[1:]
+        leading_no_track = bool(operands and operands[0].text == "--no-track")
+        if leading_no_track:
+            operands = operands[1:]
         if operands and operands[0].text == "-b":
             if len(operands) < 3 or not operands[1].text or operands[1].text.startswith("-"):
                 return False
             operands = operands[2:]
+            if not leading_no_track and operands[0].text == "--no-track":
+                operands = operands[1:]
+        elif leading_no_track:
+            return False
         if len(operands) not in (1, 2) or any(not w.text or w.text.startswith("-") for w in operands):
             return False
         dest = operands[0]

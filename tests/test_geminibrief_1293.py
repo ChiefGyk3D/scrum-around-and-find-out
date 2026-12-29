@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Coordination reports and package inspection (#1293)."""
+
+import pytest
+
+from safo import agyhook, geminibrief
+from safo.modes import hooks
+
+BOLD = "- **`shared/rules.md` and `bin/gen-rules --check`:** `~/project/rules.md` exists."
+REPORT = (
+    '"coordination text blocked (gemini-material: a Gemini step needs a material line ...; '
+    "gemini-paid: line 39: paid use exists only through the broker client ... "
+    '[rule gemini-paid, matched: the brief uses a Gemini option or action on a...])"'
+)
+INSPECT = (
+    "/opt/safo/bin/python -c \"import importlib.metadata as m, json; d = m.distribution('safo'); "
+    "print('version:', d.version); p = d.read_text('direct_url.json'); print('direct_url:', p)\" "
+    "2>&1 && diff -rq /opt/safo/lib/site-packages/safo src/safo --exclude=__pycache__"
+)
+
+
+@pytest.mark.parametrize("text", [BOLD, BOLD.replace(":**", "**"), REPORT])
+def test_coordination_report(text: str) -> None:
+    agyhook._screen_coord_text(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        BOLD + " safo gemini ask job",
+        REPORT + " safo gemini paid job",
+        BOLD.replace("--check", "--paid"),
+        BOLD.replace("bin/gen-rules --check", "$BIN --pa"),
+        REPORT.replace("a...", "$BIN ask..."),
+    ],
+)
+def test_coordination_still_screened(text: str) -> None:
+    with pytest.raises(agyhook.PayloadError, match="coordination text blocked"):
+        agyhook._screen_coord_text(text)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        INSPECT,
+        "python -c 'from importlib.metadata import version; print(version(\"safo\"))'",
+        "python -c 'import importlib.metadata as meta; print(meta.version(\"safo\"))'",
+    ],
+)
+def test_metadata_inspection(command: str) -> None:
+    assert geminibrief.shell_command_class(command) is None
+    hooks.shell_vendor_check({"hook_event_name": "PreToolUse", "tool_input": {"command": command}})
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "python -m safo.broker.client",
+        "python -c 'import importlib; importlib.import_module(name)'",
+        "python -c 'import importlib.metadata; import safo.broker.client'",
+        "python -c 'import importlib.metadata; importlib.import_module(name)'",
+    ],
+)
+def test_metadata_does_not_clear_other_commands(extra: str) -> None:
+    command = INSPECT + " && " + extra
+    assert geminibrief.shell_command_class(command) == geminibrief.SHELL_BROKER_MODULE
+    with pytest.raises(hooks.GeminiEventDeny):
+        hooks.shell_vendor_check({"hook_event_name": "PreToolUse", "tool_input": {"command": command}})

@@ -644,6 +644,8 @@ def test_worktree_add_cannot_reset_branch() -> None:
         f"git -C {DEV}/repo worktree add -b topic/test {AGENT} HEAD",
         "git worktree add agents/new",
         f"git -C /repo worktree add -b feature {AGENT} main",
+        f"git -C /repo worktree add --no-track -b feature {AGENT} origin/main",
+        "git worktree add -b feature --no-track agents/new",
     ],
 )
 def test_worktree_add_agent(command: str) -> None:
@@ -657,6 +659,20 @@ def test_worktree_add_agent(command: str) -> None:
         f"remove --force {AGENT}",
         "prune",
         f"add --force {AGENT}",
+        f"add --no-track -b feature --no-track {AGENT}",
+        f"add --no-track {AGENT}",
+        f"add --no-track --no-track -b feature {AGENT}",
+        f"add --no-track=foo -b feature {AGENT}",
+        f"add --track -b feature {AGENT}",
+        f"add --no-track --unknown {AGENT}",
+        f"add --no-track -B feature {AGENT}",
+        f"add --no-track -b feature -b other {AGENT}",
+        f"add -b --no-track {AGENT}",
+        f"add -b feature {AGENT} --no-track",
+        f"add --no-track -b $BRANCH {AGENT}",
+        f"add --no-track -b feature {AGENT} *",
+        f"add --no-track -b feature {AGENT}\0",
+        f"add --no-track -b feature {AGENT}/../../logs",
         f"add {AGENT} -f",
         f"add -b topic {AGENT} --force",
         f"add -B --force {AGENT}",
@@ -684,12 +700,13 @@ def test_worktree_add_checks_prior_writes_and_git_environment(tree: Tree) -> Non
     assert rmguard.check("git worktree list", tree.home, str(tree.root / "sub")) is None
 
 
-def test_worktree_add_requires_new_unlinked_destination(tmp_path: Path) -> None:
+@pytest.mark.parametrize("flags", ["", "--no-track -b feature "])
+def test_worktree_add_requires_new_unlinked_destination(tmp_path: Path, flags: str) -> None:
     dev = tmp_path / ".local/share/test-dev"
     agents = dev / "agents"
     agents.mkdir(parents=True)
     dest = agents / "new"
-    command = f"git worktree add {dest}"
+    command = f"git worktree add {flags}{dest}"
 
     def denied() -> bool:
         return rmguard.check(command, str(tmp_path), str(dev)) is not None

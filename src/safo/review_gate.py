@@ -630,6 +630,19 @@ def _api_creation(command: str, tokens: set[str]) -> bool:
     return "createpullrequest" in tokens or bool({"pulls", "graphql"} & tokens and _API_MUTATION.search(command))
 
 
+def _gh_args(arguments: list[shellunits.Word]) -> list[str | None]:
+    args = [word.value for word in arguments]
+    # An unquoted query separator looks like a glob. Only recover a repository
+    # endpoint for a default GET, optionally followed by a literal jq filter.
+    if args[:2] == ["api", None] and (len(args) == 2 or (len(args) == 4 and args[2] in ("--jq", "-q"))):
+        endpoint = arguments[1].raw
+        if re.fullmatch(r"/?repos/[\w.-]+/[\w.-]+/[\w./-]+\?[\w.-]+=[\w.-]+", endpoint) and not re.search(
+            r"\b(?:pulls|graphql)\b", endpoint, re.I
+        ):
+            args[1] = endpoint
+    return args
+
+
 def _api_args_creation(args: list[str | None]) -> bool:
     if None in args:
         return True
@@ -655,7 +668,7 @@ def _wrapped_creation(call: shellunits.Eff) -> bool:
             break
     else:
         return False
-    args = [word.value for word in words]
+    args = _gh_args(list(words))
     if "pr" in args and ("create" in args or None in args):
         return True
     if "api" not in args:
@@ -697,7 +710,7 @@ def _target(command: str, cwd: object) -> tuple[Path, str | None, str | None, st
             raise ambiguous
         if call.cmd != "gh":
             continue
-        args = [w.value for w in call.args]
+        args = _gh_args(call.args)
         if posts and None in args:
             raise ambiguous
         if "api" in args:
