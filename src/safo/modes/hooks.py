@@ -40,7 +40,7 @@ from enum import Enum, auto
 from pathlib import Path
 from time import time as wall_clock  # immune to the monotonic-clock stand-in some tests install
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import safo
 from safo import gemini, guardcapture, guardlog, leadwait, localdraft, output, tracking
@@ -139,7 +139,6 @@ TOUCH_TAIL_SECONDS = 1.0  # a key touch ends this long before decide_by: time to
 LIMIT_MARGIN_SECONDS = 0.25  # no wait ends later than this before the host's timeout, measured from process start
 POST_GRACE_SECONDS = 0.5  # after the hard limit the post-delivery work gets this long, still inside the host timeout
 NOTICE_IO_MIN_SECONDS = 0.25  # and at least this long, even when the clock is already past its limit
-_T = TypeVar("_T")
 Ident = tuple[int, int, int, int, int]  # st_dev, st_ino, st_mode, st_mtime_ns, st_size: what sat at the name
 CONFIG_MIN_WAIT_SECONDS = 0.25  # a load is always given this long, even when the clock is already past its deadline
 EXIT_BLOCK = 2  # the host reads exit 2 from a PreToolUse hook as "block this call"
@@ -887,9 +886,9 @@ def clear_log_failure(folder: Path | None, seen: Ident) -> None:
         os.close(dfd)
 
 
-def run_bounded(
-    work: Callable[[], _T], timeout: float, run: Run | None = None, *, overrun: bool = True
-) -> tuple[bool, _T | None]:
+def run_bounded[T](
+    work: Callable[[], T], timeout: float, run: Run | None = None, *, overrun: bool = True
+) -> tuple[bool, T | None]:
     """Run `work()` in a daemon thread and wait at most `timeout` seconds. (True, result), or (False, None) when it did
     not finish: the thread is LEFT RUNNING (a thread cannot be cancelled) and `run.overran` is set, which makes the
     guard end the process through hard_exit as soon as its decision is out. An exception in `work` is re-raised. This
@@ -902,7 +901,7 @@ def run_bounded(
     NEXT dispatch's notice or health, never a verdict. A system call already entered at the moment of the exit may
     complete; nothing is started after it. With `run`, the wait is also clamped so that it never ends after run.limit
     (the host's timeout less a quarter second, from the process start); `overrun=False` leaves run.overran alone."""
-    box: list[tuple[_T | None, BaseException | None]] = []
+    box: list[tuple[T | None, BaseException | None]] = []
 
     def target() -> None:
         try:

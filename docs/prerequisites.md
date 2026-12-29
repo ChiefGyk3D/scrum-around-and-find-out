@@ -40,7 +40,7 @@ When a sandbox hides the SAFO configuration directory, doctor flags missing or o
 
 | Item | Minimum | Source |
 |---|---|---|
-| Python | 3.11 | verified: `requires-python = ">=3.11"` in `pyproject.toml`; CI runs 3.11, 3.12, 3.13 and 3.14 |
+| Python | 3.13 | verified: `requires-python = ">=3.13"` in `pyproject.toml`; CI runs 3.13 and 3.14 |
 | PyYAML | exactly 6.0.3 | verified: the only runtime dependency, pinned in `pyproject.toml` and hash-locked in `requirements.txt` |
 
 Development tools (ruff, mypy, pytest and friends) are hash-locked in `requirements-dev.txt`; `make venv` installs them.

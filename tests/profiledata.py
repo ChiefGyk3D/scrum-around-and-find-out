@@ -6,7 +6,7 @@ from __future__ import annotations
 import copy
 import os
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 import pytest
 import yaml
@@ -15,8 +15,6 @@ from agentsdata import agents_dict
 from safo.agentsfile import AgentsFile, load_agents, parse_agents
 from safo.errors import ConfigError
 from safo.profile import Profile
-
-T = TypeVar("T")
 
 LESSON = "lessons:codexs-sandbox-cannot-commit-inside-a-git-worktree"
 OTHER_LESSON = "lessons:every-copilot-pull-request-needed-fixes"
@@ -37,7 +35,7 @@ def prof(parsed: AgentsFile, agent: str) -> Profile:
     return found
 
 
-def need(value: T | None) -> T:
+def need[T](value: T | None) -> T:
     assert value is not None
     return value
 

@@ -27,7 +27,7 @@ Status = Literal["present", "missing", "too old", "unreadable"]
 Version = tuple[int, int, int]
 PROBE_TIMEOUT_SECONDS = 5
 MAX_PLUGIN_FILE = 1_048_576
-PYTHON_MINIMUM: Version = (3, 11, 0)  # pyproject.toml: requires-python = ">=3.11"
+PYTHON_MINIMUM: Version = (3, 13, 0)  # pyproject.toml: requires-python = ">=3.13"
 _VERSION = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
 
 
