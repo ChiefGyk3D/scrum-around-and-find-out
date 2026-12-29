@@ -9,19 +9,24 @@ SAFO is three things, built for one maintainer running a team of AI agents acros
 
 1. **A GitHub Project defined as code.** `board.yaml` names the fields, options, iterations and views. An Action and a
    command line (`safo`) apply it and keep the board current, in the modes listed under [What it does](#what-it-does).
-2. **Agent routing.** `agents.yaml` records which agent should get which kind of work, from one maintainer's
-   measurements: Claude Code (Sonnet, Haiku, Opus), OpenAI Codex, the GitHub Copilot coding agent and a local Ollama
-   model. Commands read local usage meters and recommend an agent. They dispatch nothing.
-3. **A playbook and a lessons wiki.** Why the team is run this way, who does what, and what broke along the way.
+2. **Multi-client agent routing, hooks, and local-first governance.** `agents.yaml` and a private `agents.local.yaml`
+   override record routing shapes, repository `data_class` and `stage` policies, and local LLM endpoints (Ollama,
+   `llama.cpp`, and `llama-swap`) across Antigravity CLI, OpenAI Codex (including the Daybreak cyber tier), GitHub
+   Copilot PR review, and Claude Code. Commands read local usage meters, recommend routes, and enforce fail-closed
+   hooks; see [docs/configuration.md](docs/configuration.md) and [docs/routing.md](docs/routing.md).
+3. **A playbook, roadmap, and lessons wiki.** Why the team is run this way, who does what, what broke along the way,
+   and where the harness is heading next ([docs/roadmap.md](docs/roadmap.md)).
 
-SAFO is at v0.2.0, and `main` is ahead of it (the unreleased rows are marked below). The playbook pages start at [docs/why.md](docs/why.md); the status table below says what is
-released and what is still only specified.
+SAFO is at v0.2.0, and `main` is well ahead of it (the unreleased rows are marked below). The playbook pages start at
+[docs/why.md](docs/why.md), configuration details live in [docs/configuration.md](docs/configuration.md), and the
+active and upcoming tracks live in [docs/roadmap.md](docs/roadmap.md). The status table below says what is built,
+merged, and released.
 
 ## Status
 
 <!-- status:begin (generated from docs/status.yml by scripts/gen_readme_status.py; do not edit) -->
 
-Checked 2026-11-29 against `main` at 047cee0.
+Checked 2026-12-28 against `main` at e37ce4a1.
 
 | Piece | State |
 |---|---|
@@ -49,7 +54,7 @@ Checked 2026-11-29 against `main` at 047cee0.
 | `handoff check` (is the latest review report on a pull request about its current head; read-only, shows and never blocks; the merge step that passes the reviewed head to `safo-wait-ci` is not built, see [`docs/handoff.md`](docs/handoff.md)) | Built for issue #106 (first unit), merged on `main` and released in v0.2.0 |
 | `hooks` (a Claude Code SessionStart probe and a PreToolUse guard on the Agent and Bash tools that enforce `agents.yaml` and the rule that the lead never waits (see [`docs/orchestrator.md`](docs/orchestrator.md)): warn by default, block when asked, hook errors visibly degrade except that potentially gated dispatches deny when approval checks are unavailable; the approval token is a speed bump, not proof of the maintainer's approval, because a prompt-injected model can write it; see [`docs/hooks.md`](docs/hooks.md)) | Built, merged on `main`. The guard and probe were released in v0.1.0; the lead-waits rule (#77) was released in v0.2.0. The Agent-tool guard has run on real dispatches in warn mode (53 since 2026-10-09; see [Measurements](docs/measurements.md)), but the lead-waits rule has no measured hit rate yet and the disposable real-session smoke test that [`docs/hooks.md`](docs/hooks.md) asks for before `block` is not recorded as done |
 | Owner approval for gated model tiers by a security key (touch and PIN) or the token, one method at a time, with an optional root-owned policy floor; see [`docs/key-approval.md`](docs/key-approval.md) | Built for #913; read-only key gate probe added for #953; unreleased (after v0.2.0) |
-| `dispatch-check` (the Agent-tool dispatch rules as a command for a worker not started through the Agent tool: `--client CLIENT --brief-file FILE --model M` for codex, agy or claude, exit 0 allow, exit 2 deny with the reason on stderr, any error denies; `safo-codex-run` calls it before codex starts) | Built for #1102 (epic #1100), unreleased. Step 1 only: the agy and `claude -p` wrappers and the raw-launch detection in the lead shell are not built yet. Tested against a fake codex only |
+| `dispatch-check` (the Agent-tool dispatch rules as a command for a worker not started through the Agent tool: `--client CLIENT --brief-file FILE --model M` for codex, agy or claude, exit 0 allow, exit 2 deny with the reason on stderr, any error denies; `safo-codex-run`, `safo-agy-run`, and `safo-claude-run` call it before launch) | Built for #1102 (epic #1100), merged on `main` and unreleased (after v0.2.0) |
 | `gemini` (a Gemini client that cannot spend money on its own: free-tier calls for public material only, the maintainer's own rate limits from a local append-only ledger, a 429 that stops the job and never falls through to a billed call, billed calls only through the separate broker (single-use approval signed by an enrolled hardware security key, a touch; see [`docs/gemini-broker.md`](docs/gemini-broker.md)), a hash-chained ledger that shows tampering, the free key read by name from the secret store; plus two guard rules that deny in every mode; see [`docs/gemini.md`](docs/gemini.md)) | Built for #200 (issues #195 and #196), released in v0.2.0. Tested against a fake server only: no real API call, key or spend has been made, and the maintainer's real free-tier limits are not yet in a config |
 | No hidden work (the guard needs an open `issue:` in every brief; `audit` finds pull requests with no linked issue and cards missing Kind, Epic, Effort or Area; `reconcile` and `sync` list what needs a human; see [`docs/no-hidden-work.md`](docs/no-hidden-work.md)). The pull request check that fails a pull request with no `Refs #n` is a reusable workflow in git-your-ship-together and is not built here | Built and merged on `main` (#60, issue #54); released in v0.2.0 |
 | Threat model before build (`audit` and `reconcile` find issues labeled `ai-surface` with no usable `threat-model:` line; a `threat-model` routing shape; see [`docs/threat-model.md`](docs/threat-model.md)). The check that the Threat Dragon file is well formed and moves with the AI surface is a reusable workflow in git-your-ship-together and is not built here | Built and merged on `main` (#71, issue #70); released in v0.2.0 |
@@ -74,19 +79,34 @@ Checked 2026-11-29 against `main` at 047cee0.
 | `merge` (the lead's head-pinned squash merge for repos marked `stage: development` in agents.yaml; an unlisted repo is production and refuses; gates: pinned head, named check run on that commit, review threads, mergeability; one exit code per refusal; see [`docs/merge.md`](docs/merge.md)) | Built for #762 and #767 (stage marker); merged on `main` (PR 769) and unreleased (after v0.2.0) |
 | `safo-wait-ci` (read-only wait for CI on a pull request or a pinned head commit; a separate entry point, not a `safo` subcommand; see [`docs/ship.md`](docs/ship.md)) | Built, merged on `main` and released in v0.2.0 |
 | `safo-eval-canary` (compare the local models' pass rates with a stored baseline and alert on a drop; see [`docs/local-eval.md`](docs/local-eval.md)) | Built for #540 (#563); merged on `main` and unreleased (after v0.2.0) |
-| [Pre-clone check](docs/precheck.md) (the precheck module, a git-bouncer wrapper that clones only the commit it attested; off by default) | First tranche built for #736 (#737); merged on `main` and unreleased (after v0.2.0). Wiring into a command line and the signature backend are follow-ups |
-| `pace-route` (the dispatch guard rule: a Claude agent dispatch needs a class line and is denied when the weekly pace routes that class to Codex, the local model or a script; unknown pace routes hot; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; in review, not yet merged on `main` |
-| `routing-selftest` (offline check of the routing rules; runs in the CI gate and in `safo doctor`; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; in review, not yet merged on `main` |
-| `write-surface` (which client write tools SAFO can read as one path, old, new shape and which are reported unsupported; see [`docs/write-surface.md`](docs/write-surface.md)) | Built for #1104; in review, not yet merged on `main` |
-| `kvm-stage` (toggleable KVM staging directory manager with fail-closed `lstat` verification, 0600 state file, copy-paste sudo output by default, and SessionStart reminder) | Built for #1285; unreleased (after v0.2.0) |
-| `agy-sync` (syncs tracked-repo work-dir allowlist entries in Antigravity settings with 0600 backups, unified diff, while keeping deny and prompt rules intact) | Built for #1285; unreleased (after v0.2.0) |
+| [Pre-clone check](docs/precheck.md) (`safo-clone-guard` and the precheck module, a pinned `git-bouncer` v1.1.2 Podman wrapper that clones only the commit it attested; off by default) | Built for #736 (#737, #1171); merged on `main` and unreleased (after v0.2.0) |
+| `pace-route` (the dispatch guard rule: a Claude agent dispatch needs a class line and is denied when the weekly pace routes that class to Codex, the local model or a script; unknown pace routes hot; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; merged on `main` and unreleased (after v0.2.0) |
+| `routing-selftest` (offline check of the routing rules; runs in the CI gate and in `safo doctor`; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; merged on `main` and unreleased (after v0.2.0) |
+| `write-surface` (which client write tools SAFO can read as one path, old, new shape and which are reported unsupported; see [`docs/write-surface.md`](docs/write-surface.md)) | Built for #1104; merged on `main` and unreleased (after v0.2.0) |
+| `safo-agy-hook` (fail-closed Antigravity CLI hook shim and envelope adapter with swarm and `run_workflow` mapping and SessionStart repository binding; see [`docs/antigravity-hooks.md`](docs/antigravity-hooks.md)) | Built for #1103, #1184, #1185, #1294; merged on `main` and unreleased (after v0.2.0) |
+| `safo-agy-run` and `safo-claude-run` (headless Antigravity and Claude Code worker launchers with fixed task classes and dispatch checks; see [`docs/agy-run.md`](docs/agy-run.md) and [`docs/claude-run.md`](docs/claude-run.md)) | Built for #1073, #1102; merged on `main` and unreleased (after v0.2.0) |
+| `safo-pool-guard` and multi-pool pace (provider-qualified Claude, Codex and Antigravity meters, 5h headroom unlock and post-reset damping; see [`docs/pool-guard.md`](docs/pool-guard.md) and [`docs/multipool-pace.md`](docs/multipool-pace.md)) | Built for #1105, #1153, #1270; merged on `main` and unreleased (after v0.2.0) |
+| `safo-review-gate` and multi-framework review Stage 1 (local Daybreak receipt checks and path-driven framework selection; see [`docs/review-gate.md`](docs/review-gate.md) and [`docs/multi-framework-review.md`](docs/multi-framework-review.md)) | Built for #1164, #1223; merged on `main` and unreleased (after v0.2.0) |
+| `safo-mem` (trust-zone-isolated local SQLite/FTS5 memory store; see [`docs/mem.md`](docs/mem.md)) | Built for #1131; merged on `main` and unreleased (after v0.2.0) |
+| `safo-audit-chain` (append-only SHA-256 hash-chained local audit ledger; see [`docs/audit-chain.md`](docs/audit-chain.md)) | Built for #1152; merged on `main` and unreleased (after v0.2.0) |
+| `safo-system-policy` (root-owned `/etc/safo` policy resolver; see [`docs/system-policy.md`](docs/system-policy.md)) | Built for #1150; merged on `main` and unreleased (after v0.2.0) |
+| `safo-mcp-wrap` (offline MCP server process confinement; see [`docs/mcp-confinement.md`](docs/mcp-confinement.md)) | Built for #1151; merged on `main` and unreleased (after v0.2.0) |
+| `safo-key-ux` (single-step YubiKey approval UX with firmware 5.8 CTAP 2.3 preference and FIDO2 fallback; see [`docs/key-approval-ux.md`](docs/key-approval-ux.md)) | Built for #1133; merged on `main` and unreleased (after v0.2.0) |
+| Tier-2 rootless Podman worker isolation Stages 1, 2A, 2B and 2C-1 (`safo-podman-check`, OWASP Threat Dragon threat model, digest-pinned Containerfile and host UDS egress broker; see [`docs/podman-isolation.md`](docs/podman-isolation.md) and [`docs/podman-stage2-architecture.md`](docs/podman-stage2-architecture.md)) | Built for #1132, #1227, #1231, #1232; merged on `main` and unreleased (after v0.2.0); Stage 2C-2/2D runner wiring in progress (#1236) |
+| `safo-suite` and runner offload (remote heavy-suite execution with fast-fail probes and safe worktree pruning; see [`docs/heavy-offload.md`](docs/heavy-offload.md)) | Built for #851, #1226, #1246; merged on `main` and unreleased (after v0.2.0) |
+| Pluggable `llama.cpp` and `llama-swap` local LLM backends and local-first `data_class` dispatch boundary (see [`docs/local-llm.md`](docs/local-llm.md) and [`docs/configuration.md`](docs/configuration.md)) | Built for #1176, #1244, #1276, #1278; merged on `main` and unreleased (after v0.2.0) |
+| SubQ public-only overflow client and live context-rot SessionStart/Stop monitor (see [`docs/overflow-subq.md`](docs/overflow-subq.md)) | Built for #1175, #1179; merged on `main` and unreleased (after v0.2.0) |
+| `kvm-stage` (toggleable KVM staging directory manager with fail-closed `lstat` verification, 0600 state file, copy-paste sudo output by default, and SessionStart reminder) | Built for #1285; merged on `main` and unreleased (after v0.2.0) |
+| `agy-sync` (syncs tracked-repo work-dir allowlist entries in Antigravity settings with 0600 backups, unified diff, while keeping deny and prompt rules intact) | Built for #1285; merged on `main` and unreleased (after v0.2.0) |
+| Configuration reference and project roadmap ([`docs/configuration.md`](docs/configuration.md), [`docs/roadmap.md`](docs/roadmap.md)) | Written for #1200 and #1292; unreleased (after v0.2.0) |
 | Approval broker design for complete-brief gated model approval | Proposed for #993; not implemented |
 
 <!-- status:end -->
 
-The design is in [`docs/superpowers/specs/2026-10-07-safo-design.md`](docs/superpowers/specs/2026-10-07-safo-design.md)
-and the implementation plan is split into seven pull-request groups, listed on the
-[Roadmap](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Roadmap) page.
+The original design is in [`docs/superpowers/specs/2026-10-07-safo-design.md`](docs/superpowers/specs/2026-10-07-safo-design.md);
+shipped milestones, active work, and upcoming Wave 1-3 ecosystem tracks live in
+[docs/roadmap.md](docs/roadmap.md) (mirrored to the
+[Roadmap](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Roadmap) wiki page).
 
 ## What it does
 
@@ -171,22 +191,26 @@ architecture specification in [docs/podman-stage2-architecture.md](docs/podman-s
 
 ## Routing
 
-These are one maintainer's measurements from a single day (2026-10-07), not vendor claims. Replace them with your own.
-The shipped `agents.yaml` will encode this order, first match wins.
+The live routing table is generated from `agents.yaml` into [docs/routing.md](docs/routing.md) (`scripts/gen_routing.py`),
+and repository `data_class` / `LOCAL_ONLY` boundaries are documented in [docs/configuration.md](docs/configuration.md).
+The table below summarizes the current maintainer routing order (first match wins; replace with your own measurements):
 
 | Kind of work | Goes to | Why (as measured) |
 |---|---|---|
-| Text in, text out: summaries, triage, classification, first drafts, log digests | Local Ollama model first, then a Claude model checks anything that will be applied | Costs nothing. Good at triage drafts (114 issues in minutes). Bad at precise prose and at filing facts from structured data, so code does the grouping and counting |
-| Mechanical code from a complete spec | Haiku, or Copilot for a small single-repository pull request | Haiku transcribes exactly, bugs in the spec included, so security code it transcribes still gets a full review. Every Copilot pull request needed fixes (4 of 4) |
-| Code from prose, every task review, ops runbooks | Sonnet | The default for implementation and review |
-| Security-sensitive or risky code | Sonnet builds it, Codex attacks it before merge | Codex's adversarial review found high-severity issues that green CI and Sonnet reviews missed, twice in one day |
-| Research and plan writing | Codex, then Sonnet | Strong at both. A 3,400-line plan it wrote still needed a preflight scan (21 conflicts, 19 defects) |
-| Decisions and design | The Claude lead and the maintainer | Opus only with the maintainer's OK and the reason stated |
+| Private or sensitive material; bulk/repetitive text-in, text-out (CI/log digests, triage, bulk summaries, repetitive drafts) | Local LLM (`llm-local` via Ollama, `llama.cpp`, or `llama-swap`) first; independent reviewer checks before apply | Keeps private data off external APIs (`LOCAL_ONLY`, `ALWAYS_BLOCK`) and costs nothing per call. Code does grouping and counting; the model writes prose only |
+| Small mechanical changes, technical docs, ops runbooks, orchestration | Antigravity CLI (Gemini primary; 3P Sonnet spillover on pace); Codex reviews | Low-friction parallel execution with multi-pool quota balancing (`safo-pace`, `safo-pool-guard`, `safo-agy-run`) |
+| Integration code, well-specified code, research, plans, second reviews | Codex (`safo-codex-run`); Antigravity reviews | Strong multi-file implementation and plan drafting; independent reviewer differs from author |
+| Adversarial and security review | Codex cyber tier (`gpt-6-sol` with `--cyber-access-program daybreak_blue` and `-c daybreak=true`) | Enforced in both directions by `cyber_tier.py` and `safo-codex-run --class security`; no general-model fallback |
+| Pull request second opinion | Copilot (pull request review only) | Automated diff comments as an extra reader, never the reviewer of record and never a merge gate |
+| Non-technical public voice copy and local-LLM steering text | ChatGPT general models / Codex with voice rules; maintainer reviews | Drafts only; maintainer approves anything published under his name |
+| Decisions, hardware changes, public/production merges | The lead frames options; the maintainer decides and merges | Merges on public and production repos stay human-gated; owner-gated judgment models require hardware-key or explicit approval |
 
-Constraints that shape the table: Codex's sandbox could not commit inside a git worktree or open sockets, so the lead runs
-the full test suite and commits its work. Its binding limit is the five-hour window, so its jobs are spaced. Copilot's
-quota is credits, so it is spent on small, fully specified work behind a review gate. Details are on the
-[Routing-and-limits](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Routing-and-limits) page.
+Constraints that shape the table: private and unclassified repositories default fail-closed to `LOCAL_ONLY` until
+explicitly classified in `~/.config/safo/agents.local.yaml` ([docs/configuration.md](docs/configuration.md)); Codex's
+sandbox cannot commit inside a git worktree or open sockets, so the lead commits and offloads heavy public test suites
+to the remote runner (`safo-suite`); and every implementer diff gets an independent review before merge. Full agent
+profiles, historical screening measurements, and quota limits live in [docs/routing.md](docs/routing.md) and
+[docs/limits.md](docs/limits.md).
 
 ## Quick start
 
@@ -230,6 +254,8 @@ The wiki is a generated mirror of `docs/` (edit the files, not the wiki): `scrip
 replaced are gone.
 
 - [Home](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki)
+- [Configuration](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Configuration): config file precedence, repository `data_class` and `stage` markers, current `LOCAL_ONLY` vs planned 3-axis DLP (`#1291`), and `safo doctor` / `agy-sync` / `repo-sync` checks
+- [Roadmap](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Roadmap): shipped milestones, active work, planned Wave 1-3 ecosystem tracks, and portable-edition (SHIT) parity
 - [Journey](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Journey): a worked path from issue to merge
 - [Why](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Why)
 - [Design principles](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Design-principles)

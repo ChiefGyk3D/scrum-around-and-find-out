@@ -102,6 +102,7 @@ def test_gemini_status_precedence(_private_home: Path, tmp_path: Path, monkeypat
     for path in (
         gemini / "plugins/safo/hooks.json",
         gemini / "hooks.json",
+        _private_home / ".gemini/antigravity-cli/hooks.json",
         _private_home / ".agents/hooks.json",
         tmp_path / ".agents/hooks.json",
     ):
@@ -112,6 +113,20 @@ def test_gemini_status_precedence(_private_home: Path, tmp_path: Path, monkeypat
         assert "guard timeout: ok" in status("--client", "antigravity")
         path.write_text("{}")
         assert "guard timeout: ok" not in status()
+
+
+def test_antigravity_cli_hooks_json_detected_without_claude_settings(
+    _private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _private_home / ".gemini/antigravity-cli/hooks.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config(tmp_path)))
+    out = status()
+    assert "client: antigravity" in out
+    assert "guard hook: installed (safo-agy-hook, safo-guard)" in out
+    assert "guard hook: absent" not in out
+    assert "client: claude" not in out
 
 
 def test_home_and_explicit_override(_private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

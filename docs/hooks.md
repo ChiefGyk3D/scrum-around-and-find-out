@@ -1,8 +1,11 @@
 # safo hooks
 
-`safo hooks` turns the routing rules in `agents.yaml` into Claude Code hooks, so they are enforced and not
-remembered. The guard is a speed bump and an audit trail, not a security boundary: whoever writes a brief can type the
-approval token, and that includes a model that a prompt injection has talked into it.
+`safo hooks` turns the routing rules in `agents.yaml` into lifecycle hooks (native in Claude Code and adapted for
+Antigravity CLI through [safo-agy-hook](antigravity-hooks.md)), so they are enforced and not remembered. See
+[Configuration](configuration.md) for the `repos` `data_class` schema, current `LOCAL_ONLY` enforcement vs planned
+3-axis DLP (`#1291`), and config precedence, and [Roadmap](roadmap.md) for planned installed-hook E2E verification
+and unified Policy-as-Code work. The guard is a speed bump and an audit trail, not a security boundary: whoever writes
+a brief can type the approval token, and that includes a model that a prompt injection has talked into it.
 
 | Command | Claude Code event | What it does |
 |---|---|---|

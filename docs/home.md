@@ -1,13 +1,16 @@
 # Scrum Around and Find Out
 
 A GitHub Project defined as code, an Action that applies it and keeps it current, and a playbook for running a
-small team of AI agents (Claude, Codex, Copilot) under one human maintainer, with the lessons that shaped it.
+small team of AI agents (Antigravity CLI, Codex, local LLMs, Copilot PR review, and Claude Code) under one human
+maintainer, with the lessons that shaped it.
 
 ## Read in this order
 
 - [Journey](journey.md): a worked path from an issue to a merge.
 - [Design principles](design-principles.md): confidentiality, integrity and availability guide every change.
 - [Why](why.md): the problem, and the idea that the board is the one place work is visible.
+- [Configuration](configuration.md): config file precedence, repository `data_class` and `stage` markers, current `LOCAL_ONLY` enforcement vs planned 3-axis DLP (`#1291`), and `safo doctor` / `agy-sync` / `repo-sync` checks.
+- [Roadmap](roadmap.md): shipped milestones, in-progress work, planned Wave 1-3 ecosystem tracks, and portable-edition (SHIT) parity.
 - [Roles](roles.md) and [Routing](routing.md): who does what, and which agent a task goes to (routing is generated from `agents.yaml`).
 - [Personas](personas.md): the four roles (implementer, reviewer, adversarial reviewer, transcriber) and six packs defined in the Department of Internal Arguments, how SAFO relates to them, and how to install and update them.
 - [Agent profiles](profiles.md): how to brief each agent, with every claim tied to a pointer at a measurement (the loader, the evidence check and the rendering into `examples/harness/` are built).

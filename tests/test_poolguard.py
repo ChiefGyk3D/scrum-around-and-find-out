@@ -2442,3 +2442,50 @@ def test_security_validates_pool_config_before_balance_exemption(
         cfg.write_text("{")
     with pytest.raises(codexrun.CodexRunError, match=f"{reason} config"):
         codexrun.execute(_ns("security"), {}, home)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat > /tmp/notes.md <<'EOF'\nUse `safo-codex-run --class implementer` or $(safo-agy-run)\nEOF\n",
+        'cat >> "/tmp/notes.md" << "END"\nsafo-agy-run --class implementer-sonnet\nEND',
+        "cat <<- 'EOF' > /tmp/tabbed.md\n\tsafo-codex-run --class implementer\n\tEOF\n",
+        "cat > /tmp/back.md << \\EOF\nsafo-claude-run --class implementer\nEOF",
+        (
+            "gh issue create --repo example/repo --title 'Fix poolguard' --body-file - <<'EOF'\n"
+            "Run `safo-codex-run --class implementer` and `safo-agy-run --class implementer-gemini`.\n"
+            "EOF\n"
+        ),
+        ('gh pr comment 1299 --body-file - << "END"\nSuggested `safo-agy-run --class implementer-sonnet`.\nEND'),
+        "gh release create v1.0.0 --notes-file - << \\EOF\nsafo-codex-run --class implementer\nEOF",
+    ],
+)
+def test_1299_quoted_heredoc_bodies_are_stripped_before_launcher_scan(command: str) -> None:
+    assert poolguard.launches(command) == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Trailing launcher or script execution after closing delimiter MUST fail closed
+        "cat > /tmp/notes.md <<'EOF'\nharmless\nEOF\nsafo-codex-run --class implementer",
+        "cat > /tmp/run.sh <<'EOF'\nsafo-codex-run --class implementer\nEOF\nbash /tmp/run.sh",
+        # Unquoted heredoc expands $(...) -> MUST fail closed
+        "cat > /tmp/notes.md <<EOF\n$(safo-codex-run --class implementer)\nEOF",
+        "gh issue create --title x --body-file - <<EOF\n$(safo-codex-run --class implementer)\nEOF",
+        # Shell/interpreter heredocs and piped heredocs MUST still be caught
+        "bash <<'EOF'\nsafo-codex-run --class implementer\nEOF",
+        "sh <<'EOF'\nsafo-agy-run --class implementer-sonnet\nEOF",
+        "cat <<'EOF' | bash\nsafo-codex-run --class implementer\nEOF",
+        # Unterminated heredoc or CR header MUST fail closed
+        "cat > /tmp/notes.md <<'EOF'\nsafo-codex-run --class implementer",
+        "cat > /tmp/notes.md <<'EOF'\r\nsafo-codex-run --class implementer\nEOF",
+        # Substitution in gh header MUST fail closed
+        "gh issue create --title \"$(safo-codex-run --class implementer)\" --body-file - <<'EOF'\nhi\nEOF",
+        # Unaudited gh subcommand or missing explicit stdin flag MUST fail closed
+        "gh issue create --title x <<'EOF'\nsafo-codex-run --class implementer\nEOF",
+        "gh api /repos/example/repo --input - <<'EOF'\nsafo-codex-run --class implementer\nEOF",
+    ],
+)
+def test_1299_heredoc_bypasses_still_detect_worker_launches(command: str) -> None:
+    assert poolguard.launches(command) != []
