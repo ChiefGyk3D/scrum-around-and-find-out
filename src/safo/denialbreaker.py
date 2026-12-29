@@ -3,8 +3,9 @@
 (default 10 of 50), in one session, the next tool call is refused with a fixed message: stop and report to the owner.
 A human message resets it.
 
-Design and CIA reasoning: docs/design/denial-circuit-breaker.md. NOT wired into any hook; report-only unless the
-mode is set to `enforce`. State is one small file per session, mode 0600, in a 0700 directory; it holds counts and
+Design and CIA reasoning: docs/design/denial-circuit-breaker.md. Wired into `safo-guard` and `safo-agy-hook`;
+report-only soak by default unless `SAFO_DENIAL_BREAKER=enforce` is set (corrupt/symlinked state always fails closed).
+State is one small file per session, mode 0600, in a 0700 directory; it holds counts and
 booleans only, never command text, a rule name or the session id (a SHA-256 prefix names the file).
 
 Failure rules: state that exists but is not trustworthy (bad JSON, wrong shape, too large, a symlink) is corrupt and
@@ -26,10 +27,13 @@ from pathlib import Path
 from typing import Any
 
 from safo.bounded import loads
-from safo.guardlog import bounded_read, file_lock, trusted_dir, write_text
+from safo.guardlog import bounded_read, file_lock, state_dir, trusted_dir, write_text
 
 MODES = ("report", "enforce")
 DEFAULT_MODE = "report"
+SOAK_LOG = "soak.jsonl"
+MAX_SOAK_BYTES = 262_144
+SOAK_EVENTS = frozenset({"would-trip", "state-corrupt"})
 DEFAULT_STREAK = 3
 DEFAULT_WINDOW = 50
 DEFAULT_WINDOW_DENIALS = 10
@@ -83,6 +87,72 @@ def parse_config(env: Mapping[str, str]) -> Config:
     window = _int(env.get(f"{_ENV}_WINDOW"), DEFAULT_WINDOW, *WINDOW_RANGE)
     wd = _int(env.get(f"{_ENV}_WINDOW_DENIALS"), DEFAULT_WINDOW_DENIALS, 2, window)
     return Config(mode, streak, window, wd)
+
+
+def explicit_mode(env: Mapping[str, str]) -> str | None:
+    """Return 'enforce' or 'report' when SAFO_DENIAL_BREAKER is explicitly set to a valid mode, else None."""
+    raw = env.get(_ENV, "").strip().lower()
+    return raw if raw in MODES else None
+
+
+def state_folder(env: Mapping[str, str]) -> Path | None:
+    """`$XDG_STATE_HOME/safo/denial-breaker`, else `~/.local/state/safo/denial-breaker`; None when unavailable."""
+    hooks_dir = state_dir(env)
+    return hooks_dir.parent / "denial-breaker" if hooks_dir is not None else None
+
+
+def log_soak(folder: Path, session: str, event: str, cfg: Config, now: float, diagnostic: str = "") -> str:
+    """Append one bounded, enum-only soak observation (never command text or raw session id). Never raises."""
+    if not _session_ok(session):
+        return "session-invalid"
+    if event not in SOAK_EVENTS:
+        return "event-unknown"
+    safe_diag = diagnostic if diagnostic in ("", "state-corrupt", "state-unavailable", "state-capacity") else ""
+    row = {
+        "ts": int(now),
+        "session_hash": hashlib.sha256(session.encode()).hexdigest()[:16],
+        "event": event,
+        "mode": cfg.mode,
+        "diagnostic": safe_diag,
+    }
+    line = (json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+    try:
+        with file_lock(folder / ".lock", timeout=LOCK_SECONDS):
+            dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                dir_info = os.fstat(dfd)
+                if dir_info.st_uid != os.geteuid() or dir_info.st_mode & 0o022:
+                    return "state-unavailable"
+                fd = os.open(
+                    SOAK_LOG,
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=dfd,
+                )
+                try:
+                    info = os.fstat(fd)
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != os.geteuid()
+                        or info.st_nlink != 1
+                        or info.st_mode & 0o022
+                    ):
+                        return "state-unavailable"
+                    if info.st_size + len(line) > MAX_SOAK_BYTES:
+                        return "soak-full"
+                    view = memoryview(line)
+                    while view:
+                        written = os.write(fd, view)
+                        if written <= 0:
+                            return "state-unavailable"
+                        view = view[written:]
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(dfd)
+    except (OSError, TimeoutError, ValueError, PermissionError):
+        return "state-unavailable"
+    return ""
 
 
 def _session_ok(session: str) -> bool:
@@ -327,4 +397,19 @@ def replay(rows: list[object], cfg: Config) -> Replay:
     return Replay(seen, streak_trips, window_trips, unknown)
 
 
-__all__ = ["TRIP_MESSAGE", "Config", "Replay", "Verdict", "check", "parse_config", "record", "replay", "reset"]
+__all__ = [
+    "MAX_SOAK_BYTES",
+    "SOAK_LOG",
+    "TRIP_MESSAGE",
+    "Config",
+    "Replay",
+    "Verdict",
+    "check",
+    "explicit_mode",
+    "log_soak",
+    "parse_config",
+    "record",
+    "replay",
+    "reset",
+    "state_folder",
+]

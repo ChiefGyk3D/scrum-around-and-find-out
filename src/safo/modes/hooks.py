@@ -43,9 +43,10 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import safo
-from safo import gemini, guardcapture, guardlog, leadwait, localdraft, output, tracking
+from safo import denialbreaker, gemini, guardcapture, guardlog, leadwait, localdraft, output, tracking
 from safo import hooks as dispatch_hooks
 from safo.agentsfile import AgentsFile
+from safo.approvalbroker import client as approvalbroker_client
 from safo.bounded import MAX_BYTES, loads
 from safo.context import LocalContext
 from safo.errors import EXIT_OK, ConfigError
@@ -371,14 +372,18 @@ def failsafe_configured_key(env: Mapping[str, str]) -> bool:
                 if not isinstance(data, dict):
                     raise ValueError("invalid agents file")
                 hooks = data.get("hooks", {})
-                if not isinstance(hooks, dict) or hooks.get("approval_method", "token") not in ("token", "key"):
+                if not isinstance(hooks, dict) or hooks.get("approval_method", "token") not in (
+                    "token",
+                    "key",
+                    "broker",
+                ):
                     raise ValueError("invalid hooks configuration")
                 return data
 
             base = parse(agents_path(ctx, args), "SAFO_AGENTS")
             local = parse(local_path(ctx, args), "SAFO_AGENTS_LOCAL")
             data = merge(base, local)
-            return bool(data.get("hooks", {}).get("approval_method") == "key")
+            return bool(data.get("hooks", {}).get("approval_method") in ("key", "broker"))
 
         done, result = run_bounded(read, FAILSAFE_CONFIG_SECONDS)
         return not done or result is not False
@@ -393,9 +398,14 @@ def failsafe_deny(
     try:
         floor, _ = dispatch_hooks.approval_policy()
         count = dispatch_hooks.enrolled_key_count()
-        # Token approvals are advisory in warn mode. Key enforcement is independent of mode.
+        # Token approvals are advisory in warn mode. Key and broker enforcement are independent of mode.
         token_required = (oversized or parse_failure) and read_mode(env) == "block"
-        if not token_required and floor not in ("key", "invalid") and count == 0 and not failsafe_configured_key(env):
+        if (
+            not token_required
+            and floor not in ("key", "broker", "invalid")
+            and count == 0
+            and not failsafe_configured_key(env)
+        ):
             return None
     except Exception:
         return "the event cannot be checked against the approval gate"
@@ -481,6 +491,10 @@ class Run:
     capture_verdict: str = "allow"
     capture_rule: str = ""
     outage_note: str = ""
+    breaker_session: str = ""
+    breaker_own: bool = False
+    breaker_soak: bool = False
+    breaker_note: str = ""
     decision_lock: Any = field(default_factory=threading.Lock)
     decided: threading.Event = field(default_factory=threading.Event)
     watchdog_done: threading.Event | None = None  # set up only when the watchdog claims the line
@@ -538,10 +552,13 @@ def emit(
     otherwise (the allow is silent). A failed or short write is the same undelivered decision. After the first attempt
     nothing else is ever written, so a truncated line is never followed by a second object. The guard writes nothing to
     standard error on delivery failure only and never changes flags on a shared file description."""
-    if run.outage_note and data.get("hookSpecificOutput", {}).get("permissionDecision") != "deny":
+    if (run.outage_note or run.breaker_note) and data.get("hookSpecificOutput", {}).get("permissionDecision") != "deny":
         hook = data.setdefault("hookSpecificOutput", {"hookEventName": "PreToolUse"})
         context = hook.get("additionalContext", "")
-        hook["additionalContext"] = f"{context} {run.outage_note}" if context else run.outage_note
+        for extra in (run.outage_note, run.breaker_note):
+            if extra:
+                context = f"{context} {extra}" if context else extra
+        hook["additionalContext"] = context
     text = output.line(json.dumps(data)) + "\n"
     with run.decision_lock:
         if run.attempted or run.decided.is_set():
@@ -671,6 +688,17 @@ def emit_then_persist(
         except Exception as exc:
             with contextlib.suppress(Exception):
                 write_log_failed(folder, exc)
+        if run.breaker_session and not run.breaker_own:
+            with contextlib.suppress(Exception):
+                db_folder = denialbreaker.state_folder(ctx.env)
+                if db_folder is not None:
+                    db_cfg = denialbreaker.parse_config(ctx.env)
+                    now_ts = ctx.now.timestamp()
+                    if run.breaker_soak:
+                        denialbreaker.log_soak(db_folder, run.breaker_session, "would-trip", db_cfg, now_ts)
+                    decision_val = record.get("decision")
+                    if isinstance(decision_val, str) and decision_val in denialbreaker.DECISIONS:
+                        denialbreaker.record(db_folder, run.breaker_session, decision_val, db_cfg, now_ts, own=False)
         if after_emit is not None:  # last and optional: the audit writes come first; this never changes the line
             with contextlib.suppress(Exception):
                 after_emit()
@@ -1141,7 +1169,7 @@ def finish(
     emit_then_persist(
         ctx,
         run,
-        data if out_text or notices or note or run.outage_note else None,
+        data if out_text or notices or note or run.outage_note or run.breaker_note else None,
         folder,
         record,
         clear,
@@ -1201,6 +1229,7 @@ HOOKS_SUBCOMMANDS = (
     "stop",
     "mode",
     "status",
+    "breaker-reset",
 )  # what argparse serves under `hooks` besides the guard
 
 
@@ -1698,6 +1727,42 @@ def apply_exemptions(
         )
 
 
+def _check_denial_breaker(ctx: LocalContext, run: Run, payload: Mapping[str, Any]) -> bool:
+    """Evaluate the denial circuit breaker before running rules. Returns True when the call is refused.
+
+    Report mode never refuses normal denial streaks (logs soak only); enforce mode refuses tripped sessions;
+    corrupt or symlinked state files always fail closed regardless of mode.
+    """
+    raw_sid = payload.get("session_id")
+    if not isinstance(raw_sid, str) or not raw_sid.strip():
+        return False
+    db_folder = denialbreaker.state_folder(ctx.env)
+    if db_folder is None:
+        return False
+    run.breaker_session = raw_sid
+    db_cfg = denialbreaker.parse_config(ctx.env)
+    now_ts = ctx.now.timestamp()
+    done, checked = run_bounded(lambda: denialbreaker.check(db_folder, raw_sid, db_cfg, now_ts), io_budget(run), run)
+    if not done or checked is None:
+        return False
+    if checked.refuse or checked.diagnostic == "state-corrupt":
+        run.breaker_own = True
+        run.deny = True
+        reason = checked.message or denialbreaker.TRIP_MESSAGE
+        if checked.diagnostic == "state-corrupt":
+            reason = f"{reason} (state-corrupt)"
+        verdict = Verdict((dispatch_hooks.DENIAL_BREAKER,), (reason,), "", False, False)
+        when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
+        record = log_record(when, "deny", read_mode(ctx.env), verdict, False, "healthy", "denial-breaker")
+        emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
+        return True
+    if checked.tripped:
+        run.breaker_soak = True
+        if denialbreaker.explicit_mode(ctx.env) == "report":
+            run.breaker_note = "Denial circuit breaker (report mode): session would trip; no tool call refused."
+    return False
+
+
 def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = None, run: Run | None = None) -> None:
     # The hook's whole budget is GUARD_TIMEOUT_SECONDS from the start of the process; lookups get what is left of it
     # less a margin, so the decision is always written before the host gives up on the hook.
@@ -1744,6 +1809,8 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     tool = payload["tool_name"]
     run.parsed_non_agent = bool(tool) and tool not in AGENT_TOOLS and tool != "SwarmModel"
     refuse_exemption_write(ctx, payload)
+    if tool in (BASH_TOOL, *AGENT_TOOLS, "SwarmModel") and _check_denial_breaker(ctx, run, payload):
+        return
     if payload.get("tool_name") == BASH_TOOL:
         tool_input = payload.get("tool_input")
         command = tool_input.get("command") if isinstance(tool_input, dict) else None
@@ -1759,8 +1826,19 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         lead_wait(ctx, args, payload, deadline, run)
         if not run.attempted:
             run.outage_note = quiet_outage_reminder(ctx, args, payload, deadline, run)
-            if run.outage_note:
+            if run.outage_note or run.breaker_note:
                 emit(ctx, run, {"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
+            if run.breaker_soak and run.breaker_session and not run.overran:
+                with contextlib.suppress(Exception):
+                    db_folder = denialbreaker.state_folder(ctx.env)
+                    if db_folder is not None:
+                        denialbreaker.log_soak(
+                            db_folder,
+                            run.breaker_session,
+                            "would-trip",
+                            denialbreaker.parse_config(ctx.env),
+                            ctx.now.timestamp(),
+                        )
         return
     client = payload_client(payload, getattr(args, "host_client", None))
     if client == dispatch_hooks.ANTIGRAVITY_CLIENT and payload["tool_name"] == "SwarmModel":
@@ -1776,6 +1854,18 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             raise ApprovalUnavailable from None
         if denial is not None:
             emit(ctx, run, json.loads(guard_output("deny", denial)))
+            if run.breaker_session and not run.breaker_own and not run.overran:
+                with contextlib.suppress(Exception):
+                    db_folder = denialbreaker.state_folder(ctx.env)
+                    if db_folder is not None:
+                        denialbreaker.record(
+                            db_folder,
+                            run.breaker_session,
+                            "deny",
+                            denialbreaker.parse_config(ctx.env),
+                            ctx.now.timestamp(),
+                            own=False,
+                        )
         return
     if payload.get("tool_name") not in AGENT_TOOLS:
         return
@@ -2541,7 +2631,9 @@ def run_key_gate_active(ctx: LocalContext, args: argparse.Namespace) -> int:
         count = dispatch_hooks.enrolled_key_count()
         method = dispatch_hooks.effective_method(doc.hooks, count)
         floor, _models = dispatch_hooks.approval_policy()
-        if floor == "key" and method == "token":
+        if floor == "broker" and method in ("token", "key"):
+            method = "broker"
+        elif floor == "key" and method == "token":
             method = "key"
         if floor == "invalid":
             reason = "approval policy is invalid"
@@ -2720,15 +2812,22 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
         count = dispatch_hooks.enrolled_key_count()
         floor, _ = dispatch_hooks.approval_policy()
         method = dispatch_hooks.effective_method(doc.hooks, count)
-        downgrade = floor == "key" and method == "token"
+        downgrade = (floor == "broker" and method in ("token", "key")) or (floor == "key" and method == "token")
         if downgrade:
-            method = "key"
+            method = floor
         ctx.say(
             f"  approval: method={method} floor={floor} keys={count if count is not None else 'unknown'} "
             f"downgrade={'yes' if downgrade else 'no'}"
         )
+        if method == "broker" or floor == "broker":
+            present = approvalbroker_client.socket_available(dispatch_hooks.APPROVAL_BROKER_SOCKET, expected_uid=0)
+            ctx.say(f"  approval broker: PARTIAL GATE (socket={'present' if present else 'absent'})")
     except (OSError, ValueError, ConfigError):
         ctx.say("  approval: method=unknown floor=unknown keys=unknown downgrade=no")
+    db_cfg = denialbreaker.parse_config(ctx.env)
+    ctx.say(
+        f"  denial breaker: mode={db_cfg.mode} streak={db_cfg.streak} window={db_cfg.window_denials}/{db_cfg.window}"
+    )
     _hook_status(ctx, args)
     backends = configured_runner_backends(ctx.env)
     ctx.say(f"  runner backends: {', '.join(backends) if backends else 'none'}")
@@ -2778,6 +2877,31 @@ def run_capture_wipe(ctx: LocalContext, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def run_breaker_reset(ctx: LocalContext, args: argparse.Namespace) -> int:
+    """Reset the denial circuit breaker for one session (from --session or a UserPromptSubmit hook JSON payload)."""
+    folder = denialbreaker.state_folder(ctx.env)
+    if folder is None:
+        return EXIT_OK
+    sid = getattr(args, "session", "") or ""
+    interactive = bool(sid)
+    if not sid:
+        if terminal_without_event(ctx):
+            ctx.say("safo hooks breaker-reset: supply --session SESSION_ID or pipe a UserPromptSubmit JSON event")
+            return EXIT_OK
+        try:
+            payload = event_input(ctx)
+        except Exception:
+            return EXIT_OK
+        raw_sid = payload.get("session_id") or payload.get("conversationId")
+        if not isinstance(raw_sid, str) or not raw_sid.strip():
+            return EXIT_OK
+        sid = raw_sid
+    diag = denialbreaker.reset(folder, sid)
+    if interactive:
+        ctx.say(f"denial breaker reset: {diag or 'ok'}")
+    return EXIT_OK
+
+
 ACTIONS: dict[str, Callable[[LocalContext, argparse.Namespace], int]] = {
     "install": run_install,
     "probe": run_probe,
@@ -2788,6 +2912,7 @@ ACTIONS: dict[str, Callable[[LocalContext, argparse.Namespace], int]] = {
     "key-gate-active": run_key_gate_active,
     "capture-status": run_capture_status,
     "capture-wipe": run_capture_wipe,
+    "breaker-reset": run_breaker_reset,
 }
 
 
@@ -2829,6 +2954,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add_agents_arguments(capture_status)
     capture_wipe = sub.add_parser("capture-wipe", help="delete all retained guard command capture files")
     add_agents_arguments(capture_wipe)
+    breaker_reset = sub.add_parser(
+        "breaker-reset", help="reset denial circuit breaker state for a session (or UserPromptSubmit hook)"
+    )
+    breaker_reset.add_argument("--session", default="", help="session identity to reset")
 
 
 register_local(

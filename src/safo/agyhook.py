@@ -30,18 +30,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
-from safo import bounded, output, trust
+from safo import bounded, denialbreaker, output, trust
 from safo.envelope import SESSION_ID, string, validated
 from safo.envelope_adapters import antigravity
 from safo.errors import ConfigError
 
-EventMode = Literal["pre-tool", "session-start", "stop"]
+EventMode = Literal["pre-tool", "session-start", "stop", "user-prompt"]
 
-VALID_EVENTS: tuple[EventMode, ...] = ("pre-tool", "session-start", "stop")
+VALID_EVENTS: tuple[EventMode, ...] = ("pre-tool", "session-start", "stop", "user-prompt")
 EXPECTED_HOOK_EVENT: dict[EventMode, str] = {
     "pre-tool": "PreToolUse",
     "session-start": "SessionStart",
     "stop": "Stop",
+    "user-prompt": "UserPromptSubmit",
 }
 
 MAX_STDIN_BYTES = bounded.MAX_BYTES
@@ -715,6 +716,9 @@ def translate_payload(
             translated["source"] = "startup"
         return translated
 
+    if event == "user-prompt":
+        return translated
+
     if event == "stop":
         if act.transcript_ref is not None:
             translated["transcript_path"] = act.transcript_ref
@@ -806,6 +810,7 @@ _GUARD_COMMANDS: dict[EventMode, set[tuple[str, ...]]] = {
         ("lead-text-guard",),
     },
     "stop": {("safo", "hooks", "stop"), ("safo-idle-check",), ("stop-idle-guard",)},
+    "user-prompt": {("safo", "hooks", "breaker-reset")},
 }
 
 
@@ -1355,6 +1360,8 @@ def _requested_event(opts: list[str]) -> EventMode | None:
             seen.add("session-start")
         elif val == "stop":
             seen.add("stop")
+        elif val == "user-prompt":
+            seen.add("user-prompt")
     if len(seen) == 1:
         return next(iter(seen))
     return None
@@ -1391,6 +1398,8 @@ def main(
             emit_json(out_stream, _degraded_session_start("invalid hook arguments"))
         elif req_event == "stop":
             emit_json(out_stream, _fail_closed_stop("invalid hook arguments", continuation_active=False))
+        elif req_event == "user-prompt":
+            emit_json(out_stream, {})
         else:
             emit_json(out_stream, _fail_closed_pre_tool("invalid hook arguments"))
         return 0
@@ -1410,8 +1419,45 @@ def main(
             raise PayloadError("malformed stdin JSON") from err
         if isinstance(payload, dict):
             continuation_active = payload.get("continuationActive") is True
+        if event == "user-prompt":
+            translated = translate_payload(event, payload, proc_env, deadline=deadline)
+            _validate_guard_argv(event, options.guard_argv, proc_env)
+            db_folder = denialbreaker.state_folder(proc_env)
+            sid = translated.get("session_id") if isinstance(translated, dict) else None
+            if db_folder is not None and isinstance(sid, str) and sid:
+                denialbreaker.reset(db_folder, sid)
+            emit_json(out_stream, {})
+            return 0
         pool_guard = event == "pre-tool" and Path(options.guard_argv[0]).name == "safo-pool-guard"
         translated = translate_payload(event, payload, proc_env, pool_guard=pool_guard, deadline=deadline)
+        db_folder = denialbreaker.state_folder(proc_env) if event == "pre-tool" else None
+        db_cfg = denialbreaker.parse_config(proc_env) if event == "pre-tool" else None
+        db_session: str | None = None
+        db_verdict: denialbreaker.Verdict | None = None
+        if event == "pre-tool" and db_folder is not None and db_cfg is not None:
+            raw_sid = (
+                translated.get("session_id")
+                if isinstance(translated, dict)
+                else antigravity.build(payload, proc_env).session_id
+            )
+            if isinstance(raw_sid, str) and raw_sid:
+                db_session = raw_sid
+                db_verdict = denialbreaker.check(db_folder, db_session, db_cfg, now=time.time())
+                if db_verdict.refuse or db_verdict.diagnostic == "state-corrupt":
+                    reason = db_verdict.message or denialbreaker.TRIP_MESSAGE
+                    if db_verdict.diagnostic == "state-corrupt":
+                        reason = f"{reason} (state-corrupt)"
+                    emit_json(out_stream, {"decision": "deny", "reason": sanitize_reason(reason)})
+                    return 0
+                if db_verdict.tripped:
+                    denialbreaker.log_soak(
+                        db_folder,
+                        db_session,
+                        "would-trip",
+                        db_cfg,
+                        now=time.time(),
+                        diagnostic=db_verdict.diagnostic,
+                    )
         if translated is None:
             response: dict[str, Any] = {"decision": "allow"}
         else:
@@ -1434,15 +1480,38 @@ def main(
 
             if event == "pre-tool":
                 response = translate_pre_tool_result(result, silent_allow=options.silent_allow)
+                requested_name = Path(options.guard_argv[0]).name
+                if (
+                    db_folder is not None
+                    and db_cfg is not None
+                    and db_session is not None
+                    and requested_name != "safo-guard"
+                    and response.get("decision") == "deny"
+                    and not str(response.get("reason", "")).startswith("safo-agy-hook fail-closed:")
+                ):
+                    denialbreaker.record(db_folder, db_session, "deny", db_cfg, now=time.time(), own=False)
             elif event == "session-start":
                 response = translate_session_start_result(result)
             else:
                 response = translate_stop_result(result, continuation_active=continuation_active)
+        if (
+            event == "pre-tool"
+            and db_verdict is not None
+            and db_verdict.tripped
+            and not db_verdict.refuse
+            and denialbreaker.explicit_mode(proc_env) == "report"
+            and response.get("decision") == "allow"
+        ):
+            soak_notice = "denial-breaker (report): session would trip; no tool call refused"
+            existing = response.get("reason")
+            response["reason"] = sanitize_reason(f"{existing} {soak_notice}" if existing else soak_notice)
     except PayloadError as err:
         if event == "pre-tool":
             response = _fail_closed_pre_tool(str(err))
         elif event == "session-start":
             response = _degraded_session_start(str(err))
+        elif event == "user-prompt":
+            response = {}
         else:
             response = _fail_closed_stop(str(err), continuation_active=continuation_active)
     except Exception:
@@ -1450,6 +1519,8 @@ def main(
             response = _fail_closed_pre_tool("internal error")
         elif event == "session-start":
             response = _degraded_session_start("internal error")
+        elif event == "user-prompt":
+            response = {}
         else:
             response = _fail_closed_stop("internal error", continuation_active=continuation_active)
 
