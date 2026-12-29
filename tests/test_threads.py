@@ -274,6 +274,22 @@ def test_list_gh_failure_and_bad_shape_are_exit_4(rig: Rig) -> None:
             [{**node(1), "comments": {"pageInfo": {"hasNextPage": "false"}, "nodes": [{"databaseId": 1, "body": "x"}]}}]
         ),
         page([{**node(1), "comments": {"pageInfo": {"hasNextPage": False}, "nodes": ["not-a-dict"]}}]),
+        # Malformed path, line, or author.login must fail closed instead of stringifying
+        page([{**node(1), "path": 123}]),
+        page([{**node(1), "line": "7"}]),
+        page([{**node(1), "line": True}]),
+        page([{**node(1), "line": -1}]),
+        page(
+            [
+                {
+                    **node(1),
+                    "comments": {
+                        "pageInfo": {"hasNextPage": False},
+                        "nodes": [{"databaseId": 1, "author": {"login": {"bad": 1}}, "body": "fix"}],
+                    },
+                }
+            ]
+        ),
     ],
 )
 def test_malformed_graphql_containers_fail_closed_exit_4(rig: Rig, payload: Any) -> None:
@@ -427,6 +443,11 @@ def test_digest_mismatch_or_edited_or_follow_up_comment_refuses_all_writes(rig: 
         ("**Severity:** High - missing check.", [], "high", "medium"),
         ("[High | I | O1 | threads.py:10] Missing validation.", [], "high", "low"),
         ("**Critical**: bypassable check.", [], "critical", "low"),
+        ("**High:** SQL injection in query builder.", [], "high", "low"),
+        ("**Critical:** auth bypass on empty header.", [], "critical", "low"),
+        ("*High:* missing signature check.", [], "high", "low"),
+        ("__Medium:__ unbounded cache growth.", [], "medium", "low"),
+        ("__Critical:__ unchecked path join.", [], "critical", "low"),
         ("Medium: should document edge case.", [], "medium", "low"),
         ("- High: missing bounds check", [], "high", "low"),
         # Severity label in a follow-up comment also raises the floor!
@@ -459,7 +480,7 @@ def test_severity_downgrade_below_detected_thread_marker_is_blocked(
 
 
 def test_ordinary_prose_words_do_not_trigger_false_severity_floor(rig: Rig) -> None:
-    body = "This is a high-level note about a critical path and medium buffer sizing; consider renaming."
+    body = "High-level note: this touches a critical path and medium-sized buffer; consider renaming."
     rig.state["pages"] = pages_of([node(1, body=body)])
     dig = digest_for(1, body)
     code, out, _err, calls = rig.apply(
@@ -540,6 +561,8 @@ def test_fix_commit_must_exist_uniquely_on_pr_before_any_write(rig: Rig) -> None
         "abcdef\ufe0f\ufe0f\ufe0f\ufe0f\ufe0f\ufe0f",  # VARIATION SELECTOR-16 (Mn)
         "abcdef\x1b[31m123456",  # ANSI ESC (Cc)
         "abcdef\u2028ghijkl",  # LINE SEPARATOR (Zl)
+        "abcdef" + "\u0301" * 6,  # combining acute accents (Mn) padding only 6 base chars
+        "abcdef" + "\u20dd" * 6,  # combining enclosing circle (Me) padding only 6 base chars
         "abcdef       gh",  # whitespace-only padding collapsing to 9 visible chars
     ],
 )

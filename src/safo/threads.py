@@ -92,11 +92,14 @@ COMMIT_SHA_RE = re.compile(r"[0-9a-f]{7,40}")
 COMMIT_OID_RE = re.compile(r"[0-9a-f]{40}")
 
 # Explicit structured severity markers in review comments; avoids matching ordinary prose words like "high-level".
-_SEV_LABEL_RE = re.compile(r"(?im)(?:^|[\s(\[*_])severity\s*[:=]\s*[*_`\[\s]*(critical|high|medium|low)\b")
-_SEV_BRACKET_RE = re.compile(r"(?i)\[\s*(critical|high|medium|low)(?:\s*(?:\||:|/|severity\b)[^\]]{0,80})?\s*\]")
-_SEV_BOLD_RE = re.compile(r"(?im)(?:^|\s)\*\*(critical|high|medium|low)(?:\s+severity)?\*\*(?:\s*[:\-]|$|\s)")
+_SEV_LABEL_RE = re.compile(r"(?im)(?:^|[\s(\[*_])severity\s*[:=]\s*[*_`\[\s]*(?P<sev>critical|high|medium|low)\b")
+_SEV_BRACKET_RE = re.compile(r"(?i)\[\s*(?P<sev>critical|high|medium|low)(?:\s*(?:\||:|/|severity\b)[^\]]{0,80})?\s*\]")
+_SEV_BOLD_RE = re.compile(
+    r"(?im)(?:^|[\s(>])(\*\*|__|\*)(?P<sev>critical|high|medium|low)(?:\s+severity)?\s*[:\-]?\1(?:\s*[:\-]|$|\s)"
+)
 _SEV_PREFIX_RE = re.compile(
-    r"(?im)^\s*(?:[-*+>]\s+|#{1,6}\s+)?(?:\d+[.)]\s+)?(critical|high|medium)\s*(?:severity\s*)?[:\-]\s+\S"
+    r"(?im)^\s*(?:[-*+>]\s+|#{1,6}\s+)?(?:\d+[.)]\s+)?[*_]{0,2}(?P<sev>critical|high|medium)"
+    r"(?:\s+severity)?(?:\s*[:]\s*[*_]{0,2}\s*\S|\s*[*_]{0,2}\s*(?:[:]\s*\S|\s+-\s+\S))"
 )
 
 # Non-Cf invisible/filler/variation-selector codepoints that could pad rationale length without visible text.
@@ -186,7 +189,7 @@ def detected_min_severity(comments: Sequence[ThreadComment]) -> str | None:
         clean = _strip_invisible_for_markers(item.body)
         for pattern in (_SEV_LABEL_RE, _SEV_BRACKET_RE, _SEV_BOLD_RE, _SEV_PREFIX_RE):
             for match in pattern.finditer(clean):
-                sev = match.group(1).lower()
+                sev = match.group("sev").lower()
                 rank = SEVERITY_RANK[sev]
                 if rank > best_rank:
                     best = sev
@@ -258,7 +261,8 @@ def _check_rationale(value: Any, where: str) -> str:
     if any(_is_invisible_or_control(ch) for ch in text):
         raise ThreadsError(EXIT_FILE, f"{where} has a rationale with invisible or control characters")
     visible = " ".join(text.split())
-    if len(visible) < MIN_RATIONALE or sum(c.isalnum() for c in visible) < MIN_RATIONALE_ALNUM:
+    base_visible = "".join(ch for ch in visible if unicodedata.category(ch) not in ("Mn", "Me"))
+    if len(base_visible) < MIN_RATIONALE or sum(c.isalnum() for c in base_visible) < MIN_RATIONALE_ALNUM:
         raise ThreadsError(
             EXIT_FILE,
             f"{where} needs a concrete rationale of at least {MIN_RATIONALE} visible characters",
@@ -439,6 +443,14 @@ def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
                 thread_id = node["id"]
                 if not isinstance(thread_id, str) or not THREAD_ID.fullmatch(thread_id):
                     raise ValueError("thread id")
+                raw_path = node.get("path")
+                if raw_path is not None and not isinstance(raw_path, str):
+                    raise ValueError("path")
+                raw_line = node.get("line")
+                if raw_line is not None and (
+                    isinstance(raw_line, bool) or not isinstance(raw_line, int) or raw_line < 0
+                ):
+                    raise ValueError("line")
                 comments_block = node["comments"]
                 if not isinstance(comments_block, dict):
                     raise ValueError("comments")
@@ -465,7 +477,10 @@ def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
                     author_obj = comment_node.get("author")
                     if author_obj is not None and not isinstance(author_obj, dict):
                         raise ValueError("author")
-                    author = str((author_obj or {}).get("login") or "?")
+                    login = (author_obj or {}).get("login")
+                    if login is not None and not isinstance(login, str):
+                        raise ValueError("author login")
+                    author = login or "?"
                     body = comment_node.get("body")
                     if not isinstance(body, str):
                         raise ValueError("comment body")
@@ -476,8 +491,8 @@ def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
                     Thread(
                         thread_id,
                         first.comment_id,
-                        str(node.get("path") or "?"),
-                        str(node.get("line") or "?"),
+                        raw_path or "?",
+                        str(raw_line) if raw_line is not None else "?",
                         first.author,
                         first.body,
                         outdated,

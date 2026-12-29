@@ -45,8 +45,9 @@ Optional policy fields (required depending on severity and resolution):
 - `fix_commit`: 7-40 lowercase hex git commit SHA (non-degenerate; required for `critical` and `high` `fix`
   dispositions; only allowed when `resolution` is `fix`; verified before any write to uniquely match an actual commit
   SHA on the pull request).
-- `rationale`: concrete visible explanation (at least 12 visible characters with at least 6 alphanumeric characters
-  after collapsing whitespace, at most 1000 characters, rejecting invisible/format/control Unicode padding).
+- `rationale`: concrete visible explanation (at least 12 base visible characters with at least 6 alphanumeric
+  characters after collapsing whitespace and excluding combining marks, at most 1000 characters, rejecting
+  invisible/format/control Unicode padding).
 - `owner_approved`: strict JSON boolean (`true` required before `reply_resolve` on a non-`fix` `medium` finding; never
   allowed to bypass `critical` or `high` fix requirements).
 
