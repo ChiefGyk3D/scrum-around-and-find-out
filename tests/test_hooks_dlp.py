@@ -434,3 +434,77 @@ def test_f7_prompt_private_downgrade_honors_axis1_allowlist_and_blocks_disallowe
         repo=lambda: "acme/pub",
     )
     assert hooks.LOCAL_ONLY in sens_blocked.rules and hooks.decide(sens_blocked, "warn") == "deny"
+
+
+def test_copilot_regressions_classifier_public_paths_gemini_free_and_dispatch_cli_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers PR #1322 Copilot review findings: classifier wiring, public_paths-only binding,
+    canonical gemini-free id without limits.free_tier, and dispatch-check CLI default=None."""
+    import argparse
+    import dataclasses
+
+    from safo.agentsfile import Agent
+    from safo.modes import dispatch_check
+    from safo.ollama import Probe
+
+    # 1. dlp.classifier enabled + on_unavailable=fail_closed / prompt_owner blocks check_dispatch
+    doc_fc = _doc_with(
+        dlp={
+            "classifier": {
+                "enabled": True,
+                "endpoints": ["instance-a"],
+                "on_unavailable": "fail_closed",
+            }
+        },
+        repos={"acme/pub": {"stage": "development", "data_class": "public"}},
+    )
+    blocked_unknown = hooks.check_dispatch(
+        doc_fc, {"model": "sonnet", "prompt": CLEAN_PROMPT}, True, repo=lambda: "acme/pub"
+    )
+    assert hooks.LOCAL_ONLY in blocked_unknown.rules and hooks.decide(blocked_unknown, "warn") == "deny"
+
+    ready_probes = {"instance-a": Probe("instance-a", "http://ollama.lan:11434", True)}
+    ready_ok = hooks.check_dispatch(
+        doc_fc,
+        {"model": "sonnet", "prompt": CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/pub",
+        classifier_probes=ready_probes,
+    )
+    assert hooks.LOCAL_ONLY not in ready_ok.rules and hooks.decide(ready_ok, "block") == "allow"
+
+    # 2. Repo with only public_paths configured still requires repo binding when target_paths supplied
+    doc_pub_only = _doc_with(
+        repos={"acme/mixed": {"stage": "development", "data_class": "private", "public_paths": ["assets/public/**"]}}
+    )
+    unbound_pub = hooks.check_dispatch(
+        doc_pub_only,
+        {"model": "sonnet", "prompt": CLEAN_PROMPT},
+        True,
+        data_class="public",
+        target_paths=["src/app.py"],
+    )
+    assert hooks.LOCAL_ONLY in unbound_pub.rules and hooks.decide(unbound_pub, "warn") == "deny"
+
+    # 3. Canonical id="gemini" without limits.free_tier still resolves as gemini-free (blocked on internal)
+    doc_base = _doc_with(repos={"acme/int": {"stage": "development", "data_class": "internal"}})
+    bare_gemini = Agent("gemini", "Gemini", "gemini", "research", "gemini-2.5-flash")
+    doc_gem = dataclasses.replace(
+        doc_base, agents=tuple(bare_gemini if a.id == "gemini" else a for a in doc_base.agents)
+    )
+    gem_int = hooks.check_dispatch(
+        doc_gem,
+        {"model": "gemini-2.5-flash", "prompt": CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/int",
+        client="antigravity-cli",
+    )
+    assert hooks.LOCAL_ONLY in gem_int.rules and hooks.decide(gem_int, "warn") == "deny"
+
+    # 4. safo dispatch-check parser leaves --data-class unset (None) by default so policy default applies
+    parser = argparse.ArgumentParser()
+    dispatch_check.add_arguments(parser)
+    parsed = parser.parse_args(["--client", "claude", "--brief-file", "-"])
+    assert parsed.data_class is None
+    assert tmp_path is not None and monkeypatch is not None

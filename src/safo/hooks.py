@@ -1227,6 +1227,7 @@ def check_dispatch(
     target_paths: Sequence[str] = (),
     repo_root: Path | None = None,
     path_repo: str | None = None,
+    classifier_probes: Mapping[str, Any] | None = None,
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
@@ -1324,7 +1325,7 @@ def check_dispatch(
         else:
             path_repo_name = _canonical_repo(path_repo) if path_repo is not None else bound_repo
             path_repo_setting = doc.repo_setting(path_repo_name) if path_repo_name else None
-            any_repo_path_overrides = any(r.paths.private_paths or r.paths.sensitive_paths for r in doc.repos)
+            any_repo_path_overrides = any(r.paths.configured for r in doc.repos)
             if path_repo is not None and (path_repo_setting is None or not path_repo_setting.listed):
                 path_result = dlp_policy.PathClassification(
                     "sensitive",
@@ -1356,7 +1357,9 @@ def check_dispatch(
     if prompt_downgrade is not None:
         effective_class = _data_class_label(dlp_policy.stricter_class(effective_class, prompt_downgrade))
     providers = dlp_policy.resolve_dispatch_providers(agents, client, concrete_gemini=_concrete_gemini_model(raw_model))
-    if unclassified or (path_result is not None and not path_result.confined):
+    classifier_status = dlp_policy.evaluate_classifier(doc.dlp.classifier, classifier_probes)
+    classifier_blocked = classifier_status.action in ("deny", "prompt_owner")
+    if unclassified or classifier_blocked or (path_result is not None and not path_result.confined):
         provider_allowed = False
     elif providers:
         provider_allowed = all(
@@ -1409,6 +1412,8 @@ def check_dispatch(
             )
         elif path_result is not None and not path_result.confined:
             cause = path_result.reason or "target path failed confinement check; fail-closed sensitive"
+        elif classifier_blocked:
+            cause = classifier_status.audit_note or f"dlp classifier state={classifier_status.state} blocked dispatch"
         elif private_content:
             cause = "private-content/secret-shape check matched"
         elif prompt_downgrade is not None and (

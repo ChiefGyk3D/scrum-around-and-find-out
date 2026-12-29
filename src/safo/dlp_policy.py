@@ -283,7 +283,7 @@ def _has_forbidden_chars(text: str) -> bool:
 
 
 def _is_sensitive_segment(segment: str) -> bool:
-    low = segment.casefold()
+    low = unicodedata.normalize("NFKC", segment).casefold()
     return low in SENSITIVE_PATH_NAMES or low.startswith((".env.", "credentials.", "secrets."))
 
 
@@ -324,6 +324,8 @@ def validate_path_glob(r: Reader, value: object, path: str, *, public_asset: boo
     if raw.startswith(("/", "~")) or _WINDOWS_DRIVE.match(raw):
         raise r.fail(path, "glob must be repo-relative, not absolute or home-relative")
     nfkc = unicodedata.normalize("NFKC", raw)
+    if nfkc != raw:
+        raise r.fail(path, "glob must be NFKC-normalized (no Unicode compatibility lookalikes)")
     if "\\" in nfkc or nfkc.startswith(("/", "~")) or _WINDOWS_DRIVE.match(nfkc):
         raise r.fail(path, "glob contains disallowed Unicode path separators or prefixes")
     if any(seg in ("", ".", "..") for seg in nfkc.split("/")):
@@ -566,6 +568,8 @@ def confine_repo_path(
     if rel_path.startswith(("/", "~")) or _WINDOWS_DRIVE.match(rel_path):
         return None
     nfkc = unicodedata.normalize("NFKC", rel_path)
+    if nfkc != rel_path:
+        return None
     if "\\" in nfkc or nfkc.startswith(("/", "~")) or _WINDOWS_DRIVE.match(nfkc):
         return None
     if any(seg in ("", ".", "..") for seg in nfkc.split("/")):

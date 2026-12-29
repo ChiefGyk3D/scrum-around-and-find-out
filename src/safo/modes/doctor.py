@@ -28,6 +28,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="fail (exit 1) when agents.yaml has data_class drift on configured or tracked repos",
     )
+    parser.add_argument(
+        "--expect-data-class",
+        action="append",
+        default=[],
+        metavar="OWNER/REPO=CLASS",
+        help="assert expected data_class for a repo offline (repeatable, e.g. owner/repo=public)",
+    )
 
 
 def describe(r: Result) -> str:
@@ -36,6 +43,26 @@ def describe(r: Result) -> str:
     need = f">= {prereqs.dotted(r.minimum)}" if r.minimum else ""
     detail = " ".join(x for x in (have, need, level, r.note) if x)
     return f"{r.status:<10} {r.name:<28} {detail}"
+
+
+def _parse_expected_classes(items: list[str]) -> tuple[dict[str, str] | None, bool]:
+    """Parse repeatable `OWNER/REPO=CLASS` CLI entries offline; returns (mapping, invalid)."""
+    if not items:
+        return None, False
+    out: dict[str, str] = {}
+    seen: set[str] = set()
+    for raw in items:
+        if type(raw) is not str or "=" not in raw:
+            return None, True
+        repo_name, _, cls_name = raw.partition("=")
+        repo_name = repo_name.strip()
+        cls_name = cls_name.strip()
+        key = repo_name.lower()
+        if not repo_name or cls_name not in dlp_policy.DATA_CLASSES or key in seen:
+            return None, True
+        seen.add(key)
+        out[repo_name] = cls_name
+    return out, False
 
 
 def _load_agents_safe(ctx: LocalContext, args: argparse.Namespace) -> tuple[AgentsFile | None, bool]:
@@ -100,23 +127,32 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if not routing_failures:
         ctx.say("Routing selftest: PASS")
     drift_findings: tuple[dlp_policy.DriftFinding, ...] = ()
-    agents_config_error = agents_failed and (strict_flag or explicit_agents)
-    if agents_config_error:
+    raw_expected = list(getattr(args, "expect_data_class", ()) or ())
+    expected_classes, expected_invalid = _parse_expected_classes(raw_expected)
+    agents_config_error = agents_failed and (strict_flag or explicit_agents or bool(raw_expected))
+    if expected_invalid:
+        ctx.say("FAIL: data_class drift: invalid --expect-data-class specification (expected OWNER/REPO=CLASS)")
+    elif agents_config_error:
         ctx.say("FAIL: data_class drift: agents configuration could not be loaded (missing or invalid)")
-    elif agents_doc is not None and (agents_doc.repos or agents_doc.hooks.tracking_repos):
-        drift_findings = dlp_policy.check_data_class_drift(agents_doc)
-        if drift_findings:
-            for line in dlp_policy.format_drift_findings(drift_findings):
-                ctx.say(line)
+    elif agents_doc is not None and (agents_doc.repos or agents_doc.hooks.tracking_repos or expected_classes):
+        try:
+            drift_findings = dlp_policy.check_data_class_drift(agents_doc, expected_classes=expected_classes)
+        except ConfigError:
+            expected_invalid = True
+            ctx.say("FAIL: data_class drift: invalid --expect-data-class specification (expected OWNER/REPO=CLASS)")
         else:
-            ctx.say("DLP data_class drift: OK")
+            if drift_findings:
+                for line in dlp_policy.format_drift_findings(drift_findings):
+                    ctx.say(line)
+            else:
+                ctx.say("DLP data_class drift: OK")
     strict_drift = strict_flag and bool(drift_findings)
     if strict_drift:
         ctx.say(f"FAIL: data_class drift: {len(drift_findings)} repository classification issue(s) found")
     failing = [r.name for r in results if r.failing]
     if failing:
         ctx.say(f"FAIL: required and not satisfied: {', '.join(failing)}. See docs/prerequisites.md")
-    if failing or not routing_ok or routing_failures or strict_drift or agents_config_error:
+    if failing or not routing_ok or routing_failures or strict_drift or agents_config_error or expected_invalid:
         return EXIT_DRIFT
     ctx.say("OK: every required prerequisite is present")
     return EXIT_OK

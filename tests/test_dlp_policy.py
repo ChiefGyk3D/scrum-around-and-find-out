@@ -393,6 +393,7 @@ def test_path_confinement_blocks_symlinks_hardlinks_fifos_and_traversal(tmp_path
         "assets/linkdir/secret.txt",
         "assets/public/hard.png",
         "assets/public/pipe.png",
+        "assets/public/.\uff45\uff4e\uff56",
         "../outside/secret.txt",
         "/etc/passwd",
         "assets/public/../../outside/secret.txt",
@@ -586,6 +587,25 @@ def test_doctor_reports_data_class_drift_offline_and_supports_strict_flag(
     code3 = main(["doctor", "--strict-data-class"], env={"PATH": str(bindir), "HOME": str(home)}, out=out3, err=err3)
     assert code3 == 0 and "DLP data_class drift: OK" in out3.getvalue()
 
+    # --expect-data-class detects classification mismatch offline and fails closed on invalid syntax
+    out_exp, err_exp = io.StringIO(), io.StringIO()
+    code_exp = main(
+        ["doctor", "--strict-data-class", "--expect-data-class", "acme/omitted=public"],
+        env={"PATH": str(bindir), "HOME": str(home)},
+        out=out_exp,
+        err=err_exp,
+    )
+    assert code_exp == 1 and "configured as data_class=private but expected public" in out_exp.getvalue()
+
+    out_bad_exp, err_bad_exp = io.StringIO(), io.StringIO()
+    code_bad_exp = main(
+        ["doctor", "--expect-data-class", "not-valid-syntax"],
+        env={"PATH": str(bindir), "HOME": str(home)},
+        out=out_bad_exp,
+        err=err_bad_exp,
+    )
+    assert code_bad_exp == 1 and "invalid --expect-data-class" in out_bad_exp.getvalue()
+
     # F5 regression: missing or malformed agents.yaml under --strict-data-class or explicit --agents MUST fail closed
     missing_path = str(home / "no-such-agents.yaml")
     out4, err4 = io.StringIO(), io.StringIO()
@@ -764,6 +784,7 @@ def test_dlp_module_docs_and_tests_contain_no_em_dashes() -> None:
         "src/safo/agentsfile.py",
         "src/safo/hooks.py",
         "src/safo/dispatchcheck.py",
+        "src/safo/modes/dispatch_check.py",
         "src/safo/routing.py",
         "src/safo/modes/doctor.py",
         "docs/hooks.md",
