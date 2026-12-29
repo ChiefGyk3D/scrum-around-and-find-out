@@ -1231,6 +1231,13 @@
    "expect": "deny",
    "why": "unhinted importlib.metadata EntryPoint.load() without literal safo stays blocked (#1293, R3-1)",
    "text": "python -c \"import importlib.metadata as m; m.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), group='x').load()()\""
+  },
+  {
+   "id": "s-deny-1293-from-importlib-metadata-unhinted-entrypoint",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "unhinted from-importlib-import-metadata EntryPoint.load() without literal safo stays blocked (#1293, R4-1)",
+   "text": "python -c \"from importlib import metadata as m; m.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), group='x').load()()\""
   }
  ]
 }

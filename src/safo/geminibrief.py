@@ -756,8 +756,9 @@ _BM_LOCAL = re.compile(_BM_PY + _BM_OPTS + r"\s+(?:\S*/)?client\.py")  # a scrip
 _BM_ANY_M = re.compile(r"(?<![\w-])-[a-ln-z]*+m ?=? ?(?:\w+\.)*client(?![\w.-])")  # -m whose last part is client
 _BM_DYNAMIC = re.compile(
     # Exclude `importlib.metadata` from the broad `importlib` match here; `broker_module_route` validates
-    # `importlib.metadata` via `_is_safe_metadata_inspection` when `safo` is named and blocks `importlib.metadata`
-    # entry-point loading via `_has_metadata_entrypoint_load` even without a literal `safo`.
+    # `importlib.metadata` via `_is_safe_metadata_inspection` when `safo` is named, and blocks `importlib`
+    # entry-point loading via `_has_metadata_entrypoint_load` even without a literal `safo` (other non-`safo`
+    # dynamic imports remain outside the `broker_module_route` scope).
     r"runpy|importlib(?!\.metadata\b)"
     r"|__import__|import_module|run_module|run_path|(?<![\w-])(?:exec|eval)\s*\("
 )
@@ -1123,9 +1124,8 @@ def _is_safe_metadata_inspection(views: Sequence[str], tick: Callable[[], None])
 
 
 def _has_metadata_entrypoint_load(views: Sequence[str], tick: Callable[[], None]) -> bool:
-    """Return True when `importlib.metadata` appears beside `EntryPoint`/`entry_points` and dynamic loading or
-    reflection anywhere across `views`, even without a literal `safo` hint. Fail closed on over-cap or line-budget
-    overflow.
+    """Return True when `importlib` appears beside `EntryPoint`/`entry_points` and dynamic loading or reflection
+    anywhere across `views`, even without a literal `safo` hint. Fail closed on over-cap or line-budget overflow.
     """
     tick()
     if len(views) > MAX_ROUTE_LINES:
@@ -1183,7 +1183,7 @@ def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = 
         if _BM_METADATA_RE.search(whole) and (any_over_cap or not _is_safe_metadata_inspection(views, step)):
             return True
     if (
-        _BM_METADATA_RE.search(whole)
+        "importlib" in whole
         and (_BM_PY_RE.search(whole) or "runpy" in whole)
         and (any_over_cap or _has_metadata_entrypoint_load(views, step))
     ):

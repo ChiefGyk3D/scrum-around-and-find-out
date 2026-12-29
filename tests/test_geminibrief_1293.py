@@ -142,6 +142,11 @@ def test_metadata_inspection(command: str) -> None:
             '"'
         ),
         'python -c "import importlib.metadata as m; [e.load() for e in m.entry_points()]"',
+        (
+            'python -c "from importlib import metadata as m; '
+            "m.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), "
+            "group='x').load()()\""
+        ),
     ],
 )
 def test_metadata_dynamic_load_and_reflection_denied(command: str) -> None:
