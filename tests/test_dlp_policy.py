@@ -334,15 +334,18 @@ def test_path_classification_precedence_and_confinement(tmp_path: Path) -> None:
     assert ok.data_class == "public" and ok.confined is True and ok.matched_rule == "public_paths"
 
     # F3 regression: directory matching public_paths ("assets/public/**") or non-existent target NEVER relaxes
+    pub_only = dlp_policy.PathPolicy(public_paths=("assets/public/**",))
+    dir_pub_only = dlp_policy.classify_path("private", pub_only, "assets/public", repo_root=repo)
+    assert dir_pub_only.data_class == "private" and dir_pub_only.matched_rule == "public-paths-requires-regular-file"
+    # With sensitive_paths configured, a directory target fails closed to sensitive (may contain **/*.key)
     dir_res = dlp_policy.classify_path("private", policy, "assets/public", repo_root=repo)
-    assert dir_res.data_class == "private" and dir_res.matched_rule == "public-paths-requires-regular-file"
+    assert dir_res.data_class == "sensitive" and dir_res.confined is False
     missing_res = dlp_policy.classify_path("private", policy, "assets/public/not-created.png", repo_root=repo)
     assert missing_res.data_class == "private" and missing_res.matched_rule == "public-paths-requires-regular-file"
 
     # Without repo_root, public_paths never relaxes private repo and tightening paths fail closed
     no_root = dlp_policy.classify_path("private", policy, "assets/public/banner.png", repo_root=None)
     assert no_root.data_class == "sensitive" and no_root.confined is False
-    pub_only = dlp_policy.PathPolicy(public_paths=("assets/public/**",))
     no_root_pub = dlp_policy.classify_path("private", pub_only, "assets/public/banner.png", repo_root=None)
     assert no_root_pub.data_class == "private" and no_root_pub.confined is True
 
@@ -358,12 +361,14 @@ def test_path_classification_precedence_and_confinement(tmp_path: Path) -> None:
     mixed = dlp_policy.classify_paths("private", policy, ["assets/public/banner.png", "ops/notes.md"], repo_root=repo)
     assert mixed.data_class == "private" and mixed.confined is True
 
-    # Downgrade on public repo works even without repo_root; non-matching path without repo_root fails closed
-    down = dlp_policy.classify_path("public", policy, "ops/notes.md", repo_root=None)
-    assert down.data_class == "private" and down.matched_rule == "private_paths"
+    # Without repo_root, sensitive_paths fails closed even on a private_paths match; priv_only still downgrades
+    sens_unverified = dlp_policy.classify_path("public", policy, "ops/notes.md", repo_root=None)
+    assert sens_unverified.data_class == "sensitive" and sens_unverified.confined is False
     unverified = dlp_policy.classify_path("public", policy, "src/link", repo_root=None)
     assert unverified.data_class == "sensitive" and unverified.confined is False
     priv_only = dlp_policy.PathPolicy(private_paths=("ops/**",))
+    down = dlp_policy.classify_path("public", priv_only, "ops/notes.md", repo_root=None)
+    assert down.data_class == "private" and down.matched_rule == "private_paths"
     unverified_priv = dlp_policy.classify_path("public", priv_only, "src/link", repo_root=None)
     assert unverified_priv.data_class == "private" and unverified_priv.confined is False
 

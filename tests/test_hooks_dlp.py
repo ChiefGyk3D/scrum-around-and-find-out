@@ -725,3 +725,36 @@ def test_daybreak_r2_1_tightening_paths_fail_closed_without_repo_root_and_block_
         repo_root=repo,
     )
     assert hooks.LOCAL_ONLY not in allowed.rules and hooks.decide(allowed, "block") == "allow"
+
+    # 4. Private repo with both private_paths and sensitive_paths: ops/link without repo_root and
+    # directory "ops" with repo_root MUST fail closed to sensitive even when private allows claude
+    doc_both = _doc_with(
+        dlp={"provider_allowlist": {"private": ["local", "claude"]}},
+        repos={
+            "acme/both": {
+                "stage": "development",
+                "data_class": "private",
+                "private_paths": ["ops/**"],
+                "sensitive_paths": ["ops/secret*"],
+            }
+        },
+    )
+    both_no_root = hooks.check_dispatch(
+        doc_both,
+        {"model": "sonnet", "prompt": CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/both",
+        target_paths=["ops/link"],
+        repo_root=None,
+    )
+    assert hooks.LOCAL_ONLY in both_no_root.rules and hooks.decide(both_no_root, "warn") == "deny"
+
+    both_dir = hooks.check_dispatch(
+        doc_both,
+        {"model": "sonnet", "prompt": CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/both",
+        target_paths=["ops"],
+        repo_root=repo,
+    )
+    assert hooks.LOCAL_ONLY in both_dir.rules and hooks.decide(both_dir, "warn") == "deny"
