@@ -30,7 +30,7 @@ from typing import Any, Literal
 
 import yaml
 
-from safo import agyhook, bounded, prereqs, trust
+from safo import agyhook, agyrun, bounded, prereqs, trust
 from safo.errors import ConfigError
 
 CaseStatus = Literal["PASS", "FAIL", "SKIP"]
@@ -52,7 +52,7 @@ CONV_UNMAPPED = "e2e-unmap-0000000000000003"
 CONV_UNBOUND = "e2e-unbound-0000000000000004"
 CONV_SUBAGENT = "e2e-sub-0000000000000005"
 
-E2E_MODEL = "sonnet"
+E2E_MODEL = agyrun.SPECS["implementer-gemini"].model
 
 CORE_BINARIES = ("safo-agy-hook", "safo", "safo-guard", "safo-pool-guard", "safo-rmguard", "safo-review-gate")
 OPTIONAL_PARITY_BINARY = "lead-role-guard"
@@ -318,17 +318,17 @@ def _synthetic_agents_document() -> dict[str, Any]:
     return {
         "version": 1,
         "agents": {
-            "claude-sonnet": {
-                "name": "Claude Sonnet Synthetic",
-                "kind": "claude",
+            "antigravity": {
+                "name": "Antigravity Synthetic",
+                "kind": "gemini",
                 "model": E2E_MODEL,
                 "role": "Synthetic public dispatch target.",
                 "profile": _unmeasured_profile(),
             },
-            "claude-haiku": {
-                "name": "Claude Haiku Synthetic",
+            "claude-sonnet": {
+                "name": "Claude Sonnet Synthetic",
                 "kind": "claude",
-                "model": "haiku",
+                "model": "sonnet",
                 "role": "Synthetic reviewer target.",
                 "profile": _unmeasured_profile(),
             },
@@ -344,9 +344,9 @@ def _synthetic_agents_document() -> dict[str, Any]:
         "shapes": {
             "synthetic-e2e": {
                 "description": "Synthetic offline E2E hook verification shape.",
-                "prefer": ["claude-sonnet"],
+                "prefer": ["antigravity"],
                 "fallback": [],
-                "reviewer": ["claude-haiku"],
+                "reviewer": ["claude-sonnet"],
             }
         },
         "hooks": {
