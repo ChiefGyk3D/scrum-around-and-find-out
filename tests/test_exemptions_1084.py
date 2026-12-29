@@ -13,6 +13,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -2076,3 +2077,159 @@ def test_1298_tmp_narrowing_fails_closed_when_protected_paths_live_in_tmp() -> N
     tmp_exempt = {"HOME": "/home/owner", "SAFO_EXEMPTIONS": "/tmp/real/exemptions.yaml"}
     assert exemptions.writes_exemptions(call("Bash", command="rm /tmp/test-123/exemptions.state"), tmp_exempt) is True
     assert exemptions.writes_exemptions(call("Bash", command="rm /tmp/test-123/exemptions.state"), {}) is True
+
+
+def test_1298_mountinfo_unescape_and_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert exemptions._unescape_mountinfo(r"/tmp/a\040b\011c\134d") == "/tmp/a b\tc\\d"
+    assert exemptions._unescape_mountinfo(r"/tmp/bad\000null") is None
+    assert exemptions._unescape_mountinfo(r"/tmp/bad\999") is None
+    assert exemptions._unescape_mountinfo("/tmp/trunc\\04") is None
+
+    # Unreadable or malformed /proc/self/mountinfo must fail closed on Linux
+    monkeypatch.setattr(sys, "platform", "linux")
+    missing = tmp_path / "missing-mountinfo"
+    monkeypatch.setattr(exemptions, "_MOUNTINFO_PATH", str(missing))
+    assert exemptions.writes_exemptions(call("Bash", command="rm /tmp/test-123/exemptions.state"), HOME) is True
+
+    malformed = tmp_path / "bad-mountinfo"
+    malformed.write_text("not a valid mountinfo line\n", encoding="utf-8")
+    monkeypatch.setattr(exemptions, "_MOUNTINFO_PATH", str(malformed))
+    assert exemptions.writes_exemptions(call("Bash", command="rm /tmp/test-123/exemptions.state"), HOME) is True
+
+
+def test_1298_refuses_file_bind_mount_and_protected_inode_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="safo-1298-mnt-") as d:
+        target = Path(d) / "exemptions.state"
+        target.write_text("{}", encoding="utf-8")
+        # Baseline clean file under /tmp is allowed
+        assert exemptions.writes_exemptions(call("Bash", command=f"cat > {target}"), HOME) is False
+
+        # Finding 1a: same-device file bind mount listed in /proc/self/mountinfo must be refused
+        mountinfo = tmp_path / "mountinfo"
+        mountinfo.write_text(
+            f"10 1 0:46 / /tmp rw,noatime - tmpfs tmpfs rw\n"
+            f"11 10 0:46 /home/owner/.config/safo/exemptions.state {target} rw - ext4 /dev/sda1 rw\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(exemptions, "_MOUNTINFO_PATH", str(mountinfo))
+        assert exemptions.writes_exemptions(call("Bash", command=f"cat > {target}"), HOME) is True
+        assert exemptions.writes_exemptions(call("Bash", command=f"rm {target}"), HOME) is True
+        assert exemptions.writes_exemptions(call("Bash", command=f"python3 tests/smoke.py {target}"), HOME) is True
+
+        # Finding 1b: protected (st_dev, st_ino) match must be refused even without a mountinfo entry
+        mountinfo.write_text("10 1 0:46 / /tmp rw,noatime - tmpfs tmpfs rw\n", encoding="utf-8")
+        st = os.lstat(target)
+        real_protected_identities = exemptions._protected_identities
+        monkeypatch.setattr(exemptions, "_protected_identities", lambda f, d_, h: frozenset({(st.st_dev, st.st_ino)}))
+        assert exemptions.writes_exemptions(call("Bash", command=f"cat > {target}"), HOME) is True
+        assert exemptions.writes_exemptions(call("Bash", command=f"rm {target}"), HOME) is True
+        assert exemptions.writes_exemptions(call("Bash", command=f"python3 tests/smoke.py {target}"), HOME) is True
+        monkeypatch.setattr(exemptions, "_protected_identities", real_protected_identities)
+
+        # Finding 1c: real _protected_identities collects protected files and backup dir entries
+        real_cfg = tmp_path / "owner_home" / ".config" / "safo"
+        real_cfg.mkdir(parents=True)
+        real_state = real_cfg / "exemptions.state"
+        real_state.write_text("{}", encoding="utf-8")
+        real_bak = real_cfg / "exemptions.bak"
+        real_bak.mkdir()
+        real_bak_file = real_bak / "exemptions.yaml.old"
+        real_bak_file.write_text("v", encoding="utf-8")
+        real_env = {"HOME": str(tmp_path / "owner_home")}
+        p_files, p_folder = exemptions.protected_paths(real_env)
+        collected = exemptions._protected_identities(p_files, p_folder, real_env["HOME"])
+        assert collected is not None
+        assert (os.lstat(real_state).st_dev, os.lstat(real_state).st_ino) in collected
+        assert (os.lstat(real_bak_file).st_dev, os.lstat(real_bak_file).st_ino) in collected
+
+
+def test_1298_refuses_nested_mount_device_crossing_inode_and_cap_overflow_on_recursive_ops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="safo-1298-tree-") as d:
+        root = Path(d) / "exemptions.bak"
+        child_dir = root / "cfg"
+        child_dir.mkdir(parents=True)
+        child_file = child_dir / "item.yaml"
+        child_file.write_text("ok", encoding="utf-8")
+
+        rm_cmd = call("Bash", command=f"rm -rf {root}")
+        basetemp_cmd = call("Bash", command=f"pytest -q tests/test_exemptions_1084.py --basetemp {root}")
+        script_cmd = call("Bash", command=f"python3 tests/smoke.py {root}")
+
+        # Baseline clean directory tree under /tmp is allowed
+        assert exemptions.writes_exemptions(rm_cmd, HOME) is False
+        assert exemptions.writes_exemptions(basetemp_cmd, HOME) is False
+        assert exemptions.writes_exemptions(script_cmd, HOME) is False
+
+        # Finding 2a: nested mount point under existing dir in /proc/self/mountinfo (including space escape \040)
+        mountinfo = tmp_path / "mountinfo"
+        mountinfo.write_text(
+            f"10 1 0:46 / /tmp rw,noatime - tmpfs tmpfs rw\n"
+            f"12 10 0:46 /home/owner/.config/safo {child_dir}\\040mnt rw - ext4 /dev/sda1 rw\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(exemptions, "_MOUNTINFO_PATH", str(mountinfo))
+        assert exemptions.writes_exemptions(rm_cmd, HOME) is True
+        assert exemptions.writes_exemptions(basetemp_cmd, HOME) is True
+        assert exemptions.writes_exemptions(script_cmd, HOME) is True
+
+        # Reset mountinfo to clean /tmp only
+        mountinfo.write_text("10 1 0:46 / /tmp rw,noatime - tmpfs tmpfs rw\n", encoding="utf-8")
+
+        # Finding 2b: os.path.ismount reports nested directory mount
+        real_ismount = os.path.ismount
+        monkeypatch.setattr(os.path, "ismount", lambda p: str(p) == str(child_dir) or real_ismount(p))
+        assert exemptions.writes_exemptions(rm_cmd, HOME) is True
+        assert exemptions.writes_exemptions(basetemp_cmd, HOME) is True
+        monkeypatch.setattr(os.path, "ismount", real_ismount)
+
+        # Finding 2c: nested device crossing (st_dev != tmp_dev) inside walked tree
+        tmp_real = os.path.realpath("/tmp")
+        child_st = os.lstat(child_file)
+        bad_dev_ctx = exemptions._TmpContext(
+            tmp_real=tmp_real, tmp_dev=child_st.st_dev + 1, tmp_mounts=frozenset(), protected_ids=frozenset()
+        )
+        assert exemptions._existing_tmp_tree_safe(root, bad_dev_ctx) is False
+        ok_dev_ctx = exemptions._TmpContext(
+            tmp_real=tmp_real, tmp_dev=child_st.st_dev, tmp_mounts=frozenset(), protected_ids=frozenset()
+        )
+        assert exemptions._existing_tmp_tree_safe(root, ok_dev_ctx) is True
+
+        # Finding 2d: nested protected (st_dev, st_ino) inside walked tree
+        monkeypatch.setattr(
+            exemptions, "_protected_identities", lambda f, d_, h: frozenset({(child_st.st_dev, child_st.st_ino)})
+        )
+        assert exemptions.writes_exemptions(rm_cmd, HOME) is True
+        assert exemptions.writes_exemptions(basetemp_cmd, HOME) is True
+        monkeypatch.setattr(exemptions, "_protected_identities", lambda f, d_, h: frozenset())
+
+        # Finding 2e: nested symlink inside walked tree
+        nested_sym = child_dir / "link"
+        nested_sym.symlink_to("/home/owner/.config/safo")
+        assert exemptions.writes_exemptions(rm_cmd, HOME) is True
+        assert exemptions.writes_exemptions(basetemp_cmd, HOME) is True
+        nested_sym.unlink()
+
+        # Finding 2f: walk entry cap overflow fails closed
+        for idx in range(4):
+            (child_dir / f"f{idx}").write_text("x", encoding="utf-8")
+        monkeypatch.setattr(exemptions, "_TMP_WALK_MAX_ENTRIES", 3)
+        assert exemptions.writes_exemptions(rm_cmd, HOME) is True
+        assert exemptions.writes_exemptions(basetemp_cmd, HOME) is True
+        monkeypatch.setattr(exemptions, "_TMP_WALK_MAX_ENTRIES", 512)
+
+        # Finding 2g: walk depth cap overflow fails closed
+        deep = child_dir / "a" / "b"
+        deep.mkdir(parents=True)
+        monkeypatch.setattr(exemptions, "_TMP_WALK_MAX_DEPTH", 1)
+        assert exemptions.writes_exemptions(rm_cmd, HOME) is True
+        assert exemptions.writes_exemptions(basetemp_cmd, HOME) is True
