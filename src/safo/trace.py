@@ -30,6 +30,7 @@ MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_LINE_BYTES = 64 * 1024
 MAX_ROWS_PER_LEDGER = 50_000
 MAX_CONTEXTROT_FILES = 500
+MAX_CONTEXTROT_SCAN_ENTRIES = 2000
 MAX_CONTEXTROT_BYTES = 4096
 MAX_WINDOW_DAYS = 3660
 MAX_TRACE_LIMIT = 5000
@@ -287,8 +288,13 @@ def safe_read_jsonl(
     )
 
 
-def safe_read_contextrot(directory: Path) -> LedgerReadResult:
-    """Safely read bounded contextrot JSON session files under `directory`."""
+def safe_read_contextrot(
+    directory: Path,
+    *,
+    max_files: int = MAX_CONTEXTROT_FILES,
+    max_scan_entries: int = MAX_CONTEXTROT_SCAN_ENTRIES,
+) -> LedgerReadResult:
+    """Safely read bounded contextrot JSON session files under `directory` using streaming `os.scandir`."""
     dfd = _open_dir_chain(directory, allow_missing=True)
     if dfd is None:
         return LedgerReadResult(source="contextrot", status="missing")
@@ -296,13 +302,23 @@ def safe_read_contextrot(directory: Path) -> LedgerReadResult:
     malformed = 0
     truncated = False
     try:
-        names = sorted(name for name in os.listdir(dfd) if name.endswith(".json"))
-        if len(names) > MAX_CONTEXTROT_FILES:
-            names = names[:MAX_CONTEXTROT_FILES]
-            truncated = True
+        names: list[str] = []
+        scanned = 0
+        with os.scandir(dfd) as entries:
+            for entry in entries:
+                scanned += 1
+                if scanned > max_scan_entries:
+                    truncated = True
+                    break
+                name = entry.name
+                if not name.endswith(".json") or "/" in name or name in (".", ".."):
+                    continue
+                if len(names) >= max_files:
+                    truncated = True
+                    break
+                names.append(name)
+        names.sort()
         for name in names:
-            if "/" in name or name in (".", ".."):
-                continue
             try:
                 fd = os.open(name, _FILE_FLAGS, dir_fd=dfd)
             except FileNotFoundError:
@@ -319,9 +335,17 @@ def safe_read_contextrot(directory: Path) -> LedgerReadResult:
                     raise UnsafeLedgerError("refusing untrusted contextrot state file")
                 if info.st_size > MAX_CONTEXTROT_BYTES:
                     raise OversizedLedgerError("contextrot state file exceeds size cap")
-                raw = os.read(fd, MAX_CONTEXTROT_BYTES + 1)
-                if len(raw) > MAX_CONTEXTROT_BYTES:
-                    raise OversizedLedgerError("contextrot state file exceeds size cap")
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = os.read(fd, min(4096, MAX_CONTEXTROT_BYTES + 1 - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > MAX_CONTEXTROT_BYTES:
+                        raise OversizedLedgerError("contextrot state file exceeds size cap")
+                raw = b"".join(chunks)
             finally:
                 os.close(fd)
             try:
@@ -1345,6 +1369,12 @@ FRICTION_ATTRIBUTIONS: Mapping[str, Mapping[str, str]] = {
         "surface": "hooks/guard",
         "action": "Inspect degraded hook diagnostics via `safo hooks status` and `safo doctor`.",
     },
+    "malformed_ledger_lines": {
+        "rule": "ledger-integrity",
+        "doc": "docs/observability.md",
+        "surface": "observability/ledgers",
+        "action": "Inspect corrupted or torn JSONL rows in local state ledgers before trusting counts.",
+    },
 }
 
 
@@ -1548,8 +1578,13 @@ def detect_anomalies(
             )
             flagged_codes.add("rework_round_spike")
 
-    # 6. Context bloat spikes
+    # 6. Context bloat spikes (filtered by since_dt)
+    contextrot_in_window = 0
     for row in bundle.contextrot.rows:
+        ctx_ts = parse_timestamp(_safe_int(row.get("start_ts")))
+        if ctx_ts is None or ctx_ts < since_dt:
+            continue
+        contextrot_in_window += 1
         compactions = _safe_int(row.get("compactions")) or 0
         turns = _safe_int(row.get("turns")) or 0
         degraded = row.get("degraded") is True
@@ -1581,7 +1616,7 @@ def detect_anomalies(
         )
         flagged_codes.add("context_bloat_spike")
 
-    # 7. Degraded guard health
+    # 7. Degraded guard health and malformed ledger rows
     if degraded_count > 0:
         anomalies.append(
             {
@@ -1594,6 +1629,27 @@ def detect_anomalies(
         )
         flagged_codes.add("degraded_guard_health")
 
+    for ledger in (
+        bundle.hooks,
+        bundle.codex_runs,
+        bundle.agy_runs,
+        bundle.claude_runs,
+        bundle.outcomes,
+        bundle.egress,
+        bundle.contextrot,
+    ):
+        if ledger.malformed_lines > 0:
+            anomalies.append(
+                {
+                    "kind": "malformed_ledger_lines",
+                    "severity": "high",
+                    "subject": ledger.source,
+                    "count": ledger.malformed_lines,
+                    "detail": f"{ledger.source} had {ledger.malformed_lines} malformed or oversized lines skipped",
+                }
+            )
+            flagged_codes.add("malformed_ledger_lines")
+
     sev_rank = {"high": 0, "medium": 1, "low": 2}
     anomalies.sort(key=lambda item: (sev_rank.get(str(item["severity"]), 9), str(item["kind"]), str(item["subject"])))
     attributions = [attribute_friction(code) for code in sorted(flagged_codes)]
@@ -1602,7 +1658,7 @@ def detect_anomalies(
         "hooks_rows": len(hook_rows),
         "worker_runs": worker_runs_in_window,
         "outcomes_rows": outcomes_in_window,
-        "contextrot_sessions": len(bundle.contextrot.rows),
+        "contextrot_sessions": contextrot_in_window,
         "anomaly_count": len(anomalies),
         "high_count": sum(1 for a in anomalies if a["severity"] == "high"),
         "medium_count": sum(1 for a in anomalies if a["severity"] == "medium"),

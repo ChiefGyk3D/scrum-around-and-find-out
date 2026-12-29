@@ -21,10 +21,11 @@ import json
 import re
 import sqlite3
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from safo import output
 from safo.trace import (
     LedgerBundle,
     ObservabilityError,
@@ -46,6 +47,7 @@ MAX_QUERY_TIMEOUT_S = 10.0
 PROGRESS_INTERVAL_OPS = 1000
 MAX_PROGRESS_TICKS = 500
 MAX_CELL_BYTES = 65_536
+MAX_POPULATED_ROWS = 200_000
 
 ALLOWED_TABLES: frozenset[str] = frozenset(
     {
@@ -306,7 +308,25 @@ def _bool_int(value: Any) -> int | None:
     return None
 
 
-def _populate_tables(conn: sqlite3.Connection, bundle: LedgerBundle, since_dt: dt.datetime | None) -> None:
+def _populate_tables(
+    conn: sqlite3.Connection,
+    bundle: LedgerBundle,
+    since_dt: dt.datetime | None,
+    *,
+    deadline: float,
+    max_rows: int = MAX_POPULATED_ROWS,
+) -> None:
+    inserted = 0
+
+    def _insert(stmt: str, params: tuple[Any, ...]) -> None:
+        nonlocal inserted
+        inserted += 1
+        if inserted > max_rows:
+            raise QueryRefusedError(f"ledger population exceeded row limit ({max_rows})")
+        if inserted & 255 == 0 and time.monotonic() > deadline:
+            raise QueryRefusedError("ledger population aborted: execution time limit exceeded")
+        conn.execute(stmt, params)
+
     # hooks_log & hooks_rules
     for row in bundle.hooks.rows:
         ts = parse_timestamp(row.get("ts"))
@@ -323,7 +343,7 @@ def _populate_tables(conn: sqlite3.Connection, bundle: LedgerBundle, since_dt: d
         rules = _safe_rules(row.get("rules"))
         rules_json = json.dumps(list(rules), separators=(",", ":"), ensure_ascii=True)
         check_ms = _safe_int(row.get("check_ms"))
-        conn.execute(
+        _insert(
             "INSERT INTO hooks_log VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 line_no,
@@ -349,11 +369,11 @@ def _populate_tables(conn: sqlite3.Connection, bundle: LedgerBundle, since_dt: d
             ),
         )
         for rname in rules:
-            conn.execute(
+            _insert(
                 "INSERT INTO hooks_rules VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (line_no, ts_str, decision, model, rname, client, repo),
             )
-        conn.execute(
+        _insert(
             "INSERT INTO all_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 "hooks",
@@ -396,7 +416,7 @@ def _populate_tables(conn: sqlite3.Connection, bundle: LedgerBundle, since_dt: d
             exit_code = _safe_int(row.get("exit"))
             seconds = _safe_float(row.get("seconds"))
             tokens = _safe_int(row.get("tokens"))
-            conn.execute(
+            _insert(
                 "INSERT INTO worker_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     ledger.source,
@@ -419,7 +439,7 @@ def _populate_tables(conn: sqlite3.Connection, bundle: LedgerBundle, since_dt: d
                     _safe_int(row.get("attempt")),
                 ),
             )
-            conn.execute(
+            _insert(
                 "INSERT INTO all_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     ledger.source,
@@ -459,7 +479,7 @@ def _populate_tables(conn: sqlite3.Connection, bundle: LedgerBundle, since_dt: d
         model = _clean_str(row.get("model"), 128)
         outcome_val = _clean_str(row.get("outcome"), 32) or "accepted"
         tokens = _safe_int(row.get("tokens"))
-        conn.execute(
+        _insert(
             "INSERT INTO outcomes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 _safe_int(row.get("_line_no")) or 0,
@@ -484,7 +504,7 @@ def _populate_tables(conn: sqlite3.Connection, bundle: LedgerBundle, since_dt: d
                 _safe_int(row.get("defects_after_approval")),
             ),
         )
-        conn.execute(
+        _insert(
             "INSERT INTO all_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 "outcomes",
@@ -516,7 +536,7 @@ def _populate_tables(conn: sqlite3.Connection, bundle: LedgerBundle, since_dt: d
         detail_json = json.dumps(detail, sort_keys=True, separators=(",", ":"), ensure_ascii=True)[:4096]
         event = _clean_str(row.get("event"), 64)
         actor = _clean_str(row.get("actor"), 64)
-        conn.execute(
+        _insert(
             "INSERT INTO audit_events VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 "egress",
@@ -528,7 +548,7 @@ def _populate_tables(conn: sqlite3.Connection, bundle: LedgerBundle, since_dt: d
                 detail_json,
             ),
         )
-        conn.execute(
+        _insert(
             "INSERT INTO all_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 "egress",
@@ -552,11 +572,10 @@ def _populate_tables(conn: sqlite3.Connection, bundle: LedgerBundle, since_dt: d
     # contextrot
     for row in bundle.contextrot.rows:
         start_ts = _safe_int(row.get("start_ts"))
-        if since_dt is not None and start_ts is not None:
-            ts = parse_timestamp(start_ts)
-            if ts is not None and ts < since_dt:
-                continue
-        conn.execute(
+        ts = parse_timestamp(start_ts)
+        if since_dt is not None and (ts is None or ts < since_dt):
+            continue
+        _insert(
             "INSERT INTO contextrot VALUES (?, ?, ?, ?, ?, ?)",
             (
                 _clean_str(row.get("session_id"), 128),
@@ -623,6 +642,25 @@ def _sanitize_cell(value: Any) -> Any:
     return str(value)[:MAX_CELL_BYTES]
 
 
+def _disambiguate_columns(raw_cols: Sequence[str]) -> tuple[str, ...]:
+    """Ensure duplicate SQL column aliases never collapse silently in dict serialization."""
+    used: set[str] = set()
+    out: list[str] = []
+    for raw in raw_cols:
+        name = raw or "col"
+        if name not in used:
+            used.add(name)
+            out.append(name)
+            continue
+        suffix = 2
+        while f"{name}_{suffix}" in used:
+            suffix += 1
+        chosen = f"{name}_{suffix}"
+        used.add(chosen)
+        out.append(chosen)
+    return tuple(out)
+
+
 def execute_query(
     bundle: LedgerBundle,
     sql: str,
@@ -631,6 +669,7 @@ def execute_query(
     since: str = "",
     limit: int = DEFAULT_QUERY_LIMIT,
     timeout_s: float = DEFAULT_QUERY_TIMEOUT_S,
+    max_populated_rows: int = MAX_POPULATED_ROWS,
 ) -> QueryResult:
     """Execute one strictly read-only SQLite SELECT query over local JSONL ledgers in an ephemeral :memory: DB."""
     validated = validate_sql_text(sql)
@@ -640,21 +679,22 @@ def execute_query(
         raise QueryRefusedError(f"--timeout must be between 0.05 and {MAX_QUERY_TIMEOUT_S} seconds")
     since_dt = parse_since(since, now) if since else None
 
+    started = time.monotonic()
+    deadline = started + timeout_s
+
     conn = sqlite3.connect(":memory:", isolation_level=None)
     try:
-        conn.execute("BEGIN")
-        _create_tables(conn)
-        _populate_tables(conn, bundle, since_dt)
-
-        # Lock down completely before preparing or running ANY user SQL.
         if hasattr(conn, "enable_load_extension"):
             conn.enable_load_extension(False)
-        conn.execute("PRAGMA query_only = ON")
         _apply_engine_limits(conn)
+        conn.execute("BEGIN")
+        _create_tables(conn)
+        _populate_tables(conn, bundle, since_dt, deadline=deadline, max_rows=max_populated_rows)
+
+        # Lock down completely before preparing or running ANY user SQL.
+        conn.execute("PRAGMA query_only = ON")
         conn.set_authorizer(_readonly_authorizer)
 
-        started = time.monotonic()
-        deadline = started + timeout_s
         ticks = [0]
 
         def _progress() -> int:
@@ -668,7 +708,7 @@ def execute_query(
             cursor = conn.execute(validated)
             if cursor.description is None:
                 raise QueryRefusedError("query returned no result columns")
-            columns = tuple(str(col[0]) for col in cursor.description)
+            columns = _disambiguate_columns([str(col[0]) for col in cursor.description])
             fetched = cursor.fetchmany(limit + 1)
         except sqlite3.OperationalError as exc:
             msg = str(exc)
@@ -710,11 +750,12 @@ def describe_tables() -> list[dict[str, Any]]:
 def render_query_text(result: QueryResult) -> list[str]:
     if not result.columns:
         return ["(no columns)"]
-    header = " | ".join(result.columns)
-    sep = "-+-".join("-" * max(3, len(c)) for c in result.columns)
+    safe_cols = [output.line(c) for c in result.columns]
+    header = " | ".join(safe_cols)
+    sep = "-+-".join("-" * max(3, len(c)) for c in safe_cols)
     lines = [header, sep]
     for row in result.rows:
-        lines.append(" | ".join("NULL" if v is None else str(v) for v in row))
+        lines.append(" | ".join("NULL" if v is None else output.line(str(v)) for v in row))
     suffix = " (truncated at limit)" if result.truncated else ""
     lines.append(f"({result.row_count} rows, {result.elapsed_ms} ms){suffix}")
     return lines

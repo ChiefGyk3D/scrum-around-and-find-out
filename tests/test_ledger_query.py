@@ -260,3 +260,66 @@ def test_query_refuses_symlink_and_fifo_ledgers(tmp_path: Path) -> None:
     code, _, err = _run(["query", "SELECT COUNT(*) FROM hooks_log"], env=env)
     assert code == 2
     assert "non-regular" in err.lower() or "fifo" in err.lower()
+
+
+def test_query_population_row_cap_fails_closed(tmp_path: Path) -> None:
+    safo_state, _ = _seed_state(tmp_path)
+    bundle = trace.load_ledgers(safo_state)
+    with pytest.raises(ledger_query.QueryRefusedError, match="row limit"):
+        ledger_query.execute_query(bundle, "SELECT COUNT(*) FROM hooks_log", now=NOW, max_populated_rows=2)
+
+
+def test_query_render_text_escapes_aliases_and_cells_and_disambiguates_duplicates(tmp_path: Path) -> None:
+    safo_state, _ = _seed_state(tmp_path)
+    bundle = trace.load_ledgers(safo_state)
+    # Finding 3: hostile column alias and cell value with newline + :: workflow command
+    res = ledger_query.execute_query(
+        bundle,
+        'SELECT decision AS "a::error::b", \'x::warning::y\' AS "c" FROM hooks_log LIMIT 1',
+        now=NOW,
+    )
+    rendered = "\n".join(ledger_query.render_query_text(res))
+    assert "::" not in rendered
+    assert "error" in rendered and "warning" in rendered
+
+    # Finding 4: duplicate SQL column aliases are preserved deterministically without silent drop
+    dup = ledger_query.execute_query(
+        bundle,
+        "SELECT decision AS x, model AS x, mode AS x FROM hooks_log ORDER BY line_no LIMIT 1",
+        now=NOW,
+    )
+    assert dup.columns == ("x", "x_2", "x_3")
+    row_dict = dup.to_dict()["rows"][0]
+    assert row_dict == {"x": "deny", "x_2": "sonnet", "x_3": "block"}
+
+
+def test_query_contextrot_since_filters_stale_and_missing_start_ts(tmp_path: Path) -> None:
+    safo_state, env = _seed_state(tmp_path)
+    ctx_dir = safo_state / "hooks" / "contextrot"
+    ctx_dir.mkdir(parents=True, mode=0o700)
+    # Fresh session (within 24h of NOW=2026-12-29T18:00:00Z -> epoch 1798567200)
+    (ctx_dir / "fresh.json").write_text(
+        json.dumps({"session_id": "fresh", "start_ts": 1798560000, "compactions": 1, "turns": 10}),
+        encoding="utf-8",
+    )
+    (ctx_dir / "fresh.json").chmod(0o600)
+    # Stale session (months old)
+    (ctx_dir / "stale.json").write_text(
+        json.dumps({"session_id": "stale", "start_ts": 1700000000, "compactions": 5, "turns": 200}),
+        encoding="utf-8",
+    )
+    (ctx_dir / "stale.json").chmod(0o600)
+    # Missing start_ts
+    (ctx_dir / "notime.json").write_text(
+        json.dumps({"session_id": "notime", "compactions": 4, "turns": 150}),
+        encoding="utf-8",
+    )
+    (ctx_dir / "notime.json").chmod(0o600)
+
+    code, out, err = _run(
+        ["query", "SELECT session_id FROM contextrot ORDER BY session_id", "--since", "24h", "--json"],
+        env=env,
+    )
+    assert code == 0, err
+    doc = json.loads(out)
+    assert doc["rows"] == [{"session_id": "fresh"}]

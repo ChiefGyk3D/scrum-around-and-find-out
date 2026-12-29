@@ -1268,6 +1268,7 @@ def entry(argv: Sequence[str] | None = None) -> int:
     df.add_argument("--model-b", default="", help="select one model from a multi-model candidate file")
     df.add_argument("--fail-on-regression", action="store_true", help="exit 1 when any passing case regresses")
     df.add_argument("--out", type=Path, default=None, help="optional 0600 file path to write the diff report")
+    df.add_argument("--overwrite", action="store_true", help="allow overwriting an existing --out file")
     df.add_argument("--json", dest="as_json", action="store_true", help="emit one uniform ASCII JSON object line")
     sn = sub.add_parser("snapshot", help="seal a runs.jsonl file into an immutable 0600 safo-eval-snapshot-1 JSON")
     sn.add_argument("--runs", required=True, type=Path, help="runs.jsonl input path")
@@ -1277,6 +1278,7 @@ def entry(argv: Sequence[str] | None = None) -> int:
     sn.add_argument("--context-length", type=int, default=None, help="loaded context window size in tokens")
     sn.add_argument("--prompt-sha256", default="", help="optional prompt template SHA-256")
     sn.add_argument("--label", default="", help="short human label for the snapshot")
+    sn.add_argument("--overwrite", action="store_true", help="allow overwriting an existing snapshot file")
     sn.add_argument("--json", dest="as_json", action="store_true", help="emit one uniform ASCII JSON object line")
     args = ap.parse_args(argv)
     try:
@@ -1318,12 +1320,12 @@ def entry(argv: Sequence[str] | None = None) -> int:
             if args.as_json:
                 rendered = eval_diff.format_diff_json(diff_data, ok=exit_code == 0)
                 if args.out is not None:
-                    eval_diff.write_text_private(args.out, rendered + "\n")
+                    eval_diff.write_text_private(args.out, rendered + "\n", overwrite=bool(args.overwrite))
                 output.write(sys.stdout, rendered)
             else:
                 lines = eval_diff.render_diff_text(diff_data)
                 if args.out is not None:
-                    eval_diff.write_text_private(args.out, "\n".join(lines) + "\n")
+                    eval_diff.write_text_private(args.out, "\n".join(lines) + "\n", overwrite=bool(args.overwrite))
                 for line in lines:
                     output.write(sys.stdout, line)
             return exit_code
@@ -1336,7 +1338,7 @@ def entry(argv: Sequence[str] | None = None) -> int:
                 prompt_sha256=args.prompt_sha256,
                 label=args.label,
             )
-            eval_diff.write_snapshot(args.out, doc)
+            eval_diff.write_snapshot(args.out, doc, overwrite=bool(args.overwrite))
             if args.as_json:
                 from safo import trace as obs_trace
 

@@ -525,3 +525,50 @@ def test_hostile_symlink_fifo_permissions_and_oversize_ledgers_fail_closed(tmp_p
     _, env6 = _base_env(tmp_path / "case6")
     code6, _, _ = _run_safo(["trace", "--state-dir", str(tmp_path / ".." / "etc")], env=env6)
     assert code6 == 2
+
+
+def test_digest_flags_malformed_ledger_lines_and_filters_stale_contextrot(tmp_path: Path) -> None:
+    safo_state, env = _base_env(tmp_path)
+    # Finding 6: malformed JSONL line must emit high-severity anomaly and cause --fail-on-anomalies exit 1
+    hooks_log = safo_state / "hooks" / "log.jsonl"
+    hooks_log.parent.mkdir(parents=True, mode=0o700)
+    hooks_log.write_text(
+        '{"ts":"2026-12-29T17:00:00","decision":"allow","rules":[]}\n{corrupt-json\n', encoding="utf-8"
+    )
+    hooks_log.chmod(0o600)
+
+    # Finding 7: stale contextrot (months old) and missing start_ts must NOT trigger under --since 24h
+    ctx_dir = safo_state / "hooks" / "contextrot"
+    ctx_dir.mkdir(parents=True, mode=0o700)
+    (ctx_dir / "old.json").write_text(
+        json.dumps({"session_id": "old", "start_ts": 1700000000, "compactions": 9, "turns": 500, "degraded": True}),
+        encoding="utf-8",
+    )
+    (ctx_dir / "old.json").chmod(0o600)
+    (ctx_dir / "notime.json").write_text(
+        json.dumps({"session_id": "notime", "compactions": 9, "turns": 500, "degraded": True}),
+        encoding="utf-8",
+    )
+    (ctx_dir / "notime.json").chmod(0o600)
+
+    code, out, err = _run_safo(["digest", "--anomalies", "--since", "24h", "--fail-on-anomalies", "--json"], env=env)
+    assert code == 1, err
+    payload = json.loads(out)
+    kinds = {a["kind"] for a in payload["anomalies"]}
+    assert "malformed_ledger_lines" in kinds
+    assert "context_bloat_spike" not in kinds
+    assert payload["counts"]["contextrot_sessions"] == 0
+
+
+def test_safe_read_contextrot_caps_directory_scan_entries(tmp_path: Path) -> None:
+    # Finding 8: streaming os.scandir cap sets truncated=True without unbounded reads
+    ctx_dir = tmp_path / "contextrot"
+    ctx_dir.mkdir(mode=0o700)
+    for idx in range(10):
+        f = ctx_dir / f"s{idx:02d}.json"
+        f.write_text(json.dumps({"session_id": f"s{idx}", "start_ts": 1798560000}), encoding="utf-8")
+        f.chmod(0o600)
+    res = trace.safe_read_contextrot(ctx_dir, max_files=3, max_scan_entries=5)
+    assert res.status == "ok"
+    assert res.truncated is True
+    assert len(res.rows) <= 3

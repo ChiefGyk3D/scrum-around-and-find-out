@@ -333,3 +333,53 @@ def test_hostile_tampered_symlink_fifo_and_duplicate_key_snapshots_refused(
     out_link.symlink_to(out_target)
     assert localeval.entry(["diff", str(snap), str(snap), "--out", str(out_link)]) == 2
     assert out_target.read_text(encoding="utf-8") == "keep"
+
+    # 7. Finding 1: stripped snapshot_sha256 on sealed safo-eval-snapshot-1 fails closed
+    stripped = tmp_path / "stripped.json"
+    no_sha_doc = {k: v for k, v in doc.items() if k != "snapshot_sha256"}
+    stripped.write_text(json.dumps(no_sha_doc), encoding="utf-8")
+    stripped.chmod(0o600)
+    assert localeval.entry(["diff", str(snap), str(stripped)]) == 2
+    assert "integrity" in capsys.readouterr().err.lower()
+
+    # 8. Finding 5: duplicate case_id in a single snapshot fails closed
+    dup_case_runs = tmp_path / "dup_cases.jsonl"
+    _write_runs(
+        dup_case_runs,
+        [
+            _sample_run(
+                "issue-draft/01",
+                "issue-draft",
+                "gemma4:12b",
+                passed=True,
+                recall=1.0,
+                latency_s=1.0,
+                eval_tokens=50,
+                call_seconds=1.0,
+            ),
+            _sample_run(
+                "issue-draft/01",
+                "issue-draft",
+                "gemma4:12b",
+                passed=False,
+                recall=0.2,
+                latency_s=2.0,
+                eval_tokens=50,
+                call_seconds=2.0,
+            ),
+        ],
+    )
+    assert localeval.entry(["diff", str(snap), str(dup_case_runs)]) == 2
+    assert "duplicate case_id" in capsys.readouterr().err.lower()
+
+    # 9. Finding 9: snapshot refuses to overwrite existing file by default; --overwrite allows replacement
+    original_bytes = snap.read_bytes()
+    assert localeval.entry(["snapshot", "--runs", str(runs), "--out", str(snap), "--label", "second"]) == 2
+    assert "overwrite" in capsys.readouterr().err.lower()
+    assert snap.read_bytes() == original_bytes
+    assert (
+        localeval.entry(["snapshot", "--runs", str(runs), "--out", str(snap), "--label", "second", "--overwrite"]) == 0
+    )
+    capsys.readouterr()
+    reloaded = eval_diff.load_snapshot(snap)
+    assert reloaded.label == "second"

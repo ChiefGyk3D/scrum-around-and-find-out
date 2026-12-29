@@ -12,9 +12,11 @@ import contextlib
 import datetime as dt
 import errno
 import hashlib
+import hmac
 import json
 import math
 import os
+import re
 import secrets
 import stat
 import statistics
@@ -31,6 +33,7 @@ from safo.trace import ObservabilityError, _clean_str, format_json_payload, open
 SNAPSHOT_FORMAT = "safo-eval-snapshot-1"
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 MAX_CASES = 20_000
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class EvalDiffError(ObservabilityError):
@@ -238,7 +241,7 @@ def load_snapshot(path: Path, *, model_filter: str = "") -> EvalSnapshot:
     if not rows:
         raise EvalDiffError("no run records found in snapshot")
     model, selected = _select_model(rows, model_filter)
-    cases = tuple(_normalize_run_case(row, idx) for idx, row in enumerate(selected, 1))
+    cases = _validate_unique_cases(tuple(_normalize_run_case(row, idx) for idx, row in enumerate(selected, 1)))
     return EvalSnapshot(
         label=path.stem,
         model=model,
@@ -252,6 +255,15 @@ def load_snapshot(path: Path, *, model_filter: str = "") -> EvalSnapshot:
     )
 
 
+def _validate_unique_cases(cases: tuple[CaseRecord, ...]) -> tuple[CaseRecord, ...]:
+    seen: set[str] = set()
+    for case in cases:
+        if case.case_id in seen:
+            raise EvalDiffError(f"duplicate case_id {case.case_id!r} in snapshot")
+        seen.add(case.case_id)
+    return cases
+
+
 def _parse_snapshot_json(
     doc: Mapping[str, Any],
     fallback_label: str,
@@ -259,10 +271,15 @@ def _parse_snapshot_json(
     *,
     model_filter: str = "",
 ) -> EvalSnapshot:
-    if "snapshot_sha256" in doc:
-        expected = doc["snapshot_sha256"]
-        if not isinstance(expected, str) or expected != _snapshot_digest(doc):
-            raise EvalDiffError("snapshot integrity check failed (snapshot_sha256 mismatch)")
+    is_sealed = doc.get("format") == SNAPSHOT_FORMAT
+    if is_sealed or "snapshot_sha256" in doc:
+        expected = doc.get("snapshot_sha256")
+        if (
+            not isinstance(expected, str)
+            or not _SHA256_HEX_RE.fullmatch(expected)
+            or not hmac.compare_digest(expected, _snapshot_digest(doc))
+        ):
+            raise EvalDiffError("snapshot integrity check failed (missing or invalid snapshot_sha256)")
     raw_meta = doc.get("metadata")
     meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else doc
     raw_items = doc.get("cases") if isinstance(doc.get("cases"), list) else doc.get("runs")
@@ -281,7 +298,7 @@ def _parse_snapshot_json(
         raise EvalDiffError(f"snapshot model {model!r} does not match requested {model_filter!r}")
     if not model:
         model, dict_items = _select_model(dict_items, model_filter)
-    cases = tuple(_normalize_run_case(item, idx) for idx, item in enumerate(dict_items, 1))
+    cases = _validate_unique_cases(tuple(_normalize_run_case(item, idx) for idx, item in enumerate(dict_items, 1)))
     return EvalSnapshot(
         label=_clean_str(meta.get("label"), 128) or fallback_label,
         model=model or "unknown",
@@ -360,8 +377,11 @@ def _open_or_create_private_dir(parent: Path) -> int:
             os.close(dfd)
 
 
-def write_text_private(path: Path, text: str) -> None:
-    """Write text atomically with mode 0600 via O_NOFOLLOW directory descriptor, refusing symlinks."""
+def write_text_private(path: Path, text: str, *, overwrite: bool = False) -> None:
+    """Write text atomically with mode 0600 via O_NOFOLLOW directory descriptor, refusing symlinks.
+
+    When `overwrite` is False (default), installation uses no-clobber `os.link` so existing files are never replaced.
+    """
     if ".." in path.parts or not path.name:
         raise EvalDiffError("output path must not contain parent traversal")
     abs_path = path if path.is_absolute() else Path(os.path.abspath(path))
@@ -373,8 +393,11 @@ def write_text_private(path: Path, text: str) -> None:
             existing = os.lstat(abs_path.name, dir_fd=dfd)
         except FileNotFoundError:
             existing = None
-        if existing is not None and not stat.S_ISREG(existing.st_mode):
-            raise EvalDiffError("refusing to overwrite a symlink or non-regular file")
+        if existing is not None:
+            if not stat.S_ISREG(existing.st_mode):
+                raise EvalDiffError("refusing to overwrite a symlink or non-regular file")
+            if not overwrite:
+                raise EvalDiffError("refusing to overwrite existing immutable snapshot (pass --overwrite to replace)")
         try:
             fd = os.open(
                 tmp_name,
@@ -390,14 +413,24 @@ def write_text_private(path: Path, text: str) -> None:
             handle.write(text.encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
-        try:
-            recheck = os.lstat(abs_path.name, dir_fd=dfd)
-        except FileNotFoundError:
-            recheck = None
-        if recheck is not None and not stat.S_ISREG(recheck.st_mode):
-            raise EvalDiffError("refusing to overwrite a symlink or non-regular file")
-        os.replace(tmp_name, abs_path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
-        created_tmp = False
+        if not overwrite:
+            try:
+                os.link(tmp_name, abs_path.name, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+            except FileExistsError:
+                raise EvalDiffError(
+                    "refusing to overwrite existing immutable snapshot (pass --overwrite to replace)"
+                ) from None
+            os.unlink(tmp_name, dir_fd=dfd)
+            created_tmp = False
+        else:
+            try:
+                recheck = os.lstat(abs_path.name, dir_fd=dfd)
+            except FileNotFoundError:
+                recheck = None
+            if recheck is not None and not stat.S_ISREG(recheck.st_mode):
+                raise EvalDiffError("refusing to overwrite a symlink or non-regular file")
+            os.replace(tmp_name, abs_path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            created_tmp = False
         os.fsync(dfd)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
@@ -410,10 +443,10 @@ def write_text_private(path: Path, text: str) -> None:
         os.close(dfd)
 
 
-def write_snapshot(path: Path, doc: Mapping[str, Any]) -> None:
-    """Write a sealed snapshot atomically with mode 0600, refusing symlinks."""
+def write_snapshot(path: Path, doc: Mapping[str, Any], *, overwrite: bool = False) -> None:
+    """Write a sealed snapshot atomically with mode 0600, refusing symlinks and existing files unless overwrite=True."""
     payload = json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
-    write_text_private(path, payload)
+    write_text_private(path, payload, overwrite=overwrite)
 
 
 def _delta(left: float | int | None, right: float | int | None, digits: int = 4) -> float | None:
@@ -424,6 +457,8 @@ def _delta(left: float | int | None, right: float | int | None, digits: int = 4)
 
 def diff_snapshots(baseline: EvalSnapshot, candidate: EvalSnapshot) -> dict[str, Any]:
     """Compare two immutable evaluation snapshots side-by-side in code."""
+    _validate_unique_cases(baseline.cases)
+    _validate_unique_cases(candidate.cases)
     base_sum = baseline.summary()
     cand_sum = candidate.summary()
 
