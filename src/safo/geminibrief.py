@@ -890,13 +890,14 @@ def has_route_hint(text: str) -> bool:
     return any(h in flat for h in _ROUTE_HINTS)
 
 
-def _unsafe_metadata_import(whole: str) -> bool:
+def _unsafe_metadata_import(whole: str, tick: Callable[[], None]) -> bool:
     """Return True when `importlib.metadata` is used outside strict read-only package inspection.
 
     Fail closed: allow `importlib.metadata` only when no entry-point loader, reflection, private/dunder attribute,
     or module-escape primitive appears, every `from importlib.metadata import ...` imports only read-only metadata
     helpers, and every `import importlib.metadata` alias or direct attribute access invokes only those helpers.
     """
+    tick()
     matches = list(_BM_METADATA_RE.finditer(whole))
     if not matches:
         return False
@@ -904,6 +905,7 @@ def _unsafe_metadata_import(whole: str) -> bool:
         return True
     alias_spans: dict[str, set[tuple[int, int]]] = {}
     for match in matches:
+        tick()
         start, end = match.start(), match.end()
         seg_start = 0
         for sep in _BM_STMT_SEP.finditer(whole, 0, start):
@@ -956,10 +958,12 @@ def _unsafe_metadata_import(whole: str) -> bool:
             continue
         return True
     for alias, declared in alias_spans.items():
+        tick()
         if not _BM_IDENT.fullmatch(alias):
             return True
         pattern = re.compile(rf"(?<![\w.-]){re.escape(alias)}(?![\w])")
         for use in pattern.finditer(whole):
+            tick()
             if (use.start(), use.end()) in declared:
                 continue
             attr = _BM_ATTR_CALL.match(whole, use.end())
@@ -978,6 +982,7 @@ def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = 
     step = tick if tick is not None else (lambda: None)
     step()
     short: list[str] = []
+    any_over_cap = False
     for v in views:
         step()
         flat = _flat_paths(_compact(_strip(v)))
@@ -985,6 +990,7 @@ def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = 
         if len(v) > LINE_CAP:
             if hinted:
                 return True  # not read, and a route hint is in it in some spelling: refused, not skipped
+            any_over_cap = True
             continue
         if hinted:
             short.append(flat)
@@ -997,12 +1003,18 @@ def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = 
     if "broker" in whole and any(_BM_ANY_M.search(v) for v in short):
         return True  # `-m x.y.client`, `-m client` beside the broker: the module by any leading parts
     step()
-    if (
-        _BM_WORDS[0].search(whole)
-        and (_BM_DYNAMIC.search(whole) or _unsafe_metadata_import(whole))
-        and (_BM_PY_RE.search(whole) or "runpy" in whole)
-    ):
-        return True  # an import decided at run time, in a command that names safo: the name may be built from parts
+    if _BM_WORDS[0].search(whole) and (_BM_PY_RE.search(whole) or "runpy" in whole):
+        if _BM_DYNAMIC.search(whole):
+            return True  # an import decided at run time, in a command that names safo: the name may be built from parts
+        if _BM_METADATA_RE.search(whole):
+            if any_over_cap or len(views) > MAX_ROUTE_LINES:
+                return True  # fail closed when any line exceeded LINE_CAP or the route line budget
+            full_lines: list[str] = []
+            for v in views:
+                step()
+                full_lines.append(_flat_paths(_compact(_strip(v))))
+            if _unsafe_metadata_import("\n".join(full_lines), step):
+                return True
     step()
     if all(w.search(whole) for w in _BM_WORDS[:2]) and any(_expanded(v) for v in short):
         return True  # `python3 -m $1$2` while `safo` and `broker` are named: the module is built at run time

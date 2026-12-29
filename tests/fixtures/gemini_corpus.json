@@ -1203,6 +1203,13 @@
    "expect": "deny",
    "why": "reflection via getattr on importlib.metadata stays blocked (#1293, R1-1)",
    "text": "python -c \"import importlib.metadata as m; getattr(m, 'Entry' + 'Point')('x', 'safo:main', 'g').load()()\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-multiline-entrypoint",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "multiline importlib.metadata EntryPoint.load() on an un-hinted line stays blocked (#1293, I2-1)",
+   "text": "python -c \"\nimport importlib.metadata as m\nm.distribution('safo')\nm.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), group='x').load()()\n\""
   }
  ]
 }

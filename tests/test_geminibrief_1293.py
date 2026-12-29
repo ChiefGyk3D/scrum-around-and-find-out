@@ -79,6 +79,28 @@ def test_metadata_inspection(command: str) -> None:
         "python -c \"import importlib.metadata as m; x = m; print(x.version('safo'))\"",
         "python -c \"import importlib.metadata as m; print(m.sys.modules.get('safo'))\"",
         "python -c \"from importlib.metadata import version; print(version.__globals__, 'safo')\"",
+        (
+            'python -c "\n'
+            "import importlib.metadata as m\n"
+            "m.distribution('safo')\n"
+            "m.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), "
+            "group='x').load()()\n"
+            '"'
+        ),
+        (
+            'python -c "\n'
+            "import importlib.metadata as m\n"
+            "d = m.distribution('safo')\n"
+            "[e.load() for e in d.entry_points]\n"
+            '"'
+        ),
+        ("python -c \"\nfrom importlib.metadata import (\n    version as safo,\n    EntryPoint,\n); x = 'safo'\n\""),
+        (
+            'python -c "\n'
+            "import importlib.metadata as m\n"
+            "m.distribution('safo')\n" + "a = 1; " * 600 + "m.EntryPoint(name='x', value='y', group='z').load()()\n"
+            '"'
+        ),
     ],
 )
 def test_metadata_dynamic_load_and_reflection_denied(command: str) -> None:
