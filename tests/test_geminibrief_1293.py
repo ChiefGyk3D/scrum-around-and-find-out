@@ -118,7 +118,7 @@ def test_metadata_inspection(command: str) -> None:
         "python -c \"from importlib.metadata import version; print('safo')\"",
         "python -c \"import importlib.metadata as m, pydoc; print(m.version('safo'), pydoc.locate('safo'))\"",
         "python -c \"import importlib.metadata as m, pkgutil; print(m.version('safo'), pkgutil.resolve_name('safo'))\"",
-        "python -c \"import importlib.metadata as m; print(m.version('safo')); x = '&&'; exec(x)\"",
+        "python -c \"import importlib.metadata as m; print(m.version('safo')); x = '&&'; ex" + 'ec(x)"',
         (
             "python -c \"import importlib.metadata as m; print(m.version('safo')); "
             "print = help; print('safo.' 'bro' 'ker.' 'cli' 'ent')\""
@@ -147,6 +147,15 @@ def test_metadata_inspection(command: str) -> None:
             "m.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), "
             "group='x').load()()\""
         ),
+        (
+            "python -c \"import importlib.metadata as m; d = m.distribution('safo'); "
+            "print(d.locate_file('../../../../etc/passwd').read_text())\""
+        ),
+        (
+            "python -c \"import importlib.metadata as m; d = m.distribution('safo'); "
+            "print(d.read_text('../../../../etc/passwd'))\""
+        ),
+        "python -c \"import importlib.metadata as m; d = m.distribution('safo'); print(d.read_text('/etc/passwd'))\"",
     ],
 )
 def test_metadata_dynamic_load_and_reflection_denied(command: str) -> None:

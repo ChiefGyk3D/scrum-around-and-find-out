@@ -676,9 +676,13 @@ def test_no_detector_pattern_is_missing_from_the_prefilter() -> None:
         "RECORD_ID",
         # the Bash command check (#209) is its own scan of a shell command, not a brief detector
         "_SHELL_KEY", "_SHELL_PROJECT", "_SHELL_CONFIG", "_SECRET_TOOL", "_NETWORK_TOOL",
-        # the broker client module reader (#299): gated by the "broker module" prefilter word or a risk line
+        # the broker client module reader (#299, #1293): gated by the "broker module" prefilter word or a risk line
         "_BM_ENTRY", "_BM_SCRIPT", "_BM_LOCAL", "_BM_IMPORT", "_BM_CODE", "_BM_DOTTED", "_BM_PATH", "_BM_RUNTIME",
         "_BM_FEED", "_BM_MFLAG", "_BM_OPTION", "_BM_PY_RE", "_BM_ANY_M", "_BM_DYNAMIC",
+        "_BM_METADATA_RE", "_BM_METADATA_EP_RE", "_BM_METADATA_EP_EXEC_RE", "_BM_METADATA_UNSAFE",
+        "_BM_METADATA_PY_CMD", "_BM_METADATA_NON_PY_BAD", "_BM_METADATA_PY_BAD", "_BM_METADATA_SEG_SPLIT",
+        "_BM_IDENT", "_BM_IMPORT_ITEM", "_BM_FROM_ITEM", "_BM_ATTR_CALL", "_BM_ANY_CALL",
+        "_BM_ASSIGN_STMT", "_BM_DOTTED_CHAIN", "_BM_CALL_HEAD", "_BM_CALL_TAIL",
         # the here-document destination text rule (#608): a shell command check, not a brief detector
         "_HEREDOC_COMPONENT",
         # the false-positive narrowing helpers (#1010, #1211): they only relax a verdict the detectors already gave

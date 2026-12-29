@@ -782,6 +782,17 @@ _BM_METADATA_SAFE_ATTRS = frozenset(
     }
 )
 _BM_METADATA_ALLOWED_MODULES = frozenset({"importlib.metadata", "json"})
+_BM_METADATA_SAFE_FILES = frozenset(
+    {
+        "direct_url.json",
+        "metadata",
+        "record",
+        "wheel",
+        "installer",
+        "top_level.txt",
+        "requested",
+    }
+)
 _BM_METADATA_SAFE_CALLS = _BM_METADATA_SAFE_ATTRS | frozenset(
     {
         "print",
@@ -793,7 +804,6 @@ _BM_METADATA_SAFE_CALLS = _BM_METADATA_SAFE_ATTRS | frozenset(
         "bool",
         "int",
         "read_text",
-        "locate_file",
         "get",
         "items",
         "keys",
@@ -1051,6 +1061,10 @@ def _safe_metadata_py_body(body: str, tick: Callable[[], None]) -> bool:
             callee = call.group(1)
             if callee not in allowed_calls:
                 return False
+            if callee == "read_text":
+                close = _single_paren_group(stmt, call.end() - 1)
+                if close is None or stmt[call.end() : close].strip() not in _BM_METADATA_SAFE_FILES:
+                    return False
             prefix = stmt[: call.start()].rstrip()
             if callee in from_locals and not prefix.endswith("."):
                 from_uses[callee] += 1
