@@ -290,3 +290,83 @@ def test_cli_context_index_build_verify_show_and_double_colon_safe_json(tmp_path
     assert "::" not in raw
     parsed = json.loads(raw)
     assert "::error::marker" in parsed["content"]
+
+
+def test_world_readable_requires_path_policy_or_explicit_include(tmp_path: Path) -> None:
+    repo = _make_sample_repo(tmp_path)
+    # Public --world-readable without PathPolicy and without --include fails closed
+    with pytest.raises(ConfigError, match="PathPolicy"):
+        context_index.build_bundle(
+            repo,
+            tmp_path / "b_unscoped",
+            swarm_id="sw-unscoped",
+            data_class="public",
+            world_readable=True,
+        )
+    # Explicit --include allows --world-readable on public bundle
+    rep = context_index.build_bundle(
+        repo,
+        tmp_path / "b_scoped",
+        swarm_id="sw-scoped",
+        data_class="public",
+        include_paths=("src/app.py",),
+        world_readable=True,
+    )
+    assert rep.file_count == 1 and rep.file_mode == "0444"
+
+
+def test_filename_and_repo_name_dlp_never_leak_into_manifest(tmp_path: Path) -> None:
+    repo = tmp_path / f"repo_{FAKE_SECRET}"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "clean.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "src" / f"leak_{FAKE_SECRET}.py").write_text("y = 2\n", encoding="utf-8")
+    bundle = tmp_path / "b_fn_dlp"
+
+    rep = context_index.build_bundle(repo, bundle, swarm_id="sw-fn", data_class="private")
+    assert rep.file_count == 1 and rep.skipped_dlp_count == 1
+    manifest_text = (bundle / "manifest.json").read_text(encoding="utf-8")
+    assert FAKE_SECRET not in manifest_text
+    manifest = context_index.load_verified_manifest(bundle)
+    assert manifest["repo_name"].startswith("repo-")
+    assert manifest["skipped_dlp"][0]["path"].startswith("<redacted-path:")
+
+
+def test_read_bundle_file_rejects_sibling_tamper_and_private_dir_mode_and_cleans_partial_build(
+    tmp_path: Path,
+) -> None:
+    repo = _make_sample_repo(tmp_path)
+    bundle = tmp_path / "b_full"
+    context_index.build_bundle(repo, bundle, swarm_id="sw-full", data_class="private")
+
+    # 1. Tampering a SIBLING blob (or adding a rogue file) must fail read_bundle_file on an untouched file!
+    rogue = bundle / "blobs" / ("f" * 64)
+    rogue.write_bytes(b"rogue")
+    os.chmod(rogue, 0o400)
+    with pytest.raises(context_index.BundleIntegrityError, match="blobs directory entries"):
+        context_index.read_bundle_file(bundle, "src/app.py")
+    os.chmod(rogue, 0o600)
+    rogue.unlink()
+    assert "class Widget:" in context_index.read_bundle_file(bundle, "src/app.py")
+
+    # 2. Existing empty non-0700 directory (0740) is refused for private bundle at build time
+    perm_dir = tmp_path / "existing_0740"
+    perm_dir.mkdir(mode=0o700)
+    os.chmod(perm_dir, 0o740)
+    with pytest.raises(context_index.BundleIntegrityError, match="0700"):
+        context_index.build_bundle(repo, perm_dir, swarm_id="sw-perm", data_class="private")
+    os.chmod(perm_dir, 0o700)
+
+    # 3. Partial build cleanup: if build fails mid-way (bad issues_json), --out is cleaned up for retry
+    bad_issues = tmp_path / "bad_issues.json"
+    bad_issues.write_text("{not-an-array}", encoding="utf-8")
+    retry_out = tmp_path / "retry_bundle"
+    with pytest.raises(context_index.ContextIndexError):
+        context_index.build_bundle(repo, retry_out, swarm_id="sw-retry", issues_json=bad_issues)
+    assert not retry_out.exists()
+    # Retry on the exact same --out now succeeds cleanly
+    ok_rep = context_index.build_bundle(repo, retry_out, swarm_id="sw-retry")
+    assert ok_rep.file_count == 2
+
+    # 4. Path with '..' rejected lexically before abspath resolution
+    with pytest.raises(context_index.ContextIndexError, match=r"\.\."):
+        context_index.build_bundle(repo, Path(f"{tmp_path}/sub/../dotdot_bundle"), swarm_id="sw-dd")

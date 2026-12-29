@@ -18,7 +18,8 @@ optional `max_turns` per `task` or `swarm` scope, with a configurable `soft_warn
 ```
 safo budgets init   --scope task|swarm --id ID [--max-tokens N] [--max-wall-seconds N]
                     [--max-tool-calls N] [--max-subagents N] [--max-retries N]
-                    [--max-turns N] [--soft-warn-pct N] [--overwrite] [--state-dir DIR] [--json]
+                    [--max-turns N] [--soft-warn-pct N] [--overwrite --reason TEXT]
+                    [--state-dir DIR] [--json]
 safo budgets record --scope task|swarm --id ID [--tokens N] [--wall-seconds N]
                     [--tool-calls N] [--subagents N] [--retries N] [--turns N]
                     [--swarm-id SID] [--state-dir DIR] [--json]
@@ -35,8 +36,11 @@ safo budgets reset  --scope task|swarm --id ID --reason TEXT [--state-dir DIR] [
   atomic rename, carrying an embedded canonical `state_sha256`.
 - Symlinks, FIFOs, multi-link hardlinks, non-`0600` modes, duplicate JSON keys, invalid types, file swaps, or tampered
   hashes fail closed with exit 2 (`BudgetTamperError`).
-- Passing `--swarm-id` on a `task` `record` validates both task and swarm state files before writing either and trips
-  when either budget reaches 100%.
+- Passing `--swarm-id` on a `task` `record` validates both task and swarm state files before staging both temp files,
+  replaces swarm first (with rollback if the second replace fails) so the swarm ceiling can never be under-counted,
+  and trips when either budget reaches 100%.
+- `--overwrite` on an existing budget verifies the prior state file first (failing closed on tamper), refuses tripped
+  budgets, requires `--reason TEXT`, and increments `reset_count`.
 - Once tripped, a budget remains tripped until an auditable `reset --reason TEXT` clears it and increments
   `reset_count`.
 
@@ -56,9 +60,12 @@ placeholders `[REDACTED:<class>]`.
 
 - Covers SAFO secret shapes (code-host tokens, cloud access keys, JWTs, Bearer/Basic/Authorization headers, URL
   credentials, high-entropy secret assignments), multi-line PEM private key blocks collapsed with bounded memory,
-  operator-configured deny terms (`SAFO_DRAFT_DENY`, `SAFO_DRAFT_DENY_FILE`), and private network/host/identifier
-  shapes while preserving the approved placeholders `N0CALL`, `N0TST`, and `FN31pr`.
-- Runs detection on both raw text and an NFKC + invisible-character-stripped view mapped back to raw offsets.
+  operator-configured deny terms (`SAFO_DRAFT_DENY`, `SAFO_DRAFT_DENY_FILE`, failing closed when a configured deny file
+  is missing or untrusted), and private network/host/identifier shapes while preserving the approved placeholders
+  `N0CALL`, `N0TST`, and `FN31pr`.
+- Measures overlap over visible characters, bounds consecutive invisible-character padding, holds open partial
+  multi-anchor prefixes (PEM, JWT, URL credentials, token prefixes), and runs detection on both raw text and an NFKC +
+  invisible-character-stripped view mapped back to raw offsets.
 - `RedactionSummary` and errors report only redaction classes and counts, never raw secret text.
 - `redact_file` opens the source with `O_NOFOLLOW | O_NONBLOCK`, checks `S_ISREG` on the descriptor, caps read size,
   and writes the redacted artifact atomically with mode `0600`.
@@ -72,7 +79,8 @@ re-grepping the repository independently.
 ```
 safo context-index build  --swarm-id ID [--repo DIR] --out DIR
                           [--data-class public|internal|private|sensitive]
-                          [--include PATH ...] [--issues-json FILE]
+                          [--include PATH ...] [--private-path GLOB ...]
+                          [--sensitive-path GLOB ...] [--issues-json FILE]
                           [--max-files N] [--max-file-bytes N] [--world-readable] [--json]
 safo context-index verify --bundle DIR [--json]
 safo context-index show   --bundle DIR (--path RELPATH | --symbol QUERY | --manifest) [--json]
@@ -83,12 +91,15 @@ safo context-index show   --bundle DIR (--path RELPATH | --symbol QUERY | --mani
 - Every indexed repository file passes repo-relative confinement (`..`, absolute/home paths, backslashes, non-NFKC
   lookalikes, `.git`/`.env`/`.ssh`/`secrets`/`credentials`, symlinks, FIFOs, and multi-link hardlinks are refused or
   skipped).
-- Every file and optional `--issues-json` entry is scanned via `src/safo/stdout_dlp.py`; any match is skipped cleanly
-  and logged in `skipped_dlp` by class only.
+- Every indexed repository file, its relative filename, the repository basename, and optional `--issues-json` entries
+  are scanned via `src/safo/stdout_dlp.py`; any match is skipped cleanly and logged in `skipped_dlp` by class only
+  (with secret-bearing filenames replaced by hashed labels so raw secrets never enter `manifest.json`).
 - Blobs (`blobs/<sha256>`) and `manifest.json` (with embedded `manifest_sha256`) are written atomically as read-only
-  `0400` files (`0444` is allowed only with `--world-readable` on `--data-class public`).
-- `verify` and `show` fail closed (exit 1) on tampered bytes, mismatched SHA-256 digests, writable permissions,
-  symlinks, hardlinks, missing blobs, or unexpected extra files.
+  `0400` files inside an exact `0700` bundle directory (`0444` is allowed only with `--world-readable` on
+  `--data-class public` when scoped by `--include` or a configured path policy). Partial builds clean up on error.
+- `verify` and `show` both validate the full bundle (manifest SHA-256, read-only modes, and all blobs) and fail closed
+  (exit 1) on tampered bytes, mismatched SHA-256 digests, writable permissions, symlinks, hardlinks, missing blobs, or
+  unexpected extra files.
 
 ### Exit codes (`safo context-index`)
 

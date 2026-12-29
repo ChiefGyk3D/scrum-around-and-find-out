@@ -272,6 +272,9 @@ def _sign_state(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _open_state_dir(state_dir: Path, *, create: bool) -> int:
     """Open and verify `state_dir` component-by-component with O_NOFOLLOW; leaf must be owner-only 0o700."""
+    raw_str = str(state_dir)
+    if not raw_str or "\x00" in raw_str or ".." in Path(raw_str).parts:
+        raise BudgetTamperError("budget state directory must not contain '..' or NUL bytes")
     abs_dir = Path(os.path.abspath(state_dir))
     parts = abs_dir.parts
     if not abs_dir.is_absolute() or len(parts) < 2 or ".." in parts:
@@ -446,8 +449,8 @@ def _validate_state_payload(data: Any, *, expected_scope: str, expected_id: str)
     return data
 
 
-def _write_state_fd(dir_fd: int, filename: str, state: dict[str, Any]) -> None:
-    """Atomically write signed 0600 JSON state into pinned `dir_fd`."""
+def _stage_state_fd(dir_fd: int, filename: str, state: dict[str, Any]) -> str:
+    """Write and fsync signed 0600 JSON state to a unique exclusive temp file in `dir_fd`."""
     signed = _sign_state(state)
     encoded = (_canonical_json(signed) + "\n").encode("utf-8")
     if len(encoded) > MAX_STATE_BYTES:
@@ -469,11 +472,22 @@ def _write_state_fd(dir_fd: int, filename: str, state: dict[str, Any]) -> None:
         os.fsync(out_fd)
         os.close(out_fd)
         out_fd = None
-        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        os.fsync(dir_fd)
+        return tmp_name
     except BaseException:
         if out_fd is not None:
             os.close(out_fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        raise
+
+
+def _write_state_fd(dir_fd: int, filename: str, state: dict[str, Any]) -> None:
+    """Atomically write signed 0600 JSON state into pinned `dir_fd`."""
+    tmp_name = _stage_state_fd(dir_fd, filename, state)
+    try:
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name, dir_fd=dir_fd)
         raise
@@ -555,9 +569,16 @@ def init_budget(
     budget_id: str,
     limits: BudgetLimits,
     overwrite: bool = False,
+    reason: str = "",
     now: float | None = None,
 ) -> BudgetVerdict:
-    """Initialize a new per-task or per-swarm budget state file (mode 0600)."""
+    """Initialize a new per-task or per-swarm budget state file (mode 0600).
+
+    When `overwrite=True` and a state file already exists, the existing state is first fully verified
+    via `_read_state_fd` (so tampered/corrupt/wrong-mode state always raises `BudgetTamperError`),
+    tripped budgets are refused (requiring explicit `reset_budget`), a non-empty audit `reason` is
+    required, and `reset_count` is preserved and incremented.
+    """
     clean_scope = validate_scope(scope)
     clean_id = validate_budget_id(budget_id)
     ts = float(time.time() if now is None else now)
@@ -565,24 +586,26 @@ def init_budget(
         raise ConfigError("timestamp must be finite and non-negative")
     filename = _state_filename(clean_scope, clean_id)
     with _locked_state_dir(state_dir, create=True) as dir_fd:
-        if not overwrite:
-            try:
-                os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
+        prior_reset_count = 0
+        prior_reason = ""
+        exists = True
+        try:
+            os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            exists = False
+        if exists:
+            if not overwrite:
                 raise BudgetError(
                     f"budget already exists for {clean_scope}:{clean_id}; use reset or overwrite explicitly"
                 )
-        else:
-            # Even with overwrite, verify any existing object is not a symlink or special file.
-            try:
-                existing = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                if not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.geteuid() or existing.st_nlink != 1:
-                    raise BudgetTamperError("refusing to overwrite non-regular, hardlinked, or foreign budget state")
+            existing_state = _read_state_fd(dir_fd, filename, clean_scope, clean_id)
+            if existing_state["tripped"]:
+                raise BudgetError(
+                    f"cannot overwrite tripped budget {clean_scope}:{clean_id}; use reset --reason explicitly"
+                )
+            clean_reason = validate_reason(reason)
+            prior_reset_count = int(existing_state["reset_count"]) + 1
+            prior_reason = clean_reason
         state: dict[str, Any] = {
             "v": SCHEMA_VERSION,
             "scope": clean_scope,
@@ -594,8 +617,8 @@ def init_budget(
             "used": {k: 0 for k in USAGE_KEYS},
             "tripped": False,
             "trip_reasons": [],
-            "reset_count": 0,
-            "last_reset_reason": "",
+            "reset_count": prior_reset_count,
+            "last_reset_reason": prior_reason,
             "state_sha256": "",
         }
         _write_state_fd(dir_fd, filename, state)
@@ -622,10 +645,13 @@ def record_usage(
     if not math.isfinite(ts) or ts < 0:
         raise ConfigError("timestamp must be finite and non-negative")
 
-    def _prepare_update(dir_fd: int, s_scope: str, s_id: str) -> tuple[str, dict[str, Any], BudgetVerdict]:
+    def _prepare_update(
+        dir_fd: int, s_scope: str, s_id: str
+    ) -> tuple[str, dict[str, Any], dict[str, Any], BudgetVerdict]:
         filename = _state_filename(s_scope, s_id)
-        state = _read_state_fd(dir_fd, filename, s_scope, s_id)
-        updated_used = dict(state["used"])
+        prior_state = _read_state_fd(dir_fd, filename, s_scope, s_id)
+        state = dict(prior_state)
+        updated_used = dict(prior_state["used"])
         for usage_key in USAGE_KEYS:
             inc = getattr(delta, usage_key)
             new_val = updated_used[usage_key] + inc
@@ -633,19 +659,40 @@ def record_usage(
                 new_val = METRIC_USAGE_MAX[usage_key]
             updated_used[usage_key] = new_val
         state["used"] = updated_used
-        state["updated_at"] = max(float(state["updated_at"]), ts)
+        state["updated_at"] = max(float(prior_state["updated_at"]), ts)
         verdict, _, trip_reasons = _evaluate_state(state, now=ts)
         state["tripped"] = verdict.tripped
         state["trip_reasons"] = trip_reasons
-        return filename, state, verdict
+        return filename, prior_state, state, verdict
 
     with _locked_state_dir(state_dir, create=False) as dir_fd:
-        # Read and validate both task and optional swarm states BEFORE writing either (fail-closed atomicity).
-        primary_file, primary_state, primary = _prepare_update(dir_fd, clean_scope, clean_id)
+        # Read and validate both task and optional swarm states BEFORE staging/writing either.
+        primary_file, _, primary_state, primary = _prepare_update(dir_fd, clean_scope, clean_id)
         if clean_swarm is not None:
-            swarm_file, swarm_state, swarm_v = _prepare_update(dir_fd, "swarm", clean_swarm)
-            _write_state_fd(dir_fd, primary_file, primary_state)
-            _write_state_fd(dir_fd, swarm_file, swarm_state)
+            swarm_file, swarm_prior, swarm_state, swarm_v = _prepare_update(dir_fd, "swarm", clean_swarm)
+            swarm_tmp: str | None = None
+            primary_tmp: str | None = None
+            swarm_replaced = False
+            try:
+                # Stage and fsync BOTH temp files before replacing either, then replace swarm FIRST so
+                # a failure on the second replace can never under-count the swarm ceiling.
+                swarm_tmp = _stage_state_fd(dir_fd, swarm_file, swarm_state)
+                primary_tmp = _stage_state_fd(dir_fd, primary_file, primary_state)
+                os.replace(swarm_tmp, swarm_file, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                swarm_tmp = None
+                swarm_replaced = True
+                os.replace(primary_tmp, primary_file, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                primary_tmp = None
+                os.fsync(dir_fd)
+            except BaseException:
+                for leftover in (swarm_tmp, primary_tmp):
+                    if leftover is not None:
+                        with contextlib.suppress(OSError):
+                            os.unlink(leftover, dir_fd=dir_fd)
+                if swarm_replaced:
+                    with contextlib.suppress(OSError, BudgetError):
+                        _write_state_fd(dir_fd, swarm_file, swarm_prior)
+                raise
             return _combine_with_swarm(primary, swarm_v)
         _write_state_fd(dir_fd, primary_file, primary_state)
         return primary

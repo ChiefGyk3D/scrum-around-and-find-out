@@ -65,6 +65,8 @@ DEFAULT_MAX_TOTAL_BYTES = 16 * 1024 * 1024
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_ISSUES_JSON_BYTES = 2 * 1024 * 1024
 MAX_SYMBOLS_PER_FILE = 200
+MAX_SKIPPED_DLP = HARD_MAX_FILES * 2
+MAX_SKIPPED_OTHER = HARD_MAX_FILES * 4
 
 SWARM_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -275,13 +277,27 @@ def _extract_symbols(rel_path: str, text: str) -> list[dict[str, Any]]:
     return symbols
 
 
-def _open_trusted_dir(directory: Path, *, create: bool, mode: int = 0o700) -> int:
-    """Walk `directory` with O_NOFOLLOW; leaf must be caller-owned and non-group/other writable."""
+def _open_trusted_dir(
+    directory: Path,
+    *,
+    create: bool,
+    mode: int = 0o700,
+    private_only: bool = False,
+) -> tuple[int, bool]:
+    """Walk `directory` with O_NOFOLLOW; leaf must be caller-owned and non-group/other writable.
+
+    Returns (dir_fd, created_leaf). Rejects `..` before path resolution, and when `private_only=True`,
+    requires the leaf directory to have exact 0700 permissions (never exposing group/other bits).
+    """
+    raw_str = str(directory)
+    if not raw_str or "\x00" in raw_str or ".." in Path(raw_str).parts:
+        raise ContextIndexError("bundle directory must not contain '..' or NUL bytes")
     abs_dir = Path(os.path.abspath(directory))
     parts = abs_dir.parts
     if not abs_dir.is_absolute() or len(parts) < 2 or ".." in parts:
         raise ContextIndexError("bundle directory must be an absolute path without '..'")
     uid = os.geteuid()
+    created_leaf = False
     fd = os.open(parts[0], _DIR_FLAGS)
     try:
         for idx, part in enumerate(parts[1:], start=1):
@@ -295,6 +311,8 @@ def _open_trusted_dir(directory: Path, *, create: bool, mode: int = 0o700) -> in
                 os.mkdir(part, dir_mode, dir_fd=fd)
                 nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
                 os.fchmod(nxt, dir_mode)
+                if is_last:
+                    created_leaf = True
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     with contextlib.suppress(OSError):
@@ -317,9 +335,11 @@ def _open_trusted_dir(directory: Path, *, create: bool, mode: int = 0o700) -> in
                     raise BundleIntegrityError("bundle directory must be owned by this user")
                 if info.st_mode & _GROUP_OR_OTHER_WRITE:
                     raise BundleIntegrityError("bundle directory must not be writable by group or others")
+                if private_only and (stat.S_IMODE(info.st_mode) != 0o700):
+                    raise BundleIntegrityError("private bundle directory must have exact 0700 permissions")
             elif (info.st_mode & _GROUP_OR_OTHER_WRITE) and not sticky_root:
                 raise BundleIntegrityError("bundle directory ancestor is writable by group or others")
-        return fd
+        return fd, created_leaf
     except BaseException:
         os.close(fd)
         raise
@@ -475,7 +495,9 @@ def _load_issues_cache(
     redact_private: bool,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Load bounded regular JSON list of issues/PRs and skip any item that triggers DLP."""
-    dir_fd = _open_trusted_dir(issues_json.parent, create=False)
+    if "\x00" in str(issues_json) or ".." in Path(str(issues_json)).parts:
+        raise ContextIndexError("issues-json path must not contain '..' or NUL bytes")
+    dir_fd, _ = _open_trusted_dir(issues_json.parent, create=False)
     try:
         try:
             fd = os.open(issues_json.name, _FILE_READ_FLAGS, dir_fd=dir_fd)
@@ -549,6 +571,8 @@ def build_bundle(
     clean_class = _validate_data_class(data_class)
     if world_readable and clean_class != "public":
         raise ConfigError("--world-readable (0444) is only permitted for data_class=public bundles")
+    if world_readable and path_policy is None and not include_paths:
+        raise ConfigError("--world-readable (0444) requires either a verified PathPolicy or explicit --include paths")
     if type(max_files) is not int or not (1 <= max_files <= HARD_MAX_FILES):
         raise ConfigError(f"max_files must be between 1 and {HARD_MAX_FILES}")
     if type(max_file_bytes) is not int or not (1 <= max_file_bytes <= HARD_MAX_FILE_BYTES):
@@ -559,6 +583,8 @@ def build_bundle(
         raise ConfigError("repo path must be an existing directory")
 
     repo_real = repo_root.resolve(strict=True)
+    if "\x00" in str(bundle_dir) or ".." in Path(str(bundle_dir)).parts:
+        raise ContextIndexError("bundle output directory must not contain '..' or NUL bytes")
     abs_bundle = Path(os.path.abspath(bundle_dir))
     if abs_bundle == repo_real or abs_bundle.is_relative_to(repo_real) or repo_real.is_relative_to(abs_bundle):
         raise ConfigError("bundle output directory must be outside the repository root")
@@ -572,56 +598,86 @@ def build_bundle(
     dir_mode = 0o755 if world_readable else 0o700
 
     # Prepare bundle directory cleanly (refuse overwriting an already populated bundle dir to preserve immutability).
-    bundle_fd = _open_trusted_dir(abs_bundle, create=True, mode=dir_mode)
+    bundle_fd, created_leaf = _open_trusted_dir(
+        abs_bundle,
+        create=True,
+        mode=dir_mode,
+        private_only=not world_readable,
+    )
     blobs_fd: int | None = None
+    created_blobs_dir = False
+    written_blobs: set[str] = set()
+    wrote_manifest = False
     try:
         existing_entries = os.listdir(bundle_fd)
         if existing_entries:
             raise ContextIndexError("bundle output directory must be empty (create a fresh directory per swarm)")
         os.mkdir("blobs", dir_mode, dir_fd=bundle_fd)
+        created_blobs_dir = True
         blobs_fd = os.open("blobs", _DIR_FLAGS, dir_fd=bundle_fd)
         os.fchmod(blobs_fd, dir_mode)
 
         indexed_files: list[dict[str, Any]] = []
         skipped_dlp: list[dict[str, Any]] = []
         skipped_other: list[dict[str, Any]] = []
-        written_blobs: set[str] = set()
         total_bytes = 0
 
+        def _record_dlp(label: str, classes: list[str]) -> None:
+            if len(skipped_dlp) < MAX_SKIPPED_DLP:
+                skipped_dlp.append({"path": label, "classes": classes})
+
+        def _record_other(label: str, reason: str) -> None:
+            if len(skipped_other) < MAX_SKIPPED_OTHER:
+                skipped_other.append({"path": label, "reason": reason})
+
+        def _redacted_path_label(raw_label: str) -> str:
+            digest12 = hashlib.sha256(raw_label.encode("utf-8", "replace")).hexdigest()[:12]
+            return f"<redacted-path:{digest12}>"
+
         for rel in candidates:
+            rel_str = str(rel)
+            path_dlp = scan_for_secrets(
+                rel_str,
+                deny_terms=deny_terms,
+                allow_terms=allow_terms,
+                redact_private=redact_private,
+            )
+            if path_dlp.redacted:
+                _record_dlp(_redacted_path_label(rel_str), list(path_dlp.classes))
+                continue
             if len(indexed_files) >= max_files:
-                skipped_other.append({"path": rel, "reason": "max-files-reached"})
+                _record_other(rel_str, "max-files-reached")
                 continue
             confined = confine_repo_path(rel)
             if confined is None:
                 if include_paths:
                     raise ContextIndexError(f"explicit include path failed confinement: {rel!r}")
-                skipped_other.append({"path": str(rel), "reason": "unconfined"})
+                _record_other(rel_str, "unconfined")
                 continue
             if _is_sensitive_path(confined):
                 if include_paths:
                     raise ContextIndexError(f"explicit include path targets sensitive path: {confined}")
-                skipped_other.append({"path": confined, "reason": "sensitive-path"})
+                _record_other(confined, "sensitive-path")
                 continue
             if path_policy is not None and path_policy.configured:
                 cls_result = classify_path(clean_class, path_policy, confined, repo_root=repo_real)
                 if not cls_result.confined or CLASS_RANK[cls_result.data_class] > CLASS_RANK[clean_class]:
-                    skipped_other.append({"path": confined, "reason": f"data-class-{cls_result.data_class}"})
+                    _record_other(confined, f"data-class-{cls_result.data_class}")
                     continue
 
             raw, skip_reason = _read_confined_repo_file(repo_real, confined, max_file_bytes)
             if raw is None:
                 if include_paths and skip_reason in ("unconfined-or-special", "not-regular-file", "multi-hardlink"):
                     raise ContextIndexError(f"explicit include path refused ({skip_reason}): {confined}")
-                skipped_other.append({"path": confined, "reason": skip_reason})
+                _record_other(confined, skip_reason)
                 continue
             if b"\x00" in raw:
-                skipped_other.append({"path": confined, "reason": "binary"})
+                _record_other(confined, "binary")
                 continue
             try:
                 text = raw.decode("utf-8")
             except UnicodeDecodeError:
-                skipped_other.append({"path": confined, "reason": "non-utf8"})
+                _record_other(confined, "non-utf8")
                 continue
 
             dlp_summary = scan_for_secrets(
@@ -631,11 +687,11 @@ def build_bundle(
                 redact_private=redact_private,
             )
             if dlp_summary.redacted:
-                skipped_dlp.append({"path": confined, "classes": list(dlp_summary.classes)})
+                _record_dlp(confined, list(dlp_summary.classes))
                 continue
 
             if total_bytes + len(raw) > max_total_bytes:
-                skipped_other.append({"path": confined, "reason": "max-total-bytes-reached"})
+                _record_other(confined, "max-total-bytes-reached")
                 continue
 
             digest = hashlib.sha256(raw).hexdigest()
@@ -661,7 +717,21 @@ def build_bundle(
                 allow_terms=allow_terms,
                 redact_private=redact_private,
             )
-            skipped_dlp.extend(issues_dlp)
+            for item in issues_dlp:
+                _record_dlp(str(item["path"]), list(item["classes"]))
+
+        repo_name_raw = repo_real.name
+        repo_name_dlp = scan_for_secrets(
+            repo_name_raw,
+            deny_terms=deny_terms,
+            allow_terms=allow_terms,
+            redact_private=redact_private,
+        )
+        safe_repo_name = (
+            f"repo-{hashlib.sha256(repo_name_raw.encode('utf-8', 'replace')).hexdigest()[:12]}"
+            if repo_name_dlp.redacted
+            else repo_name_raw
+        )
 
         stamp = (now or dt.datetime.now(dt.UTC)).isoformat()
         manifest: dict[str, Any] = {
@@ -670,7 +740,7 @@ def build_bundle(
             "data_class": clean_class,
             "world_readable": bool(world_readable),
             "created_at": stamp,
-            "repo_name": repo_real.name,
+            "repo_name": safe_repo_name,
             "file_count": len(indexed_files),
             "total_bytes": total_bytes,
             "files": indexed_files,
@@ -684,6 +754,7 @@ def build_bundle(
         if len(manifest_bytes) > MAX_MANIFEST_BYTES:
             raise ContextIndexError("manifest exceeds maximum allowed size")
         _write_readonly_file(bundle_fd, "manifest.json", manifest_bytes, file_mode)
+        wrote_manifest = True
         os.fsync(bundle_fd)
         return BuildReport(
             swarm_id=clean_swarm,
@@ -697,10 +768,31 @@ def build_bundle(
             issues_count=len(issues_cache),
             manifest_sha256=str(manifest["manifest_sha256"]),
         )
+    except BaseException:
+        # Clean up any partial build artifacts so retries on the same --out succeed cleanly.
+        if wrote_manifest:
+            with contextlib.suppress(OSError):
+                os.unlink("manifest.json", dir_fd=bundle_fd)
+        if blobs_fd is not None:
+            for digest in written_blobs:
+                with contextlib.suppress(OSError):
+                    os.unlink(digest, dir_fd=blobs_fd)
+            os.close(blobs_fd)
+            blobs_fd = None
+        if created_blobs_dir:
+            with contextlib.suppress(OSError):
+                os.rmdir("blobs", dir_fd=bundle_fd)
+        os.close(bundle_fd)
+        bundle_fd = -1
+        if created_leaf:
+            with contextlib.suppress(OSError):
+                os.rmdir(abs_bundle)
+        raise
     finally:
         if blobs_fd is not None:
             os.close(blobs_fd)
-        os.close(bundle_fd)
+        if bundle_fd >= 0:
+            os.close(bundle_fd)
 
 
 def _check_readonly_stat(info: os.stat_result, *, world_readable: bool, label: str) -> None:
@@ -899,7 +991,7 @@ def _verify_all_blobs(bundle_fd: int, manifest: Mapping[str, Any]) -> None:
 def verify_bundle(bundle_dir: Path) -> VerifyReport:
     """Verify read-only permissions, confinement, schema, manifest SHA-256, and every blob SHA-256."""
     try:
-        bundle_fd = _open_trusted_dir(bundle_dir, create=False)
+        bundle_fd, _ = _open_trusted_dir(bundle_dir, create=False)
     except (ContextIndexError, FileNotFoundError) as exc:
         msg = "bundle directory does not exist" if isinstance(exc, FileNotFoundError) else str(exc)
         return VerifyReport(False, "", "", 0, 0, 0, "", error=msg)
@@ -925,7 +1017,7 @@ def verify_bundle(bundle_dir: Path) -> VerifyReport:
 def load_verified_manifest(bundle_dir: Path) -> dict[str, Any]:
     """Load and fully verify the bundle manifest and every blob; raises BundleIntegrityError on tamper."""
     try:
-        bundle_fd = _open_trusted_dir(bundle_dir, create=False)
+        bundle_fd, _ = _open_trusted_dir(bundle_dir, create=False)
     except FileNotFoundError:
         raise BundleIntegrityError("bundle directory does not exist") from None
     try:
@@ -937,25 +1029,26 @@ def load_verified_manifest(bundle_dir: Path) -> dict[str, Any]:
 
 
 def read_bundle_file(bundle_dir: Path, rel_path: str) -> str:
-    """Read one verified file from the read-only context bundle by repo-relative path."""
+    """Read one verified file from the read-only context bundle by repo-relative path.
+
+    Verifies the full bundle (manifest SHA-256, read-only modes, and all sibling blobs) before returning.
+    """
     confined = confine_repo_path(rel_path)
     if confined is None:
         raise ConfigError("requested path failed repo-relative confinement")
     try:
-        bundle_fd = _open_trusted_dir(bundle_dir, create=False)
+        bundle_fd, _ = _open_trusted_dir(bundle_dir, create=False)
     except FileNotFoundError:
         raise BundleIntegrityError("bundle directory does not exist") from None
     try:
         manifest = _read_verified_manifest(bundle_fd)
+        _verify_all_blobs(bundle_fd, manifest)
         target = next((entry for entry in manifest["files"] if entry["path"] == confined), None)
         if target is None:
             raise ContextIndexError(f"path not present in context bundle: {confined}")
         digest = str(target["sha256"])
         expected_size = int(target["bytes"])
         world_readable = bool(manifest["world_readable"])
-        root_info = os.fstat(bundle_fd)
-        if not world_readable and (stat.S_IMODE(root_info.st_mode) & 0o077):
-            raise BundleIntegrityError("private bundle root directory must not expose group or other permissions")
         try:
             blobs_fd = os.open("blobs", _DIR_FLAGS, dir_fd=bundle_fd)
         except OSError as exc:
@@ -963,11 +1056,6 @@ def read_bundle_file(bundle_dir: Path, rel_path: str) -> str:
                 raise BundleIntegrityError("blobs directory must not be a symbolic link or non-directory") from None
             raise BundleIntegrityError("blobs directory is missing or unreadable") from None
         try:
-            b_info = os.fstat(blobs_fd)
-            if b_info.st_uid != os.geteuid() or (b_info.st_mode & _GROUP_OR_OTHER_WRITE):
-                raise BundleIntegrityError("blobs directory failed ownership or write-permission checks")
-            if not world_readable and (stat.S_IMODE(b_info.st_mode) & 0o077):
-                raise BundleIntegrityError("private bundle blobs directory must not expose group or other permissions")
             try:
                 fd = os.open(digest, _FILE_READ_FLAGS, dir_fd=blobs_fd)
             except OSError as exc:

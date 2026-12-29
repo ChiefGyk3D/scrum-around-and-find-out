@@ -195,3 +195,61 @@ def test_redact_stream_and_redact_file_atomic_0600_and_adversarial_refusals(tmp_
     # Oversized source file refused
     with pytest.raises(stdout_dlp.DlpRedactionError, match="limit"):
         stdout_dlp.redact_file(in_file, out_dir / "small.log", max_bytes=5)
+
+    # Path with '..' rejected lexically before abspath resolution
+    dotdot_src = Path(f"{in_dir}/sub/../worker.log")
+    with pytest.raises(stdout_dlp.DlpRedactionError, match=r"\.\."):
+        stdout_dlp.redact_file(dotdot_src, out_dir / "dotdot.log")
+
+
+def test_missing_configured_deny_file_fails_closed_and_hardlink_refused(tmp_path: Path) -> None:
+    missing = tmp_path / "does_not_exist_deny.txt"
+    with pytest.raises(ConfigError, match="does not exist"):
+        stdout_dlp.load_private_terms_from_env({"SAFO_DRAFT_DENY_FILE": str(missing)})
+
+    real_deny = tmp_path / "real_deny.txt"
+    real_deny.write_text("SecretProjectAlpha\n", encoding="utf-8")
+    os.chmod(real_deny, 0o600)
+    hardlink = tmp_path / "hardlink_deny.txt"
+    os.link(real_deny, hardlink)
+    with pytest.raises(ConfigError, match="hardlinks"):
+        stdout_dlp.load_private_terms_from_env({"SAFO_DRAFT_DENY_FILE": str(hardlink)})
+    hardlink.unlink()
+
+    # Path with '..' rejected before resolution
+    with pytest.raises(ConfigError, match=r"\.\."):
+        stdout_dlp.load_private_terms_from_env({"SAFO_DRAFT_DENY_FILE": f"{tmp_path}/sub/../real_deny.txt"})
+
+
+def test_adversarial_zero_width_flood_and_long_multi_anchor_secrets_at_min_overlap() -> None:
+    # 1. Zero-width padding exceeding overlap_chars (400 \u200b between prefix and suffix)
+    padded_token = "ghp_" + ("\u200b" * 400) + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    padded_pem = (
+        "-----" + ("\u200b" * 300) + "BEGIN PRIVATE KEY-----\nTOPSECRETKEYBODYLINE\n-----END PRIVATE KEY-----\n"
+    )
+    text_zw = f"lead {padded_token} mid\n{padded_pem}end\n"
+    redacted_zw, summary_zw = _stream_in_chunks(text_zw, 17, overlap_chars=64)
+    assert "ghp_" not in redacted_zw and "A1b2C3d4" not in redacted_zw
+    assert "TOPSECRETKEYBODYLINE" not in redacted_zw
+    assert "[REDACTED:secret]" in redacted_zw and "[REDACTED:private-key]" in redacted_zw
+    assert summary_zw.total >= 2
+
+    # 2. Long multi-anchor JWT (~420 chars) + long URL credential (~140 chars) + long PEM header (~78 chars)
+    # streamed at MIN_OVERLAP_CHARS (64) in tiny chunks: opening anchors must NEVER flush early!
+    long_jwt = "eyJ" + ("A" * 130) + ".eyJ" + ("B" * 130) + "." + ("C" * 130)
+    long_url = "postgresql://deploy_account_name:" + ("S3cr3tP4ssW0rd" * 7) + "@db.example.com/prod"
+    long_pem_hdr = (
+        "-----BEGIN OPENSSH ENCRYPTED RSA PRIVATE KEY BLOCK-----\n"
+        "KEYMAT12345\n"
+        "-----END OPENSSH ENCRYPTED RSA PRIVATE KEY BLOCK-----\n"
+    )
+    payload = f"start {long_jwt} middle {long_url} next\n{long_pem_hdr}done\n"
+    redacted_long, summary_long = _stream_in_chunks(payload, 19, overlap_chars=64)
+    assert "eyJ" not in redacted_long
+    assert "S3cr3tP4ssW0rd" not in redacted_long
+    assert "KEYMAT12345" not in redacted_long
+    assert "BEGIN OPENSSH" not in redacted_long
+    assert "[REDACTED:jwt]" in redacted_long
+    assert "[REDACTED:url-credential]" in redacted_long
+    assert "[REDACTED:private-key]" in redacted_long
+    assert summary_long.total >= 3

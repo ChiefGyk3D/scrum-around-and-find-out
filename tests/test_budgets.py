@@ -365,3 +365,108 @@ def test_cli_budgets_end_to_end_and_double_colon_safe_json(tmp_path: Path) -> No
     )
     assert rc4 == 2
     assert "error:" in err4.getvalue()
+
+
+def test_overwrite_verifies_integrity_refuses_tripped_and_audits_reset_count(tmp_path: Path) -> None:
+    sdir = _state_dir(tmp_path)
+    limits = budgets.BudgetLimits(max_tokens=100)
+    budgets.init_budget(sdir, scope="task", budget_id="ow-1", limits=limits, now=7000.0)
+
+    # 1. Overwrite without audit reason fails closed
+    with pytest.raises(ConfigError, match="reason"):
+        budgets.init_budget(sdir, scope="task", budget_id="ow-1", limits=limits, overwrite=True, now=7001.0)
+
+    # 2. Overwrite on untripped verified state with reason succeeds and increments reset_count
+    v_ok = budgets.init_budget(
+        sdir,
+        scope="task",
+        budget_id="ow-1",
+        limits=budgets.BudgetLimits(max_tokens=200),
+        overwrite=True,
+        reason="raising limit after scope review",
+        now=7002.0,
+    )
+    assert v_ok.reset_count == 1 and v_ok.limits["max_tokens"] == 200
+
+    # 3. Overwrite on tripped state is refused (must use reset --reason)
+    budgets.record_usage(
+        sdir,
+        scope="task",
+        budget_id="ow-1",
+        delta=budgets.BudgetDelta(tokens=200),
+        now=7003.0,
+    )
+    with pytest.raises(budgets.BudgetError, match="tripped"):
+        budgets.init_budget(
+            sdir,
+            scope="task",
+            budget_id="ow-1",
+            limits=limits,
+            overwrite=True,
+            reason="trying to bypass trip",
+            now=7004.0,
+        )
+
+    # 4. Overwrite on tampered state fails closed with BudgetTamperError (never wipes tamper)
+    state_file = sdir / budgets._state_filename("task", "ow-1")
+    state_file.write_text('{"corrupt": true}', encoding="utf-8")
+    os.chmod(state_file, 0o600)
+    with pytest.raises(budgets.BudgetTamperError):
+        budgets.init_budget(
+            sdir,
+            scope="task",
+            budget_id="ow-1",
+            limits=limits,
+            overwrite=True,
+            reason="attempt wipe",
+            now=7005.0,
+        )
+
+
+def test_dual_cascade_replaces_swarm_first_and_rolls_back_on_second_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sdir = _state_dir(tmp_path)
+    budgets.init_budget(sdir, scope="swarm", budget_id="sw-r", limits=budgets.BudgetLimits(max_tokens=100), now=8000.0)
+    budgets.init_budget(sdir, scope="task", budget_id="tk-r", limits=budgets.BudgetLimits(max_tokens=100), now=8000.0)
+
+    real_replace = os.replace
+    seen_targets: list[str] = []
+
+    def fail_second_replace(src: Any, dst: Any, **kwargs: Any) -> None:
+        seen_targets.append(str(dst))
+        if len(seen_targets) == 2:
+            raise OSError("simulated disk error on second replace")
+        real_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_second_replace)
+    with pytest.raises(OSError, match="simulated disk error"):
+        budgets.record_usage(
+            sdir,
+            scope="task",
+            budget_id="tk-r",
+            delta=budgets.BudgetDelta(tokens=40),
+            swarm_id="sw-r",
+            now=8005.0,
+        )
+    monkeypatch.setattr(os, "replace", real_replace)
+
+    # First replace target must be the swarm state file (never task first), and rollback restores swarm to 0.
+    assert seen_targets[0].startswith("swarm-")
+    assert seen_targets[1].startswith("task-")
+    sw_after = budgets.check_budget(sdir, scope="swarm", budget_id="sw-r", now=8006.0)
+    tk_after = budgets.check_budget(sdir, scope="task", budget_id="tk-r", now=8006.0)
+    assert sw_after.used["tokens"] == 0 and tk_after.used["tokens"] == 0
+
+
+def test_dotdot_in_state_dir_rejected_before_abspath(tmp_path: Path) -> None:
+    sdir = _state_dir(tmp_path)
+    traversal = Path(f"{sdir}/sub/../{sdir.name}")
+    with pytest.raises(budgets.BudgetTamperError, match=r"\.\."):
+        budgets.init_budget(
+            traversal,
+            scope="task",
+            budget_id="dotdot-1",
+            limits=budgets.BudgetLimits(max_tokens=10),
+            now=9000.0,
+        )

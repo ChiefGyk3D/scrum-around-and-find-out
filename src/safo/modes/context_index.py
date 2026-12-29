@@ -10,9 +10,10 @@ from typing import Any
 
 from safo import context_index, stdout_dlp
 from safo.context import LocalContext
-from safo.dlp_policy import DATA_CLASSES
+from safo.dlp_policy import DATA_CLASSES, PathPolicy, validate_path_glob
 from safo.errors import ConfigError
 from safo.modes import LocalMode, register_local
+from safo.schema import Reader
 
 
 def _emit_json(ctx: LocalContext, payload: dict[str, Any]) -> None:
@@ -61,9 +62,21 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help=f"maximum size per indexed file in bytes (default {context_index.DEFAULT_MAX_FILE_BYTES})",
     )
     p_build.add_argument(
+        "--private-path",
+        action="append",
+        default=[],
+        help="repo-relative confined glob excluded from public bundles via PathPolicy (repeatable)",
+    )
+    p_build.add_argument(
+        "--sensitive-path",
+        action="append",
+        default=[],
+        help="repo-relative confined glob excluded from non-sensitive bundles via PathPolicy (repeatable)",
+    )
+    p_build.add_argument(
         "--world-readable",
         action="store_true",
-        help="write read-only 0444 files (allowed only when --data-class public; default 0400)",
+        help="write read-only 0444 files (requires --data-class public plus --include or path policy; default 0400)",
     )
     p_build.add_argument("--json", action="store_true", help="emit a single JSON object")
 
@@ -84,12 +97,23 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     action = str(args.ci_action)
     if action == "build":
         deny_terms = stdout_dlp.load_private_terms_from_env(ctx.env)
+        path_policy: PathPolicy | None = None
+        if args.private_path or args.sensitive_path:
+            reader = Reader("context-index")
+            priv_globs = tuple(
+                validate_path_glob(reader, g, f"--private-path[{i}]") for i, g in enumerate(args.private_path)
+            )
+            sens_globs = tuple(
+                validate_path_glob(reader, g, f"--sensitive-path[{i}]") for i, g in enumerate(args.sensitive_path)
+            )
+            path_policy = PathPolicy(private_paths=priv_globs, sensitive_paths=sens_globs)
         report = context_index.build_bundle(
             Path(args.repo),
             Path(args.out),
             swarm_id=args.swarm_id,
             data_class=args.data_class,
             include_paths=tuple(args.include),
+            path_policy=path_policy,
             issues_json=Path(args.issues_json) if args.issues_json else None,
             deny_terms=deny_terms,
             max_files=args.max_files,

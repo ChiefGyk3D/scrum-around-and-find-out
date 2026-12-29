@@ -62,7 +62,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default=budgets.DEFAULT_SOFT_WARN_PCT,
         help=f"soft warning threshold percentage (1-99; default {budgets.DEFAULT_SOFT_WARN_PCT})",
     )
-    p_init.add_argument("--overwrite", action="store_true", help="overwrite an existing regular budget state file")
+    p_init.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="overwrite an existing verified untripped budget (requires --reason; preserves reset_count)",
+    )
+    p_init.add_argument("--reason", default="", help="audit reason (required with --overwrite on existing budget)")
 
     p_record = sub.add_parser("record", help="record usage increments and evaluate the circuit breaker")
     _add_common_args(p_record)
@@ -108,6 +113,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             budget_id=args.budget_id,
             limits=limits,
             overwrite=bool(args.overwrite),
+            reason=str(args.reason),
             now=now_ts,
         )
     elif action == "record":

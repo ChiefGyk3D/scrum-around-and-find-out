@@ -6,17 +6,19 @@ private-data shapes (`safo.gemini.SECRET_SHAPES`, `safo.draftscan`, `safo.locald
 real time across chunked streams and artifact files.
 
 Key guarantees:
-- Split-boundary safety: `StreamRedactor` maintains a bounded sliding overlap window (default 256 chars) so secrets
-  and private terms split across arbitrary chunk boundaries (even 1 byte at a time) are still caught and redacted
-  with deterministic placeholders `[REDACTED:<class>]`.
+- Split-boundary safety: `StreamRedactor` maintains a bounded sliding overlap window measured over visible
+  (non-invisible) characters AND holds open partial secret/PEM/JWT/URL-credential anchors up to `MAX_ANCHOR_LOOKBACK`
+  visible characters so secrets split across arbitrary chunk boundaries (even 1 byte at a time, or padded with
+  zero-width characters) are still caught and redacted with deterministic placeholders `[REDACTED:<class>]`.
 - Multi-line PEM private keys: once a `-----BEGIN ... PRIVATE KEY-----` header appears, all subsequent bytes until
   the matching `-----END ... PRIVATE KEY-----` (or EOF) are collapsed into one `[REDACTED:private-key]` with
   bounded memory.
-- Obfuscation resistance: matches run on both raw text and an NFKC + invisible-character-stripped projection mapped
-  back to raw character offsets so zero-width or full-width lookalike smuggling is caught.
+- Obfuscation resistance: consecutive invisible/zero-width runs are bounded and matches run on both raw text and an
+  NFKC + invisible-character-stripped projection mapped back to raw character offsets.
 - Zero secret echo: `RedactionSummary` and errors report only redaction classes and counts, never matched secret text.
-- Safe artifact I/O: `redact_file` opens the source without following symlinks (`O_NOFOLLOW | O_NONBLOCK`, `fstat`
-  regular file check) and writes the redacted destination atomically with mode `0600`.
+- Safe artifact I/O: `redact_file` and `load_private_terms_from_env` reject `..` before path resolution, verify
+  ancestor ownership/non-writable permissions with `O_NOFOLLOW`, require regular single-link files, and write
+  redacted artifacts atomically with mode `0600`.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ MIN_OVERLAP_CHARS = 64
 MAX_OVERLAP_CHARS = 4096
 MAX_WINDOW_STEP = 16_384
 MAX_TOKEN_HOLD = 1024
+MAX_ANCHOR_LOOKBACK = 680
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_DENY_TERMS = 500
 MAX_DENY_TERM_LEN = 200
@@ -52,6 +55,7 @@ BUILTIN_ALLOW_TERMS: frozenset[str] = frozenset({"N0CALL", "N0TST", "FN31pr", "W
 _INVISIBLE_CATS: frozenset[str] = frozenset({"Cf", "Mn", "Me"})
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
 
 # ---- Secret patterns (reusing safo.gemini.SECRET_SHAPES + draftscan/briefscan shapes) --------------------------
 
@@ -82,6 +86,28 @@ _URL_CRED = re.compile(
 _ASSIGN = re.compile(
     r"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential)[\w-]{0,20}"
     r"[ \t]{0,3}[:=][ \t]{0,3}['\"`]?([A-Za-z0-9+/_.=~!@#$%^&*-]{12,200})"
+)
+
+# Partial open-anchor patterns at the tail of a streaming buffer: if any matches the end of the normalized
+# lookback window, we pull the emit cut before its start so multi-anchor secrets longer than `overlap_chars`
+# (e.g. a 600-char JWT or a long URL-cred or PEM header when overlap_chars=64) never flush their prefix early.
+_PARTIAL_TAIL_ANCHORS: tuple[re.Pattern[str], ...] = (
+    # Partial PEM header (opening dashes + optional BEGIN ... up to 110 chars without newline)
+    re.compile(r"(?i)(?<!-)-{3,10}[ \t]{0,5}(?:[A-Z0-9 -]{0,100})?$"),
+    # Partial JWT (eyJ + up to 2 dots, bounded at 640 chars)
+    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_.-]{0,640}$"),
+    # Partial URL with credentials before '@'
+    re.compile(r"(?i)\b(?:https?|ftp|ssh|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?)://[^\s/@]{0,220}$"),
+    # Partial known token prefixes
+    re.compile(
+        rf"{_B}(?:gh[pousr]_|github_pat_|glpat-|npm_|AIza|xox[abprs]-|dp\.(?:pt|st|sa|ct)\.|sk-|[sr]k_(?:live|test)_)"
+        r"[A-Za-z0-9_.-]{0,240}$"
+    ),
+    # Partial auth header / bearer / basic / secret assignment on the current line
+    re.compile(
+        r"(?i)\b(?:authorization|bearer|basic|password|passwd|passphrase|secret|token|"
+        r"api[_-]?key|private[_-]?key|access[_-]?key|credential)[^\n]{0,260}$"
+    ),
 )
 
 # ---- Private network / host / identifier patterns --------------------------------------------------------------
@@ -189,6 +215,10 @@ def placeholder_for(cls: str) -> str:
     return f"[REDACTED:{cls}]"
 
 
+def _is_invisible(ch: str) -> bool:
+    return ch not in ("\n", "\r", "\t") and unicodedata.category(ch) in _INVISIBLE_CATS
+
+
 def _entropy(value: str) -> float:
     if not value:
         return 0.0
@@ -219,15 +249,26 @@ def _normalize_with_map(text: str) -> tuple[str, list[int]]:
     chars: list[str] = []
     idx_map: list[int] = []
     for orig_idx, ch in enumerate(text):
-        if ch not in ("\n", "\r", "\t") and unicodedata.category(ch) in _INVISIBLE_CATS:
+        if _is_invisible(ch):
             continue
         expanded = unicodedata.normalize("NFKC", ch)
         for out_ch in expanded:
-            if out_ch not in ("\n", "\r", "\t") and unicodedata.category(out_ch) in _INVISIBLE_CATS:
+            if _is_invisible(out_ch):
                 continue
             chars.append(out_ch)
             idx_map.append(orig_idx)
     return "".join(chars), idx_map
+
+
+def _visible_cut_index(text: str, keep_visible: int) -> int:
+    """Return the largest raw index leaving at least `keep_visible` non-invisible characters in `text[idx:]`."""
+    visible = 0
+    for idx in range(len(text) - 1, -1, -1):
+        if not _is_invisible(text[idx]):
+            visible += 1
+            if visible == keep_visible:
+                return idx
+    return 0
 
 
 def _is_private_ipv6(token: str) -> bool:
@@ -260,11 +301,51 @@ def _compile_deny_patterns(deny_terms: Sequence[str]) -> tuple[re.Pattern[str], 
     return tuple(patterns)
 
 
+def _open_parent_dir_nofollow(directory: Path) -> int:
+    """Walk `directory` with O_NOFOLLOW; reject `..` before resolution and check ancestor trust."""
+    raw_str = str(directory)
+    if not raw_str or "\x00" in raw_str or ".." in Path(raw_str).parts:
+        raise DlpRedactionError("directory path must not contain '..' or NUL bytes")
+    abs_dir = Path(os.path.abspath(directory))
+    parts = abs_dir.parts
+    if not abs_dir.is_absolute() or not parts or ".." in parts:
+        raise DlpRedactionError("invalid directory path")
+    uid = os.geteuid()
+    try:
+        fd = os.open(parts[0], _DIR_FLAGS)
+    except OSError as exc:
+        raise DlpRedactionError(f"cannot open filesystem root ({type(exc).__name__})") from None
+    try:
+        for part in parts[1:]:
+            try:
+                nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise DlpRedactionError("directory path contains a symbolic link or non-directory") from None
+                raise DlpRedactionError(
+                    f"cannot open directory without following symlinks ({type(exc).__name__})"
+                ) from None
+            os.close(fd)
+            fd = nxt
+            info = os.fstat(fd)
+            if not stat.S_ISDIR(info.st_mode):
+                raise DlpRedactionError("directory path contains a non-directory component")
+            sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
+            if info.st_uid not in (0, uid):
+                raise DlpRedactionError("directory ancestor is owned by another user")
+            if (info.st_mode & _GROUP_OR_OTHER_WRITE) and not sticky_root:
+                raise DlpRedactionError("directory ancestor is writable by group or others")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def load_private_terms_from_env(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
     """Load optional operator-configured private deny terms from SAFO_DRAFT_DENY and SAFO_DRAFT_DENY_FILE.
 
-    Never raises raw path or secret values in errors. Fails closed with ConfigError if a configured
-    SAFO_DRAFT_DENY_FILE exists as a symlink or non-regular file.
+    Never echoes raw path or secret values in errors. Fails closed with ConfigError when an explicitly
+    configured SAFO_DRAFT_DENY_FILE is missing, symlinked, hardlinked, group/other-writable, or unreadable.
     """
     source = os.environ if env is None else env
     terms: list[str] = []
@@ -276,31 +357,47 @@ def load_private_terms_from_env(env: Mapping[str, str] | None = None) -> tuple[s
                 terms.append(cleaned)
     deny_file = source.get("SAFO_DRAFT_DENY_FILE", "").strip()
     if deny_file:
+        if "\x00" in deny_file or ".." in Path(deny_file).parts:
+            raise ConfigError("SAFO_DRAFT_DENY_FILE must not contain '..' or NUL bytes")
         path = Path(deny_file)
         try:
-            fd = os.open(path, _FILE_READ_FLAGS)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise ConfigError(f"cannot open SAFO_DRAFT_DENY_FILE ({type(exc).__name__})") from None
-        else:
+            parent_fd = _open_parent_dir_nofollow(path.parent)
+        except DlpRedactionError as exc:
+            raise ConfigError(f"SAFO_DRAFT_DENY_FILE parent check failed: {exc}") from None
+        try:
+            try:
+                fd = os.open(path.name, _FILE_READ_FLAGS, dir_fd=parent_fd)
+            except FileNotFoundError:
+                raise ConfigError("SAFO_DRAFT_DENY_FILE does not exist") from None
+            except OSError as exc:
+                raise ConfigError(f"cannot open SAFO_DRAFT_DENY_FILE ({type(exc).__name__})") from None
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode):
                     raise ConfigError("SAFO_DRAFT_DENY_FILE must be a regular file")
+                if info.st_uid != os.geteuid():
+                    raise ConfigError("SAFO_DRAFT_DENY_FILE must be owned by this user")
+                if info.st_nlink != 1:
+                    raise ConfigError("SAFO_DRAFT_DENY_FILE must not have multiple hardlinks")
+                if info.st_mode & _GROUP_OR_OTHER_WRITE:
+                    raise ConfigError("SAFO_DRAFT_DENY_FILE must not be writable by group or others")
+                if info.st_size > 65_536:
+                    raise ConfigError("SAFO_DRAFT_DENY_FILE exceeds 64 KiB limit")
                 raw_bytes = os.read(fd, 65_537)
             finally:
                 os.close(fd)
-            if len(raw_bytes) > 65_536:
-                raise ConfigError("SAFO_DRAFT_DENY_FILE exceeds 64 KiB limit")
-            try:
-                text = raw_bytes.decode("utf-8")
-            except UnicodeDecodeError:
-                raise ConfigError("SAFO_DRAFT_DENY_FILE must be valid UTF-8") from None
-            for line in text.splitlines():
-                stripped = line.split(" #", 1)[0].strip()
-                if stripped and not stripped.startswith("#") and len(stripped) >= 3:
-                    terms.append(stripped)
+        finally:
+            os.close(parent_fd)
+        if len(raw_bytes) > 65_536:
+            raise ConfigError("SAFO_DRAFT_DENY_FILE exceeds 64 KiB limit")
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ConfigError("SAFO_DRAFT_DENY_FILE must be valid UTF-8") from None
+        for line in text.splitlines():
+            stripped = line.split(" #", 1)[0].strip()
+            if stripped and not stripped.startswith("#") and len(stripped) >= 3:
+                terms.append(stripped)
     return tuple(terms[:MAX_DENY_TERMS])
 
 
@@ -407,6 +504,7 @@ class StreamRedactor:
     _allow_upper: frozenset[str] = field(init=False, repr=False)
     _buf: str = field(init=False, default="", repr=False)
     _in_pem: bool = field(init=False, default=False, repr=False)
+    _prev_invisible: bool = field(init=False, default=False, repr=False)
     _counts: dict[str, int] = field(init=False, default_factory=dict, repr=False)
     _chars_in: int = field(init=False, default=0, repr=False)
     _chars_out: int = field(init=False, default=0, repr=False)
@@ -429,6 +527,21 @@ class StreamRedactor:
 
     def _bump(self, cls: str) -> None:
         self._counts[cls] = self._counts.get(cls, 0) + 1
+
+    def _collapse_invisibles(self, piece: str) -> str:
+        """Collapse consecutive invisible/zero-width characters to at most 1 so padding floods cannot exhaust memory."""
+        out: list[str] = []
+        prev_inv = self._prev_invisible
+        for ch in piece:
+            if _is_invisible(ch):
+                if not prev_inv:
+                    out.append(ch)
+                    prev_inv = True
+            else:
+                out.append(ch)
+                prev_inv = False
+        self._prev_invisible = prev_inv
+        return "".join(out)
 
     def _detect_spans(self, text: str) -> list[_Span]:
         raw_spans = _find_spans_in_view(
@@ -484,6 +597,22 @@ class StreamRedactor:
                 return idx_map[norm_match.start()], idx_map[norm_match.end() - 1] + 1
         return None
 
+    def _open_anchor_hold_start(self, cut: int) -> int:
+        """Pull `cut` back if a partial multi-anchor secret (PEM, JWT, URL cred, token) is still open at tail."""
+        lookback_raw = _visible_cut_index(self._buf, max(self.overlap_chars, MAX_ANCHOR_LOOKBACK))
+        tail = self._buf[lookback_raw:]
+        norm_tail, idx_map = _normalize_with_map(tail)
+        if not norm_tail or not idx_map:
+            return cut
+        earliest = cut
+        for pattern in _PARTIAL_TAIL_ANCHORS:
+            m = pattern.search(norm_tail)
+            if m is not None and 0 <= m.start() < len(idx_map):
+                raw_anchor_start = lookback_raw + idx_map[m.start()]
+                if raw_anchor_start < earliest:
+                    earliest = raw_anchor_start
+        return earliest
+
     def _drain_pem_and_emit(self, *, final: bool) -> str:
         out_parts: list[str] = []
         while True:
@@ -497,9 +626,10 @@ class StreamRedactor:
                     self._buf = ""
                     self._in_pem = False
                     break
-                # Keep only a bounded tail so a split END header is still recognized without storing key body.
-                if len(self._buf) > PEM_END_OVERLAP:
-                    self._buf = self._buf[-PEM_END_OVERLAP:]
+                # Keep only a bounded visible tail so a split END header is still recognized without storing key body.
+                keep_start = _visible_cut_index(self._buf, PEM_END_OVERLAP)
+                if keep_start > 0:
+                    self._buf = self._buf[keep_start:]
                 break
 
             begin_span = self._search_pem(_PEM_BEGIN)
@@ -521,11 +651,15 @@ class StreamRedactor:
                     self._buf = ""
                 break
 
-            if len(self._buf) <= self.overlap_chars:
+            cut = _visible_cut_index(self._buf, self.overlap_chars)
+            if cut <= 0:
+                break
+
+            cut = self._open_anchor_hold_start(cut)
+            if cut <= 0:
                 break
 
             spans = self._detect_spans(self._buf)
-            cut = len(self._buf) - self.overlap_chars
             emit_spans: list[_Span] = []
             for sp in spans:
                 if sp.end <= cut:
@@ -561,7 +695,8 @@ class StreamRedactor:
             return ""
         pieces: list[str] = []
         for offset in range(0, len(chunk), MAX_WINDOW_STEP):
-            self._buf += chunk[offset : offset + MAX_WINDOW_STEP]
+            collapsed = self._collapse_invisibles(chunk[offset : offset + MAX_WINDOW_STEP])
+            self._buf += collapsed
             emitted = self._drain_pem_and_emit(final=False)
             if emitted:
                 pieces.append(emitted)
@@ -569,6 +704,7 @@ class StreamRedactor:
 
     def flush(self) -> str:
         """Flush any buffered tail at end-of-stream and return the remaining redacted text."""
+        self._prev_invisible = False
         return self._drain_pem_and_emit(final=True)
 
     def summary(self) -> RedactionSummary:
@@ -651,23 +787,6 @@ def redact_stream(
     return redactor.summary()
 
 
-def _open_parent_dir_nofollow(directory: Path) -> int:
-    abs_dir = Path(os.path.abspath(directory))
-    parts = abs_dir.parts
-    if not parts or ".." in parts:
-        raise DlpRedactionError("invalid directory path")
-    fd = os.open(parts[0], _DIR_FLAGS)
-    try:
-        for part in parts[1:]:
-            nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = nxt
-        return fd
-    except OSError as exc:
-        os.close(fd)
-        raise DlpRedactionError(f"cannot open directory without following symlinks ({type(exc).__name__})") from None
-
-
 def redact_file(
     src_path: Path,
     dst_path: Path,
@@ -681,6 +800,8 @@ def redact_file(
     """Redact a regular UTF-8 file (`O_NOFOLLOW`, bounded read) and write atomically to `dst_path` (mode 0600)."""
     if type(max_bytes) is not int or not (1 <= max_bytes <= MAX_FILE_BYTES):
         raise ConfigError(f"max_bytes must be between 1 and {MAX_FILE_BYTES}")
+    if ".." in Path(str(src_path)).parts or ".." in Path(str(dst_path)).parts:
+        raise DlpRedactionError("file paths must not contain '..'")
 
     src_dir_fd = _open_parent_dir_nofollow(src_path.parent)
     try:
@@ -729,7 +850,7 @@ def redact_file(
     out_fd: int | None = None
     try:
         dst_dir_info = os.fstat(dst_dir_fd)
-        if dst_dir_info.st_uid != os.geteuid() or (dst_dir_info.st_mode & 0o022):
+        if dst_dir_info.st_uid != os.geteuid() or (dst_dir_info.st_mode & _GROUP_OR_OTHER_WRITE):
             raise DlpRedactionError("destination directory must be owned by this user and not group/other writable")
         out_fd = os.open(
             tmp_name,
