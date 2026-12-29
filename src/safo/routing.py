@@ -188,6 +188,8 @@ def recommend(
     order = list(shape.chain)
     seen: set[str] = set()
     skipped: list[str] = []
+    blocked_provider = False
+    blocked_other = False
     chosen: Agent | None = None
     endpoint: Endpoint | None = None
     chosen_model = ""
@@ -200,6 +202,7 @@ def recommend(
             continue
         seen.add(agent.id)
         if not _agent_allowed_for_class(doc, agent, effective_class):
+            blocked_provider = True
             if _is_public_only_agent(agent) and effective_class != "public":
                 skipped.append(
                     f"{agent.id}: {effective_class} material cannot use Gemini free tier (public material only)"
@@ -216,6 +219,7 @@ def recommend(
             continue
         trip = tripped(doc, agent.id, headroom)
         if trip:
+            blocked_other = True
             used = headroom[trip.meter]
             skipped.append(f"{agent.id}: {METER_NAMES[trip.meter]} is at {used:g}%, above {trip.above:g}%")
             if trip.then not in order[index:]:
@@ -224,18 +228,25 @@ def recommend(
         if agent.kind == "ollama":
             endpoint, chosen_model, why_not = resolve_endpoint(agent, shape, probes, model=model, num_ctx=num_ctx)
             if endpoint is None:
+                blocked_other = True
                 skipped += [f"{agent.id} ({x})" for x in why_not] or [f"{agent.id}: no endpoint fits"]
                 continue
         chosen = agent
         break
     chain = tuple(dict.fromkeys(order))
     if chosen is None:
-        why_none = (
-            "private or sensitive material stays local and no local endpoint is available: "
-            "wait for Ollama or pass --data-class public for non-sensitive work"
-            if local_only
-            else "every agent in the chain is short of headroom: wait for a reset or ask the maintainer"
-        )
+        if local_only:
+            why_none = (
+                "private or sensitive material stays local and no local endpoint is available: "
+                "wait for Ollama or pass --data-class public for non-sensitive work"
+            )
+        elif blocked_provider and not blocked_other:
+            why_none = (
+                f"no agent in the chain is allowed by dlp.provider_allowlist for {effective_class}: "
+                "adjust dlp.provider_allowlist or use an allowed provider"
+            )
+        else:
+            why_none = "every agent in the chain is short of headroom: wait for a reset or ask the maintainer"
         return Recommendation(
             shape.name,
             None,

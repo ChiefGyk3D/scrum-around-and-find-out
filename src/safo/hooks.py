@@ -1385,7 +1385,7 @@ def check_dispatch(
         path_result = dlp_policy.PathClassification(
             downgraded,
             "unverified-private_paths",
-            True,
+            False,
             f"repository configures private_paths but target_paths were not provided; fail-closed {downgraded}",
         )
         effective_class = downgraded

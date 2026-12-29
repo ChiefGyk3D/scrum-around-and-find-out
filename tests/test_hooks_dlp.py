@@ -550,7 +550,7 @@ def test_daybreak_r1_f1_unverified_tightening_path_policy_fails_closed_in_check_
     assert hooks.LOCAL_ONLY in v_default.rules and hooks.decide(v_default, "warn") == "deny"
     assert any("private_paths" in r for r in v_default.reasons)
 
-    # Custom private allowlist [local, claude]: codex denied, claude allowed (matches repo's strictest path class)
+    # Custom private allowlist [local, claude]: omitting target_paths still fails closed (confined=False)
     doc_custom = _doc_with(
         dlp={"provider_allowlist": {"private": ["local", "claude"]}},
         repos={"acme/pub": {"stage": "development", "data_class": "public", "private_paths": ["ops/**"]}},
@@ -562,7 +562,7 @@ def test_daybreak_r1_f1_unverified_tightening_path_policy_fails_closed_in_check_
     v_claude = hooks.check_dispatch(
         doc_custom, {"model": "sonnet", "prompt": CLEAN_PROMPT}, True, repo=lambda: "acme/pub"
     )
-    assert hooks.LOCAL_ONLY not in v_claude.rules and hooks.decide(v_claude, "block") == "allow"
+    assert hooks.LOCAL_ONLY in v_claude.rules and hooks.decide(v_claude, "warn") == "deny"
 
     # sensitive_paths without target_paths -> fail closed sensitive even when private allows claude
     doc_sens = _doc_with(

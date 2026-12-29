@@ -135,6 +135,15 @@ def test_routing_honors_axis1_provider_allowlist() -> None:
     sens = routing.recommend(doc, "research", {}, down, data_class="sensitive")
     assert sens.agent is None
 
+    # When non-local-only provider_allowlist excludes every candidate in the chain, why_none cites DLP policy
+    d2 = _doc()
+    d2["dlp"] = {"provider_allowlist": {"private": ["local", "claude"]}}
+    doc2 = parse_agents(d2)
+    blocked = routing.recommend(doc2, "research", {}, down, data_class="private")
+    assert blocked.agent is None
+    assert "dlp.provider_allowlist" in blocked.why
+    assert "short of headroom" not in blocked.why
+
 
 # -- Axis 2: Per-class rule strictness & immutable ALWAYS_BLOCK invariants -----------------------
 
