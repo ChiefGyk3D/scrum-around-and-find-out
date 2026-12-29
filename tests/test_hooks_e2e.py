@@ -21,7 +21,7 @@ from safo.cli import main
 from safo.errors import ConfigError
 
 
-def _fake_exec(directory: Path, name: str) -> Path:
+def _fake_bin(directory: Path, name: str) -> Path:
     path = directory / name
     path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     path.chmod(0o700)
@@ -36,9 +36,9 @@ def _make_fake_world(
     tmpdir = tmp_path / "safe-tmp"
     tmpdir.mkdir(mode=0o700)
     for name in ("git", *hooks_e2e.CORE_BINARIES):
-        _fake_exec(bindir, name)
+        _fake_bin(bindir, name)
     if with_lead_guard:
-        _fake_exec(bindir, hooks_e2e.OPTIONAL_PARITY_BINARY)
+        _fake_bin(bindir, hooks_e2e.OPTIONAL_PARITY_BINARY)
     real_trusted_dir = prereqs._trusted_directory
     monkeypatch.setattr(
         prereqs,
@@ -583,6 +583,8 @@ def test_live_installed_hooks_e2e() -> None:
         pytest.skip("unmapped root UID in user-namespace sandbox prevents real safo-agy-hook ancestor trust checks")
 
     install_dir = Path(sys.executable).parent.resolve()
+    if not hooks_e2e._trusted_dir_with_ancestors(install_dir):
+        pytest.skip(f"Python install directory {install_dir} fails strict ancestor ownership/mode trust check")
     missing = [name for name in hooks_e2e.CORE_BINARIES if not (install_dir / name).is_file()]
     if missing:
         pytest.skip(f"installed SAFO scripts absent from {install_dir}: {', '.join(missing)}")

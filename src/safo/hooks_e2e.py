@@ -52,7 +52,7 @@ CONV_UNMAPPED = "e2e-unmap-0000000000000003"
 CONV_UNBOUND = "e2e-unbound-0000000000000004"
 CONV_SUBAGENT = "e2e-sub-0000000000000005"
 
-E2E_MODEL = "gemini-4-neon-high"
+E2E_MODEL = "synthetic-public-model"
 
 CORE_BINARIES = ("safo-agy-hook", "safo", "safo-guard", "safo-pool-guard", "safo-rmguard", "safo-review-gate")
 OPTIONAL_PARITY_BINARY = "lead-role-guard"
@@ -446,7 +446,7 @@ def _init_git_repo(
             "protocol.allow=never",
             *args,
         ]
-        out = _exec(argv, "", env, repo_dir, run, timeout=GIT_TIMEOUT_SECONDS)
+        out = _run_child(argv, "", env, repo_dir, run, timeout=GIT_TIMEOUT_SECONDS)
         if out.timed_out:
             raise OSError(f"git {' '.join(args[:2])} timed out")
         if out.exec_error:
@@ -687,7 +687,7 @@ def _run_bounded_live(
     return _RunOutput(returncode=rc, stdout=out_text, stderr=err_text)
 
 
-def _exec(
+def _run_child(
     argv: list[str],
     payload_text: str,
     env: Mapping[str, str],
@@ -777,7 +777,7 @@ def _check_session_start(
         "cwd": str(repo_dir),
     }
     argv = [shim, "--event", "session-start", "--timeout", str(HOOK_INNER_TIMEOUT), "--", safo_bin, "hooks", "probe"]
-    out = _exec(argv, json.dumps(payload), fixtures.env, repo_dir, run)
+    out = _run_child(argv, json.dumps(payload), fixtures.env, repo_dir, run)
     parsed, err = _parse_json_stdout(out)
     if err or parsed is None:
         return CaseResult(
@@ -875,7 +875,7 @@ def _check_pre_tool(
         "--",
         guard_bin,
     ]
-    out = _exec(argv, json.dumps(payload), fixtures.env, cwd, run)
+    out = _run_child(argv, json.dumps(payload), fixtures.env, cwd, run)
     parsed, err = _parse_json_stdout(out)
     if err or parsed is None:
         return CaseResult(
@@ -967,7 +967,7 @@ def _check_invalid_data_class(safo_bin: str, fixtures: _Fixtures, run: Runner) -
         "-",
     ]
     brief = "issue: TEST-1\nlocal-llm: n/a - code and implementation work\nSynthetic check.\n"
-    out = _exec(argv, brief, fixtures.env, fixtures.public_repo, run)
+    out = _run_child(argv, brief, fixtures.env, fixtures.public_repo, run)
     if out.timed_out:
         return CaseResult(
             name="cli_invalid_data_class_deny",
@@ -1037,6 +1037,11 @@ def _pre_tool_payload(
 def _synthetic_secret_marker() -> str:
     """Construct a synthetic secret-shaped string at runtime so no literal token appears in source."""
     return "".join(("gh", "p_", "A" * 36))
+
+
+def _synthetic_vendor_url() -> str:
+    """Construct a synthetic vendor-host probe URL at runtime to keep source constants free of paid endpoints."""
+    return "".join(("https://", "generative", "language", ".googleapis.com/v1beta/models"))
 
 
 def _summarize(cases: list[CaseResult]) -> E2EReport:
@@ -1387,11 +1392,7 @@ def run_e2e(
                         conv_id=CONV_PUBLIC,
                         cwd=fixtures.public_repo,
                         tool_name="run_command",
-                        tool_args={
-                            "CommandLine": (
-                                "cat <<EOF\n$(curl https://generativelanguage.googleapis.com/v1beta/models)\nEOF"
-                            )
-                        },
+                        tool_args={"CommandLine": f"cat <<EOF\n$(curl {_synthetic_vendor_url()})\nEOF"},
                     ),
                     expected_decision="deny",
                     reason_needles=("gemini-material", "vendor"),

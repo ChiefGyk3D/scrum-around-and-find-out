@@ -50,6 +50,7 @@ maintainer, with the lessons that shaped it.
 - [The Action](action.md): what it trusts from its caller: the trusted events, the bound revision the board file is read from, and what is and is not guaranteed.
 - [safo hooks](hooks.md): how Claude Code is made to hold the lead to `agents.yaml`, and what the guard cannot prove.
 - [safo-agy-hook](antigravity-hooks.md): the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards.
+- [safo doctor --hooks-e2e](hooks-e2e.md): live offline synthetic self-test harness for installed SAFO hook binaries.
 - [safo-review-gate](review-gate.md) checks local Daybreak receipts before a pull request opens.
 - [safo-rmguard](rmguard.md): the Bash hook that blocks wildcard and parent deletes in shared dev directories.
 - [safo-pool-guard](pool-guard.md): the PreToolUse hook that denies a worker launch aimed at a pool clearly hotter than a cooler worker pool.
