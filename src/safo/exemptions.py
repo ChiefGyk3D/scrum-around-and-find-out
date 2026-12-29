@@ -26,6 +26,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -2206,8 +2207,8 @@ def _loose_command(command: str) -> str:
 
 
 _LINK_CMD = re.compile(
-    r"(?<![\w.-])(?:ln|symlink|mv|rename|install|tar|bsdtar|cpio|pax|unzip|rsync|mount|git)(?![\w-])"
-    r"|(?<![\w.-])cp\b[^\n;|&]*(?:\s-[A-Za-z]*[sadPRr][A-Za-z]*\b|\s--(?:symbolic-link|archive|no-dereference|recursive|preserve(?:=[^\s;|&]*)?)\b)"
+    r"(?<![\w.-])(?:ln|link|symlink|mv|rename|install|tar|bsdtar|cpio|pax|unzip|rsync|mount|git)(?![\w-])"
+    r"|(?<![\w.-])cp\b[^\n;|&]*\s-"
 )
 # Strictly literal, single-token paths under `/tmp/<subdir>/...` with no parent traversal, expansions, quotes or globs.
 _ISOLATED_TMP_TOKEN = re.compile(
@@ -2244,7 +2245,8 @@ def _tmp_isolation_safe(files: list[Path], folder: Path | None, home: str) -> bo
 
 
 def _existing_tmp_components_safe(parts: list[str], tmp_real: str) -> bool:
-    """Walk every existing prefix under `/tmp` without following symlinks; fail closed on any symlink or escape."""
+    """Walk every existing prefix under `/tmp` without following symlinks; fail closed on any symlink,
+    hard-linked regular file (`st_nlink != 1`), non-file/non-dir entry, or realpath escape."""
     tmp_real_prefix = tmp_real.rstrip("/") + "/"
     current = Path(_TMP_ROOT)
     for part in parts[2:]:
@@ -2252,10 +2254,19 @@ def _existing_tmp_components_safe(parts: list[str], tmp_real: str) -> bool:
             continue
         current = current / part
         try:
-            if not os.path.lexists(current):
-                return True
-            if os.path.islink(current):
+            st = os.lstat(current)
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError):
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            return False
+        if stat.S_ISREG(st.st_mode):
+            if st.st_nlink != 1:
                 return False
+        elif not stat.S_ISDIR(st.st_mode):
+            return False
+        try:
             resolved = os.path.realpath(current)
         except (OSError, ValueError):
             return False
@@ -2296,7 +2307,12 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
         return True
     if "exempt" in raw_squeezed and _INTERPRETER_CODE.search(raw_loose):
         return True
-    if _tmp_isolation_safe(files, folder, home) and _LINK_CMD.search(raw_loose) is None:
+    if (
+        "$" not in command
+        and "`" not in command
+        and _tmp_isolation_safe(files, folder, home)
+        and _LINK_CMD.search(raw_loose) is None
+    ):
         command = _mask_isolated_tmp_paths(command)
     loose = _loose_command(command)
     squeezed = _CONCAT.sub("", loose)

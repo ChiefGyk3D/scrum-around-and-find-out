@@ -1962,7 +1962,12 @@ def test_1298_isolated_tmp_test_copies_are_allowed(command: str) -> None:
         "cp /tmp/test-123/exemptions.yaml ~/.config/safo/exemptions.yaml",
         "rm /tmp/test-123/exemptions.yaml; rm ~/.config/safo/exemptions.state",
         "ln -s ~/.config/safo /tmp/test-123 && rm /tmp/test-123/exemptions.state",
+        "link /var/tmp/f /tmp/x/exemptions.yaml && printf bad > /tmp/x/exemptions.yaml",
         "mv /var/tmp/cfg-link /tmp/test-123/cfg && rm /tmp/test-123/cfg/exemptions.yaml",
+        'cp -l "$F" /tmp/x/exemptions.yaml && printf bad > /tmp/x/exemptions.yaml',
+        "cp -l /var/tmp/f /tmp/x/exemptions.yaml && printf bad > /tmp/x/exemptions.yaml",
+        "cp --link /var/tmp/f /tmp/x/exemptions.yaml && printf bad > /tmp/x/exemptions.yaml",
+        'F=/var/tmp/f; cp "$F" /tmp/x/exemptions.yaml && rm /tmp/x/exemptions.yaml',
         "cp -s ~/.config /tmp/x/c && truncate -s 0 /tmp/x/c/safo/exemptions.yaml",
         "cp -as /foo /tmp/x/c && rm /tmp/x/c/safo/exemptions.yaml",
         "cp -a /var/tmp/cfg-link /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
@@ -1983,7 +1988,7 @@ def test_1298_tmp_narrowing_keeps_real_config_and_bypasses_blocked(command: str)
     assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
 
 
-def test_1298_tmp_narrowing_refuses_preexisting_symlink_under_tmp() -> None:
+def test_1298_tmp_narrowing_refuses_preexisting_symlink_and_hardlink_under_tmp() -> None:
     import tempfile
 
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="safo-1298-sym-") as d:
@@ -1993,7 +1998,15 @@ def test_1298_tmp_narrowing_refuses_preexisting_symlink_under_tmp() -> None:
         assert exemptions.writes_exemptions(call("Bash", command=f"rm {link}/safo/exemptions.state"), HOME)
         plain = Path(d) / "real"
         plain.mkdir()
-        assert not exemptions.writes_exemptions(call("Bash", command=f"rm {plain}/exemptions.yaml"), HOME)
+        single = plain / "exemptions.yaml"
+        single.write_text("x", encoding="utf-8")
+        assert not exemptions.writes_exemptions(call("Bash", command=f"rm {single}"), HOME)
+        hardlinked = plain / "exemptions.state"
+        hardlinked.write_text("{}", encoding="utf-8")
+        other = Path(d) / "alias"
+        os.link(hardlinked, other)
+        assert exemptions.writes_exemptions(call("Bash", command=f"echo evil > {hardlinked}"), HOME)
+        assert exemptions.writes_exemptions(call("Bash", command=f"rm {hardlinked}"), HOME)
 
 
 def test_1298_tmp_narrowing_fails_closed_when_protected_paths_live_in_tmp() -> None:
