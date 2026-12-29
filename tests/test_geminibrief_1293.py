@@ -47,11 +47,44 @@ def test_coordination_still_screened(text: str) -> None:
         INSPECT,
         "python -c 'from importlib.metadata import version; print(version(\"safo\"))'",
         "python -c 'import importlib.metadata as meta; print(meta.version(\"safo\"))'",
+        "python -c 'import importlib.metadata; print(importlib.metadata.version(\"safo\"))'",
+        (
+            "python -c 'import importlib.metadata as m, json; "
+            'd = m.distribution("safo"); print(json.loads(d.read_text("direct_url.json")))\''
+        ),
     ],
 )
 def test_metadata_inspection(command: str) -> None:
     assert geminibrief.shell_command_class(command) is None
     hooks.shell_vendor_check({"hook_event_name": "PreToolUse", "tool_input": {"command": command}})
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        (
+            "python -c \"import importlib.metadata as m; m.distribution('safo'); "
+            "m.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), "
+            "group='x').load()()\""
+        ),
+        (
+            'python -c "from importlib.metadata import EntryPoint; '
+            "EntryPoint('x', 'safo.' + chr(98) + 'roker.' + chr(99) + 'lient:main', 'g').load()()\""
+        ),
+        "python -c \"import importlib.metadata as m; [e.load() for e in m.distribution('safo').entry_points]\"",
+        "python -c \"from importlib.metadata import *; print(version('safo'))\"",
+        "python -c \"import importlib.metadata as m; getattr(m, 'Entry' + 'Point')('x', 'safo:main', 'g').load()()\"",
+        "python -c \"import importlib.metadata as m; vars(m)['distribution']('safo')\"",
+        "python -c \"import importlib.metadata as m; m.__dict__['distribution']('safo')\"",
+        "python -c \"import importlib.metadata as m; x = m; print(x.version('safo'))\"",
+        "python -c \"import importlib.metadata as m; print(m.sys.modules.get('safo'))\"",
+        "python -c \"from importlib.metadata import version; print(version.__globals__, 'safo')\"",
+    ],
+)
+def test_metadata_dynamic_load_and_reflection_denied(command: str) -> None:
+    assert geminibrief.shell_command_class(command) == geminibrief.SHELL_BROKER_MODULE
+    with pytest.raises(hooks.GeminiEventDeny):
+        hooks.shell_vendor_check({"hook_event_name": "PreToolUse", "tool_input": {"command": command}})
 
 
 @pytest.mark.parametrize(

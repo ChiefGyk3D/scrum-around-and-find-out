@@ -1189,6 +1189,20 @@
    "expect": "deny",
    "why": "importlib.metadata does not exempt a separate importlib import in the same command (#1293)",
    "text": "python -c \"import importlib.metadata, importlib; importlib.util.find_spec('safo')\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-entrypoint-load",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "EntryPoint.load() via importlib.metadata is a dynamic import and stays blocked (#1293, R1-1)",
+   "text": "python -c \"import importlib.metadata as m; m.distribution('safo'); m.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), group='x').load()()\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-reflection",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "reflection via getattr on importlib.metadata stays blocked (#1293, R1-1)",
+   "text": "python -c \"import importlib.metadata as m; getattr(m, 'Entry' + 'Point')('x', 'safo:main', 'g').load()()\""
   }
  ]
 }

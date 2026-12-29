@@ -756,10 +756,41 @@ _BM_LOCAL = re.compile(_BM_PY + _BM_OPTS + r"\s+(?:\S*/)?client\.py")  # a scrip
 _BM_ANY_M = re.compile(r"(?<![\w-])-[a-ln-z]*+m ?=? ?(?:\w+\.)*client(?![\w.-])")  # -m whose last part is client
 _BM_DYNAMIC = re.compile(
     # Package metadata reads are distinct from dynamic imports.
-    # Only exempt that occurrence. Other imports and all direct route rules still apply.
+    # Only exempt that occurrence when `_unsafe_metadata_import` verifies read-only inspection.
     r"runpy|importlib(?!\.metadata\b)"
     r"|__import__|import_module|run_module|run_path|(?<![\w-])(?:exec|eval)\s*\("
 )
+_BM_METADATA_RE = re.compile(r"(?<![\w.-])importlib\.metadata(?![\w-])")
+_BM_METADATA_SAFE_ATTRS = frozenset(
+    {
+        "distribution",
+        "distributions",
+        "version",
+        "metadata",
+        "files",
+        "requires",
+        "packages_distributions",
+        "packagenotfounderror",
+    }
+)
+_BM_METADATA_UNSAFE = re.compile(
+    r"(?<![a-z0-9-])(?:"
+    r"entry_?points?|load|meta_?path|finder|discover|resolvers?"
+    r"|getattr|setattr|delattr|hasattr|vars|globals|locals|dir|type|compile|breakpoint"
+    r"|chr|ord|bytes|bytearray|fromhex|decode|base64|codecs|marshal|pickle|ctypes"
+    r"|builtins|operator|attrgetter|methodcaller|inspect|functools|sys|os|subprocess|shutil|pty|popen|system|spawn"
+    r"|execv|execve|execl"
+    r")(?![a-z0-9-])"
+    r"|(?<![\w])__(?!pycache__\b)[a-z0-9_]*"
+    r"|\._"
+    r"|\bimport\s*\*"
+)
+_BM_IDENT = re.compile(r"[a-z_][a-z0-9_]*")
+_BM_IMPORT_ITEM = re.compile(r"\s*([a-z_][a-z0-9_.]*)(?:\s+as\s+[a-z_][a-z0-9_]*)?\s*")
+_BM_FROM_ITEM = re.compile(r"\s*([a-z_][a-z0-9_]*)(?:\s+as\s+[a-z_][a-z0-9_]*)?\s*")
+_BM_AS_ALIAS = re.compile(r"\s+as\s+([a-z_][a-z0-9_]*)(?=\s*(?:[,;\n&|]|$))")
+_BM_ATTR_CALL = re.compile(r"\.([a-z_][a-z0-9_]*)\s*\(")
+_BM_STMT_SEP = re.compile(r"[;\n&|]")
 _BM_IMPORT = re.compile(
     r"(?<![\w.-])(?:import|from)\s+" + _BM_DOT + r"(?![\w-])"
     r"|(?<![\w.-])from\s+safo\.broker\s+import\s+[^;\n]*?(?<![\w-])client(?![\w-])"
@@ -859,6 +890,84 @@ def has_route_hint(text: str) -> bool:
     return any(h in flat for h in _ROUTE_HINTS)
 
 
+def _unsafe_metadata_import(whole: str) -> bool:
+    """Return True when `importlib.metadata` is used outside strict read-only package inspection.
+
+    Fail closed: allow `importlib.metadata` only when no entry-point loader, reflection, private/dunder attribute,
+    or module-escape primitive appears, every `from importlib.metadata import ...` imports only read-only metadata
+    helpers, and every `import importlib.metadata` alias or direct attribute access invokes only those helpers.
+    """
+    matches = list(_BM_METADATA_RE.finditer(whole))
+    if not matches:
+        return False
+    if _BM_METADATA_UNSAFE.search(whole):
+        return True
+    alias_spans: dict[str, set[tuple[int, int]]] = {}
+    for match in matches:
+        start, end = match.start(), match.end()
+        seg_start = 0
+        for sep in _BM_STMT_SEP.finditer(whole, 0, start):
+            seg_start = sep.end()
+        prefix = whole[seg_start:start]
+        rest = whole[end:]
+        if re.search(r"(?:^|\s)from\s+$", prefix):
+            imp = re.match(r"\s+import\s+", rest)
+            if imp is None:
+                return True
+            tail = rest[imp.end() :]
+            if tail.startswith("("):
+                close = tail.find(")")
+                if close < 0:
+                    return True
+                items_text = tail[1:close]
+                after = tail[close + 1 :]
+                if after and not re.match(r"\s*(?:[;\n&|]|$)", after):
+                    return True
+            else:
+                sep_match = _BM_STMT_SEP.search(tail)
+                items_text = tail[: sep_match.start()] if sep_match else tail
+            items = items_text.split(",")
+            if not items:
+                return True
+            for item in items:
+                parsed = _BM_FROM_ITEM.fullmatch(item)
+                if parsed is None or parsed.group(1) not in _BM_METADATA_SAFE_ATTRS:
+                    return True
+            continue
+        imp_prefix = re.search(r"(?:^|\s)import\s+(.*)$", prefix)
+        if imp_prefix is not None:
+            before = imp_prefix.group(1)
+            if before:
+                if not before.rstrip().endswith(","):
+                    return True
+                prior_items = before.rstrip()[:-1].split(",")
+                if any(_BM_IMPORT_ITEM.fullmatch(item) is None for item in prior_items):
+                    return True
+            as_match = _BM_AS_ALIAS.match(rest)
+            if as_match is not None:
+                alias = as_match.group(1)
+                alias_spans.setdefault(alias, set()).add((end + as_match.start(1), end + as_match.end(1)))
+                continue
+            if re.match(r"\s*(?:[,;\n&|]|$)", rest):
+                continue
+            return True
+        attr = _BM_ATTR_CALL.match(rest)
+        if attr is not None and attr.group(1) in _BM_METADATA_SAFE_ATTRS:
+            continue
+        return True
+    for alias, declared in alias_spans.items():
+        if not _BM_IDENT.fullmatch(alias):
+            return True
+        pattern = re.compile(rf"(?<![\w.-]){re.escape(alias)}(?![\w])")
+        for use in pattern.finditer(whole):
+            if (use.start(), use.end()) in declared:
+                continue
+            attr = _BM_ATTR_CALL.match(whole, use.end())
+            if attr is None or attr.group(1) not in _BM_METADATA_SAFE_ATTRS:
+                return True
+    return False
+
+
 def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = None) -> bool:
     """True when these lines (cleaned lower-case views, one per line, of a brief or of one Bash command) run the broker
     client module directly or build the command that would, so that it cannot be read. Every bound fails closed: a
@@ -888,7 +997,11 @@ def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = 
     if "broker" in whole and any(_BM_ANY_M.search(v) for v in short):
         return True  # `-m x.y.client`, `-m client` beside the broker: the module by any leading parts
     step()
-    if _BM_WORDS[0].search(whole) and _BM_DYNAMIC.search(whole) and (_BM_PY_RE.search(whole) or "runpy" in whole):
+    if (
+        _BM_WORDS[0].search(whole)
+        and (_BM_DYNAMIC.search(whole) or _unsafe_metadata_import(whole))
+        and (_BM_PY_RE.search(whole) or "runpy" in whole)
+    ):
         return True  # an import decided at run time, in a command that names safo: the name may be built from parts
     step()
     if all(w.search(whole) for w in _BM_WORDS[:2]) and any(_expanded(v) for v in short):
