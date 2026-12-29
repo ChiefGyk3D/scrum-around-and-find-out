@@ -233,10 +233,10 @@ class FakeGitHub:
             return self.done(0, json.dumps(seq[min(idx, len(seq) - 1)]))
         if "/check-runs" in path:
             sha = path.split("/commits/", 1)[1].split("/", 1)[0]
-            seq = self.runs.get(sha, [[]])
+            runs_seq = self.runs.get(sha, [[]])
             idx = self.run_read_counts.get(sha, 0)
             self.run_read_counts[sha] = idx + 1
-            items = seq[min(idx, len(seq) - 1)]
+            items = runs_seq[min(idx, len(runs_seq) - 1)]
             return self.done(0, json.dumps({"total_count": len(items), "check_runs": items}))
         if f"repos/{self.repo}/commits/" in path:
             sha = path.split("/commits/", 1)[1]

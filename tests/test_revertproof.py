@@ -63,6 +63,7 @@ def make_repo(tmp_path: Path) -> tuple[Path, Path]:
     )
     git(repo, "add", ".")
     git(repo, "commit", "-q", "-m", "initial buggy baseline")
+    git(repo, "checkout", "-q", "-b", "feat/fix")
     wt_root = tmp_path / "wt-root"
     wt_root.mkdir(mode=0o700)
     wt_root.chmod(0o700)

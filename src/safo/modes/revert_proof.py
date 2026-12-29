@@ -137,7 +137,8 @@ def run_with(
         now=ctx.now,
     )
     if args.json:
-        ctx.say(json.dumps(report.to_dict(), sort_keys=True))
+        # Encode `::` as valid JSON unicode escape so safo.output.line never rewrites it into invalid `\x3a`.
+        ctx.say(json.dumps(report.to_dict(), sort_keys=True).replace("::", ":\\u003a"))
     else:
         for line in report.lines():
             ctx.say(line)
