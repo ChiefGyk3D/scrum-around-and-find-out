@@ -15,9 +15,10 @@ import pytest
 
 from agentsdata import agents_with
 from hooksdata import agents_file, dispatch, hooks, set_mode, set_probe
-from safo import agyhook, denialbreaker, geminisign, guardlog
+from safo import agyhook, cli, denialbreaker, geminisign, guardlog
 from safo import hooks as safo_hooks
 from safo.approvalbroker import client as ab_client
+from safo.context import LocalContext
 from safo.modes import hooks as guard_mode
 
 ROOT = Path(__file__).parent.parent
@@ -79,9 +80,33 @@ def test_safo_guard_denialbreaker_soak_then_enforce_and_reset(tmp_path: Path) ->
     assert parsed["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "Denial circuit breaker" in parsed["hookSpecificOutput"]["permissionDecisionReason"]
 
-    # Human reset via `safo hooks breaker-reset` clears the trip.
+    # Non-interactive --session reset is refused (exit 1) and breaker stays tripped.
     code, out, _ = hooks("breaker-reset", "--session", sid, home=home)
-    assert code == 0 and "ok" in out
+    assert code == 1 and "interactive terminal" in out
+    code, out, _ = _run_guard(home, agents, clean, env={"SAFO_DENIAL_BREAKER": "enforce"})
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # Piped JSON without UserPromptSubmit hook_event_name is refused (exit 1).
+    bad_pipe = json.dumps({"hook_event_name": "PreToolUse", "session_id": sid})
+    code, _, _ = hooks("breaker-reset", home=home, stdin=bad_pipe)
+    assert code == 1
+    code, out, _ = _run_guard(home, agents, clean, env={"SAFO_DENIAL_BREAKER": "enforce"})
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # Interactive TTY --session reset succeeds and clears the trip.
+    class FakeTty(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    tty_out = io.StringIO()
+    rc = cli.main(
+        ["hooks", "breaker-reset", "--session", sid],
+        env={"HOME": str(home), "PATH": ""},
+        out=tty_out,
+        err=io.StringIO(),
+        stdin=FakeTty(),
+    )
+    assert rc == 0 and "ok" in tty_out.getvalue()
     code, out, _ = _run_guard(home, agents, clean, env={"SAFO_DENIAL_BREAKER": "enforce"})
     assert code == 0
     assert out == "" or json.loads(out)["hookSpecificOutput"].get("permissionDecision") != "deny"
@@ -167,12 +192,31 @@ def test_agyhook_denialbreaker_multi_guard_enforce_soak_tamper_and_user_prompt_r
             result: dict[str, Any] = json.loads(out.getvalue())
             return result
 
-        # 3 denials from safo-rmguard interleaved with allow from safo-clone-guard must still trip.
+        # Interleaved deny, deny, allow, deny, deny resets streak and does NOT trip.
+        for _ in range(2):
+            assert (
+                invoke(["--event", "pre-tool", "--silent-allow", "--", str(deny_stub)], payload)["decision"] == "deny"
+            )
+        assert invoke(["--event", "pre-tool", "--silent-allow", "--", str(allow_stub)], payload) == {
+            "decision": "allow"
+        }
+        for _ in range(2):
+            assert (
+                invoke(["--event", "pre-tool", "--silent-allow", "--", str(deny_stub)], payload)["decision"] == "deny"
+            )
+        assert (
+            invoke(
+                ["--event", "pre-tool", "--silent-allow", "--", str(allow_stub)],
+                payload,
+                {"SAFO_DENIAL_BREAKER": "enforce"},
+            )["decision"]
+            == "allow"
+        )
+
+        # 3 consecutive denials from safo-rmguard trip the breaker.
         for _ in range(3):
             res = invoke(["--event", "pre-tool", "--silent-allow", "--", str(deny_stub)], payload)
             assert res["decision"] == "deny"
-            res_other = invoke(["--event", "pre-tool", "--silent-allow", "--", str(allow_stub)], payload)
-            assert res_other["decision"] == "allow"
 
         # Default report mode allows clean guard call without refusing.
         res_soak = invoke(["--event", "pre-tool", "--silent-allow", "--", str(allow_stub)], payload)
@@ -309,3 +353,145 @@ def test_approvalbroker_failsafe_denies_malformed_event_and_status_shows_partial
     assert code == 0
     assert "approval broker: PARTIAL GATE (socket=absent)" in out
     assert "denial breaker: mode=report" in out
+
+
+def test_denialbreaker_enforce_fails_closed_on_missing_session_or_state(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    agents = agents_file(tmp_path / "agents.yaml")
+    set_mode(home, "block")
+
+    # safo-guard: missing/blank session_id fails closed in enforce mode, non-blocking in report mode.
+    bash_no_sid = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}})
+    code, out, _ = _run_guard(home, agents, bash_no_sid, env={"SAFO_DENIAL_BREAKER": "enforce"})
+    assert code == 0
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    code, out, _ = _run_guard(home, agents, bash_no_sid)
+    assert code == 0 and out == ""
+
+    # safo-guard: missing HOME/XDG_STATE_HOME fails closed in enforce mode.
+    bash_with_sid = json.dumps(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": "sess-no-home",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls"},
+        }
+    )
+    out_stream = io.StringIO()
+    ctx = LocalContext(
+        out_stream,
+        {"SAFO_DENIAL_BREAKER": "enforce", "PATH": ""},
+        __import__("datetime").datetime(2026, 12, 29, 12, 0, 0, tzinfo=__import__("datetime").UTC),
+        stdin=io.StringIO(bash_with_sid),
+    )
+    rc = guard_mode.run_guard(ctx, __import__("argparse").Namespace(agents=str(agents), agents_local=""))
+    assert rc == 0
+    assert json.loads(out_stream.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # safo-agy-hook: missing conversationId fails closed in enforce mode.
+    agy_no_sid = json.dumps(
+        {
+            "cwd": "/workspace/demo",
+            "hookEventName": "PreToolUse",
+            "modelName": "gemini-4-hydrogen-low",
+            "toolCall": {"name": "read_file", "args": {"Path": "/workspace/demo/a.py"}},
+        }
+    )
+    agy_out = io.StringIO()
+    rc = agyhook.main(
+        ["--event", "pre-tool", "--silent-allow", "--", "safo-guard"],
+        stdin=io.StringIO(agy_no_sid),
+        stdout=agy_out,
+        stderr=io.StringIO(),
+        env={"HOME": str(home), "SAFO_DENIAL_BREAKER": "enforce"},
+    )
+    assert rc == 0
+    assert json.loads(agy_out.getvalue())["decision"] == "deny"
+
+
+def test_safo_guard_refuses_agent_bash_breaker_reset_and_bash_allow_resets_streak(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    agents = agents_file(tmp_path / "agents.yaml")
+    set_mode(home, "block")
+    sid = "sess-bash-streak"
+    set_probe(home, reachable=True, agents=agents, session=sid)
+
+    # Agent Bash attempt to call `safo hooks breaker-reset` is denied.
+    reset_cmd = json.dumps(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": sid,
+            "tool_name": "Bash",
+            "tool_input": {"command": f"safo hooks breaker-reset --session {sid}"},
+        }
+    )
+    code, out, _ = _run_guard(home, agents, reset_cmd)
+    assert code == 0
+    parsed = json.loads(out)
+    assert parsed["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "denial-breaker" in parsed["hookSpecificOutput"]["permissionDecisionReason"]
+
+    # Second denial brings streak to 2, then a clean Bash call records allow and resets streak to 0.
+    code, out, _ = _run_guard(home, agents, _agent_event(sid, prompt="missing local step"))
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    clean_bash = json.dumps(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": sid,
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hello"},
+        }
+    )
+    code, out, _ = _run_guard(home, agents, clean_bash)
+    assert code == 0 and out == ""
+
+    # Two more denials should NOT trip because the clean Bash reset the streak.
+    for _ in range(2):
+        code, out, _ = _run_guard(home, agents, _agent_event(sid, prompt="missing local step"))
+        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    db_folder = denialbreaker.state_folder({"HOME": str(home)})
+    assert db_folder is not None
+    assert not denialbreaker.check(db_folder, sid, denialbreaker.Config(mode="enforce"), now=1000.0).tripped
+
+
+def test_safo_guard_persists_denial_before_emitting_stdout(tmp_path: Path) -> None:
+    import argparse
+    import datetime as dt
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    agents = agents_file(tmp_path / "agents.yaml")
+    set_mode(home, "block")
+    sid = "sess-sync-deny"
+    set_probe(home, reachable=True, agents=agents, session=sid)
+    db_folder = denialbreaker.state_folder({"HOME": str(home)})
+    assert db_folder is not None
+    state_root: Path = db_folder
+
+    # Seed 2 denials so the 3rd trips the breaker.
+    for _ in range(2):
+        code, out, _ = _run_guard(home, agents, _agent_event(sid, prompt="missing local step"))
+        assert code == 0
+        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    tripped_at_emit: list[bool] = []
+
+    class InspectingStream(io.StringIO):
+        def write(self, s: str) -> int:
+            verdict = denialbreaker.check(state_root, sid, denialbreaker.Config(mode="enforce"), now=1000.0)
+            tripped_at_emit.append(verdict.tripped)
+            return super().write(s)
+
+    out_stream = InspectingStream()
+    ctx = LocalContext(
+        out_stream,
+        {"HOME": str(home), "PATH": "", "SAFO_DENIAL_BREAKER": "enforce"},
+        dt.datetime(2026, 12, 29, 12, 0, 0, tzinfo=dt.UTC),
+        stdin=io.StringIO(_agent_event(sid, prompt="missing local step")),
+    )
+    rc = guard_mode.run_guard(ctx, argparse.Namespace(agents=str(agents), agents_local=""))
+    assert rc == 0
+    assert tripped_at_emit and tripped_at_emit[0] is True

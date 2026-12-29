@@ -78,8 +78,11 @@ def _eligible(report: Data) -> None:
         or any(type(n) is not int or n < 0 for n in counts.values())
         or counts["Critical"]
         or counts["High"]
+        or (report.get("stop_rule") == "S1" and counts["Medium"])
     ):
-        raise Refusal("Review requires S1 or S2, complete coverage and zero open Critical or High findings.")
+        raise Refusal(
+            "Review requires S1 (zero Critical, High or Medium) or S2 (zero Critical or High) and complete coverage."
+        )
 
 
 def _is_empty_table_row(cells: list[str]) -> bool:

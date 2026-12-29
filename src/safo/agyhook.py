@@ -1434,19 +1434,53 @@ def main(
         db_cfg = denialbreaker.parse_config(proc_env) if event == "pre-tool" else None
         db_session: str | None = None
         db_verdict: denialbreaker.Verdict | None = None
-        if event == "pre-tool" and db_folder is not None and db_cfg is not None:
+        if event == "pre-tool" and db_cfg is not None:
+            enforce = db_cfg.mode == "enforce"
             raw_sid = (
                 translated.get("session_id")
                 if isinstance(translated, dict)
                 else antigravity.build(payload, proc_env).session_id
             )
-            if isinstance(raw_sid, str) and raw_sid:
+            if not isinstance(raw_sid, str) or not raw_sid.strip():
+                if enforce:
+                    emit_json(
+                        out_stream,
+                        {
+                            "decision": "deny",
+                            "reason": sanitize_reason(
+                                "Denial circuit breaker: missing or invalid session_id in enforce mode; call refused."
+                            ),
+                        },
+                    )
+                    return 0
+            elif db_folder is None:
+                if enforce:
+                    emit_json(
+                        out_stream,
+                        {
+                            "decision": "deny",
+                            "reason": sanitize_reason(
+                                "Denial circuit breaker: state folder unavailable in enforce mode; call refused."
+                            ),
+                        },
+                    )
+                    return 0
+            else:
                 db_session = raw_sid
                 db_verdict = denialbreaker.check(db_folder, db_session, db_cfg, now=time.time())
-                if db_verdict.refuse or db_verdict.diagnostic == "state-corrupt":
+                if (
+                    db_verdict.refuse
+                    or db_verdict.diagnostic == "state-corrupt"
+                    or (enforce and db_verdict.diagnostic in ("session-invalid", "state-unavailable"))
+                ):
                     reason = db_verdict.message or denialbreaker.TRIP_MESSAGE
                     if db_verdict.diagnostic == "state-corrupt":
                         reason = f"{reason} (state-corrupt)"
+                    elif enforce and db_verdict.diagnostic in ("session-invalid", "state-unavailable"):
+                        reason = (
+                            f"Denial circuit breaker: cannot verify state in enforce mode "
+                            f"({db_verdict.diagnostic}); call refused."
+                        )
                     emit_json(out_stream, {"decision": "deny", "reason": sanitize_reason(reason)})
                     return 0
                 if db_verdict.tripped:
@@ -1486,10 +1520,13 @@ def main(
                     and db_cfg is not None
                     and db_session is not None
                     and requested_name != "safo-guard"
-                    and response.get("decision") == "deny"
-                    and not str(response.get("reason", "")).startswith("safo-agy-hook fail-closed:")
                 ):
-                    denialbreaker.record(db_folder, db_session, "deny", db_cfg, now=time.time(), own=False)
+                    if response.get("decision") == "deny" and not str(response.get("reason", "")).startswith(
+                        "safo-agy-hook fail-closed:"
+                    ):
+                        denialbreaker.record(db_folder, db_session, "deny", db_cfg, now=time.time(), own=False)
+                    elif response.get("decision") == "allow":
+                        denialbreaker.record(db_folder, db_session, "allow", db_cfg, now=time.time(), own=False)
             elif event == "session-start":
                 response = translate_session_start_result(result)
             else:

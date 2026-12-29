@@ -194,6 +194,7 @@ class EventTimeout(TimeoutError):
 
 EXEMPTION_DENIAL = "exemption-write"  # a call that would change the owner's exemptions file (#1084), same shape
 SERVICE_DENIAL = "gemini-deny"  # the diagnostic and decision code of a denial by the model-service rules (#364)
+BREAKER_RESET_DENIAL = "denial-breaker"  # a Bash call trying to reset the denial circuit breaker (#1022/#1303)
 
 
 class GeminiEventDeny(Exception):
@@ -612,6 +613,7 @@ def diagnostic(
     if code in (
         SERVICE_DENIAL,
         EXEMPTION_DENIAL,
+        BREAKER_RESET_DENIAL,
     ):  # a rule hit (#364): a denial in a healthy guard, not a degraded input error
         record = log_record(when, "deny", read_mode(ctx.env), None, False, "healthy", code)
         denial: dict[str, Any] = {
@@ -639,6 +641,33 @@ def diagnostic(
     emit_then_persist(ctx, run, data, folder, record)
 
 
+def _record_denial_breaker_bounded(ctx: LocalContext, run: Run, decision: str, *, before_emit: bool = False) -> bool:
+    """Persist one denialbreaker outcome under a tight bound. Returns True when recorded."""
+    if not run.breaker_session or run.breaker_own or decision not in denialbreaker.DECISIONS:
+        return False
+    db_folder = denialbreaker.state_folder(ctx.env)
+    if db_folder is None:
+        return False
+    db_cfg = denialbreaker.parse_config(ctx.env)
+    now_ts = ctx.now.timestamp()
+
+    def write() -> None:
+        denialbreaker.record(db_folder, run.breaker_session, decision, db_cfg, now_ts, own=False)
+
+    if before_emit:
+        budget = min(io_budget(run), denialbreaker.LOCK_SECONDS)
+        if budget <= 0:
+            return False
+        with contextlib.suppress(Exception):
+            done, _ = run_bounded(write, budget, run, overrun=False)
+            return done
+        return False
+    with contextlib.suppress(Exception):
+        write()
+        return True
+    return False
+
+
 def emit_then_persist(
     ctx: LocalContext,
     run: Run,
@@ -662,6 +691,11 @@ def emit_then_persist(
       that is blocked then can never resume, and none is started after the exit. The append waits no longer than the
       setting and never past `run.hard`. A failed or skipped append leaves a marker that the next guard run reports; it
       can never change or follow the line already written."""
+    decision_val = record.get("decision")
+    pre_recorded_deny = False
+    if decision_val == "deny" and run.breaker_session and not run.breaker_own and not run.overran:
+        # Persist denials before emitting stdout so a rapid next tool call cannot race ahead of the trip state.
+        pre_recorded_deny = _record_denial_breaker_bounded(ctx, run, "deny", before_emit=True)
     if data is not None and not emit(ctx, run, data):
         return
     if run.overran:  # a worker was left running: no more work; the entry ends the process right away
@@ -696,8 +730,11 @@ def emit_then_persist(
                     now_ts = ctx.now.timestamp()
                     if run.breaker_soak:
                         denialbreaker.log_soak(db_folder, run.breaker_session, "would-trip", db_cfg, now_ts)
-                    decision_val = record.get("decision")
-                    if isinstance(decision_val, str) and decision_val in denialbreaker.DECISIONS:
+                    if (
+                        not pre_recorded_deny
+                        and isinstance(decision_val, str)
+                        and decision_val in denialbreaker.DECISIONS
+                    ):
                         denialbreaker.record(db_folder, run.breaker_session, decision_val, db_cfg, now_ts, own=False)
         if after_emit is not None:  # last and optional: the audit writes come first; this never changes the line
             with contextlib.suppress(Exception):
@@ -1727,35 +1764,86 @@ def apply_exemptions(
         )
 
 
+_BREAKER_RESET_CMD = re.compile(
+    r"(?:(?:^|[;&|(\s])(?:[^\s;&|]*[/])?(?:safo|python[0-9.]*)(?:\s+[^\r\n;&|]*)?\s+hooks\s+breaker-reset\b"
+    r"|\bdenialbreaker\s*\.\s*reset\s*\()"
+)
+
+
+def refuse_breaker_reset(payload: Mapping[str, Any]) -> None:
+    """Refuse agent Bash calls attempting to reset the denial circuit breaker."""
+    if payload.get("tool_name") != BASH_TOOL:
+        return
+    tool_input = payload.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str) or not command:
+        return
+    stripped = command.replace("'", "").replace('"', "").replace("\\", "")
+    if _BREAKER_RESET_CMD.search(command) or _BREAKER_RESET_CMD.search(stripped):
+        raise GeminiEventDeny(
+            BREAKER_RESET_DENIAL,
+            "rule denial-breaker: agents cannot reset the denial circuit breaker; wait for a human message",
+        )
+
+
+def _emit_breaker_denial(ctx: LocalContext, run: Run, reason: str) -> bool:
+    run.breaker_own = True
+    run.deny = True
+    verdict = Verdict((dispatch_hooks.DENIAL_BREAKER,), (reason,), "", False, False)
+    when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
+    record = log_record(when, "deny", read_mode(ctx.env), verdict, False, "healthy", "denial-breaker")
+    emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
+    return True
+
+
 def _check_denial_breaker(ctx: LocalContext, run: Run, payload: Mapping[str, Any]) -> bool:
     """Evaluate the denial circuit breaker before running rules. Returns True when the call is refused.
 
-    Report mode never refuses normal denial streaks (logs soak only); enforce mode refuses tripped sessions;
-    corrupt or symlinked state files always fail closed regardless of mode.
+    Report mode never refuses normal denial streaks (logs soak only); enforce mode fails closed on missing/invalid
+    session_id, unavailable state, or tripped sessions; corrupt or symlinked state files always fail closed.
     """
+    db_cfg = denialbreaker.parse_config(ctx.env)
+    enforce = db_cfg.mode == "enforce"
     raw_sid = payload.get("session_id")
-    if not isinstance(raw_sid, str) or not raw_sid.strip():
-        return False
     db_folder = denialbreaker.state_folder(ctx.env)
+    if not isinstance(raw_sid, str) or not raw_sid.strip():
+        if enforce:
+            return _emit_breaker_denial(
+                ctx,
+                run,
+                "Denial circuit breaker: missing or invalid session_id in enforce mode; call refused.",
+            )
+        return False
     if db_folder is None:
+        if enforce:
+            return _emit_breaker_denial(
+                ctx,
+                run,
+                "Denial circuit breaker: state folder unavailable in enforce mode; call refused.",
+            )
         return False
     run.breaker_session = raw_sid
-    db_cfg = denialbreaker.parse_config(ctx.env)
     now_ts = ctx.now.timestamp()
     done, checked = run_bounded(lambda: denialbreaker.check(db_folder, raw_sid, db_cfg, now_ts), io_budget(run), run)
     if not done or checked is None:
+        if enforce:
+            return _emit_breaker_denial(
+                ctx,
+                run,
+                "Denial circuit breaker: state check timed out in enforce mode; call refused.",
+            )
         return False
     if checked.refuse or checked.diagnostic == "state-corrupt":
-        run.breaker_own = True
-        run.deny = True
         reason = checked.message or denialbreaker.TRIP_MESSAGE
         if checked.diagnostic == "state-corrupt":
             reason = f"{reason} (state-corrupt)"
-        verdict = Verdict((dispatch_hooks.DENIAL_BREAKER,), (reason,), "", False, False)
-        when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
-        record = log_record(when, "deny", read_mode(ctx.env), verdict, False, "healthy", "denial-breaker")
-        emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
-        return True
+        return _emit_breaker_denial(ctx, run, reason)
+    if enforce and checked.diagnostic in ("session-invalid", "state-unavailable"):
+        return _emit_breaker_denial(
+            ctx,
+            run,
+            f"Denial circuit breaker: cannot verify state in enforce mode ({checked.diagnostic}); call refused.",
+        )
     if checked.tripped:
         run.breaker_soak = True
         if denialbreaker.explicit_mode(ctx.env) == "report":
@@ -1809,6 +1897,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     tool = payload["tool_name"]
     run.parsed_non_agent = bool(tool) and tool not in AGENT_TOOLS and tool != "SwarmModel"
     refuse_exemption_write(ctx, payload)
+    refuse_breaker_reset(payload)
     if tool in (BASH_TOOL, *AGENT_TOOLS, "SwarmModel") and _check_denial_breaker(ctx, run, payload):
         return
     if payload.get("tool_name") == BASH_TOOL:
@@ -1828,17 +1917,15 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             run.outage_note = quiet_outage_reminder(ctx, args, payload, deadline, run)
             if run.outage_note or run.breaker_note:
                 emit(ctx, run, {"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
-            if run.breaker_soak and run.breaker_session and not run.overran:
+            if run.breaker_session and not run.breaker_own and not run.overran:
                 with contextlib.suppress(Exception):
                     db_folder = denialbreaker.state_folder(ctx.env)
                     if db_folder is not None:
-                        denialbreaker.log_soak(
-                            db_folder,
-                            run.breaker_session,
-                            "would-trip",
-                            denialbreaker.parse_config(ctx.env),
-                            ctx.now.timestamp(),
-                        )
+                        db_cfg = denialbreaker.parse_config(ctx.env)
+                        now_ts = ctx.now.timestamp()
+                        if run.breaker_soak:
+                            denialbreaker.log_soak(db_folder, run.breaker_session, "would-trip", db_cfg, now_ts)
+                        _record_denial_breaker_bounded(ctx, run, "allow", before_emit=True)
         return
     client = payload_client(payload, getattr(args, "host_client", None))
     if client == dispatch_hooks.ANTIGRAVITY_CLIENT and payload["tool_name"] == "SwarmModel":
@@ -1853,19 +1940,11 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         except Exception:
             raise ApprovalUnavailable from None
         if denial is not None:
+            if not run.overran:
+                _record_denial_breaker_bounded(ctx, run, "deny", before_emit=True)
             emit(ctx, run, json.loads(guard_output("deny", denial)))
-            if run.breaker_session and not run.breaker_own and not run.overran:
-                with contextlib.suppress(Exception):
-                    db_folder = denialbreaker.state_folder(ctx.env)
-                    if db_folder is not None:
-                        denialbreaker.record(
-                            db_folder,
-                            run.breaker_session,
-                            "deny",
-                            denialbreaker.parse_config(ctx.env),
-                            ctx.now.timestamp(),
-                            own=False,
-                        )
+        elif not run.overran:
+            _record_denial_breaker_bounded(ctx, run, "allow", before_emit=True)
         return
     if payload.get("tool_name") not in AGENT_TOOLS:
         return
@@ -2878,28 +2957,44 @@ def run_capture_wipe(ctx: LocalContext, args: argparse.Namespace) -> int:
 
 
 def run_breaker_reset(ctx: LocalContext, args: argparse.Namespace) -> int:
-    """Reset the denial circuit breaker for one session (from --session or a UserPromptSubmit hook JSON payload)."""
+    """Reset the denial circuit breaker for one session (interactive TTY --session or UserPromptSubmit hook JSON)."""
     folder = denialbreaker.state_folder(ctx.env)
     if folder is None:
-        return EXIT_OK
+        return 1
     sid = getattr(args, "session", "") or ""
     interactive = bool(sid)
-    if not sid:
+    if interactive:
+        stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+        try:
+            is_tty = bool(stream.isatty())
+        except (AttributeError, OSError, ValueError):
+            is_tty = False
+        if not is_tty:
+            ctx.say("safo hooks breaker-reset: --session requires an interactive terminal")
+            return 1
+    else:
         if terminal_without_event(ctx):
             ctx.say("safo hooks breaker-reset: supply --session SESSION_ID or pipe a UserPromptSubmit JSON event")
-            return EXIT_OK
+            return 1
         try:
             payload = event_input(ctx)
         except Exception:
-            return EXIT_OK
-        raw_sid = payload.get("session_id") or payload.get("conversationId")
+            return 1
+        event_name = payload.get("hook_event_name") or payload.get("hookEventName")
+        if event_name != "UserPromptSubmit":
+            return 1
+        raw_sid = (
+            payload.get("session_id")
+            if payload.get("hook_event_name") == "UserPromptSubmit"
+            else payload.get("conversationId")
+        )
         if not isinstance(raw_sid, str) or not raw_sid.strip():
-            return EXIT_OK
+            return 1
         sid = raw_sid
     diag = denialbreaker.reset(folder, sid)
     if interactive:
         ctx.say(f"denial breaker reset: {diag or 'ok'}")
-    return EXIT_OK
+    return EXIT_OK if not diag else 1
 
 
 ACTIONS: dict[str, Callable[[LocalContext, argparse.Namespace], int]] = {

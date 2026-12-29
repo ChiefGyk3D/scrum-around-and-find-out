@@ -400,9 +400,21 @@ def test_missing_id_and_unrelated_na() -> None:
     ).ok
 
 
-@pytest.mark.parametrize("path", ["src/safo/frameworks.py", "src/safo/rbac.py"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/safo/frameworks.py",
+        "src/safo/rbac.py",
+        "src/safo/guardlog.py",
+        "src/safo/guard.py",
+        "src/safo/guardcapture.py",
+    ],
+)
 def test_policy_surfaces(path: str) -> None:
-    assert {"CIA", "STRIDE", ATTACK} <= set(required_frameworks([path]))
+    req = set(required_frameworks([path]))
+    assert {"CIA", "STRIDE", ATTACK} <= req
+    if "rbac" not in path:
+        assert AGENTIC in req
 
 
 @pytest.mark.parametrize(

@@ -1255,3 +1255,13 @@ def test_stage2_prompt_cli_emits_required_frameworks_including_owasp_agentic(rep
     assert data["docs_only"] is False
     assert "OWASP_AGENTIC" in data["required_frameworks"]
     assert "ASI(?:0[1-9]|10)" in data["prompt"]
+
+
+def test_s1_refuses_open_medium_while_fixed_medium_and_s2_pass() -> None:
+    open_med = TABLE.replace("disposition", "status") + "| f1 | Medium | open |\n" + END
+    with pytest.raises(gate.Refusal):
+        gate.parse_daybreak_report(open_med)
+    fixed_med = TABLE.replace("disposition", "status") + "| f1 | Medium | fixed |\n" + END
+    assert gate.parse_daybreak_report(fixed_med)["open_findings"]["Medium"] == 0
+    s2_med = open_med.replace("Stop rule: S1", "Stop rule: S2")
+    assert gate.parse_daybreak_report(s2_med)["open_findings"]["Medium"] == 1
