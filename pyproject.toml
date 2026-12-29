@@ -8,7 +8,7 @@ name = "safo"
 dynamic = ["version"]
 description = "Scrum Around and Find Out: a GitHub Project defined as code, kept current by an Action."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.13"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "ChiefGyk3D" }]
@@ -69,7 +69,7 @@ where = ["src"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py311"
+target-version = "py313"
 src = ["src", "tests", "packaging"]
 extend-exclude = ["docs/superpowers"]
 
@@ -83,7 +83,7 @@ select = ["E", "F", "B", "I", "UP", "S", "SIM", "RUF"]
 strict = true
 mypy_path = "src:tests:packaging"
 files = ["src", "tests", "packaging"]
-python_version = "3.11"
+python_version = "3.13"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

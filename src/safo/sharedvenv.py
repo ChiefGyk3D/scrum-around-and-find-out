@@ -34,7 +34,7 @@ import tempfile
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import NoReturn, ParamSpec, TypeVar
+from typing import NoReturn
 
 from safo import bounded, output
 
@@ -83,11 +83,7 @@ class Failed(Exception):
     """A build or lock step failed."""
 
 
-_P = ParamSpec("_P")
-_R = TypeVar("_R")
-
-
-def _boundary(func: Callable[_P, _R]) -> Callable[_P, _R]:
+def _boundary[**P, R](func: Callable[P, R]) -> Callable[P, R]:
     """Across a public boundary only fixed errors leave, and never with a cause or a context.
 
     A Refused or Failed is re-raised as a fresh copy of itself (its text is already fixed). A filesystem error becomes a
@@ -96,7 +92,7 @@ def _boundary(func: Callable[_P, _R]) -> Callable[_P, _R]:
     """
 
     @functools.wraps(func)
-    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
         kind: type[Exception] = Failed
         text = ""
         try:

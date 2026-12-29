@@ -42,15 +42,13 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, NamedTuple, TextIO, TypeVar
+from typing import Any, NamedTuple, TextIO
 from urllib.parse import quote, urlsplit
 
 import safo
 from safo import output
 from safo.bounded import MAX_BYTES, loads, read_bounded
 from safo.guardlog import config_dir
-
-T = TypeVar("T")
 
 PROVIDERS = ("codex", "quota", "ollama", "ledger", "copilot")
 EVENT_PROVIDERS = ("codex", "ollama", "ledger", "copilot")
@@ -1363,7 +1361,7 @@ def read_all(env: Mapping[str, str], now: float, cfg: Config, *, only: str = "")
     return out
 
 
-def _safe(call: Callable[[], T], fallback: T) -> T:
+def _safe[T](call: Callable[[], T], fallback: T) -> T:
     try:
         return call()
     except Exception:  # a provider never takes the status line down with it

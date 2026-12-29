@@ -204,7 +204,7 @@ The maintainer runs `--apply`; an agent never does.
 **Since v0.1.0** (needs installing):
 
 ```sh
-pip install .                                  # Python 3.11+, one dependency: PyYAML
+pip install .                                  # Python 3.13+, one dependency: PyYAML
 gh auth refresh -s project
 safo --board board.yaml bootstrap              # create what is missing
 safo --board board.yaml audit                  # 0 clean, 1 drift, 2 cannot tell
