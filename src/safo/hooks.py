@@ -34,8 +34,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from safo import gemini, geminisign, keyapproval, pace, paceroute, tracking
-from safo.agentsfile import CLOUD_DATA_CLASSES, DATA_CLASSES, REPO_SLUG, Agent, AgentsFile, Endpoint, Hooks
+from safo import dlp_policy, gemini, geminisign, keyapproval, pace, paceroute, tracking
+from safo.agentsfile import DATA_CLASSES, REPO_SLUG, Agent, AgentsFile, Endpoint, Hooks
 from safo.bounded import loads
 from safo.cyber_tier import may_use_cyber_tier, names_cyber_tier
 from safo.errors import ConfigError
@@ -536,10 +536,11 @@ def session_message(
     except Exception:
         routing = "ROUTING FAIL: the routing check itself failed to run"
     bound_repo = _canonical_repo(bound_repo)
+    default_unbound = _data_class_label(doc.dlp.default_data_class) if doc is not None else "private"
     policy = (
         f"Repo policy: {bound_repo} (data_class={_data_class_label(_trusted_data_class(doc, bound_repo, None))})"
         if doc is not None and bound_repo
-        else "Repo policy: unbound (fail-closed data_class=private)"
+        else f"Repo policy: unbound (fail-closed data_class={default_unbound})"
     )
     parts = [
         local,
@@ -806,6 +807,8 @@ class Verdict:
     gate_evaluated: bool = False
     outage_exception: bool = False
     read_only_issue_exempt: bool = False
+    dlp_block_rules: tuple[str, ...] = ()
+    dlp_warn_rules: tuple[str, ...] = ()
 
     @property
     def override_digest(self) -> str | None:
@@ -1145,15 +1148,16 @@ def _data_class_label(value: object) -> Literal["public", "internal", "sensitive
 
 
 def _trusted_data_class(doc: AgentsFile, bound_repo: str | None, data_class: str | None) -> str:
-    """Resolve trusted boundary classification; absence or unknown values fail closed to private."""
+    """Resolve trusted boundary classification; absence or unknown values fail closed to default_data_class."""
+    fallback = doc.dlp.default_data_class
     if data_class is not None:
         if type(data_class) is not str:
-            return "private"
+            return fallback
         norm = data_class.strip().lower()
-        return norm if norm in DATA_CLASSES else "private"
+        return norm if norm in DATA_CLASSES else fallback
     if valid_repo := _canonical_repo(bound_repo):
         return doc.repo_setting(valid_repo).data_class
-    return "private"
+    return fallback
 
 
 def _has_private_content(prompt: str, terms: TermsSource, deadline: float | None) -> bool:
@@ -1220,6 +1224,8 @@ def check_dispatch(
     confirmed_outage: bool = False,
     client: str = "claude-code",
     data_class: str | None = None,
+    target_paths: Sequence[str] = (),
+    repo_root: Path | None = None,
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
@@ -1303,20 +1309,56 @@ def check_dispatch(
     note = notes[0].strip(" \t") if len(notes) == 1 else ""
     na, direct = _local_reason(note.lower()) if note.partition(":")[0].isascii() else (False, False)
     bound_repo = _canonical_repo(repo())
+    repo_setting = doc.repo_setting(bound_repo) if bound_repo else None
+    cli_valid = data_class is not None and type(data_class) is str and data_class.strip().lower() in DATA_CLASSES
+    unclassified = (data_class is None and (repo_setting is None or not repo_setting.listed)) or (
+        data_class is not None and not cli_valid
+    )
     trusted_class = _data_class_label(_trusted_data_class(doc, bound_repo, data_class))
-    prompt_local_only = (
-        re.search(
-            r"(?im)^[ \t]*(?:data[-_ ]class|sensitivity|classification)[ \t]*:[ \t]*(?:private|sensitive)\b",
-            prompt,
+    path_result: dlp_policy.PathClassification | None = None
+    if target_paths:
+        path_policy = repo_setting.paths if repo_setting is not None else dlp_policy.PathPolicy()
+        effective_policy = (
+            path_policy
+            if data_class is None and repo_setting is not None and repo_setting.listed
+            else dlp_policy.PathPolicy(path_policy.private_paths, path_policy.sensitive_paths, ())
         )
-        is not None
+        path_result = dlp_policy.classify_paths(trusted_class, effective_policy, target_paths, repo_root=repo_root)
+        effective_class = _data_class_label(path_result.data_class)
+    else:
+        effective_class = trusted_class
+    prompt_downgrade = dlp_policy.prompt_downgrade_class(prompt)
+    if prompt_downgrade is not None:
+        effective_class = _data_class_label(dlp_policy.stricter_class(effective_class, prompt_downgrade))
+    providers = dlp_policy.resolve_dispatch_providers(
+        agents, raw, client, concrete_gemini=_concrete_gemini_model(raw_model)
     )
-    private_content = (
-        trusted_class in CLOUD_DATA_CLASSES and not prompt_local_only and _has_private_content(prompt, terms, deadline)
-    )
-    local_only = trusted_class not in CLOUD_DATA_CLASSES or prompt_local_only or private_content
+    if unclassified or (path_result is not None and not path_result.confined):
+        provider_allowed = False
+    elif providers:
+        provider_allowed = all(
+            doc.dlp.provider_allowed(effective_class, prov, unclassified=False) for prov in providers
+        )
+    else:
+        provider_allowed = doc.dlp.allows_all_providers(effective_class)
+    private_content = provider_allowed and _has_private_content(prompt, terms, deadline)
+    local_only = (not provider_allowed) or private_content
     rules: list[str] = []
     reasons: list[str] = []
+    dlp_block_rules: list[str] = []
+    dlp_warn_rules: list[str] = []
+
+    def _add_policy_rule(rule: str, reason_text: str) -> None:
+        strictness = doc.dlp.strictness_for(effective_class, rule)
+        if strictness == "off" and rule not in dlp_policy.IMMUTABLE_BLOCK_RULES:
+            return
+        rules.append(rule)
+        reasons.append(reason_text)
+        if strictness == "block" and rule not in dlp_policy.IMMUTABLE_BLOCK_RULES:
+            dlp_block_rules.append(rule)
+        elif strictness == "warn" and rule not in dlp_policy.IMMUTABLE_BLOCK_RULES:
+            dlp_warn_rules.append(rule)
+
     # A hand-typed token can approve a resolved agent, but it cannot establish model identity.
     token = bool(agents) and method == "token" and policy_state != "invalid" and hooks.approval_token.lower() in lowered
     if not raw and not unknown:
@@ -1349,19 +1391,34 @@ def check_dispatch(
         # Agent and wrapper dispatches go to external workers, even when the brief names a local step.
         rules.append(LOCAL_ONLY)
         if data_class is None and not bound_repo:
-            cause = "session repo is unbound (SessionStart repo binding missing); fail-closed data_class=private"
-        elif trusted_class not in CLOUD_DATA_CLASSES:
             cause = (
-                f"agents.yaml repos.{bound_repo}.data_class={trusted_class}"
+                "session repo is unbound (SessionStart repo binding missing); "
+                f"fail-closed data_class={doc.dlp.default_data_class}"
+            )
+        elif path_result is not None and not path_result.confined:
+            cause = path_result.reason or "target path failed confinement check; fail-closed sensitive"
+        elif private_content:
+            cause = "private-content/secret-shape check matched"
+        elif prompt_downgrade is not None and (
+            not providers or not all(doc.dlp.provider_allowed(effective_class, p) for p in providers)
+        ):
+            cause = f"prompt header downgraded sensitivity to {effective_class}"
+        elif path_result is not None and path_result.matched_rule in ("private_paths", "sensitive_paths"):
+            cause = f"sub-repo path matched {path_result.matched_rule} ({effective_class})"
+        elif unclassified:
+            cause = (
+                f"agents.yaml repos.{bound_repo} is unlisted; fail-closed data_class={effective_class}"
                 if data_class is None
-                else f"CLI --data-class resolves to {trusted_class}"
+                else f"CLI --data-class is invalid; fail-closed data_class={effective_class}"
             )
         else:
-            cause = (
-                "prompt header downgraded sensitivity"
-                if prompt_local_only
-                else "private-content/secret-shape check matched"
+            prov_label = ",".join(providers) if providers else "unknown"
+            origin = (
+                f"agents.yaml repos.{bound_repo}.data_class={effective_class}"
+                if data_class is None
+                else f"CLI --data-class resolves to {effective_class}"
             )
+            cause = f"{origin} does not allow provider {prov_label}"
         reasons.append(
             f"{cause}. Private, sensitive, or unclassified material must stay local; run llm-local directly. "
             "Classification comes from agents.yaml repos.<owner/repo>.data_class for session hooks or "
@@ -1385,11 +1442,11 @@ def check_dispatch(
     else:
         missing_local = False
     if missing_local and not gui_research:
-        rules.append(NO_LOCAL_STEP)
-        reasons.append(
+        _add_policy_rule(
+            NO_LOCAL_STEP,
             "the brief names no local step or lacks a valid reason for skipping it. "
             "Give one specific reason, such as quality: user-facing copy or mechanical: one-line correction. "
-            "An outage exception requires a confirmed outage and timestamp."
+            "An outage exception requires a confirmed outage and timestamp.",
         )
     read_only_issue_exempt = False
     # A supplied marker anywhere in a research brief must reach the strict tracking parser.
@@ -1421,11 +1478,9 @@ def check_dispatch(
                 read_only_marker=hooks.read_only_issue_marker,
             )
             if broken:
-                rules.append(broken[0])
-                reasons.append("no hidden work: " + broken[1])
+                _add_policy_rule(broken[0], "no hidden work: " + broken[1])
     for rule, why in research_findings(hooks, prompt, tool_input.get("subagent_type")):
-        rules.append(rule)
-        reasons.append(why)
+        _add_policy_rule(rule, why)
     pace_class = None
     pace_mode = None
     pace_route = None
@@ -1443,8 +1498,7 @@ def check_dispatch(
             subagent_type = subagent_type.lower()
         operator_types = frozenset(kind.lower() for kind in hooks.research.search_types)
         for rule, why in paceroute.route_findings(prompt, claude, pace_mode, token, subagent_type, operator_types):
-            rules.append(rule)
-            reasons.append(why)
+            _add_policy_rule(rule, why)
         pace_class = paceroute.parse_class(prompt)
         if pace_class is not None:
             pace_route = pace.route(pace_class, pace_mode)
@@ -1570,6 +1624,8 @@ def check_dispatch(
         True,
         outage_exception,
         read_only_issue_exempt,
+        tuple(dlp_block_rules),
+        tuple(dlp_warn_rules),
     )
 
 
@@ -1628,7 +1684,11 @@ def decide(verdict: Verdict, mode: str) -> str:
         return "allow"
     if any(rule in ALWAYS_BLOCK for rule in rules):
         return "deny"
-    if all(rule in WARN_ONLY for rule in rules):
+    dlp_block = set(verdict.dlp_block_rules)
+    dlp_warn = set(verdict.dlp_warn_rules) - set(ALWAYS_BLOCK) - dlp_block
+    if any(rule in dlp_block for rule in rules):
+        return "deny"
+    if all(rule in WARN_ONLY or rule in dlp_warn for rule in rules):
         return "warn"
     return "deny" if mode == "block" else "warn"
 
