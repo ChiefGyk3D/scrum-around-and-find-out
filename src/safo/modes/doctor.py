@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from safo import prereqs, routing_health, routing_selftest
+from safo import hooks_e2e, prereqs, routing_health, routing_selftest
 from safo.context import LocalContext
 from safo.errors import EXIT_DRIFT, EXIT_OK, ConfigError
 from safo.localfiles import load_agents_for
@@ -21,6 +21,26 @@ from safo.prereqs import Result
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.description = __doc__
+    parser.add_argument(
+        "--hooks-e2e",
+        action="store_true",
+        help="run live end-to-end self-test of installed hook binaries in an isolated temporary directory",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit JSON output (requires --hooks-e2e)",
+    )
+    parser.add_argument(
+        "--command-dir",
+        default=None,
+        help="explicit trusted directory holding installed SAFO hook binaries (requires --hooks-e2e)",
+    )
+    parser.add_argument(
+        "--tools-dir",
+        default=None,
+        help="explicit trusted directory holding optional external parity hook binaries (requires --hooks-e2e)",
+    )
 
 
 def describe(r: Result) -> str:
@@ -48,6 +68,25 @@ def local_configured(ctx: LocalContext) -> bool:
 
 
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
+    if getattr(args, "hooks_e2e", False):
+        report = hooks_e2e.run_e2e(
+            ctx.env,
+            command_dir=getattr(args, "command_dir", None),
+            tools_dir=getattr(args, "tools_dir", None),
+        )
+        if getattr(args, "json", False):
+            for ln in hooks_e2e.format_json(report).splitlines():
+                ctx.say(ln)
+        else:
+            for ln in hooks_e2e.format_text(report):
+                ctx.say(ln)
+        return EXIT_OK if report.ok else EXIT_DRIFT
+    if (
+        getattr(args, "json", False)
+        or getattr(args, "command_dir", None) is not None
+        or getattr(args, "tools_dir", None) is not None
+    ):
+        raise ConfigError("--json, --command-dir, and --tools-dir require --hooks-e2e")
     home_value = ctx.env.get("HOME", "")
     home = Path(home_value) if home_value else None
     results = [prereqs.check_python()]
