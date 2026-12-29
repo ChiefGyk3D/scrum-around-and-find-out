@@ -145,5 +145,7 @@ rows:
   state: 'Built for #1304; unreleased (after v0.2.0)'
 - piece: '`revert-proof` (automated revert-proof verifier that reverts only production files in an isolated throwaway worktree, proves tests fail without the fix, and cleans up unconditionally; see [`docs/revert-proof.md`](docs/revert-proof.md))'
   state: 'Built for #1304; unreleased (after v0.2.0)'
+- piece: '`tools` and `registry` (unified tool-version pins, out-of-band 7-day post-cooldown release cache `safo tools check`, strictly offline advisory `safo tools advisory`, post-upgrade CLI flag contract verifier `safo tools verify`, and 0600 manifest SHA-256 verifier `safo registry verify`; see [`docs/tools.md`](docs/tools.md))'
+  state: 'Built for #1311; unreleased (after v0.2.0)'
 - piece: 'Approval broker design for complete-brief gated model approval'
   state: 'Proposed for #993; not implemented'
