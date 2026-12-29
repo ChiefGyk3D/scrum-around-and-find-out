@@ -13,7 +13,9 @@ import hashlib
 import json
 import os
 import pwd
+import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -265,7 +267,9 @@ def _trusted_path_env(env: Mapping[str, str], *, extra_dirs: Iterable[Path | Non
     for default_entry in os.defpath.split(os.pathsep):
         if default_entry and os.path.isabs(default_entry):
             consider(Path(default_entry))
-    return os.pathsep.join(trusted) if trusted else os.defpath
+    if not trusted:
+        raise ConfigError("no trusted directories available for subprocess PATH")
+    return os.pathsep.join(trusted)
 
 
 def resolve_safo_binary(name: str, env: Mapping[str, str], *, command_dir: Path | None = None) -> str | None:
@@ -374,26 +378,26 @@ def _write_private(path: Path, text: str) -> None:
         os.close(fd)
 
 
-def _cleanup_tempdir(root: Path) -> None:
-    """Unconditionally remove `root`, restoring owner permissions on read-only fixtures first."""
-    if not root.exists():
+def _chmod_owned_dir(path: Path) -> None:
+    try:
+        info = os.lstat(path)
+    except OSError:
         return
-    with contextlib.suppress(OSError):
-        os.chmod(root, 0o700)
-    for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
-        cur_path = Path(current)
+    if stat.S_ISDIR(info.st_mode) and info.st_uid == trust.effective_uid():
         with contextlib.suppress(OSError):
-            os.chmod(cur_path, 0o700)
+            os.chmod(path, 0o700)
+
+
+def _cleanup_tempdir(root: Path) -> None:
+    """Unconditionally remove `root`, restoring owner permissions on directories only (never chmod files)."""
+    if not os.path.lexists(root):
+        return
+    _chmod_owned_dir(root)
+    for current, dirs, _files in os.walk(root, topdown=True, followlinks=False):
+        cur_path = Path(current)
+        _chmod_owned_dir(cur_path)
         for dname in dirs:
-            dpath = cur_path / dname
-            if not dpath.is_symlink():
-                with contextlib.suppress(OSError):
-                    os.chmod(dpath, 0o700)
-        for fname in files:
-            fpath = cur_path / fname
-            if not fpath.is_symlink():
-                with contextlib.suppress(OSError):
-                    os.chmod(fpath, 0o600)
+            _chmod_owned_dir(cur_path / dname)
     shutil.rmtree(root, ignore_errors=True)
 
 
@@ -428,29 +432,25 @@ def _init_git_repo(
     env = _git_env(trusted_path, tmp_sub)
 
     def git(*args: str) -> None:
-        done = run(
-            [
-                git_bin,
-                "-C",
-                str(repo_dir),
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=" + os.devnull,
-                "-c",
-                "protocol.allow=never",
-                *args,
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=False,
-            check=False,
-            timeout=GIT_TIMEOUT_SECONDS,
-            env=env,
-        )
-        if done.returncode != 0:
-            err_text = _decode_bounded(done.stderr)
-            raise OSError(f"git {' '.join(args[:2])} failed (rc={done.returncode}): {_sanitize_excerpt(err_text)}")
+        argv = [
+            git_bin,
+            "-C",
+            str(repo_dir),
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=" + os.devnull,
+            "-c",
+            "protocol.allow=never",
+            *args,
+        ]
+        out = _exec(argv, "", env, repo_dir, run, timeout=GIT_TIMEOUT_SECONDS)
+        if out.timed_out:
+            raise OSError(f"git {' '.join(args[:2])} timed out")
+        if out.exec_error:
+            raise OSError(f"git {' '.join(args[:2])} failed ({out.exec_error})")
+        if out.returncode != 0:
+            raise OSError(f"git {' '.join(args[:2])} failed (rc={out.returncode}): {_sanitize_excerpt(out.stderr)}")
 
     git("-c", "init.defaultBranch=main", "init")
     git("remote", "add", "origin", f"https://github.com/{slug}.git")
@@ -553,6 +553,140 @@ def _decode_bounded(raw: object) -> str:
     return str(raw)[:MAX_CAPTURE_BYTES]
 
 
+def _run_bounded_live(
+    argv: list[str],
+    stdin_bytes: bytes,
+    env: Mapping[str, str],
+    cwd: Path,
+    timeout: float,
+    cap: int = MAX_CAPTURE_BYTES,
+) -> _RunOutput:
+    """Run one child with incrementally bounded stdout/stderr pipes and process-group kill on timeout or cap."""
+    import time
+
+    try:
+        proc = subprocess.Popen(  # noqa: S603 - explicit trusted argv list, no shell
+            argv,
+            stdin=subprocess.PIPE if stdin_bytes else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            close_fds=True,
+            env=dict(env),
+            cwd=str(cwd),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _RunOutput(returncode=None, stdout="", stderr="", exec_error=type(exc).__name__)
+
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    oversize = False
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    out_len = 0
+    err_len = 0
+    in_view = memoryview(stdin_bytes)
+    in_off = 0
+    sel = selectors.DefaultSelector()
+
+    def _close_stream(stream: Any) -> None:
+        if stream is not None:
+            with contextlib.suppress(KeyError, ValueError):
+                sel.unregister(stream)
+            with contextlib.suppress(OSError):
+                stream.close()
+
+    try:
+        if proc.stdin is not None:
+            os.set_blocking(proc.stdin.fileno(), False)
+            sel.register(proc.stdin, selectors.EVENT_WRITE, data="stdin")
+        if proc.stdout is not None:
+            os.set_blocking(proc.stdout.fileno(), False)
+            sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+        if proc.stderr is not None:
+            os.set_blocking(proc.stderr.fileno(), False)
+            sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = sel.select(timeout=remaining)
+            if not events:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                continue
+            for key, _ in events:
+                tag = key.data
+                if tag == "stdin":
+                    try:
+                        written = os.write(key.fd, in_view[in_off:])
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        _close_stream(proc.stdin)
+                        continue
+                    in_off += written
+                    if in_off >= len(stdin_bytes):
+                        _close_stream(proc.stdin)
+                elif tag in ("stdout", "stderr"):
+                    try:
+                        chunk = os.read(key.fd, 65_536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        _close_stream(proc.stdout if tag == "stdout" else proc.stderr)
+                        continue
+                    if not chunk:
+                        _close_stream(proc.stdout if tag == "stdout" else proc.stderr)
+                        continue
+                    if tag == "stdout":
+                        if out_len + len(chunk) > cap:
+                            out_chunks.append(chunk[: max(0, cap - out_len)])
+                            oversize = True
+                            break
+                        out_chunks.append(chunk)
+                        out_len += len(chunk)
+                    else:
+                        if err_len + len(chunk) > cap:
+                            err_chunks.append(chunk[: max(0, cap - err_len)])
+                            oversize = True
+                            break
+                        err_chunks.append(chunk)
+                        err_len += len(chunk)
+            if oversize:
+                break
+
+        rc: int | None = None
+        if not timed_out and not oversize:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                rc = proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+    finally:
+        sel.close()
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        if timed_out or oversize or proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=2.0)
+
+    out_text = b"".join(out_chunks).decode("utf-8", errors="replace")
+    err_text = b"".join(err_chunks).decode("utf-8", errors="replace")
+    if timed_out:
+        return _RunOutput(returncode=None, stdout=out_text, stderr=err_text, timed_out=True)
+    if oversize:
+        return _RunOutput(returncode=None, stdout=out_text, stderr=err_text, exec_error="output exceeded size limit")
+    return _RunOutput(returncode=rc, stdout=out_text, stderr=err_text)
+
+
 def _exec(
     argv: list[str],
     payload_text: str,
@@ -562,6 +696,8 @@ def _exec(
     *,
     timeout: float = CASE_TIMEOUT_SECONDS,
 ) -> _RunOutput:
+    if run is subprocess.run:
+        return _run_bounded_live(argv, payload_text.encode("utf-8"), env, cwd, timeout)
     try:
         done = run(
             argv,

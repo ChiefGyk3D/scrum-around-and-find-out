@@ -521,6 +521,50 @@ def test_doctor_cli_hooks_e2e_text_exit_0(tmp_path: Path, monkeypatch: pytest.Mo
     assert "Hooks E2E: PASS" in out.getvalue()
 
 
+def test_exec_live_oversize_stdout_is_capped_and_killed(tmp_path: Path) -> None:
+    """R2-F1: live execution caps stdout incrementally and kills an oversize child process group."""
+    cap = 1024
+    out = hooks_e2e._run_bounded_live(
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * 65536)"],
+        b"",
+        {"PATH": os.defpath, "LC_ALL": "C"},
+        tmp_path,
+        timeout=5.0,
+        cap=cap,
+    )
+    assert out.returncode is None
+    assert out.exec_error == "output exceeded size limit"
+    assert len(out.stdout) <= cap
+
+
+def test_cleanup_tempdir_preserves_hardlinked_file_mode_and_removes_readonly_tree(tmp_path: Path) -> None:
+    """R2-F2: cleanup restores directory bits only, never chmodding hardlinked live files."""
+    live_file = tmp_path / "live.txt"
+    live_file.write_text("live\n", encoding="utf-8")
+    live_file.chmod(0o644)
+
+    fixture_root = tmp_path / "fixture"
+    ro_dir = fixture_root / "ro-sub"
+    ro_dir.mkdir(parents=True, mode=0o700)
+    ro_file = ro_dir / "locked.txt"
+    ro_file.write_text("locked\n", encoding="utf-8")
+    ro_file.chmod(0o400)
+    os.link(live_file, ro_dir / "alias.txt")
+    ro_dir.chmod(0o500)
+
+    hooks_e2e._cleanup_tempdir(fixture_root)
+    assert not fixture_root.exists()
+    assert live_file.exists()
+    assert stat.S_IMODE(live_file.stat().st_mode) == 0o644
+
+
+def test_trusted_path_env_fails_closed_when_no_dir_is_trusted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2-F3: _trusted_path_env raises ConfigError instead of falling back to unvalidated os.defpath."""
+    monkeypatch.setattr(hooks_e2e, "_trusted_dir_with_ancestors", lambda path: False)
+    with pytest.raises(ConfigError, match="no trusted directories"):
+        hooks_e2e._trusted_path_env({"PATH": str(tmp_path)})
+
+
 def test_live_installed_hooks_e2e() -> None:
     """Real end-to-end execution against the installed SAFO hook binaries in this Python environment."""
     if os.stat("/").st_uid not in (0, os.geteuid()):
