@@ -26,6 +26,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import stat
 import time
 from collections.abc import Callable, Mapping
@@ -2206,10 +2207,6 @@ def _loose_command(command: str) -> str:
     return re.sub(r"/(?:\.?/)+", "/", loose)
 
 
-_LINK_CMD = re.compile(
-    r"(?<![\w.-])(?:ln|link|symlink|mv|rename|install|tar|bsdtar|cpio|pax|unzip|rsync|mount|git)(?![\w-])"
-    r"|(?<![\w.-])cp\b[^\n;|&]*\s-"
-)
 # Strictly literal, single-token paths under `/tmp/<subdir>/...` with no parent traversal, expansions, quotes or globs.
 _ISOLATED_TMP_TOKEN = re.compile(
     r"(?P<prefix>(?:^|[\s;&|<>()=]))"
@@ -2218,10 +2215,20 @@ _ISOLATED_TMP_TOKEN = re.compile(
     r"(?P=q)"
     r"(?=$|[\s;&|<>()])"
 )
-
-
 _TMP_ROOT = "/tmp"  # noqa: S108 - static path prefix check only, never opens or creates temp files
 _TMP_PREFIX = f"{_TMP_ROOT}/"
+_TMP_SUBPATH_RE = re.compile(rf"{_TMP_PREFIX}[A-Za-z0-9._-]+/[A-Za-z0-9._/@:+-]+")
+_REL_PATH_RE = re.compile(r"[A-Za-z0-9._/@:+-]+")
+_PYTEST_K_EXPR_RE = re.compile(r"[A-Za-z0-9_]+")
+_CAT_TMP_REDIR_RE = re.compile(
+    rf"cat[ \t]+>>?[ \t]+(?P<q>['\"]?)(?P<path>{_TMP_PREFIX}[A-Za-z0-9._-]+/[A-Za-z0-9._/@:+-]+)(?P=q)"
+)
+_TMP_FORBIDDEN_CHARS = frozenset("\n\r\\$`|()<*?[]{}!~#")
+_TMP_ALLOWED_CMDS = frozenset({"mkdir", "rm", "cd", "ls", "cat", "cp", "python3", "pytest"})
+_TMP_RM_FLAGS = frozenset({"-f", "-r", "-rf", "-fr"})
+_TMP_LS_FLAGS = frozenset({"-a", "-l", "-la", "-al", "-1"})
+_TMP_STRAY_AMP = re.compile(r"(?<!&)&(?!&)|&&&|;;")
+_TMP_SEG_SEP = re.compile(r"&&|;")
 
 
 def _path_under_tmp(path: Path | str) -> bool:
@@ -2275,15 +2282,160 @@ def _existing_tmp_components_safe(parts: list[str], tmp_real: str) -> bool:
     return True
 
 
-def _mask_isolated_tmp_paths(command: str) -> str:
+def _is_literal_tmp_subpath(token: str, tmp_real: str) -> bool:
+    """True only for a literal `/tmp/<subdir>/...` path without `..` and with symlink/hardlink-free prefixes."""
+    if _TMP_SUBPATH_RE.fullmatch(token) is None:
+        return False
+    parts = token.split("/")
+    if len(parts) < 4 or any(part in ("", ".", "..") for part in parts[2:]):
+        return False
+    return _existing_tmp_components_safe(parts, tmp_real)
+
+
+def _is_safe_rel_path(token: str) -> bool:
+    """True only for a safe repo-relative path (no leading `-`/`/`/`~`, no `..`, no symlinks or hard links on disk)."""
+    if not token or token[0] in ("-", "/", "~") or _REL_PATH_RE.fullmatch(token) is None:
+        return False
+    parts = token.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    try:
+        cwd_real = os.path.realpath(".")
+    except (OSError, ValueError):
+        return False
+    cwd_prefix = cwd_real.rstrip("/") + "/"
+    current = Path(".")
+    for idx, part in enumerate(parts):
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError):
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            return False
+        is_last = idx == len(parts) - 1
+        if stat.S_ISREG(st.st_mode):
+            if st.st_nlink != 1:
+                return False
+        elif stat.S_ISDIR(st.st_mode):
+            if is_last:
+                return False
+        else:
+            return False
+        try:
+            resolved = os.path.realpath(current)
+        except (OSError, ValueError):
+            return False
+        if not resolved.startswith(cwd_prefix):
+            return False
+    return True
+
+
+def _parse_plain_tmp_segment(seg: str) -> list[str] | None:
+    """Split a non-redirecting segment into tokens, rejecting quoted command words or quote-spliced arguments."""
+    raw_tokens = seg.split()
+    if not raw_tokens or raw_tokens[0] not in _TMP_ALLOWED_CMDS:
+        return None
+    unwrapped: list[str] = [raw_tokens[0]]
+    for raw in raw_tokens[1:]:
+        if len(raw) >= 2 and raw[0] in ("'", '"') and raw[-1] == raw[0]:
+            inner = raw[1:-1]
+            if "'" in inner or '"' in inner or not inner:
+                return None
+            unwrapped.append(inner)
+        elif "'" in raw or '"' in raw:
+            return None
+        else:
+            unwrapped.append(raw)
+    try:
+        parsed = shlex.split(seg, posix=True)
+    except ValueError:
+        return None
+    return parsed if parsed == unwrapped else None
+
+
+def _tmp_segment_allowed(seg: str, tmp_real: str, changed_dir: bool) -> tuple[bool, bool]:
+    """Validate one segment against the closed `/tmp` test-copy allowlist. Returns `(allowed, changed_dir)`."""
+    if ">" in seg:
+        match = _CAT_TMP_REDIR_RE.fullmatch(seg)
+        if match is None:
+            return False, changed_dir
+        return _is_literal_tmp_subpath(match.group("path"), tmp_real), changed_dir
+    tokens = _parse_plain_tmp_segment(seg)
+    if tokens is None:
+        return False, changed_dir
+    cmd, args = tokens[0], tokens[1:]
+    if cmd == "mkdir":
+        paths = [a for a in args if a != "-p"]
+        return bool(paths) and all(_is_literal_tmp_subpath(a, tmp_real) for a in paths), changed_dir
+    if cmd == "rm":
+        paths = [a for a in args if a not in _TMP_RM_FLAGS]
+        return bool(paths) and all(_is_literal_tmp_subpath(a, tmp_real) for a in paths), changed_dir
+    if cmd == "cd":
+        if len(args) != 1 or not _is_literal_tmp_subpath(args[0], tmp_real):
+            return False, changed_dir
+        return True, True
+    if cmd == "ls":
+        return all(a in _TMP_LS_FLAGS or _is_literal_tmp_subpath(a, tmp_real) for a in args), changed_dir
+    if cmd == "cat":
+        return bool(args) and all(_is_literal_tmp_subpath(a, tmp_real) for a in args), changed_dir
+    if cmd == "cp":
+        if len(args) != 2 or any(a.startswith("-") for a in args):
+            return False, changed_dir
+        src, dst = args
+        if not _is_literal_tmp_subpath(dst, tmp_real):
+            return False, changed_dir
+        src_ok = _is_literal_tmp_subpath(src, tmp_real) or (not changed_dir and _is_safe_rel_path(src))
+        return src_ok, changed_dir
+    if cmd == "python3":
+        if changed_dir or not args or not args[0].endswith(".py") or not _is_safe_rel_path(args[0]):
+            return False, changed_dir
+        return all(_is_literal_tmp_subpath(a, tmp_real) for a in args[1:]), changed_dir
+    if cmd == "pytest":
+        if changed_dir or not args or not args[0].endswith(".py") or not _is_safe_rel_path(args[0]):
+            return False, changed_dir
+        idx = 1
+        while idx < len(args):
+            arg = args[idx]
+            if arg in ("-q", "-v"):
+                idx += 1
+            elif arg == "-k":
+                if idx + 1 >= len(args) or _PYTEST_K_EXPR_RE.fullmatch(args[idx + 1]) is None:
+                    return False, changed_dir
+                idx += 2
+            elif _is_literal_tmp_subpath(arg, tmp_real):
+                idx += 1
+            else:
+                return False, changed_dir
+        return True, changed_dir
+    return False, changed_dir
+
+
+def _tmp_mask_command_allowed(command: str, tmp_real: str) -> bool:
+    """Closed single-line allowlist for `/tmp` test-copy masking. Rejects line continuations, escapes,
+    expansions, pipes, subshells, globs, and any command or argument outside the strict per-segment allowlist."""
+    if not command or any(ch in _TMP_FORBIDDEN_CHARS for ch in command):
+        return False
+    if _TMP_STRAY_AMP.search(command) is not None:
+        return False
+    segments = [seg.strip() for seg in _TMP_SEG_SEP.split(command)]
+    if not segments or any(not seg for seg in segments):
+        return False
+    changed_dir = False
+    for seg in segments:
+        ok, changed_dir = _tmp_segment_allowed(seg, tmp_real, changed_dir)
+        if not ok:
+            return False
+    return True
+
+
+def _mask_isolated_tmp_paths(command: str, tmp_real: str) -> str:
     """Replace literal `/tmp/<subdir>/...` tokens (no `..`, no expansions, no globs, no on-disk symlinks) with a
     neutral placeholder so unit/runtime tests exercising temporary copies under `/tmp` do not trip protected-name or
     `.config/safo` checks while real config paths, `XDG_CONFIG_HOME`, `SAFO_EXEMPTIONS`, symlinks, and traversals
     remain untouched."""
-    try:
-        tmp_real = os.path.realpath(_TMP_ROOT)
-    except (OSError, ValueError):
-        return command
 
     def replace(match: re.Match[str]) -> str:
         path = match.group("path")
@@ -2307,13 +2459,13 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
         return True
     if "exempt" in raw_squeezed and _INTERPRETER_CODE.search(raw_loose):
         return True
-    if (
-        "$" not in command
-        and "`" not in command
-        and _tmp_isolation_safe(files, folder, home)
-        and _LINK_CMD.search(raw_loose) is None
-    ):
-        command = _mask_isolated_tmp_paths(command)
+    if _tmp_isolation_safe(files, folder, home):
+        try:
+            tmp_real = os.path.realpath(_TMP_ROOT)
+        except (OSError, ValueError):
+            tmp_real = ""
+        if tmp_real and _tmp_mask_command_allowed(command, tmp_real):
+            command = _mask_isolated_tmp_paths(command, tmp_real)
     loose = _loose_command(command)
     squeezed = _CONCAT.sub("", loose)
     words = {"XDG_CONFIG_HOME", ENV_PATH, *_PROTECTED_NAMES}

@@ -1971,6 +1971,9 @@ def test_1298_isolated_tmp_test_copies_are_allowed(command: str) -> None:
         "cp -s ~/.config /tmp/x/c && truncate -s 0 /tmp/x/c/safo/exemptions.yaml",
         "cp -as /foo /tmp/x/c && rm /tmp/x/c/safo/exemptions.yaml",
         "cp -a /var/tmp/cfg-link /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
+        "cp \\\n -a /var/tmp/cfg-link /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
+        "c\\p -a /var/tmp/cfg-link /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
+        "cp /var/tmp/cfg-link /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
         "cp -P /var/tmp/cfg-link /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
         "cp -R /var/tmp/dir /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
         "cp --symbolic-link /foo /tmp/x/c && rm /tmp/x/c/safo/exemptions.yaml",
@@ -1980,6 +1983,7 @@ def test_1298_isolated_tmp_test_copies_are_allowed(command: str) -> None:
         "git clone /var/tmp/repo /tmp/x && rm /tmp/x/.config/safo/exemptions.yaml",
         "rm /tmp/test-123/exempt'ions'.state",
         "cd /tmp/test-123 && rm exemptions.state",
+        "cd /tmp/test-123 && cp agents.yaml /tmp/test-123/exemptions.yaml",
         "python3 -c 'import os; os.unlink(\"/tmp/test-123/exemptions.state\")'",
         "rm /tmp/exemptions.state",
     ],
@@ -2006,6 +2010,7 @@ def test_1298_tmp_narrowing_refuses_preexisting_symlink_and_hardlink_under_tmp()
         other = Path(d) / "alias"
         os.link(hardlinked, other)
         assert exemptions.writes_exemptions(call("Bash", command=f"echo evil > {hardlinked}"), HOME)
+        assert exemptions.writes_exemptions(call("Bash", command=f"cat > {hardlinked}"), HOME)
         assert exemptions.writes_exemptions(call("Bash", command=f"rm {hardlinked}"), HOME)
 
 
