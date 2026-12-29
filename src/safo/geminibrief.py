@@ -1041,7 +1041,12 @@ def _safe_metadata_py_body(body: str, tick: Callable[[], None]) -> bool:
     if not (meta_aliases or unaliased_meta or from_locals) or not non_imports:
         return False
     allowed_calls = _BM_METADATA_SAFE_CALLS | from_locals
-    forbidden_lhs = allowed_calls | frozenset(meta_aliases) | frozenset({"importlib", "json"})
+    forbidden_lhs = (
+        allowed_calls
+        | frozenset(meta_aliases)
+        | frozenset({"importlib", "json", "direct_url", "top_level"})
+        | _BM_METADATA_SAFE_FILES
+    )
     alias_uses = {alias: 0 for alias in meta_aliases}
     from_uses = {local: 0 for local in from_locals}
     unaliased_uses = 0

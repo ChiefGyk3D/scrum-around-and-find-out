@@ -156,6 +156,10 @@ def test_metadata_inspection(command: str) -> None:
             "print(d.read_text('../../../../etc/passwd'))\""
         ),
         "python -c \"import importlib.metadata as m; d = m.distribution('safo'); print(d.read_text('/etc/passwd'))\"",
+        (
+            "python -c \"import importlib.metadata as m; d = m.distribution('safo'); "
+            "record = str('/etc/passwd'); print(d.read_text(record))\""
+        ),
     ],
 )
 def test_metadata_dynamic_load_and_reflection_denied(command: str) -> None:
