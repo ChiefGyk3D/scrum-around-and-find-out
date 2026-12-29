@@ -1504,10 +1504,15 @@ def _is_public_global_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) ->
     )
 
 
-def _is_allowed_fetch_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool) -> bool:
+def _is_loopback_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """True only for loopback addresses (unwrapping IPv4-mapped IPv6)."""
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
-    if allow_loopback and addr.is_loopback:
+    return bool(addr.is_loopback)
+
+
+def _is_allowed_fetch_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool) -> bool:
+    if allow_loopback and _is_loopback_ip(addr):
         return True
     return _is_public_global_ip(addr)
 
@@ -1606,55 +1611,89 @@ def _read_http_body_bounded(
     return b"".join(chunks)
 
 
+def _connect_pinned_with_policy(
+    conn: netguard._Deadline,
+    address: tuple[str, int],
+    timeout: float | None,
+    source: Any,
+    *,
+    is_allowed: Callable[[ipaddress.IPv4Address | ipaddress.IPv6Address], bool],
+    blocked_message: str,
+) -> Any:
+    """Resolve once, verify every resolved IP against `is_allowed`, and connect within `conn`'s deadline."""
+    import socket as _socket
+
+    host, port = address
+    addresses = netguard.validated_addresses(
+        host,
+        port,
+        local_only=False,
+        timeout=timeout,
+        deadline=conn._deadline,
+        clock=conn._clock,
+        expired=conn._expired,
+    )
+    for addr_str in addresses:
+        addr = ipaddress.ip_address(addr_str)
+        if not is_allowed(addr):
+            raise netguard.BlockedDestinationError(blocked_message)
+    last: OSError | None = None
+    for ip_str in addresses:
+        attempt = timeout
+        if conn._deadline is not None:
+            left = conn._deadline - conn._clock()
+            if left <= 0 or (conn._expired is not None and conn._expired()):
+                raise TimeoutError("the connect deadline passed")
+            attempt = left if timeout is None else min(timeout, left)
+        try:
+            sock = _socket.create_connection((ip_str, port), attempt, source)
+        except OSError as err:
+            last = err
+            continue
+        if conn._deadline is not None:
+            left = conn._deadline - conn._clock()
+            if left <= 0 or (conn._expired is not None and conn._expired()):
+                sock.close()
+                raise TimeoutError("the connect deadline passed")
+            sock.settimeout(left if timeout is None else min(timeout, left))
+        return sock
+    raise last or netguard.BlockedDestinationError("destination did not resolve")
+
+
 class _PublicPinnedHTTPSConnection(netguard.PinnedHTTPSConnection):
     """Single-resolution HTTPS connection that enforces globally routable public IPs without a second DNS lookup."""
 
     _allow_loopback: bool = False
 
     def _connect_pinned(self, address: tuple[str, int], timeout: float | None = None, source: Any = None) -> Any:
-        import socket as _socket
-
-        host, port = address
-        addresses = netguard.validated_addresses(
-            host,
-            port,
-            local_only=False,
-            timeout=timeout,
-            deadline=self._deadline,
-            clock=self._clock,
-            expired=self._expired,
+        return _connect_pinned_with_policy(
+            self,
+            address,
+            timeout,
+            source,
+            is_allowed=lambda addr: _is_allowed_fetch_ip(addr, allow_loopback=self._allow_loopback),
+            blocked_message="upstream hostname resolved to a non-public address",
         )
-        for addr_str in addresses:
-            addr = ipaddress.ip_address(addr_str)
-            if not _is_allowed_fetch_ip(addr, allow_loopback=self._allow_loopback):
-                raise netguard.BlockedDestinationError("upstream hostname resolved to a non-public address")
-        last: OSError | None = None
-        for ip_str in addresses:
-            attempt = timeout
-            if self._deadline is not None:
-                left = self._deadline - self._clock()
-                if left <= 0 or (self._expired is not None and self._expired()):
-                    raise TimeoutError("the connect deadline passed")
-                attempt = left if timeout is None else min(timeout, left)
-            try:
-                sock = _socket.create_connection((ip_str, port), attempt, source)
-            except OSError as err:
-                last = err
-                continue
-            if self._deadline is not None:
-                left = self._deadline - self._clock()
-                if left <= 0 or (self._expired is not None and self._expired()):
-                    sock.close()
-                    raise TimeoutError("the connect deadline passed")
-                sock.settimeout(left if timeout is None else min(timeout, left))
-            return sock
-        raise last or netguard.BlockedDestinationError("destination did not resolve")
 
 
 class _LoopbackAwarePinnedHTTPSConnection(_PublicPinnedHTTPSConnection):
     """Test-only HTTPS connection allowing globally routable public IPs or loopback (still blocking RFC1918/CGNAT)."""
 
     _allow_loopback: bool = True
+
+
+class _LoopbackOnlyPinnedHTTPConnection(netguard.PinnedHTTPConnection):
+    """Test-only plain HTTP connection requiring every resolved IP to be strictly loopback."""
+
+    def _connect_pinned(self, address: tuple[str, int], timeout: float | None = None, source: Any = None) -> Any:
+        return _connect_pinned_with_policy(
+            self,
+            address,
+            timeout,
+            source,
+            is_allowed=_is_loopback_ip,
+            blocked_message="loopback HTTP hostname resolved to a non-loopback address",
+        )
 
 
 def fetch_json_safe(
@@ -1707,7 +1746,7 @@ def fetch_json_safe(
             pinned_https.bind_deadline(deadline)
             conn = pinned_https
         else:
-            pinned_http = netguard.PinnedHTTPConnection(host, port, timeout=remaining)
+            pinned_http = _LoopbackOnlyPinnedHTTPConnection(host, port, timeout=remaining)
             pinned_http.bind_deadline(deadline)
             conn = pinned_http
 

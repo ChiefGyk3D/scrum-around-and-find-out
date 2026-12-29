@@ -37,9 +37,10 @@ Security controls on `safo tools check`:
 
 ### `safo tools advisory` (strictly offline fast path)
 
-Standalone offline advisory CLI (`safo tools advisory`) built as the zero-network fast path for `SessionStart`,
-worker launchers, and `safo doctor` (automatic callouts from `hooks.py` / `doctor.py` / worker launchers are wired
-separately): zero network calls, zero subprocesses, and zero disk writes. It reads only the local manifest (if present)
+Standalone offline advisory CLI (`safo tools advisory`) designed as a zero-network fast path: zero network calls, zero
+subprocesses, and zero disk writes. Automatic callouts from `SessionStart` (`hooks.py`), `safo doctor` (`doctor.py`),
+and worker launchers (`safo-codex-run`, `safo-agy-run`) are not yet wired and will follow in a separate integration
+change. It reads only the local manifest (if present)
 and the `0600` cache file, verifying cached binary `mtime` and size via `lstat` so stale advisories are suppressed when
 a binary changed on disk.
 

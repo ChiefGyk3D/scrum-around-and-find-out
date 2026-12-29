@@ -1492,3 +1492,24 @@ def test_custom_json_url_rejects_query_and_fragment_to_prevent_secret_leak(tmp_p
         direct = UpstreamSource(kind="custom_json", url=bad_url)
         with pytest.raises(ConfigError, match="query string or fragment"):
             direct.target_url()
+
+
+def test_loopback_http_blocks_non_loopback_dns_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    """5088908741 regression: allow_loopback plain HTTP rejects localhost resolving to non-loopback IPs."""
+    for ip_addr in ("10.0.0.5", "100.64.0.1", "93.184.216.34", "::ffff:10.0.0.5"):
+        family = socket.AF_INET6 if ":" in ip_addr else socket.AF_INET
+
+        def fake_resolver(
+            host: str,
+            port: int,
+            *args: Any,
+            _ip: str = ip_addr,
+            _fam: int = family,
+            **kwargs: Any,
+        ) -> list[Any]:
+            sockaddr = (_ip, port, 0, 0) if _fam == socket.AF_INET6 else (_ip, port)
+            return [(_fam, socket.SOCK_STREAM, 6, "", sockaddr)]
+
+        monkeypatch.setattr(netguard, "resolver", fake_resolver)
+        with pytest.raises(ToolsRegistryError, match=r"non-loopback|upstream fetch failed"):
+            fetch_json_safe("http://localhost:8080/release.json", timeout=2.0, allow_loopback=True)
