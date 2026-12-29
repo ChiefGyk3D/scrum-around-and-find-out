@@ -170,10 +170,9 @@ Security invariants enforced in schema validation and at runtime:
   `public_paths` fail closed to `sensitive`, and `public_paths` relaxation requires an existing single-link regular
   file (directories and non-existent paths never relax the repo default). Precedence is always `sensitive_paths` >
   `private_paths` > `public_paths` (with `repo_root` verification) > repo default, and prompt headers only downgrade trust.
-  When a repository configures `sensitive_paths` or `private_paths` and a caller either omits `target_paths`
-  (including live Agent/Task hook dispatches) or supplies `target_paths` without a verified `repo_root`, the guard
-  fails closed rather than falling back to `public`/`internal`; with `repo_root`, symlinks, multi-link hardlinks, and
-  directory targets under tightening path policies also fail closed.
+  When a repository configures `sensitive_paths` or `private_paths`, any dispatch that omits `target_paths` (including
+  live Agent/Task hook dispatches) or omits `repo_root` fails closed upfront before glob matching; with `repo_root`,
+  symlinks, multi-link hardlinks, special files, and directory targets all fail closed upfront to `sensitive`.
 - **Hardware-agnostic 6-state classifier**: Optional model-backed classifiers report one of `disabled`,
   `unconfigured`, `ready`, `busy`, `unavailable`, or `unknown`, and follow `on_unavailable` without ever weakening
   cloud provider restrictions.

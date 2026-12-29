@@ -682,16 +682,17 @@ def test_daybreak_r2_1_tightening_paths_fail_closed_without_repo_root_and_block_
         repos={"acme/pub": {"stage": "development", "data_class": "public", "sensitive_paths": ["ops/**"]}},
     )
 
-    # 1. repo_root=None fails closed even when target_paths does not lexically match and private allows claude
-    no_root_priv = hooks.check_dispatch(
-        doc_priv,
-        {"model": "sonnet", "prompt": CLEAN_PROMPT},
-        True,
-        repo=lambda: "acme/pub",
-        target_paths=["src/link"],
-        repo_root=None,
-    )
-    assert hooks.LOCAL_ONLY in no_root_priv.rules and hooks.decide(no_root_priv, "warn") == "deny"
+    # 1. repo_root=None fails closed upfront even on a private_paths match when private allows claude
+    for rel_target in ("src/link", "ops/secret.md"):
+        no_root_priv = hooks.check_dispatch(
+            doc_priv,
+            {"model": "sonnet", "prompt": CLEAN_PROMPT},
+            True,
+            repo=lambda: "acme/pub",
+            target_paths=[rel_target],
+            repo_root=None,
+        )
+        assert hooks.LOCAL_ONLY in no_root_priv.rules and hooks.decide(no_root_priv, "warn") == "deny", rel_target
 
     no_root_sens = hooks.check_dispatch(
         doc_sens,
@@ -703,8 +704,8 @@ def test_daybreak_r2_1_tightening_paths_fail_closed_without_repo_root_and_block_
     )
     assert hooks.LOCAL_ONLY in no_root_sens.rules and hooks.decide(no_root_sens, "warn") == "deny"
 
-    # 2. With repo_root: symlink, hardlink alias to ops/secret.md, and directory target all fail closed
-    for hostile in ("src/link", "src/alias.py", "src"):
+    # 2. With repo_root: symlink, hardlink alias to ops/secret.md, and directory targets (src, ops) all fail closed
+    for hostile in ("src/link", "src/alias.py", "src", "ops"):
         blocked = hooks.check_dispatch(
             doc_priv,
             {"model": "sonnet", "prompt": CLEAN_PROMPT},

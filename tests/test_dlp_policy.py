@@ -361,16 +361,22 @@ def test_path_classification_precedence_and_confinement(tmp_path: Path) -> None:
     mixed = dlp_policy.classify_paths("private", policy, ["assets/public/banner.png", "ops/notes.md"], repo_root=repo)
     assert mixed.data_class == "private" and mixed.confined is True
 
-    # Without repo_root, sensitive_paths fails closed even on a private_paths match; priv_only still downgrades
+    # Without repo_root, any tightening path policy fails closed upfront (confined=False) before glob matching
     sens_unverified = dlp_policy.classify_path("public", policy, "ops/notes.md", repo_root=None)
     assert sens_unverified.data_class == "sensitive" and sens_unverified.confined is False
     unverified = dlp_policy.classify_path("public", policy, "src/link", repo_root=None)
     assert unverified.data_class == "sensitive" and unverified.confined is False
     priv_only = dlp_policy.PathPolicy(private_paths=("ops/**",))
     down = dlp_policy.classify_path("public", priv_only, "ops/notes.md", repo_root=None)
-    assert down.data_class == "private" and down.matched_rule == "private_paths"
+    assert down.data_class == "private" and down.confined is False and down.matched_rule == "unverified-private_paths"
     unverified_priv = dlp_policy.classify_path("public", priv_only, "src/link", repo_root=None)
     assert unverified_priv.data_class == "private" and unverified_priv.confined is False
+    # With repo_root, matching regular file downgrades cleanly while directory "ops" fails closed upfront
+    down_verified = dlp_policy.classify_path("public", priv_only, "ops/notes.md", repo_root=repo)
+    assert down_verified.data_class == "private" and down_verified.confined is True
+    assert down_verified.matched_rule == "private_paths"
+    ops_dir = dlp_policy.classify_path("public", priv_only, "ops", repo_root=repo)
+    assert ops_dir.data_class == "sensitive" and ops_dir.confined is False
 
 
 def test_path_confinement_blocks_symlinks_hardlinks_fifos_and_traversal(tmp_path: Path) -> None:
