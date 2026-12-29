@@ -133,7 +133,7 @@ rows:
   state: 'Built for #851, #1226, #1246; merged on `main` and unreleased (after v0.2.0)'
 - piece: 'Pluggable `llama.cpp` and `llama-swap` local LLM backends and local-first `data_class` dispatch boundary (see [`docs/local-llm.md`](docs/local-llm.md) and [`docs/configuration.md`](docs/configuration.md))'
   state: 'Built for #1176, #1244, #1276, #1278; merged on `main` and unreleased (after v0.2.0)'
-- piece: 'SubQ public-only paid overflow client and live context-rot SessionStart/Stop monitor (see [`docs/overflow-subq.md`](docs/overflow-subq.md))'
+- piece: 'SubQ public-only overflow client and live context-rot SessionStart/Stop monitor (see [`docs/overflow-subq.md`](docs/overflow-subq.md))'
   state: 'Built for #1175, #1179; merged on `main` and unreleased (after v0.2.0)'
 - piece: '`kvm-stage` (toggleable KVM staging directory manager with fail-closed `lstat` verification, 0600 state file, copy-paste sudo output by default, and SessionStart reminder)'
   state: 'Built for #1285; merged on `main` and unreleased (after v0.2.0)'

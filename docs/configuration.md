@@ -27,7 +27,8 @@ enforcement, and [Roadmap](roadmap.md) for planned configuration and DLP enhance
 ## Repository metadata (`repos` in `agents.yaml` and `agents.local.yaml`)
 
 Real repository entries live in the private `~/.config/safo/agents.local.yaml` (never committed to the public
-repository). Each entry under `repos:` accepts four optional keys:
+repository). Each entry under `repos:` requires `stage` and accepts three optional keys (`data_class`, `gate`,
+and `gate_app_id`):
 
 ```yaml
 repos:
@@ -63,7 +64,7 @@ guard mode (both `warn` and `block`):
    - For session hooks (`safo-guard` / `safo-agy-hook`), classification comes from `repos:<owner/repo>.data_class`
      in the merged `agents.yaml` + `agents.local.yaml`, keyed by the repository bound at `SessionStart`.
    - For headless CLI wrappers (`safo-codex-run`, `safo-agy-run`, `safo-claude-run`, `safo dispatch-check`),
-     classification comes from an explicit `--data-class` flag (or the bound repository when omitted).
+     classification comes from an explicit `--data-class` flag (defaulting fail-closed to `private` when omitted).
    - If the session repository is unbound, unlisted, or invalid, classification fails closed to `private`.
 2. **Coarse cloud gate (`CLOUD_DATA_CLASSES`):**
    - Only `public` and `internal` allow dispatch to external cloud workers.
