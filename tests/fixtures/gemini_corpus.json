@@ -1224,6 +1224,13 @@
    "expect": "deny",
    "why": "rebinding an allowlisted callable to help() for pydoc dynamic import stays blocked (#1293, I3-1)",
    "text": "python -c \"import importlib.metadata as m; print(m.version('safo')); print = help; print('safo.' 'bro' 'ker.' 'cli' 'ent')\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-unhinted-entrypoint",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "unhinted importlib.metadata EntryPoint.load() without literal safo stays blocked (#1293, R3-1)",
+   "text": "python -c \"import importlib.metadata as m; m.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), group='x').load()()\""
   }
  ]
 }

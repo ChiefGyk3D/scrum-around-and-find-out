@@ -755,12 +755,19 @@ _BM_SCRIPT = re.compile(_BM_PY + _BM_OPTS + r"\s+\S*safo/broker/client\.py")
 _BM_LOCAL = re.compile(_BM_PY + _BM_OPTS + r"\s+(?:\S*/)?client\.py")  # a script named client.py, run beside the broker
 _BM_ANY_M = re.compile(r"(?<![\w-])-[a-ln-z]*+m ?=? ?(?:\w+\.)*client(?![\w.-])")  # -m whose last part is client
 _BM_DYNAMIC = re.compile(
-    # Package metadata reads are distinct from dynamic imports.
-    # Only exempt that occurrence when `_is_safe_metadata_inspection` verifies the closed single-line allowlist.
+    # Exclude `importlib.metadata` from the broad `importlib` match here; `broker_module_route` validates
+    # `importlib.metadata` via `_is_safe_metadata_inspection` when `safo` is named and blocks `importlib.metadata`
+    # entry-point loading via `_has_metadata_entrypoint_load` even without a literal `safo`.
     r"runpy|importlib(?!\.metadata\b)"
     r"|__import__|import_module|run_module|run_path|(?<![\w-])(?:exec|eval)\s*\("
 )
 _BM_METADATA_RE = re.compile(r"(?<![\w.-])importlib\.metadata(?![\w-])")
+_BM_METADATA_EP_RE = re.compile(r"(?<![a-z0-9-])entry_?points?(?![a-z0-9-])")
+_BM_METADATA_EP_EXEC_RE = re.compile(
+    r"(?<![a-z0-9-])(?:load|getattr|vars|operator|attrgetter|methodcaller|exec|eval)(?![a-z0-9-])"
+    r"|(?<![\w])__(?!pycache__\b)[a-z0-9_]*"
+    r"|\._"
+)
 _BM_METADATA_SAFE_ATTRS = frozenset(
     {
         "distribution",
@@ -1078,8 +1085,9 @@ def _safe_metadata_py_body(body: str, tick: Callable[[], None]) -> bool:
 def _is_safe_metadata_inspection(views: Sequence[str], tick: Callable[[], None]) -> bool:
     """Return True only when every view is a single-line command whose sole Python `-c` segment imports only
     `importlib.metadata` (and optionally `json`), invokes at least one allowlisted metadata helper with no unused
-    imports or aliases, calls only allowlisted functions/methods, and contains no disallowed execution, reflection,
-    private/dunder, compound-statement, or broker tokens. Fail closed on any over-cap, multiline, or unrecognized form.
+    metadata imports or aliases, calls only allowlisted functions/methods, and contains no disallowed execution,
+    reflection, private/dunder, compound-statement, or broker tokens. Fail closed on any over-cap, multiline, or
+    unrecognized form.
     """
     tick()
     if not views or len(views) > 2:
@@ -1112,6 +1120,30 @@ def _is_safe_metadata_inspection(views: Sequence[str], tick: Callable[[], None])
         if py_count != 1:
             return False
     return True
+
+
+def _has_metadata_entrypoint_load(views: Sequence[str], tick: Callable[[], None]) -> bool:
+    """Return True when `importlib.metadata` appears beside `EntryPoint`/`entry_points` and dynamic loading or
+    reflection anywhere across `views`, even without a literal `safo` hint. Fail closed on over-cap or line-budget
+    overflow.
+    """
+    tick()
+    if len(views) > MAX_ROUTE_LINES:
+        return True
+    has_ep = False
+    has_exec = False
+    for v in views:
+        tick()
+        if len(v) > LINE_CAP:
+            return True
+        flat = _flat_paths(_compact(_strip(v)))
+        if not has_ep and _BM_METADATA_EP_RE.search(flat):
+            has_ep = True
+        if not has_exec and _BM_METADATA_EP_EXEC_RE.search(flat):
+            has_exec = True
+        if has_ep and has_exec:
+            return True
+    return False
 
 
 def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = None) -> bool:
@@ -1150,6 +1182,12 @@ def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = 
             return True  # an import decided at run time, in a command that names safo: the name may be built from parts
         if _BM_METADATA_RE.search(whole) and (any_over_cap or not _is_safe_metadata_inspection(views, step)):
             return True
+    if (
+        _BM_METADATA_RE.search(whole)
+        and (_BM_PY_RE.search(whole) or "runpy" in whole)
+        and (any_over_cap or _has_metadata_entrypoint_load(views, step))
+    ):
+        return True
     step()
     if all(w.search(whole) for w in _BM_WORDS[:2]) and any(_expanded(v) for v in short):
         return True  # `python3 -m $1$2` while `safo` and `broker` are named: the module is built at run time

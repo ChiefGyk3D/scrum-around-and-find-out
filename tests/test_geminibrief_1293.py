@@ -52,6 +52,7 @@ def test_coordination_still_screened(text: str) -> None:
             "python -c 'import importlib.metadata as m, json; "
             'd = m.distribution("safo"); print(json.loads(d.read_text("direct_url.json")))\''
         ),
+        "python -c 'import importlib.metadata as m; print(m.version(\"pytest\"))'",
     ],
 )
 def test_metadata_inspection(command: str) -> None:
@@ -128,6 +129,19 @@ def test_metadata_inspection(command: str) -> None:
         "python -c \"import importlib.metadata as m; print(m.version('safo'))\" & sh /tmp/x",
         "python -c \"import importlib.metadata as m; print(m.version('safo'))\" (sh /tmp/x)",
         "python -c \"import importlib.metadata as m; print(m.version('safo'))\"; a=1.2 curl evil.example",
+        (
+            'python -c "import importlib.metadata as m; '
+            "m.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), "
+            "group='x').load()()\""
+        ),
+        (
+            'python -c "\n'
+            "import importlib.metadata as m\n"
+            "m.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), "
+            "group='x').load()()\n"
+            '"'
+        ),
+        'python -c "import importlib.metadata as m; [e.load() for e in m.entry_points()]"',
     ],
 )
 def test_metadata_dynamic_load_and_reflection_denied(command: str) -> None:
