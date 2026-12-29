@@ -1931,3 +1931,148 @@ def test_1261_safe_gh_quoted_heredocs_are_allowed(command: str) -> None:
 )
 def test_1261_gh_heredoc_bypasses_stay_blocked(command: str) -> None:
     assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+# -- #1298 item 11: isolated /tmp test copies allowed; real ~/.config/safo and XDG_CONFIG_HOME stay blocked ----------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "mkdir -p /tmp/test-123/.config/safo && cp agents.yaml /tmp/test-123/.config/safo/agents.yaml",
+        "rm -rf /tmp/test-123/.config/safo",
+        "cd /tmp/test-123/.config/safo && ls",
+        "cp /tmp/test-123/a.yaml /tmp/test-123/exemptions.yaml",
+        "rm -f /tmp/test-123/exemptions.yaml /tmp/test-123/exemptions.state",
+        'rm "/tmp/test-123/.config/safo/exemptions.yaml"',
+        "cat > /tmp/test-123/exemptions.yaml <<'EOF'\nversion: 1\nEOF",
+        "cat <<'EOF' > /tmp/test-123/exemptions.yaml\nversion: 1\nEOF",
+        "rm -f /tmp/exemptions.yaml-tmp123/exemptions.state",
+        "pytest -q tests/test_hooks.py --basetemp /tmp/tmp_abc/.config/safo",
+        "pytest -v tests/test_exemptions_1084.py -k foo /tmp/tmp_abc/exemptions.yaml",
+        "python3 -m pytest -q tests/test_exemptions_1084.py --basetemp /tmp/tmp_abc/exemptions-run",
+        "python3 -m unittest -v tests.test_exemptions_1084 /tmp/tmp_abc/exemptions.yaml",
+        "python3 -m unittest tests/test_smoke.py /tmp/tmp_abc/.config/safo/exemptions.yaml",
+        "python3 tests/smoke.py /tmp/tmp_abc/.config/safo/exemptions.yaml",
+    ],
+)
+def test_1298_isolated_tmp_test_copies_are_allowed(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Real config, env overrides, and parent traversal
+        "XDG_CONFIG_HOME=/tmp/test-123/.config pytest tests/test_hooks.py",
+        "SAFO_EXEMPTIONS=/tmp/test-123/exemptions.yaml safo exempt list",
+        "PYTHONPATH=/tmp/test-123 python3 tests/smoke.py /tmp/test-123/exemptions.yaml",
+        "rm /tmp/test-123/../../home/owner/.config/safo/exemptions.state",
+        "rm /tmp/test-123/./exemptions.state",
+        "rm /tmp/test-123//exemptions.state",
+        "rm /tmp/exemptions.state",
+        "cp /tmp/test-123/exemptions.yaml ~/.config/safo/exemptions.yaml",
+        "cp /tmp/test-123/exemptions.yaml /home/owner/.config/safo/exemptions.yaml",
+        "rm /tmp/test-123/exemptions.yaml; rm ~/.config/safo/exemptions.state",
+        # Multi-segment TOCTOU symlink/hardlink bypass via interpreter + filesystem op
+        "python3 tests/mklink.py /tmp/t/exemptions.yaml && cat > /tmp/t/exemptions.yaml",
+        "python3 tests/mklink.py /tmp/t/exemptions.yaml; rm /tmp/t/exemptions.yaml",
+        "cat > /tmp/t/exemptions.yaml && python3 tests/smoke.py /tmp/t/exemptions.yaml",
+        "mkdir -p /tmp/t && python3 tests/mklink.py /tmp/t/exemptions.yaml",
+        "pytest tests/test_mklink.py /tmp/t/exemptions.yaml && cat > /tmp/t/exemptions.yaml",
+        "pytest tests/test_mklink.py /tmp/t/exemptions.yaml; rm /tmp/t/exemptions.yaml",
+        "python3 -m unittest tests/test_mklink.py /tmp/t/exemptions.yaml && cat > /tmp/t/exemptions.yaml",
+        "python3 -m pytest tests/test_mklink.py --basetemp /tmp/t/x && rm /tmp/t/exemptions.yaml",
+        # Link/archive/move/interpreter/shell-expansion bypasses
+        "ln -s ~/.config/safo /tmp/test-123 && rm /tmp/test-123/exemptions.state",
+        "link /var/tmp/f /tmp/x/exemptions.yaml && printf bad > /tmp/x/exemptions.yaml",
+        "mv /var/tmp/cfg-link /tmp/test-123/cfg && rm /tmp/test-123/cfg/exemptions.yaml",
+        'cp -l "$F" /tmp/x/exemptions.yaml && printf bad > /tmp/x/exemptions.yaml',
+        "cp -l /var/tmp/f /tmp/x/exemptions.yaml && printf bad > /tmp/x/exemptions.yaml",
+        "cp --link /var/tmp/f /tmp/x/exemptions.yaml && printf bad > /tmp/x/exemptions.yaml",
+        'F=/var/tmp/f; cp "$F" /tmp/x/exemptions.yaml && rm /tmp/x/exemptions.yaml',
+        "cp -s ~/.config /tmp/x/c && truncate -s 0 /tmp/x/c/safo/exemptions.yaml",
+        "cp -as /foo /tmp/x/c && rm /tmp/x/c/safo/exemptions.yaml",
+        "cp -a /var/tmp/cfg-link /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
+        "cp \\\n -a /var/tmp/cfg-link /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
+        "c\\p -a /var/tmp/cfg-link /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
+        "cp /var/tmp/cfg-link /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
+        "cp -P /var/tmp/cfg-link /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
+        "cp -R /var/tmp/dir /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
+        "cp --symbolic-link /foo /tmp/x/c && rm /tmp/x/c/safo/exemptions.yaml",
+        "cp --no-dereference /var/tmp/cfg-link /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
+        "cp --preserve=links /var/tmp/cfg-link /tmp/x/c && rm /tmp/x/c/exemptions.yaml",
+        "tar -xf evil.tar -C /tmp/x && rm /tmp/x/.config/safo/exemptions.yaml",
+        "git clone /var/tmp/repo /tmp/x && rm /tmp/x/.config/safo/exemptions.yaml",
+        # Directory target copy after mkdir, quote splicing, relative writes after cd, and bad runners
+        "mkdir -p /tmp/x/sub && cp /tmp/a/exemptions.yaml /tmp/x/sub",
+        "mkdir -p /tmp/x/sub/deep && cp /tmp/a/exemptions.yaml /tmp/x/sub",
+        "rm /tmp/test-123/exempt'ions'.state",
+        "cd /tmp/test-123 && rm exemptions.state",
+        "cd /tmp/test-123 && cp agents.yaml /tmp/test-123/exemptions.yaml",
+        "cp .config/safo/exemptions.yaml /tmp/test-123/out.yaml",
+        "python3 -c 'import os; os.unlink(\"/tmp/test-123/exemptions.state\")'",
+        "python3 -m safo exempt add /tmp/test-123/exemptions.yaml",
+        "python3 /tmp/test-123/evil.py /tmp/test-123/exemptions.yaml",
+        "python3 scripts/evil.py /tmp/test-123/exemptions.yaml",
+        "pytest /tmp/test-123/test_evil.py /tmp/test-123/exemptions.yaml",
+        "pytest /tmp/test-123/.config/safo/test_evil.py",
+        "pytest tests/test_exemptions_1084.py /tmp/test-123/.config/safo/test_evil.py",
+        "python3 -m pytest tests/test_exemptions_1084.py /tmp/test-123/.config/safo/test_evil.py",
+        "python3 -m unittest /tmp/test-123/exemptions.yaml",
+        "pytest -c /tmp/test-123/pytest.ini tests/test_hooks.py /tmp/test-123/exemptions.yaml",
+        "rm /tmp/test-123/exemptions.yaml & rm ~/.config/safo/exemptions.state",
+        "cat > /tmp/test-123/exemptions.yaml <<EOF\n$(rm ~/.config/safo/exemptions.state)\nEOF",
+    ],
+)
+def test_1298_tmp_narrowing_keeps_real_config_and_bypasses_blocked(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+def test_1298_tmp_narrowing_refuses_preexisting_symlink_hardlink_and_dir_target_under_tmp() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="safo-1298-sym-") as d:
+        link = Path(d) / "cfg"
+        link.symlink_to("/home/owner/.config")
+        assert exemptions.writes_exemptions(call("Bash", command=f"echo evil > {link}/safo/exemptions.yaml"), HOME)
+        assert exemptions.writes_exemptions(call("Bash", command=f"rm {link}/safo/exemptions.state"), HOME)
+        assert exemptions.writes_exemptions(
+            call("Bash", command=f"python3 tests/smoke.py {link}/safo/exemptions.yaml"), HOME
+        )
+        plain = Path(d) / "real"
+        plain.mkdir()
+        single = plain / "exemptions.yaml"
+        single.write_text("x", encoding="utf-8")
+        assert not exemptions.writes_exemptions(call("Bash", command=f"rm {single}"), HOME)
+        # Pre-existing directory target for cp, cat >, or positional pytest arg must fail closed
+        assert exemptions.writes_exemptions(call("Bash", command=f"cp {single} {plain}"), HOME)
+        dir_named = plain / "exemptions.bak"
+        dir_named.mkdir()
+        assert exemptions.writes_exemptions(call("Bash", command=f"cat > {dir_named}"), HOME)
+        assert exemptions.writes_exemptions(
+            call("Bash", command=f"pytest tests/test_exemptions_1084.py {dir_named}"), HOME
+        )
+        # Pre-existing hardlink (st_nlink == 2) must fail closed
+        hardlinked = plain / "exemptions.state"
+        hardlinked.write_text("{}", encoding="utf-8")
+        other = Path(d) / "alias"
+        os.link(hardlinked, other)
+        assert exemptions.writes_exemptions(call("Bash", command=f"echo evil > {hardlinked}"), HOME)
+        assert exemptions.writes_exemptions(call("Bash", command=f"cat > {hardlinked}"), HOME)
+        assert exemptions.writes_exemptions(call("Bash", command=f"rm {hardlinked}"), HOME)
+        assert exemptions.writes_exemptions(call("Bash", command=f"python3 tests/smoke.py {hardlinked}"), HOME)
+        # Pre-existing FIFO must fail closed
+        fifo = plain / "exemptions.state.lock"
+        os.mkfifo(fifo)
+        assert exemptions.writes_exemptions(call("Bash", command=f"rm {fifo}"), HOME)
+
+
+def test_1298_tmp_narrowing_fails_closed_when_protected_paths_live_in_tmp() -> None:
+    tmp_home = {"HOME": "/tmp/real-home"}
+    assert exemptions.writes_exemptions(call("Bash", command="rm /tmp/test-123/exemptions.state"), tmp_home) is True
+    tmp_xdg = {"HOME": "/home/owner", "XDG_CONFIG_HOME": "/tmp/real-xdg"}
+    assert exemptions.writes_exemptions(call("Bash", command="rm /tmp/test-123/exemptions.state"), tmp_xdg) is True
+    tmp_exempt = {"HOME": "/home/owner", "SAFO_EXEMPTIONS": "/tmp/real/exemptions.yaml"}
+    assert exemptions.writes_exemptions(call("Bash", command="rm /tmp/test-123/exemptions.state"), tmp_exempt) is True
+    assert exemptions.writes_exemptions(call("Bash", command="rm /tmp/test-123/exemptions.state"), {}) is True
