@@ -3,15 +3,24 @@
 A local model costs nothing per call, so it is the cheapest agent in the mix. `safo local run`, the reachability probe and
 the dispatch guard are built; this page is the reasoning behind them and the failure modes that shaped them. The
 measurements were taken on one home Ollama server with two GPUs on 2026-10-07 and are the maintainer's, not general
-results. The commands are in [Usage](usage.md) and the rules in [Routing](routing.md).
+results. The commands are in [Usage](usage.md), the rules in [Routing](routing.md), the `data_class` and endpoint
+configuration layers in [Configuration](configuration.md), and the planned multi-node (`#1206`) and Qwen4 35B (`#1290`)
+work in [Roadmap](roadmap.md).
 
 The Claude Code plugin for Ollama is covered on [Claude Code plugins](plugins.md).
 
 ## Why have one
 
-On 2026-10-07 the maintainer noticed the local server had sat idle all day while paid quotas were burning. The rule that
-came out of it: text in, text out work goes to the local model first, and a paid model only checks the result. Code,
-security review and anything that changes state or carries risk stays on Claude or Codex.
+On 2026-10-07 the maintainer noticed the local server had sat idle all day while paid quotas were burning. The standing
+local-first policy (updated 2026-12-18) separates confidentiality from cost savings: private and sensitive material
+stays on the local model (`LOCAL_ONLY`, see [Configuration](configuration.md)) -- repository-bound session hooks fail
+closed to `LOCAL_ONLY` for `private`, `sensitive`, or unlisted repositories, while headless CLI wrappers
+(`safo-codex-run`, `safo-agy-run`, `safo-claude-run`) follow an explicit `--data-class` flag (guarded by secret-shape
+and private-term scans plus one-way prompt downgrade to `private`/`sensitive`). Bulk or repetitive text-in/text-out work
+(CI and log digests, issue triage, bulk summaries, repetitive drafts) goes to the local model first with an independent
+reviewer checking the result. Code, security review, state-changing work, and non-sensitive work where frontier quality
+matters more (complex specs, architecture/security prose, tight user-facing copy) or tiny mechanical edits may route
+directly to Antigravity or Codex with a concrete `local-llm: n/a - <reason>` line.
 
 ## What it is good at
 
@@ -258,5 +267,6 @@ the other:
 - A copyrighted source is indexed locally and never committed. Index the project's own documents as a separate, labeled
   source so every answer says which one it came from.
 
-A local answer is always a draft. It is logged with zero review rounds and a Claude model reviews it before anything lands.
-See also [Lessons](lessons.md).
+A local answer is always a draft. It is logged with zero review rounds and an independent reviewer (Antigravity,
+Codex, or Claude depending on the routing shape) checks it before anything lands.
+See also [Lessons](lessons.md), [Configuration](configuration.md), and [Roadmap](roadmap.md).

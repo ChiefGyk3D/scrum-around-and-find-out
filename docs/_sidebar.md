@@ -6,6 +6,8 @@
 - [Why](why.md)
 - [Design principles](design-principles.md)
 - [Journey](journey.md)
+- [Configuration](configuration.md)
+- [Roadmap](roadmap.md)
 - [Roles](roles.md)
 - [Adoption](adoption.md)
 - [Prerequisites](prerequisites.md)
