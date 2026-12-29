@@ -1,17 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """safo-threads: list the open review threads of a pull request, then reply to and resolve them from a file.
 
-`list REPO PR` prints the unresolved review threads (outdated ones marked `[outdated]`) grouped by file, one line
-each, with the first comment's id, author and the first 200 characters of its body. `apply REPO PR FILE` reads a
-strict JSON list of dispositions `[{"comment_id": 1, "action": "reply|reply_resolve|skip", "body": "..."}]` and
-carries them out: a reply is
-one REST POST, a resolve is one GraphQL `resolveReviewThread` mutation for that thread.
+`list REPO PR` prints every unresolved review thread (outdated ones marked `[outdated]`) grouped by file, one line
+each, with the first comment's id, file:line, its 12-hex SHA-256 `[digest:...]`, author, and the full sanitized body
+(never truncated to an unread summary). `apply REPO PR FILE` reads a strict JSON list of dispositions enforcing the
+standing read-first and severity triage policy (#1330):
 
-Every disposition is checked against the live thread list and the file's own rules before the first write, so a bad
-file writes nothing. After that the writes run one at a time and stop at the first failure (a reply is never retried:
-a POST whose outcome is unknown could double-post). A thread is resolved only after its reply was accepted. No token is
-read or printed: `gh` holds the credential. Separate entry point (not a `safo` subcommand) so that the guard's
-`TOP_LEVEL_COMMANDS` stays as it is.
+* every row names `comment_id`, `comment_digest` (12-hex SHA-256 prefix matching the live comment body), `severity`
+  (`critical`, `high`, `medium`, `low`), and `action` (`reply`, `reply_resolve`, `skip`);
+* `reply` and `reply_resolve` rows also carry `resolution` (`fix`, `wontfix`, `ignore`, `defer`, `escalate`, `note`)
+  and `body`;
+* `critical` and `high` findings cannot be dismissed (`wontfix`, `ignore`, `defer`, `note` are blocked), and
+  resolving them (`reply_resolve`) requires `resolution: "fix"` plus a valid `fix_commit` SHA;
+* `medium` findings allow `fix`, or require concrete `rationale` for `escalate`/`defer`/`wontfix` (and
+  `owner_approved: true` before `reply_resolve`); `ignore` and `note` are blocked;
+* `low` findings allow `fix`, or require concrete `rationale` for `note`/`wontfix`/`defer`/`escalate` (recording the
+  finding note); `ignore` is blocked.
+
+Every disposition is checked against the live thread list (including comment digest verification) and the policy rules
+before the first write, so a bad file writes nothing. After that the writes run one at a time and stop at the first
+failure (a reply is never retried: a POST whose outcome is unknown could double-post). A thread is resolved only after
+its reply was accepted. No token is read or printed: `gh` holds the credential. Separate entry point (not a `safo`
+subcommand) so that the guard's `TOP_LEVEL_COMMANDS` stays as it is.
 
 Exit codes: 0 done; 2 usage; 3 the dispositions file is refused (nothing was written); 4 a read from GitHub failed
 (nothing was written); 5 a write failed (earlier writes in the run stand and are printed).
@@ -20,6 +30,8 @@ Exit codes: 0 done; 2 usage; 3 the dispositions file is refused (nothing was wri
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import os
 import re
 import subprocess
@@ -41,13 +53,34 @@ EXIT_WRITE = 5
 CALL_TIMEOUT = 60
 PAGE = 50
 MAX_PAGES = 20  # 1000 threads; more is refused, not silently cut
-SHOW = 200
 MAX_BODY = 2000
+MAX_RATIONALE = 1000
+MIN_RATIONALE = 12
+MIN_RATIONALE_ALNUM = 6
 MAX_ITEMS = 200
 FILE_LIMIT = 262_144
+DIGEST_LEN = 12
 ACTIONS = ("reply", "reply_resolve", "skip")
+SEVERITIES = ("critical", "high", "medium", "low")
+RESOLUTIONS = ("fix", "wontfix", "ignore", "defer", "escalate", "note")
+ALLOWED_KEYS = frozenset(
+    {
+        "comment_id",
+        "comment_digest",
+        "severity",
+        "action",
+        "resolution",
+        "body",
+        "fix_commit",
+        "rationale",
+        "owner_approved",
+    }
+)
+SKIP_FORBIDDEN_KEYS = frozenset({"body", "resolution", "fix_commit", "rationale", "owner_approved"})
 SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 THREAD_ID = re.compile(r"[A-Za-z0-9_=-]{1,200}")
+DIGEST_RE = re.compile(r"[0-9a-f]{12}")
+COMMIT_SHA_RE = re.compile(r"[0-9a-f]{7,40}")
 
 Run = Callable[..., Any]
 
@@ -65,6 +98,11 @@ class ThreadsError(Exception):
         self.code = code
 
 
+def comment_digest(body: str) -> str:
+    """Short 12-hex SHA-256 digest of the exact comment body, proving the full comment was read and unchanged."""
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:DIGEST_LEN]
+
+
 @dataclass(frozen=True)
 class Thread:
     thread_id: str
@@ -75,17 +113,132 @@ class Thread:
     body: str
     outdated: bool = False
 
+    @property
+    def digest(self) -> str:
+        return comment_digest(self.body)
+
 
 @dataclass(frozen=True)
 class Disposition:
     comment_id: int
+    comment_digest: str
+    severity: str
     action: str
-    body: str
+    resolution: str = ""
+    body: str = ""
+    fix_commit: str = ""
+    rationale: str = ""
+    owner_approved: bool = False
 
 
-def flat(text: str, limit: int) -> str:
-    """One line: every whitespace run is one space, cut to `limit`. Control characters are escaped on output."""
-    return " ".join(("".join(" " if c.isspace() else c for c in text)).split())[:limit]
+def flat(text: str, limit: int | None = None) -> str:
+    """One line: every whitespace run is one space, optionally cut to `limit`. Control chars are escaped on output."""
+    collapsed = " ".join(("".join(" " if c.isspace() else c for c in text)).split())
+    return collapsed if limit is None else collapsed[:limit]
+
+
+def _check_text(value: Any, field: str, where: str, *, max_len: int) -> str:
+    if not isinstance(value, str):
+        raise ThreadsError(EXIT_FILE, f"{where} has a {field} that is not text")
+    if chr(0) in value:
+        raise ThreadsError(EXIT_FILE, f"{where} has a {field} with a NUL character")
+    try:
+        value.encode("utf-8")  # a lone surrogate cannot be passed to gh
+    except UnicodeEncodeError as error:
+        raise ThreadsError(EXIT_FILE, f"{where} has a {field} that is not valid text") from error
+    if not value.strip():
+        raise ThreadsError(EXIT_FILE, f"{where} has an empty {field}")
+    if len(value) > max_len:
+        raise ThreadsError(EXIT_FILE, f"{where} has a {field} over {max_len} characters")
+    return value
+
+
+def _check_rationale(value: Any, where: str) -> str:
+    text = _check_text(value, "rationale", where, max_len=MAX_RATIONALE)
+    stripped = text.strip()
+    if len(stripped) < MIN_RATIONALE or sum(c.isalnum() for c in stripped) < MIN_RATIONALE_ALNUM:
+        raise ThreadsError(
+            EXIT_FILE,
+            f"{where} needs a concrete rationale of at least {MIN_RATIONALE} characters",
+        )
+    return text
+
+
+def _check_commit(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not COMMIT_SHA_RE.fullmatch(value) or len(set(value)) < 2:
+        raise ThreadsError(EXIT_FILE, f"{where} needs a valid lowercase git commit SHA (7-40 hex chars)")
+    return value
+
+
+def _validate_policy(
+    where: str,
+    severity: str,
+    action: str,
+    resolution: str,
+    fix_commit: str,
+    rationale: str,
+    owner_approved: bool,
+) -> None:
+    """Enforce the standing severity triage policy fail-closed before any GitHub write."""
+    if fix_commit and resolution != "fix":
+        raise ThreadsError(EXIT_FILE, f"{where} sets fix_commit but resolution is not fix")
+    if resolution == "ignore":
+        raise ThreadsError(EXIT_FILE, f"{where} cannot use resolution ignore; triage every finding explicitly")
+    if severity in ("critical", "high"):
+        if owner_approved:
+            raise ThreadsError(
+                EXIT_FILE, f"{where} cannot bypass {severity} fix policy with owner_approved; fix before resolving"
+            )
+        if action == "reply_resolve":
+            if resolution != "fix":
+                raise ThreadsError(
+                    EXIT_FILE, f"{where} cannot resolve a {severity} finding with {resolution}; fix it first"
+                )
+            if not fix_commit:
+                raise ThreadsError(EXIT_FILE, f"{where} resolves a {severity} fix and requires fix_commit")
+            return
+        # action == "reply" (keeps thread open)
+        if resolution == "fix":
+            if not fix_commit:
+                raise ThreadsError(EXIT_FILE, f"{where} marks a {severity} finding as fix and requires fix_commit")
+            return
+        if resolution == "escalate":
+            if not rationale:
+                raise ThreadsError(
+                    EXIT_FILE, f"{where} escalates a {severity} finding and requires a concrete rationale"
+                )
+            return
+        raise ThreadsError(EXIT_FILE, f"{where} cannot dismiss a {severity} finding with {resolution}; fix it instead")
+    if severity == "medium":
+        if resolution == "fix":
+            if owner_approved:
+                raise ThreadsError(EXIT_FILE, f"{where} sets owner_approved on a fix disposition")
+            return
+        if resolution not in ("escalate", "defer", "wontfix"):
+            raise ThreadsError(
+                EXIT_FILE,
+                f"{where} cannot dispose a medium finding with {resolution}; fix, escalate, defer, or wontfix",
+            )
+        if not rationale:
+            raise ThreadsError(EXIT_FILE, f"{where} requires a concrete rationale for medium {resolution}")
+        if action == "reply_resolve" and not owner_approved:
+            raise ThreadsError(
+                EXIT_FILE,
+                f"{where} cannot resolve a non-fix medium finding ({resolution}) without owner_approved: true",
+            )
+        return
+    # severity == "low"
+    if owner_approved:
+        raise ThreadsError(EXIT_FILE, f"{where} does not use owner_approved on a low finding")
+    if resolution == "fix":
+        return
+    if resolution in ("note", "wontfix", "defer", "escalate"):
+        if not rationale:
+            raise ThreadsError(
+                EXIT_FILE, f"{where} requires a concrete rationale noting the low finding before {action}"
+            )
+        return
+    raise ThreadsError(EXIT_FILE, f"{where} has an unsupported resolution for low severity")
 
 
 @dataclass
@@ -159,6 +312,10 @@ def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
                     raise ValueError("comment id")
                 if not isinstance(thread_id, str) or not THREAD_ID.fullmatch(thread_id):
                     raise ValueError("thread id")
+                body = first.get("body")
+                if not isinstance(body, str):
+                    raise ValueError("comment body")
+                body.encode("utf-8")
                 found.append(
                     Thread(
                         thread_id,
@@ -166,13 +323,13 @@ def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
                         str(node.get("path") or "?"),
                         str(node.get("line") or "?"),
                         str((first.get("author") or {}).get("login") or "?"),
-                        str(first.get("body") or ""),
+                        body,
                         outdated,
                     )
                 )
         except ThreadsError:
             raise
-        except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:
+        except (KeyError, TypeError, IndexError, AttributeError, ValueError, UnicodeEncodeError) as error:
             raise ThreadsError(EXIT_READ, "unreadable review-thread answer") from error
         if not more:
             return found
@@ -202,33 +359,66 @@ def parse_dispositions(path: Path) -> list[Disposition]:
         where = f"disposition {index}"
         if not isinstance(row, dict):
             raise ThreadsError(EXIT_FILE, f"{where} is not an object")
-        extra = set(row) - {"comment_id", "action", "body"}
-        if extra or "comment_id" not in row or "action" not in row:
-            raise ThreadsError(EXIT_FILE, f"{where} needs comment_id and action (and body), nothing else")
-        cid, action, body = row["comment_id"], row["action"], row.get("body", "")
+        extra = set(row) - ALLOWED_KEYS
+        if extra:
+            raise ThreadsError(EXIT_FILE, f"{where} has unknown field(s)")
+        for required in ("comment_id", "comment_digest", "severity", "action"):
+            if required not in row:
+                raise ThreadsError(EXIT_FILE, f"{where} is missing required field {required}")
+        cid = row["comment_id"]
+        digest = row["comment_digest"]
+        severity = row["severity"]
+        action = row["action"]
         if isinstance(cid, bool) or not isinstance(cid, int) or cid < 1:
             raise ThreadsError(EXIT_FILE, f"{where} has a comment_id that is not a positive integer")
-        if action not in ACTIONS:
+        if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
+            raise ThreadsError(
+                EXIT_FILE, f"{where} needs a 12-char lowercase hex comment_digest from safo-threads list"
+            )
+        if not isinstance(severity, str) or severity not in SEVERITIES:
+            raise ThreadsError(EXIT_FILE, f"{where} has a severity that is not one of {', '.join(SEVERITIES)}")
+        if not isinstance(action, str) or action not in ACTIONS:
             raise ThreadsError(EXIT_FILE, f"{where} has an action that is not one of {', '.join(ACTIONS)}")
-        if not isinstance(body, str):
-            raise ThreadsError(EXIT_FILE, f"{where} has a body that is not text")
-        if action == "skip" and "body" in row:
-            raise ThreadsError(EXIT_FILE, f"{where} is a skip and must not carry a body")
-        if chr(0) in body:
-            raise ThreadsError(EXIT_FILE, f"{where} has a body with a NUL character")
-        try:
-            body.encode("utf-8")  # a lone surrogate cannot be passed to gh
-        except UnicodeEncodeError as error:
-            raise ThreadsError(EXIT_FILE, f"{where} has a body that is not valid text") from error
-        if action != "skip":
-            if not body.strip():
-                raise ThreadsError(EXIT_FILE, f"{where} has an empty body")
-            if len(body) > MAX_BODY:
-                raise ThreadsError(EXIT_FILE, f"{where} has a body over {MAX_BODY} characters")
         if cid in seen:
             raise ThreadsError(EXIT_FILE, f"{where} repeats comment_id {cid}")
         seen.add(cid)
-        items.append(Disposition(cid, action, body))
+        if action == "skip":
+            bad = set(row) & SKIP_FORBIDDEN_KEYS
+            if bad:
+                raise ThreadsError(EXIT_FILE, f"{where} is a skip and must not carry {', '.join(sorted(bad))}")
+            items.append(Disposition(cid, digest, severity, action))
+            continue
+        if "resolution" not in row:
+            raise ThreadsError(EXIT_FILE, f"{where} is missing required field resolution")
+        if "body" not in row:
+            raise ThreadsError(EXIT_FILE, f"{where} is missing required field body")
+        resolution = row["resolution"]
+        if not isinstance(resolution, str) or resolution not in RESOLUTIONS:
+            raise ThreadsError(EXIT_FILE, f"{where} has a resolution that is not one of {', '.join(RESOLUTIONS)}")
+        body = _check_text(row["body"], "body", where, max_len=MAX_BODY)
+        fix_commit = _check_commit(row["fix_commit"], where) if "fix_commit" in row else ""
+        rationale = _check_rationale(row["rationale"], where) if "rationale" in row else ""
+        if "owner_approved" in row:
+            owner_approved_raw = row["owner_approved"]
+            if not isinstance(owner_approved_raw, bool):
+                raise ThreadsError(EXIT_FILE, f"{where} has an owner_approved that is not a boolean")
+            owner_approved = owner_approved_raw
+        else:
+            owner_approved = False
+        _validate_policy(where, severity, action, resolution, fix_commit, rationale, owner_approved)
+        items.append(
+            Disposition(
+                comment_id=cid,
+                comment_digest=digest,
+                severity=severity,
+                action=action,
+                resolution=resolution,
+                body=body,
+                fix_commit=fix_commit,
+                rationale=rationale,
+                owner_approved=owner_approved,
+            )
+        )
     return items
 
 
@@ -245,7 +435,9 @@ def list_cmd(gh: Gh, repo: str, number: int, out: TextIO) -> int:
         for t in by_file[path]:
             mark = "[outdated] " if t.outdated else ""
             where = f"{flat(t.path, 100)}:{flat(t.line, 10)}"
-            output.write(out, f"  {t.comment_id} {where} {mark}{flat(t.author, 60)}: {flat(t.body, SHOW)}")
+            output.write(
+                out, f"  {t.comment_id} {where} {mark}[digest:{t.digest}] {flat(t.author, 60)}: {flat(t.body)}"
+            )
     output.write(out, f"{len(threads)} unresolved thread(s) on {repo}#{number}")
     return EXIT_OK
 
@@ -254,15 +446,24 @@ def apply_cmd(gh: Gh, repo: str, number: int, path: Path, out: TextIO) -> int:
     items = parse_dispositions(path)
     known = {t.comment_id: t for t in fetch_threads(gh, repo, number)}
     for item in items:
-        if item.comment_id not in known:
+        thread = known.get(item.comment_id)
+        if thread is None:
             raise ThreadsError(
                 EXIT_FILE, f"comment_id {item.comment_id} is not an unresolved thread of {repo}#{number}"
+            )
+        if not hmac.compare_digest(item.comment_digest, thread.digest):
+            raise ThreadsError(
+                EXIT_FILE,
+                f"comment_digest mismatch for comment_id {item.comment_id}; "
+                "re-run safo-threads list and read the full comment before applying",
             )
     done = 0
     for item in items:
         if item.action == "skip":
-            output.write(out, f"skip {item.comment_id}")
+            output.write(out, f"skip {item.comment_id} [{item.severity}]")
             continue
+        if item.severity == "low" and item.resolution != "fix":
+            output.write(out, f"noted {item.comment_id} [low/{item.resolution}]")
         code, _out = gh.call(
             "api",
             "-X",
