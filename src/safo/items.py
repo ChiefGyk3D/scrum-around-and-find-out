@@ -14,7 +14,7 @@ import re
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import Any
 
 from safo.errors import MalformedDataError, NotFoundError
 from safo.graphql import JSON, Client, check_connection
@@ -23,13 +23,11 @@ from safo.schema import Board, Repository
 from safo.values import iso_day, utc_timestamp, utc_timestamp_exact, whole_number
 
 AUDIT_MAX_WORKERS = 4
-_R = TypeVar("_R")
-_T = TypeVar("_T")
 
 
-def map_repos(
-    client: Client, repos: Sequence[_R], fn: Callable[[_R], _T], *, max_workers: int = AUDIT_MAX_WORKERS
-) -> list[_T]:
+def map_repos[R, T](
+    client: Client, repos: Sequence[R], fn: Callable[[R], T], *, max_workers: int = AUDIT_MAX_WORKERS
+) -> list[T]:
     """Run read-only per-repo `fn` with bounded concurrency, preserving exact repository order.
 
     Runs sequentially for 0-1 repositories or non-`Client` test stubs.

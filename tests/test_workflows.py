@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -93,9 +94,16 @@ def test_the_ci_gates_are_named_ci_green_through_python_ci_and_bash_ci() -> None
 
 
 def test_the_ci_test_budget_is_45_minutes() -> None:
-    """The 3.12 coverage leg hit 30m at ~98% with 0 failures (#1237, GYST #527)."""
+    """Keep 45m headroom for coverage legs (#1237, GYST #527)."""
     job = load(ROOT / ".github" / "workflows" / "ci.yml")["jobs"]["ci"]
     assert job["with"]["timeout-minutes"] == 45
+
+
+def test_the_ci_python_matrix_is_313_and_314() -> None:
+    job = load(ROOT / ".github" / "workflows" / "ci.yml")["jobs"]["ci"]
+    assert json.loads(job["with"]["python-versions"]) == ["3.13", "3.14"]
+    assert json.loads(job["with"]["pr-python-versions"]) == ["3.13", "3.14"]
+    assert job["with"]["coverage-python-version"] == "3.14"
 
 
 def test_the_guard_gate_workflow_is_pinned_blocked_and_has_no_expression_in_run() -> None:

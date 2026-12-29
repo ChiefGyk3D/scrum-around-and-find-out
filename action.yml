@@ -75,7 +75,7 @@ inputs:
     description: 'Set to "true" to let a repository that is itself a fork use a credential. Leave false unless this fork holds its own credential for this purpose.'
     default: "false"
   python-version:
-    description: Python used to run safo (3.11 or newer).
+    description: Python used to run safo (3.13 or newer).
     default: "3.13"
   status-body-file:
     description: For mode status, the Markdown file holding the update, relative to the workspace. Empty builds the update from the board.

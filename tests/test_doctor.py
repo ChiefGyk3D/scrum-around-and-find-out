@@ -263,9 +263,17 @@ def test_private_group_write_requires_verified_membership(
 
 
 def test_python_is_checked_without_running_anything() -> None:
-    assert prereqs.check_python((3, 11, 0)).status == "present"
-    assert prereqs.check_python((3, 10, 14)).status == "too old"
-    assert prereqs.check_python((3, 10, 14)).required
+    assert prereqs.check_python((3, 13, 0)).status == "present"
+    assert prereqs.check_python((3, 12, 15)).status == "too old"
+    assert prereqs.check_python((3, 12, 15)).required
+
+
+def test_python_minimum_matches_pyproject_and_prerequisites_doc() -> None:
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    min_str = f"{prereqs.PYTHON_MINIMUM[0]}.{prereqs.PYTHON_MINIMUM[1]}"
+    assert prereqs.PYTHON_MINIMUM == (3, 13, 0)
+    assert f'requires-python = ">={min_str}"' in pyproject
+    assert f"| Python | {min_str} |" in PAGE
 
 
 def test_version_parsing_covers_every_tool_format() -> None:

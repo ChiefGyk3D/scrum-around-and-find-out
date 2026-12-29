@@ -11,7 +11,7 @@ from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Self, TypeAlias, cast
+from typing import Any, Self, cast
 
 CLOSE_JOIN_SECONDS = 5.0
 
@@ -58,7 +58,7 @@ class BusyReply:
     """Return the HTTP representation of llm-local's exit-75 busy result."""
 
 
-ScriptedReply: TypeAlias = ModelReply | SlowReply | ConnectionReset | HttpError | RawReply | BusyReply
+type ScriptedReply = ModelReply | SlowReply | ConnectionReset | HttpError | RawReply | BusyReply
 
 
 class _LoopbackServer(ThreadingHTTPServer):

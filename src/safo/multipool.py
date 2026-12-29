@@ -39,7 +39,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
-from typing import Any, ParamSpec
+from typing import Any
 
 from safo import bounded, highwater, output, pace, poolguard, trust
 from safo.cyber_tier import may_use_cyber_tier
@@ -1624,18 +1624,15 @@ def _select_pool(
     )
 
 
-_P = ParamSpec("_P")
-
-
-def _with_subq_provenance(
-    select: Callable[_P, BalanceDecision],
-) -> tuple[Callable[_P, BalanceDecision], Callable[[BalanceDecision], bool]]:
+def _with_subq_provenance[**P](
+    select: Callable[P, BalanceDecision],
+) -> tuple[Callable[P, BalanceDecision], Callable[[BalanceDecision], bool]]:
     # WeakSet and WeakKeyDictionary compare dataclass values, so an equal copy
     # could pass. Check identity and retain a snapshot only while the original lives.
     issued: dict[int, tuple[weakref.ReferenceType[BalanceDecision], BalanceDecision]] = {}
 
     @wraps(select)
-    def select_pool(*args: _P.args, **kwargs: _P.kwargs) -> BalanceDecision:
+    def select_pool(*args: P.args, **kwargs: P.kwargs) -> BalanceDecision:
         decision = select(*args, **kwargs)
         if decision.pool is None and decision.reason == _SUBQ_REASON:
             key = id(decision)
