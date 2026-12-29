@@ -131,7 +131,8 @@ def test_check_dispatch_carries_the_gemini_rules() -> None:
 def test_a_gemini_violation_denies_even_in_warn_mode(mode: str) -> None:
     verdict = Verdict((GEMINI_PAID,), ("x",), "sonnet", False, False)
     assert decide(verdict, mode) == "deny"
-    assert decide(Verdict(("no-model",), ("x",), "", False, False), "warn") == "warn", "other rules keep their mode"
+    other = Verdict(("no-local-step",), ("x",), "", False, False)
+    assert decide(other, "warn") == "warn", "other rules keep their mode"
 
 
 # -- end to end through the hook ----------------------------------------------------------------------------------

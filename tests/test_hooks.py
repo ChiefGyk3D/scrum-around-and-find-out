@@ -514,14 +514,14 @@ def test_a_later_unreachable_probe_overwrites_an_earlier_reachable_one(_private_
 # -- guard rule 1: an explicit model -------------------------------------------------------------------------
 
 
-def test_a_dispatch_with_no_model_is_flagged_in_warn_mode_but_allowed(_private_home: Path, agents: Path) -> None:
+def test_a_dispatch_with_no_model_is_denied_even_in_warn_mode(_private_home: Path, agents: Path) -> None:
     set_probe(_private_home)
     code, out, _ = guard(_private_home, agents, dispatch(model=None, prompt="local-llm: n/a - code work"))
     assert code == 0
-    data = json.loads(out)
-    assert "no explicit `model`" in data["systemMessage"] and "(warn mode: allowed)" in data["systemMessage"]
-    assert "permissionDecision" not in data["hookSpecificOutput"]
-    assert read_log(_private_home)[0]["decision"] == "warn" and read_log(_private_home)[0]["rules"] == ["no-model"]
+    decision = json.loads(out)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "no explicit `model`" in decision["permissionDecisionReason"]
+    assert read_log(_private_home)[0]["decision"] == "deny" and read_log(_private_home)[0]["rules"] == ["no-model"]
 
 
 def test_a_dispatch_with_no_model_is_denied_in_block_mode(_private_home: Path, agents: Path) -> None:
@@ -567,13 +567,14 @@ def test_unknown_model_is_denied_even_with_a_token(_private_home: Path, agents: 
     assert denied["decision"] == "deny" and "method" not in denied
 
 
-def test_an_unknown_model_only_warns_in_warn_mode_and_a_known_model_is_not_flagged(
+def test_an_unknown_model_is_denied_even_in_warn_mode_and_a_known_model_is_not_flagged(
     _private_home: Path, agents: Path
 ) -> None:
     set_probe(_private_home)
-    assert read_after(_private_home, agents, dispatch(model="inherit"))["decision"] == "warn"
+    assert read_after(_private_home, agents, dispatch(model="inherit"))["decision"] == "deny"
     assert read_after(_private_home, agents, dispatch(model="sonnet"))["rules"] == []
-    assert read_after(_private_home, agents, dispatch(model=None))["rules"] == ["no-model"]
+    row = read_after(_private_home, agents, dispatch(model=None))
+    assert row["rules"] == ["no-model"] and row["decision"] == "deny"
 
 
 # -- guard rule 2: the approval token for a model that needs the maintainer's OK -----------------------------
@@ -1477,7 +1478,7 @@ def test_the_log_is_what_agents_status_reads(_private_home: Path, agents: Path) 
     guard(_private_home, agents, dispatch(model=None, prompt=NO_STEP))
     guard(_private_home, agents, dispatch(prompt="local-llm: safo local run"))
     counts = summarise(read_guard_log(state_folder(_private_home) / "log.jsonl"))
-    assert counts.total == 2 and dict(counts.decisions) == {"warn": 1, "allow": 1}
+    assert counts.total == 2 and dict(counts.decisions) == {"deny": 1, "allow": 1}
     assert dict(counts.rules) == {"no-local-step": 1, "no-model": 1} and counts.local_steps == 1
 
 

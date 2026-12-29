@@ -73,7 +73,7 @@ step you run yourself after the release (`safo hooks install`, then `safo hooks 
 1. **An explicit, known model.** A brief with no `model` is flagged (`no-model`). A model counts as explicit only when it
    is an exact id or model name of an agent in `agents.yaml` (or a full `claude-<family>-<version>` id of one). `inherit`,
    any unrecognized name and a fork with no model resolve to a parent model the hook cannot see, so they are flagged as
-   `unknown-model` even with an approval token. In `block` mode the guard denies the dispatch. The log
+   `unknown-model` even with an approval token. In every guard mode, including `warn`, the guard denies the dispatch. The log
    records the model as `unknown`, never the value that was sent.
 2. **The approval token.** A known model that `agents.yaml` marks `approval_required` needs `hooks.approval_token` in the
    brief, found however it is cased or wrapped. Put it there only with the maintainer's recorded OK. **The token is a
@@ -170,6 +170,9 @@ Security invariants enforced in schema validation and at runtime:
   `public_paths` fail closed to `sensitive`, and `public_paths` relaxation requires an existing single-link regular
   file (directories and non-existent paths never relax the repo default). Precedence is always `sensitive_paths` >
   `private_paths` > `public_paths` (with `repo_root` verification) > repo default, and prompt headers only downgrade trust.
+  When a repository configures `sensitive_paths` or `private_paths` and a caller does not supply verified
+  `target_paths` (including live Agent/Task hook dispatches), the guard fails closed to the strictest configured path
+  classification (`sensitive` if `sensitive_paths` is set, otherwise `private`).
 - **Hardware-agnostic 6-state classifier**: Optional model-backed classifiers report one of `disabled`,
   `unconfigured`, `ready`, `busy`, `unavailable`, or `unknown`, and follow `on_unavailable` without ever weakening
   cloud provider restrictions.

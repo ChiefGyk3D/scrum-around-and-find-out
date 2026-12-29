@@ -527,3 +527,134 @@ def test_copilot_regressions_classifier_public_paths_gemini_free_and_dispatch_cl
     mock_loaded, mock_failed = doctor_mode._load_agents_safe(mock_ctx, argparse.Namespace())
     assert mock_loaded is None and mock_failed is True
     assert monkeypatch is not None
+
+
+def test_daybreak_r1_f1_unverified_tightening_path_policy_fails_closed_in_check_and_live_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Daybreak R1 Finding 1: repos with private_paths/sensitive_paths fail closed when target_paths are absent."""
+    import json
+
+    import yaml
+
+    from hooksdata import bind_repo, dispatch, read_log, set_mode, set_probe
+    from hooksdata import hooks as run_hooks
+
+    # 1. check_dispatch: public repo with private_paths + no target_paths -> fail closed private (LOCAL_ONLY)
+    doc_priv = _doc_with(
+        repos={"acme/pub": {"stage": "development", "data_class": "public", "private_paths": ["ops/**"]}},
+    )
+    v_default = hooks.check_dispatch(
+        doc_priv, {"model": "sonnet", "prompt": CLEAN_PROMPT + "Read ops/plan.md"}, True, repo=lambda: "acme/pub"
+    )
+    assert hooks.LOCAL_ONLY in v_default.rules and hooks.decide(v_default, "warn") == "deny"
+    assert any("private_paths" in r for r in v_default.reasons)
+
+    # Custom private allowlist [local, claude]: codex denied, claude allowed (matches repo's strictest path class)
+    doc_custom = _doc_with(
+        dlp={"provider_allowlist": {"private": ["local", "claude"]}},
+        repos={"acme/pub": {"stage": "development", "data_class": "public", "private_paths": ["ops/**"]}},
+    )
+    v_codex = hooks.check_dispatch(
+        doc_custom, {"model": "gpt-6-sol", "prompt": CLEAN_PROMPT}, True, repo=lambda: "acme/pub"
+    )
+    assert hooks.LOCAL_ONLY in v_codex.rules and hooks.decide(v_codex, "warn") == "deny"
+    v_claude = hooks.check_dispatch(
+        doc_custom, {"model": "sonnet", "prompt": CLEAN_PROMPT}, True, repo=lambda: "acme/pub"
+    )
+    assert hooks.LOCAL_ONLY not in v_claude.rules and hooks.decide(v_claude, "block") == "allow"
+
+    # sensitive_paths without target_paths -> fail closed sensitive even when private allows claude
+    doc_sens = _doc_with(
+        dlp={"provider_allowlist": {"private": ["local", "claude"]}},
+        repos={"acme/pub": {"stage": "development", "data_class": "public", "sensitive_paths": ["secrets/**"]}},
+    )
+    v_sens = hooks.check_dispatch(doc_sens, {"model": "sonnet", "prompt": CLEAN_PROMPT}, True, repo=lambda: "acme/pub")
+    assert hooks.LOCAL_ONLY in v_sens.rules and hooks.decide(v_sens, "warn") == "deny"
+    assert any("sensitive_paths" in r for r in v_sens.reasons)
+
+    # Providing verified non-matching target_paths allows dispatch on public repo with private_paths
+    repo_root = tmp_path / "repo"
+    (repo_root / "src").mkdir(parents=True)
+    (repo_root / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    v_verified = hooks.check_dispatch(
+        doc_priv,
+        {"model": "sonnet", "prompt": CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/pub",
+        target_paths=["src/app.py"],
+        repo_root=repo_root,
+    )
+    assert hooks.LOCAL_ONLY not in v_verified.rules and hooks.decide(v_verified, "block") == "allow"
+
+    # 2. Live guard path (no target_paths supplied by PreToolUse hook) in warn mode still denies
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", tmp_path / "signers")
+    monkeypatch.setattr(hooks, "MODEL_REVOKED", tmp_path / "revoked")
+    monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", tmp_path / "policy")
+    set_probe(home)
+    set_mode(home, "warn")
+    bind_repo(home / ".local" / "state" / "safo" / "hooks", "session-a", "acme/pub")
+
+    data = copy.deepcopy(agents_dict())
+    data["repos"] = {"acme/pub": {"stage": "development", "data_class": "public", "private_paths": ["ops/**"]}}
+    agents_path = tmp_path / "agents.yaml"
+    agents_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    agents_path.chmod(0o600)
+
+    payload = dispatch(model="sonnet", prompt=CLEAN_PROMPT + "Read ops/plan.md")
+    code, out, err = run_hooks("guard", "--agents", str(agents_path), home=home, stdin=payload)
+    assert code == 0 and err == ""
+    decision = json.loads(out)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "private_paths" in decision["permissionDecisionReason"]
+    row = read_log(home)[-1]
+    assert row["decision"] == "deny" and hooks.LOCAL_ONLY in row["rules"]
+
+
+def test_daybreak_r1_f2_unknown_and_missing_model_deny_in_warn_mode_live_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Daybreak R1 Finding 2: unknown-model and no-model deny in every guard mode (including warn)."""
+    import json
+
+    import yaml
+
+    from hooksdata import bind_repo, dispatch, read_log, set_mode, set_probe
+    from hooksdata import hooks as run_hooks
+
+    # 1. check_dispatch + decide in warn mode on listed public repo
+    doc = _doc_with(repos={"acme/pub": {"stage": "development", "data_class": "public"}})
+    v_unknown = hooks.check_dispatch(
+        doc, {"model": "claude-unregistered", "prompt": CLEAN_PROMPT}, True, repo=lambda: "acme/pub"
+    )
+    assert hooks.UNKNOWN_MODEL in v_unknown.rules and hooks.decide(v_unknown, "warn") == "deny"
+
+    v_missing = hooks.check_dispatch(doc, {"prompt": CLEAN_PROMPT}, True, repo=lambda: "acme/pub")
+    assert hooks.NO_MODEL in v_missing.rules and hooks.decide(v_missing, "warn") == "deny"
+
+    # 2. Live guard path in warn mode + token approval mode denies both unknown-model and no-model
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", tmp_path / "signers")
+    monkeypatch.setattr(hooks, "MODEL_REVOKED", tmp_path / "revoked")
+    monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", tmp_path / "policy")
+    set_probe(home)
+    set_mode(home, "warn")
+    bind_repo(home / ".local" / "state" / "safo" / "hooks", "session-a", "acme/pub")
+
+    data = copy.deepcopy(agents_dict())
+    data["repos"] = {"acme/pub": {"stage": "development", "data_class": "public"}}
+    agents_path = tmp_path / "agents.yaml"
+    agents_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    agents_path.chmod(0o600)
+
+    for model_arg, expected_rule in (("claude-unregistered", hooks.UNKNOWN_MODEL), (None, hooks.NO_MODEL)):
+        payload = dispatch(model=model_arg, prompt=CLEAN_PROMPT)
+        code, out, err = run_hooks("guard", "--agents", str(agents_path), home=home, stdin=payload)
+        assert code == 0 and err == ""
+        decision = json.loads(out)["hookSpecificOutput"]
+        assert decision["permissionDecision"] == "deny", expected_rule
+        row = read_log(home)[-1]
+        assert row["decision"] == "deny" and expected_rule in row["rules"], expected_rule

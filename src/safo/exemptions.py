@@ -75,11 +75,15 @@ DIGEST_ONLY = (GEMINI_PAID, GEMINI_MATERIAL)
 # Rules that no entry can ever exempt: the rest of the guard's always-block set (an unavailable or missing approval),
 # plus the rules that stand in for an approval check: the maintainer's recorded OK for a gated model, a model the
 # guard cannot name (which might be a gated one), and a missing model (which may be one too).
-NEVER_EXEMPT = (
-    *(rule for rule in hooks.ALWAYS_BLOCK if rule not in DIGEST_ONLY),
-    hooks.APPROVAL,
-    hooks.UNKNOWN_MODEL,
-    hooks.NO_MODEL,
+NEVER_EXEMPT = tuple(
+    dict.fromkeys(
+        (
+            *(rule for rule in hooks.ALWAYS_BLOCK if rule not in DIGEST_ONLY),
+            hooks.APPROVAL,
+            hooks.UNKNOWN_MODEL,
+            hooks.NO_MODEL,
+        )
+    )
 )
 EXEMPTABLE = tuple(rule for rule in RULE_IDS if rule not in NEVER_EXEMPT)
 

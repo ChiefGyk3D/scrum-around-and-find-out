@@ -118,8 +118,16 @@ RULES = (
     GEMINI_MATERIAL,
     paceroute.PACE_ROUTE,
 )
-# Privacy and approval rules deny in every guard mode, including warn.
-ALWAYS_BLOCK = (LOCAL_ONLY, GEMINI_PAID, GEMINI_MATERIAL, "approval-unavailable", "approval-required")
+# Privacy, model-identity, and approval rules deny in every guard mode, including warn.
+ALWAYS_BLOCK = (
+    NO_MODEL,
+    UNKNOWN_MODEL,
+    LOCAL_ONLY,
+    GEMINI_PAID,
+    GEMINI_MATERIAL,
+    "approval-unavailable",
+    "approval-required",
+)
 # These never deny, block mode included: they warn until a week of measurements says otherwise (#353).
 WARN_ONLY = (RESEARCH_ROUTE, RESEARCH_LADDER)
 NO_SEARCH_TYPES = ("implementer", "reviewer", "adversarial-reviewer", "transcriber")  # named in the message only
@@ -1324,12 +1332,12 @@ def check_dispatch(
     trusted_class = _data_class_label(_trusted_data_class(doc, bound_repo, data_class))
     path_result: dlp_policy.PathClassification | None = None
     has_target_paths = isinstance(target_paths, (str, bytes, bytearray)) or bool(target_paths)
+    path_repo_name = _canonical_repo(path_repo) if path_repo is not None else bound_repo
+    path_repo_setting = doc.repo_setting(path_repo_name) if path_repo_name else None
     if has_target_paths:
         if isinstance(target_paths, (str, bytes, bytearray)):
             path_result = dlp_policy.classify_paths(trusted_class, dlp_policy.PathPolicy(), target_paths)
         else:
-            path_repo_name = _canonical_repo(path_repo) if path_repo is not None else bound_repo
-            path_repo_setting = doc.repo_setting(path_repo_name) if path_repo_name else None
             any_repo_path_overrides = any(r.paths.configured for r in doc.repos)
             if path_repo is not None and (path_repo_setting is None or not path_repo_setting.listed):
                 path_result = dlp_policy.PathClassification(
@@ -1356,6 +1364,31 @@ def check_dispatch(
                     trusted_class, effective_policy, target_paths, repo_root=repo_root
                 )
         effective_class = _data_class_label(path_result.data_class)
+    elif path_repo is not None and (path_repo_setting is None or not path_repo_setting.listed):
+        path_result = dlp_policy.PathClassification(
+            "sensitive",
+            "unbound-path-policy",
+            False,
+            "named path_repo is invalid or unlisted in agents.yaml; fail-closed sensitive",
+        )
+        effective_class = "sensitive"
+    elif path_repo_setting is not None and path_repo_setting.listed and path_repo_setting.paths.sensitive_paths:
+        path_result = dlp_policy.PathClassification(
+            "sensitive",
+            "unverified-sensitive_paths",
+            False,
+            "repository configures sensitive_paths but target_paths were not provided; fail-closed sensitive",
+        )
+        effective_class = "sensitive"
+    elif path_repo_setting is not None and path_repo_setting.listed and path_repo_setting.paths.private_paths:
+        downgraded = _data_class_label(dlp_policy.stricter_class(trusted_class, "private"))
+        path_result = dlp_policy.PathClassification(
+            downgraded,
+            "unverified-private_paths",
+            True,
+            f"repository configures private_paths but target_paths were not provided; fail-closed {downgraded}",
+        )
+        effective_class = downgraded
     else:
         effective_class = trusted_class
     prompt_downgrade = dlp_policy.prompt_downgrade_class(prompt)
@@ -1427,6 +1460,11 @@ def check_dispatch(
             cause = f"prompt header downgraded sensitivity to {effective_class}"
         elif path_result is not None and path_result.matched_rule in ("private_paths", "sensitive_paths"):
             cause = f"sub-repo path matched {path_result.matched_rule} ({effective_class})"
+        elif path_result is not None and path_result.matched_rule in (
+            "unverified-private_paths",
+            "unverified-sensitive_paths",
+        ):
+            cause = path_result.reason
         elif unclassified:
             cause = (
                 f"agents.yaml repos.{bound_repo} is unlisted; fail-closed data_class={effective_class}"
