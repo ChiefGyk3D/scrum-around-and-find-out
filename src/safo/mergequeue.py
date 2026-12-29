@@ -803,6 +803,15 @@ def run_queue(
                 elif fresh_qpr.pr.head != item.head:
                     fresh_reason = "head-moved"
                     fresh_detail = f"head moved from {item.head[:12]} to {fresh_qpr.pr.head[:12]} before merge"
+                elif fresh_qpr.pr.base_ref != qpr.pr.base_ref:
+                    fresh_reason = "base-branch"
+                    fresh_detail = f"base branch changed from {qpr.pr.base_ref} to {fresh_qpr.pr.base_ref} before merge"
+                elif item.review_gate == "docs-only" and fresh_qpr.base_sha != qpr.base_sha:
+                    fresh_reason = "review-gate"
+                    fresh_detail = (
+                        f"base SHA moved from {qpr.base_sha[:12]} to {fresh_qpr.base_sha[:12]} "
+                        "before merge; docs-only verification is stale"
+                    )
         if fresh_reason:
             refused_code = EXIT[fresh_reason]
             refused_item = QueueItemResult(

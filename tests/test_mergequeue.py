@@ -580,6 +580,37 @@ def test_merge_dev_refuses_when_repo_becomes_public_before_merge_call(tmp_path: 
     assert rig.gh.merge_calls() == []
 
 
+def test_merge_dev_refuses_docs_only_pr_when_base_sha_moves_before_merge_call(tmp_path: Path) -> None:
+    """MQ-1: docs-only PR under --merge-dev refuses if base.sha moves before merge."""
+    rig = Rig(tmp_path, repo=REPO)
+    rig.gh.set_pr(
+        101,
+        make_pr(101, HEAD1, repo=REPO, private=True),
+        tree_hash=TREE1,
+        files=[{"filename": "docs/guide.md", "status": "modified"}],
+    )
+    moved = make_pr(101, HEAD1, repo=REPO, private=True)
+    moved["base"]["sha"] = "8" * 40
+    rig.gh.prs[101] = [
+        make_pr(101, HEAD1, repo=REPO, private=True),
+        moved,
+    ]
+    rig.gh.git_trees[TREE1] = {
+        "truncated": False,
+        "tree": [{"path": "docs/guide.md", "mode": "100644", "type": "blob"}],
+    }
+    rig.gh.git_trees[BASE_TREE] = {
+        "truncated": False,
+        "tree": [{"path": "docs/guide.md", "mode": "100644", "type": "blob"}],
+    }
+
+    code, out = rig.go("101", "--merge-dev", "--json")
+    data = json.loads(out)
+    assert code == mergequeue.EXIT["review-gate"]
+    assert data["reason"] == "review-gate"
+    assert rig.gh.merge_calls() == []
+
+
 def test_unresolved_threads_refuse_with_exit_17(tmp_path: Path) -> None:
     rig = Rig(tmp_path, repo=PUB_REPO)
     rig.gh.set_pr(
