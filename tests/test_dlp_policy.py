@@ -339,9 +339,12 @@ def test_path_classification_precedence_and_confinement(tmp_path: Path) -> None:
     missing_res = dlp_policy.classify_path("private", policy, "assets/public/not-created.png", repo_root=repo)
     assert missing_res.data_class == "private" and missing_res.matched_rule == "public-paths-requires-regular-file"
 
-    # Without repo_root, public_paths never relaxes private repo (fail-closed without symlink verification)
+    # Without repo_root, public_paths never relaxes private repo and tightening paths fail closed
     no_root = dlp_policy.classify_path("private", policy, "assets/public/banner.png", repo_root=None)
-    assert no_root.data_class == "private" and no_root.confined is True
+    assert no_root.data_class == "sensitive" and no_root.confined is False
+    pub_only = dlp_policy.PathPolicy(public_paths=("assets/public/**",))
+    no_root_pub = dlp_policy.classify_path("private", pub_only, "assets/public/banner.png", repo_root=None)
+    assert no_root_pub.data_class == "private" and no_root_pub.confined is True
 
     # sensitive_paths beats public_paths
     sens = dlp_policy.classify_path("private", policy, "assets/public/secret.key", repo_root=repo)
