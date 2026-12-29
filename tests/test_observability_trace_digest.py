@@ -572,3 +572,31 @@ def test_safe_read_contextrot_caps_directory_scan_entries(tmp_path: Path) -> Non
     assert res.status == "ok"
     assert res.truncated is True
     assert len(res.rows) <= 3
+
+
+def test_digest_flags_truncated_ledger_as_high_anomaly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Round 2 Finding 2: truncated ledgers emit high-severity truncated_ledger anomaly and fail --fail-on-anomalies
+    safo_state, env = _base_env(tmp_path)
+    _write_jsonl(
+        safo_state / "hooks" / "log.jsonl",
+        [
+            {"ts": "2026-12-29T17:00:00", "decision": "allow", "rules": [], "health": "healthy"},
+            {"ts": "2026-12-29T17:01:00", "decision": "allow", "rules": [], "health": "healthy"},
+            {"ts": "2026-12-29T17:02:00", "decision": "allow", "rules": [], "health": "healthy"},
+        ],
+    )
+    bundle = trace.load_ledgers(safo_state, max_rows=2)
+    assert bundle.hooks.truncated is True
+    report = trace.detect_anomalies(bundle, now=NOW, since="24h")
+    kinds = {a["kind"] for a in report["anomalies"]}
+    assert "truncated_ledger" in kinds
+    assert any(a["code"] == "truncated_ledger" for a in report["attributions"])
+
+    # Also verify CLI --fail-on-anomalies exits 1 when a ledger is truncated
+    monkeypatch.setattr(trace, "MAX_ROWS_PER_LEDGER", 2)
+    orig_load = trace.load_ledgers
+    monkeypatch.setattr(trace, "load_ledgers", lambda root: orig_load(root, max_rows=2))
+    code, out, err = _run_safo(["digest", "--anomalies", "--since", "24h", "--fail-on-anomalies", "--json"], env=env)
+    assert code == 1, err
+    doc = json.loads(out)
+    assert any(a["kind"] == "truncated_ledger" and a["severity"] == "high" for a in doc["anomalies"])

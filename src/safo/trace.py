@@ -1375,6 +1375,12 @@ FRICTION_ATTRIBUTIONS: Mapping[str, Mapping[str, str]] = {
         "surface": "observability/ledgers",
         "action": "Inspect corrupted or torn JSONL rows in local state ledgers before trusting counts.",
     },
+    "truncated_ledger": {
+        "rule": "ledger-completeness",
+        "doc": "docs/observability.md",
+        "surface": "observability/ledgers",
+        "action": "Rotate or narrow oversized local ledgers so anomaly scans cover the full history.",
+    },
 }
 
 
@@ -1649,6 +1655,17 @@ def detect_anomalies(
                 }
             )
             flagged_codes.add("malformed_ledger_lines")
+        if ledger.truncated:
+            anomalies.append(
+                {
+                    "kind": "truncated_ledger",
+                    "severity": "high",
+                    "subject": ledger.source,
+                    "rows": len(ledger.rows),
+                    "detail": f"{ledger.source} was truncated at safety cap; trailing events were not scanned",
+                }
+            )
+            flagged_codes.add("truncated_ledger")
 
     sev_rank = {"high": 0, "medium": 1, "low": 2}
     anomalies.sort(key=lambda item: (sev_rank.get(str(item["severity"]), 9), str(item["kind"]), str(item["subject"])))

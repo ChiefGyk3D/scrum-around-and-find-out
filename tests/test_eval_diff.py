@@ -342,6 +342,14 @@ def test_hostile_tampered_symlink_fifo_and_duplicate_key_snapshots_refused(
     assert localeval.entry(["diff", str(snap), str(stripped)]) == 2
     assert "integrity" in capsys.readouterr().err.lower()
 
+    # 7b. Round 2 Finding 1: stripping BOTH format and snapshot_sha256 fails closed too
+    stripped_both = tmp_path / "stripped_both.json"
+    no_both_doc = {k: v for k, v in doc.items() if k not in ("format", "snapshot_sha256")}
+    stripped_both.write_text(json.dumps(no_both_doc), encoding="utf-8")
+    stripped_both.chmod(0o600)
+    assert localeval.entry(["diff", str(snap), str(stripped_both)]) == 2
+    assert "format" in capsys.readouterr().err.lower()
+
     # 8. Finding 5: duplicate case_id in a single snapshot fails closed
     dup_case_runs = tmp_path / "dup_cases.jsonl"
     _write_runs(

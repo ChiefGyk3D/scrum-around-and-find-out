@@ -221,7 +221,9 @@ def load_snapshot(path: Path, *, model_filter: str = "") -> EvalSnapshot:
             doc = bounded.loads(raw, MAX_SNAPSHOT_BYTES)
         except ValueError:
             doc = None
-        if isinstance(doc, dict) and (doc.get("format") == SNAPSHOT_FORMAT or "cases" in doc or "runs" in doc):
+        if isinstance(doc, dict) and any(
+            key in doc for key in ("format", "snapshot_sha256", "cases", "runs", "metadata")
+        ):
             return _parse_snapshot_json(doc, path.stem, content_sha, model_filter=model_filter)
 
     # Otherwise parse as JSONL runs file
@@ -235,6 +237,10 @@ def load_snapshot(path: Path, *, model_filter: str = "") -> EvalSnapshot:
             raise EvalDiffError(f"invalid JSONL at line {line_no}") from None
         if not isinstance(parsed, dict):
             raise EvalDiffError(f"expected JSON object at line {line_no}")
+        if any(key in parsed for key in ("format", "snapshot_sha256", "cases", "runs")):
+            raise EvalDiffError("unsealed or malformed snapshot JSON object is not a valid runs JSONL record")
+        if not (isinstance(parsed.get("fixture"), str) and isinstance(parsed.get("task"), str)):
+            raise EvalDiffError(f"runs JSONL line {line_no} missing required 'fixture' or 'task'")
         if len(rows) >= MAX_CASES:
             raise EvalDiffError(f"snapshot exceeds case limit ({MAX_CASES})")
         rows.append(parsed)
@@ -271,15 +277,15 @@ def _parse_snapshot_json(
     *,
     model_filter: str = "",
 ) -> EvalSnapshot:
-    is_sealed = doc.get("format") == SNAPSHOT_FORMAT
-    if is_sealed or "snapshot_sha256" in doc:
-        expected = doc.get("snapshot_sha256")
-        if (
-            not isinstance(expected, str)
-            or not _SHA256_HEX_RE.fullmatch(expected)
-            or not hmac.compare_digest(expected, _snapshot_digest(doc))
-        ):
-            raise EvalDiffError("snapshot integrity check failed (missing or invalid snapshot_sha256)")
+    if doc.get("format") != SNAPSHOT_FORMAT:
+        raise EvalDiffError(f"snapshot JSON must declare format {SNAPSHOT_FORMAT!r}")
+    expected = doc.get("snapshot_sha256")
+    if (
+        not isinstance(expected, str)
+        or not _SHA256_HEX_RE.fullmatch(expected)
+        or not hmac.compare_digest(expected, _snapshot_digest(doc))
+    ):
+        raise EvalDiffError("snapshot integrity check failed (missing or invalid snapshot_sha256)")
     raw_meta = doc.get("metadata")
     meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else doc
     raw_items = doc.get("cases") if isinstance(doc.get("cases"), list) else doc.get("runs")
