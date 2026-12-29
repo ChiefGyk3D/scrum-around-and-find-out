@@ -500,3 +500,9 @@ def test_doctor_checks_runtime_and_dev_tools_and_never_runs_presence_only_binari
     assert "0.2.0" in line_for(out, "safo")
     assert "0.12.0" in line_for(out, "bwrap")
     assert "0.10.0" in line_for(out, "shellcheck")
+    # Older installed safo CLI is flagged against package __version__.
+    fake(bindir, "safo", "safo 0.1.0")
+    code, out = doctor(bindir, home)
+    assert code == 0
+    assert line_for(out, "safo").startswith("too old")
+    assert "package is" in line_for(out, "safo")

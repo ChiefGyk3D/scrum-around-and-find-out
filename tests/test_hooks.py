@@ -4196,6 +4196,7 @@ def test_1298_image_generation_local_llm_na_reasons_are_accepted(tmp_path: Path,
         "image-generator: faster",
         "visual: stuff",
         "image-generator: no reason",
+        "quality: asset",
     ],
 )
 def test_1298_vague_or_excuse_image_generation_reasons_stay_blocked(tmp_path: Path, bad_reason: str) -> None:

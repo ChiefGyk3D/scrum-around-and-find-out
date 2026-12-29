@@ -1113,7 +1113,7 @@ def _local_reason(note: str) -> tuple[bool, bool]:
     if category == "quality" and not re.search(
         r"\b(?:code|implementation|security|architecture|spec(?:ification)?s?|copy|review|design|"
         r"judgment|analysis|wording|typo|fix|correction|rename|edit|formatting|replacement|refactor|patch|diff|"
-        r"visual|image|artwork|raster|asset|illustration|graphic)\b",
+        r"visual|image|artwork|raster|illustration|graphic)\b",
         detail,
         re.ASCII,
     ):

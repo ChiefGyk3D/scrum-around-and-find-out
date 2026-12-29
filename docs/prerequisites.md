@@ -67,7 +67,7 @@ To rehearse a machine without the binary, run pytest with `SAFO_TEST_NO_SSH_KEYG
 | `codex` | optional | 0.164.0 | 0.164.0 | inferred. SAFO reads Codex's own session files and never runs it. 0.164.0 is the maintainer's recorded floor for the `--cyber-access-program` flag used for security reviews (see [Claude Code plugins](plugins.md)); older builds ignore that flag. Not found in a vendor release note |
 | `claude` | optional | none | 2.1.312 | inferred. `safo hooks` installs a `SessionStart` and a `PreToolUse` hook into Claude Code's `settings.json`; no first version that has both was looked up |
 | `agy` | optional | none | presence only | Antigravity CLI |
-| `safo` | optional | none | 0.2.0 | Installed SAFO CLI version (`safo --version`) |
+| `safo` | optional | none | 0.2.0 | Installed SAFO CLI version (`safo --version`); compares against this package's `__version__` to surface older installs |
 | `safo-agy-hook` | optional | none | presence only | Antigravity hook adapter |
 | `safo-agy-run` | optional | none | presence only | Antigravity worker launcher |
 | `llm-local` | optional | none | present | The maintainer's wrapper over the Ollama box (not published with SAFO). Briefs may name it as the local step. Presence only |

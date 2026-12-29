@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from safo import trust
+from safo import __version__, trust
 from safo.bounded import loads, read_bounded
 from safo.guardlog import config_dir
 
@@ -177,6 +177,12 @@ def check_tool(tool: Tool, env: Mapping[str, str], run: Callable[..., Any] = sub
         return Result(tool.name, "unreadable", tool.required, minimum=tool.minimum)
     if tool.minimum is not None and version < tool.minimum:
         return Result(tool.name, "too old", tool.required, version, tool.minimum)
+    if tool.name == "safo":
+        expected = parse_version(__version__)
+        if expected is not None and version < expected:
+            return Result(tool.name, "too old", tool.required, version, expected, note=f"package is {dotted(expected)}")
+        if expected is not None and version != expected:
+            return Result(tool.name, "present", tool.required, version, note=f"package is {dotted(expected)}")
     return Result(tool.name, "present", tool.required, version, tool.minimum)
 
 
