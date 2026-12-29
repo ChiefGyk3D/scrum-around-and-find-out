@@ -370,3 +370,45 @@ def test_read_bundle_file_rejects_sibling_tamper_and_private_dir_mode_and_cleans
     # 4. Path with '..' rejected lexically before abspath resolution
     with pytest.raises(context_index.ContextIndexError, match=r"\.\."):
         context_index.build_bundle(repo, Path(f"{tmp_path}/sub/../dotdot_bundle"), swarm_id="sw-dd")
+
+
+def test_empty_path_policy_does_not_bypass_world_readable_guard(tmp_path: Path) -> None:
+    repo = _make_sample_repo(tmp_path)
+    with pytest.raises(ConfigError, match="configured PathPolicy"):
+        context_index.build_bundle(
+            repo,
+            tmp_path / "b_empty_policy",
+            swarm_id="sw-empty-pol",
+            data_class="public",
+            path_policy=PathPolicy(),
+            world_readable=True,
+        )
+
+
+def test_manifest_fsync_failure_cleans_up_manifest_and_allows_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_sample_repo(tmp_path)
+    out_dir = tmp_path / "b_fsync_fail"
+
+    real_fsync = os.fsync
+    failed_once = False
+
+    def fail_bundle_dir_fsync(fd: int) -> None:
+        nonlocal failed_once
+        # Trigger on manifest.json's parent directory fsync after os.replace.
+        if not failed_once and stat.S_ISDIR(os.fstat(fd).st_mode) and (out_dir / "manifest.json").exists():
+            failed_once = True
+            raise OSError("simulated manifest dir fsync failure")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_bundle_dir_fsync)
+    with pytest.raises(OSError, match="simulated manifest dir fsync failure"):
+        context_index.build_bundle(repo, out_dir, swarm_id="sw-fsync")
+    monkeypatch.setattr(os, "fsync", real_fsync)
+
+    # Partial manifest.json and bundle dir must be fully cleaned up so retry succeeds.
+    assert not (out_dir / "manifest.json").exists()
+    assert not out_dir.exists()
+    rep = context_index.build_bundle(repo, out_dir, swarm_id="sw-fsync")
+    assert rep.file_count == 2

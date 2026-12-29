@@ -571,8 +571,8 @@ def build_bundle(
     clean_class = _validate_data_class(data_class)
     if world_readable and clean_class != "public":
         raise ConfigError("--world-readable (0444) is only permitted for data_class=public bundles")
-    if world_readable and path_policy is None and not include_paths:
-        raise ConfigError("--world-readable (0444) requires either a verified PathPolicy or explicit --include paths")
+    if world_readable and (path_policy is None or not path_policy.configured) and not include_paths:
+        raise ConfigError("--world-readable (0444) requires either a configured PathPolicy or explicit --include paths")
     if type(max_files) is not int or not (1 <= max_files <= HARD_MAX_FILES):
         raise ConfigError(f"max_files must be between 1 and {HARD_MAX_FILES}")
     if type(max_file_bytes) is not int or not (1 <= max_file_bytes <= HARD_MAX_FILE_BYTES):
@@ -605,13 +605,14 @@ def build_bundle(
         private_only=not world_readable,
     )
     blobs_fd: int | None = None
+    verified_empty = False
     created_blobs_dir = False
     written_blobs: set[str] = set()
-    wrote_manifest = False
     try:
         existing_entries = os.listdir(bundle_fd)
         if existing_entries:
             raise ContextIndexError("bundle output directory must be empty (create a fresh directory per swarm)")
+        verified_empty = True
         os.mkdir("blobs", dir_mode, dir_fd=bundle_fd)
         created_blobs_dir = True
         blobs_fd = os.open("blobs", _DIR_FLAGS, dir_fd=bundle_fd)
@@ -754,7 +755,6 @@ def build_bundle(
         if len(manifest_bytes) > MAX_MANIFEST_BYTES:
             raise ContextIndexError("manifest exceeds maximum allowed size")
         _write_readonly_file(bundle_fd, "manifest.json", manifest_bytes, file_mode)
-        wrote_manifest = True
         os.fsync(bundle_fd)
         return BuildReport(
             swarm_id=clean_swarm,
@@ -769,19 +769,24 @@ def build_bundle(
             manifest_sha256=str(manifest["manifest_sha256"]),
         )
     except BaseException:
-        # Clean up any partial build artifacts so retries on the same --out succeed cleanly.
-        if wrote_manifest:
+        # Clean up any partial build artifacts (including manifest.json if fsync failed after replace).
+        if verified_empty:
             with contextlib.suppress(OSError):
                 os.unlink("manifest.json", dir_fd=bundle_fd)
-        if blobs_fd is not None:
-            for digest in written_blobs:
+            if blobs_fd is not None:
                 with contextlib.suppress(OSError):
-                    os.unlink(digest, dir_fd=blobs_fd)
-            os.close(blobs_fd)
-            blobs_fd = None
-        if created_blobs_dir:
+                    for name in os.listdir(blobs_fd):
+                        with contextlib.suppress(OSError):
+                            os.unlink(name, dir_fd=blobs_fd)
+                os.close(blobs_fd)
+                blobs_fd = None
+            if created_blobs_dir:
+                with contextlib.suppress(OSError):
+                    os.rmdir("blobs", dir_fd=bundle_fd)
             with contextlib.suppress(OSError):
-                os.rmdir("blobs", dir_fd=bundle_fd)
+                for name in os.listdir(bundle_fd):
+                    with contextlib.suppress(OSError):
+                        os.unlink(name, dir_fd=bundle_fd)
         os.close(bundle_fd)
         bundle_fd = -1
         if created_leaf:

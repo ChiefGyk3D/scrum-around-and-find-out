@@ -113,6 +113,15 @@ _PARTIAL_TAIL_ANCHORS: tuple[re.Pattern[str], ...] = (
         r"(?i)\b(?:authorization|bearer|basic|password|passwd|passphrase|secret|token|"
         r"api[_-]?key|private[_-]?key|access[_-]?key|credential)[^\n]{0,260}$"
     ),
+    # Partial Unix/Windows home-directory paths
+    re.compile(r"(?i)/(?:home|Users)/[A-Za-z][A-Za-z0-9._-]{0,63}$"),
+    re.compile(r"(?i)[A-Za-z]:\\Users\\[A-Za-z][A-Za-z0-9._-]{0,63}$"),
+    # Partial machine-id / serial labels
+    re.compile(r"(?i)\b(?:serial(?:[ \t]+(?:number|no\.?|num))?|service[ \t]+tag|asset[ \t]+tag|s/n)[^\n]{0,64}$"),
+    # Partial dotted hostname (private/tailnet host up to 8 labels)
+    re.compile(r"(?i)(?<![A-Za-z0-9.-])[a-z0-9][a-z0-9-]{0,62}(?:\.[a-z0-9-]{0,63}){1,8}$"),
+    # Partial private IPv6 with optional %zone suffix
+    re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[A-Za-z0-9_.-]{0,32})?$"),
 )
 
 # ---- Private network / host / identifier patterns --------------------------------------------------------------

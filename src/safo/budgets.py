@@ -599,7 +599,8 @@ def init_budget(
                     f"budget already exists for {clean_scope}:{clean_id}; use reset or overwrite explicitly"
                 )
             existing_state = _read_state_fd(dir_fd, filename, clean_scope, clean_id)
-            if existing_state["tripped"]:
+            existing_verdict, _, _ = _evaluate_state(existing_state, now=ts)
+            if existing_verdict.tripped:
                 raise BudgetError(
                     f"cannot overwrite tripped budget {clean_scope}:{clean_id}; use reset --reason explicitly"
                 )
@@ -667,12 +668,13 @@ def record_usage(
 
     with _locked_state_dir(state_dir, create=False) as dir_fd:
         # Read and validate both task and optional swarm states BEFORE staging/writing either.
-        primary_file, _, primary_state, primary = _prepare_update(dir_fd, clean_scope, clean_id)
+        primary_file, primary_prior, primary_state, primary = _prepare_update(dir_fd, clean_scope, clean_id)
         if clean_swarm is not None:
             swarm_file, swarm_prior, swarm_state, swarm_v = _prepare_update(dir_fd, "swarm", clean_swarm)
             swarm_tmp: str | None = None
             primary_tmp: str | None = None
             swarm_replaced = False
+            primary_replaced = False
             try:
                 # Stage and fsync BOTH temp files before replacing either, then replace swarm FIRST so
                 # a failure on the second replace can never under-count the swarm ceiling.
@@ -683,13 +685,23 @@ def record_usage(
                 swarm_replaced = True
                 os.replace(primary_tmp, primary_file, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 primary_tmp = None
+                primary_replaced = True
                 os.fsync(dir_fd)
             except BaseException:
                 for leftover in (swarm_tmp, primary_tmp):
                     if leftover is not None:
                         with contextlib.suppress(OSError):
                             os.unlink(leftover, dir_fd=dir_fd)
-                if swarm_replaced:
+                # Roll back task FIRST if both were replaced; only roll back swarm if task was never
+                # replaced or task rollback succeeded (so swarm can never be under-counted vs task).
+                can_rollback_swarm = not primary_replaced
+                if primary_replaced:
+                    try:
+                        _write_state_fd(dir_fd, primary_file, primary_prior)
+                        can_rollback_swarm = True
+                    except (OSError, BudgetError):
+                        can_rollback_swarm = False
+                if swarm_replaced and can_rollback_swarm:
                     with contextlib.suppress(OSError, BudgetError):
                         _write_state_fd(dir_fd, swarm_file, swarm_prior)
                 raise

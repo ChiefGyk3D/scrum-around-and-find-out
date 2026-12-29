@@ -253,3 +253,22 @@ def test_adversarial_zero_width_flood_and_long_multi_anchor_secrets_at_min_overl
     assert "[REDACTED:url-credential]" in redacted_long
     assert "[REDACTED:private-key]" in redacted_long
     assert summary_long.total >= 3
+
+
+def test_long_home_path_private_host_and_machine_id_at_chunk_size_1_min_overlap() -> None:
+    long_user = "a" * 60
+    unix_home = f"/home/{long_user}/secret_project"
+    win_home = f"C:\\Users\\{long_user}\\Desktop"
+    long_host = "alpha-node-01.beta-cluster-02.gamma-zone-03.delta-tier-04.internal.lan"
+    long_serial = "serial number: " + ("9" * 35) + "AB"
+    payload = f"u={unix_home} w={win_home} h={long_host} s={long_serial} tail\n"
+
+    redacted, summary = _stream_in_chunks(payload, 1, overlap_chars=64)
+    assert long_user not in redacted
+    assert "alpha-node-01" not in redacted
+    assert "internal.lan" not in redacted
+    assert ("9" * 20) not in redacted
+    assert "[REDACTED:home-path]" in redacted
+    assert "[REDACTED:private-host]" in redacted
+    assert "[REDACTED:machine-id]" in redacted
+    assert summary.total >= 4

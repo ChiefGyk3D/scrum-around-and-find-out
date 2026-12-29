@@ -470,3 +470,60 @@ def test_dotdot_in_state_dir_rejected_before_abspath(tmp_path: Path) -> None:
             limits=budgets.BudgetLimits(max_tokens=10),
             now=9000.0,
         )
+
+
+def test_overwrite_refuses_elapsed_wall_time_trip_even_before_persisted(tmp_path: Path) -> None:
+    sdir = _state_dir(tmp_path)
+    limits = budgets.BudgetLimits(max_wall_seconds=10)
+    budgets.init_budget(sdir, scope="task", budget_id="wall-ow", limits=limits, now=10_000.0)
+
+    # At now=10_015.0 the wall ceiling (10s) has already elapsed, even though tripped was never persisted.
+    with pytest.raises(budgets.BudgetError, match="tripped"):
+        budgets.init_budget(
+            sdir,
+            scope="task",
+            budget_id="wall-ow",
+            limits=budgets.BudgetLimits(max_wall_seconds=600),
+            overwrite=True,
+            reason="trying to extend elapsed budget",
+            now=10_015.0,
+        )
+
+
+def test_dual_cascade_fsync_failure_rolls_back_task_and_swarm_symmetrically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sdir = _state_dir(tmp_path)
+    budgets.init_budget(
+        sdir, scope="swarm", budget_id="sw-fs", limits=budgets.BudgetLimits(max_tokens=100), now=11_000.0
+    )
+    budgets.init_budget(
+        sdir, scope="task", budget_id="tk-fs", limits=budgets.BudgetLimits(max_tokens=100), now=11_000.0
+    )
+
+    real_fsync = os.fsync
+    dir_fsync_failed = False
+
+    def fail_dir_fsync_once(fd: int) -> None:
+        nonlocal dir_fsync_failed
+        if not dir_fsync_failed and stat.S_ISDIR(os.fstat(fd).st_mode):
+            dir_fsync_failed = True
+            raise OSError("simulated dir fsync failure")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_dir_fsync_once)
+    with pytest.raises(OSError, match="simulated dir fsync failure"):
+        budgets.record_usage(
+            sdir,
+            scope="task",
+            budget_id="tk-fs",
+            delta=budgets.BudgetDelta(tokens=40),
+            swarm_id="sw-fs",
+            now=11_005.0,
+        )
+    monkeypatch.setattr(os, "fsync", real_fsync)
+
+    # Both task and swarm must be symmetrically rolled back to 0 (never task=40, swarm=0).
+    sw_after = budgets.check_budget(sdir, scope="swarm", budget_id="sw-fs", now=11_006.0)
+    tk_after = budgets.check_budget(sdir, scope="task", budget_id="tk-fs", now=11_006.0)
+    assert sw_after.used["tokens"] == 0 and tk_after.used["tokens"] == 0
