@@ -277,3 +277,130 @@ def test_session_message_reflects_configured_default_data_class_when_unbound(def
     doc = _doc_with(dlp={"default_data_class": default_cls})
     msg = hooks.session_message(doc, {"reachable": True})
     assert f"Repo policy: unbound (fail-closed data_class={default_cls})" in msg
+
+
+def test_f1_unmapped_agent_kind_and_restricted_unknown_model_fail_closed_in_warn_mode() -> None:
+    """F1 regression: an agent with an unmapped kind fails closed with LOCAL_ONLY even on a public repo."""
+    import dataclasses
+
+    from safo.agentsfile import Agent
+
+    doc = _doc_with(repos={"acme/pub": {"stage": "development", "data_class": "public"}})
+    weird_agent = Agent("custom-llm", "Custom", "unmapped-kind", "role", "custom-model-1")
+    doc_weird = dataclasses.replace(doc, agents=(*doc.agents, weird_agent))
+    verdict = hooks.check_dispatch(
+        doc_weird, {"model": "custom-model-1", "prompt": CLEAN_PROMPT}, True, repo=lambda: "acme/pub"
+    )
+    assert hooks.LOCAL_ONLY in verdict.rules
+    assert hooks.decide(verdict, "warn") == "deny"
+
+    # Unknown model on internal repo fails closed with LOCAL_ONLY even in warn mode
+    doc_int = _doc_with(repos={"acme/int": {"stage": "development", "data_class": "internal"}})
+    unknown_int = hooks.check_dispatch(
+        doc_int, {"model": "mystery-model", "prompt": CLEAN_PROMPT}, True, repo=lambda: "acme/int"
+    )
+    assert hooks.LOCAL_ONLY in unknown_int.rules
+    assert hooks.decide(unknown_int, "warn") == "deny"
+
+
+def test_f3_and_f4_directory_and_bare_string_target_paths_blocked(tmp_path: Path) -> None:
+    """F3/F4 regressions: directory on public_paths stays private; bare string target_paths fails closed."""
+    repo = tmp_path / "mixed"
+    (repo / "assets" / "public").mkdir(parents=True)
+    (repo / "assets" / "public" / "secret.key").write_text("secret", encoding="utf-8")
+    doc = _doc_with(
+        repos={
+            "acme/mixed": {
+                "stage": "development",
+                "data_class": "private",
+                "sensitive_paths": ["**/*.key"],
+                "public_paths": ["assets/public/**"],
+            },
+            "acme/pub": {
+                "stage": "development",
+                "data_class": "public",
+                "private_paths": ["ops/**"],
+            },
+        }
+    )
+    # Passing directory "assets/public" must NOT relax private repo to public
+    dir_verdict = hooks.check_dispatch(
+        doc,
+        {"model": "sonnet", "prompt": CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/mixed",
+        target_paths=["assets/public"],
+        repo_root=repo,
+    )
+    assert hooks.LOCAL_ONLY in dir_verdict.rules and hooks.decide(dir_verdict, "warn") == "deny"
+
+    # Passing a bare string as target_paths must fail closed (str is a Sequence[str])
+    str_verdict = hooks.check_dispatch(
+        doc,
+        {"model": "sonnet", "prompt": CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/pub",
+        target_paths="ops/secret.md",
+        repo_root=repo,
+    )
+    assert hooks.LOCAL_ONLY in str_verdict.rules and hooks.decide(str_verdict, "warn") == "deny"
+
+
+def test_f6_pace_route_error_denies_even_in_warn_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F6 regression: internal error in pace routing fails closed to deny in warn mode even if rule is off."""
+    doc = _doc_with(
+        dlp={"rule_strictness": {"public": {"pace-route": "off"}}},
+        repos={"acme/pub": {"stage": "development", "data_class": "public"}},
+    )
+
+    def _boom(*_args: object, **_kwargs: object) -> list[tuple[str, str]]:
+        raise RuntimeError("pace check crashed")
+
+    monkeypatch.setattr(hooks.paceroute, "route_findings", _boom)
+    verdict = hooks.check_dispatch(doc, {"model": "sonnet", "prompt": CLEAN_PROMPT}, True, repo=lambda: "acme/pub")
+    assert verdict.pace_route_error is True
+    assert hooks.paceroute.PACE_ROUTE in verdict.rules
+    assert hooks.decide(verdict, "warn") == "deny"
+    assert hooks.decide(verdict, "block") == "deny"
+
+
+def test_f7_prompt_private_downgrade_honors_axis1_allowlist_and_blocks_disallowed() -> None:
+    """F7 contract: prompt data-class: private downgrades public repo to private and checks private allowlist."""
+    # Default config (private: [local]): prompt data-class: private denies claude even in warn mode
+    default_doc = _doc_with(repos={"acme/pub": {"stage": "development", "data_class": "public"}})
+    default_verdict = hooks.check_dispatch(
+        default_doc,
+        {"model": "sonnet", "prompt": "data-class: private\n" + CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/pub",
+    )
+    assert hooks.LOCAL_ONLY in default_verdict.rules and hooks.decide(default_verdict, "warn") == "deny"
+
+    # Custom Axis 1 config (private: [local, claude]): clean claude allowed, codex and sensitive denied
+    custom_doc = _doc_with(
+        dlp={"provider_allowlist": {"private": ["local", "claude"]}},
+        repos={"acme/pub": {"stage": "development", "data_class": "public"}},
+    )
+    claude_ok = hooks.check_dispatch(
+        custom_doc,
+        {"model": "sonnet", "prompt": "data-class: private\n" + CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/pub",
+    )
+    assert hooks.LOCAL_ONLY not in claude_ok.rules and hooks.decide(claude_ok, "block") == "allow"
+
+    codex_blocked = hooks.check_dispatch(
+        custom_doc,
+        {"model": "gpt-6-sol", "prompt": "data-class: private\n" + CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/pub",
+    )
+    assert hooks.LOCAL_ONLY in codex_blocked.rules and hooks.decide(codex_blocked, "warn") == "deny"
+
+    sens_blocked = hooks.check_dispatch(
+        custom_doc,
+        {"model": "sonnet", "prompt": "data-class: sensitive\n" + CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/pub",
+    )
+    assert hooks.LOCAL_ONLY in sens_blocked.rules and hooks.decide(sens_blocked, "warn") == "deny"

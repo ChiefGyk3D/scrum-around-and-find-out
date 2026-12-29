@@ -333,6 +333,12 @@ def test_path_classification_precedence_and_confinement(tmp_path: Path) -> None:
     ok = dlp_policy.classify_path("private", policy, "assets/public/banner.png", repo_root=repo)
     assert ok.data_class == "public" and ok.confined is True and ok.matched_rule == "public_paths"
 
+    # F3 regression: directory matching public_paths ("assets/public/**") or non-existent target NEVER relaxes
+    dir_res = dlp_policy.classify_path("private", policy, "assets/public", repo_root=repo)
+    assert dir_res.data_class == "private" and dir_res.matched_rule == "public-paths-requires-regular-file"
+    missing_res = dlp_policy.classify_path("private", policy, "assets/public/not-created.png", repo_root=repo)
+    assert missing_res.data_class == "private" and missing_res.matched_rule == "public-paths-requires-regular-file"
+
     # Without repo_root, public_paths never relaxes private repo (fail-closed without symlink verification)
     no_root = dlp_policy.classify_path("private", policy, "assets/public/banner.png", repo_root=None)
     assert no_root.data_class == "private" and no_root.confined is True
@@ -400,6 +406,14 @@ def test_classify_paths_fails_closed_over_target_cap() -> None:
     many = [f"src/file_{i}.py" for i in range(dlp_policy.MAX_TARGET_PATHS + 1)]
     res = dlp_policy.classify_paths("public", policy, many)
     assert res.data_class == "sensitive" and res.confined is False
+
+
+@pytest.mark.parametrize("bad_input", ["ops/secret.md", "", b"ops/secret.md", bytearray(b"secret")])
+def test_classify_paths_rejects_bare_string_or_bytes(bad_input: Any) -> None:
+    """F4 regression: bare str/bytes must fail closed instead of iterating single characters."""
+    policy = dlp_policy.PathPolicy(private_paths=("ops/**",))
+    res = dlp_policy.classify_paths("public", policy, bad_input)
+    assert res.data_class == "sensitive" and res.confined is False and res.matched_rule == "invalid-target-paths"
 
 
 # -- Prompt one-way downgrade parser -------------------------------------------------------------
@@ -571,6 +585,36 @@ def test_doctor_reports_data_class_drift_offline_and_supports_strict_flag(
     out3, err3 = io.StringIO(), io.StringIO()
     code3 = main(["doctor", "--strict-data-class"], env={"PATH": str(bindir), "HOME": str(home)}, out=out3, err=err3)
     assert code3 == 0 and "DLP data_class drift: OK" in out3.getvalue()
+
+    # F5 regression: missing or malformed agents.yaml under --strict-data-class or explicit --agents MUST fail closed
+    missing_path = str(home / "no-such-agents.yaml")
+    out4, err4 = io.StringIO(), io.StringIO()
+    code4 = main(
+        ["doctor", "--strict-data-class", "--agents", missing_path],
+        env={"PATH": str(bindir), "HOME": str(home)},
+        out=out4,
+        err=err4,
+    )
+    assert code4 == 1 and "FAIL: data_class drift: agents configuration could not be loaded" in out4.getvalue()
+    assert missing_path not in out4.getvalue()
+
+    broken_file = home / "broken-agents.yaml"
+    broken_file.write_text("version: [unclosed\n", encoding="utf-8")
+    broken_file.chmod(0o600)
+    out5, err5 = io.StringIO(), io.StringIO()
+    code5 = main(
+        ["doctor", "--agents", str(broken_file)],
+        env={"PATH": str(bindir), "HOME": str(home)},
+        out=out5,
+        err=err5,
+    )
+    assert code5 == 1 and "FAIL: data_class drift: agents configuration could not be loaded" in out5.getvalue()
+    assert str(broken_file) not in out5.getvalue()
+
+    agents_file.unlink()
+    out6, err6 = io.StringIO(), io.StringIO()
+    code6 = main(["doctor", "--strict-data-class"], env={"PATH": str(bindir), "HOME": str(home)}, out=out6, err=err6)
+    assert code6 == 1 and "FAIL: data_class drift: agents configuration could not be loaded" in out6.getvalue()
     assert doctor_mode is not None
 
 
@@ -583,9 +627,15 @@ def test_dispatchcheck_forwards_target_paths_for_axis3(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     (repo / "ops").mkdir(parents=True)
     (repo / "ops" / "secret.md").write_text("private", encoding="utf-8")
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
 
     d = _doc()
-    d["hooks"] = {**d.get("hooks", {}), "tracking_repos": ["owner/repo"]}
+    d["hooks"] = {
+        **d.get("hooks", {}),
+        "tracking_repos": ["owner/repo"],
+        "tracking_exempt_repos": ["owner/repo"],
+    }
     d["repos"] = {
         "owner/repo": {
             "stage": "development",
@@ -604,16 +654,77 @@ def test_dispatchcheck_forwards_target_paths_for_axis3(tmp_path: Path) -> None:
     args = argparse.Namespace(agents=str(agents_file), agents_local="")
     brief = "issue: owner/repo#7\nlocal-llm: n/a - code implementation\nresearch: n/a - repo only\nDo work.\n"
 
+    # F2 regression: private_paths enforced when repo is supplied to dispatchcheck
+    priv_denied = dispatchcheck.check_brief(
+        ctx,
+        args,
+        "codex",
+        "gpt-6-sol",
+        brief,
+        data_class="public",
+        target_paths=["ops/secret.md"],
+        repo_root=repo,
+        repo="owner/repo",
+    )
+    assert priv_denied.allowed is False
+    assert any("private_paths" in r for r in priv_denied.reasons)
+
+    # F2 regression: omitting repo when agents.yaml defines path overrides fails closed
+    unbound_denied = dispatchcheck.check_brief(
+        ctx,
+        args,
+        "codex",
+        "gpt-6-sol",
+        brief,
+        data_class="public",
+        target_paths=["ops/secret.md"],
+        repo_root=repo,
+    )
+    assert unbound_denied.allowed is False
+    assert any("bound or named repository" in r for r in unbound_denied.reasons)
+
+    # F2 regression: passing repo= for path policy NEVER grants tracking_exempt_repos to CLI launches
+    no_issue_brief = "local-llm: n/a - code implementation\nresearch: n/a - repo only\nDo work.\n"
+    no_issue = dispatchcheck.check_brief(
+        ctx,
+        args,
+        "codex",
+        "gpt-6-sol",
+        no_issue_brief,
+        data_class="public",
+        target_paths=["src/app.py"],
+        repo_root=repo,
+        repo="owner/repo",
+    )
+    assert no_issue.allowed is False
+    assert any("issue" in r.lower() for r in no_issue.reasons)
+
     # Unconfined path in dispatchcheck fails closed
     bad = dispatchcheck.check_brief(
-        ctx, args, "codex", "gpt-6-sol", brief, data_class="public", target_paths=["../escape.py"], repo_root=repo
+        ctx,
+        args,
+        "codex",
+        "gpt-6-sol",
+        brief,
+        data_class="public",
+        target_paths=["../escape.py"],
+        repo_root=repo,
+        repo="owner/repo",
     )
     assert bad.allowed is False
     assert any("confinement" in r for r in bad.reasons)
 
-    # Confined normal path allowed
+    # Confined normal path with named repo allowed
     good = dispatchcheck.check_brief(
-        ctx, args, "codex", "gpt-6-sol", brief, data_class="public", target_paths=["src/app.py"], repo_root=repo
+        ctx,
+        args,
+        "codex",
+        "gpt-6-sol",
+        brief,
+        data_class="public",
+        target_paths=["src/app.py"],
+        repo_root=repo,
+        repo="owner/repo",
     )
     assert good.allowed is True
 

@@ -550,12 +550,14 @@ def confine_repo_path(
     repo_root: Path | None = None,
     *,
     reject_multi_hardlink: bool = False,
+    require_regular_file: bool = False,
 ) -> str | None:
     """Validate and confine `rel_path` strictly inside `repo_root`.
 
     Returns the normalized repo-relative POSIX path on success, or None on any invalid syntax,
     traversal (`..`), absolute/home path, symlink component, special file (FIFO/device/socket),
-    or escape outside `repo_root`.
+    or escape outside `repo_root`. When `require_regular_file=True`, the leaf must exist and be
+    a regular file (never a directory or non-existent path).
     """
     if type(rel_path) is not str or not rel_path or rel_path != rel_path.strip():
         return None
@@ -591,6 +593,8 @@ def confine_repo_path(
             try:
                 info = os.lstat(seg, dir_fd=dir_fd)
             except FileNotFoundError:
+                if require_regular_file:
+                    return None
                 # Non-existent leaf/descendant under verified non-symlink ancestors is confined.
                 break
             except OSError:
@@ -599,7 +603,10 @@ def confine_repo_path(
             if stat.S_ISLNK(info.st_mode):
                 return None
             if is_last:
-                if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                if require_regular_file:
+                    if not stat.S_ISREG(info.st_mode):
+                        return None
+                elif not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
                     return None
                 if reject_multi_hardlink and stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
                     return None
@@ -673,13 +680,29 @@ def classify_path(
         and not any(_is_sensitive_segment(seg) for seg in confined.split("/"))
         and any(glob_match(confined, pattern) for pattern in policy.public_paths)
     ):
-        # Re-verify with strict hardlink check before permitting a public-asset carve-out.
-        if confine_repo_path(candidate, repo_root=repo_root, reject_multi_hardlink=True) is None:
+        # Re-verify that the target is an existing single-link regular file (never a directory,
+        # non-existent path, symlink, or multi-link hardlink) before relaxing to public.
+        if (
+            confine_repo_path(
+                candidate,
+                repo_root=repo_root,
+                reject_multi_hardlink=True,
+                require_regular_file=True,
+            )
+            is None
+        ):
+            if confine_repo_path(candidate, repo_root=repo_root, reject_multi_hardlink=True) is None:
+                return PathClassification(
+                    "sensitive",
+                    "path-unconfined",
+                    False,
+                    "public_paths target failed hardlink/symlink confinement; fail-closed sensitive",
+                )
             return PathClassification(
-                "sensitive",
-                "path-unconfined",
-                False,
-                "public_paths target failed hardlink/symlink confinement; fail-closed sensitive",
+                base_class,
+                "public-paths-requires-regular-file",
+                True,
+                "public_paths relaxation requires an existing single-link regular file",
             )
         return PathClassification("public", "public_paths", True, "matched operator-configured public_paths")
     return PathClassification(base_class, "repo-default", True)
@@ -695,6 +718,13 @@ def classify_paths(
     """Classify a set of target paths; strictest classification across all paths always wins."""
     if base_class not in CLASS_RANK:
         return PathClassification("sensitive", "invalid-base-class", False, "unknown base data_class; fail-closed")
+    if isinstance(candidates, (str, bytes, bytearray)):
+        return PathClassification(
+            "sensitive",
+            "invalid-target-paths",
+            False,
+            "target_paths must be a sequence of path strings, not a bare string or bytes; fail-closed sensitive",
+        )
     if not candidates:
         return PathClassification(base_class, "repo-default", True)
     if len(candidates) > MAX_TARGET_PATHS:

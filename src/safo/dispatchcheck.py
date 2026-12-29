@@ -67,6 +67,7 @@ def check_brief(
     data_class: str | None = None,
     target_paths: Sequence[str] = (),
     repo_root: Path | None = None,
+    repo: str | None = None,
 ) -> Result:
     """Run the dispatch rules over `text` for `client`. Never raises: a failure of any kind is a deny."""
     try:
@@ -95,6 +96,7 @@ def check_brief(
             data_class=effective_data_class,
             target_paths=target_paths,
             repo_root=repo_root,
+            path_repo=repo,
         )
         decision = hooks.decide(verdict, "block")
         return Result(decision != "deny", tuple(verdict.reasons))

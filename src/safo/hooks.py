@@ -1226,6 +1226,7 @@ def check_dispatch(
     data_class: str | None = None,
     target_paths: Sequence[str] = (),
     repo_root: Path | None = None,
+    path_repo: str | None = None,
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
@@ -1316,14 +1317,38 @@ def check_dispatch(
     )
     trusted_class = _data_class_label(_trusted_data_class(doc, bound_repo, data_class))
     path_result: dlp_policy.PathClassification | None = None
-    if target_paths:
-        path_policy = repo_setting.paths if repo_setting is not None else dlp_policy.PathPolicy()
-        effective_policy = (
-            path_policy
-            if data_class is None and repo_setting is not None and repo_setting.listed
-            else dlp_policy.PathPolicy(path_policy.private_paths, path_policy.sensitive_paths, ())
-        )
-        path_result = dlp_policy.classify_paths(trusted_class, effective_policy, target_paths, repo_root=repo_root)
+    has_target_paths = isinstance(target_paths, (str, bytes, bytearray)) or bool(target_paths)
+    if has_target_paths:
+        if isinstance(target_paths, (str, bytes, bytearray)):
+            path_result = dlp_policy.classify_paths(trusted_class, dlp_policy.PathPolicy(), target_paths)
+        else:
+            path_repo_name = _canonical_repo(path_repo) if path_repo is not None else bound_repo
+            path_repo_setting = doc.repo_setting(path_repo_name) if path_repo_name else None
+            any_repo_path_overrides = any(r.paths.private_paths or r.paths.sensitive_paths for r in doc.repos)
+            if path_repo is not None and (path_repo_setting is None or not path_repo_setting.listed):
+                path_result = dlp_policy.PathClassification(
+                    "sensitive",
+                    "unbound-path-policy",
+                    False,
+                    "named path_repo is invalid or unlisted in agents.yaml; fail-closed sensitive",
+                )
+            elif path_repo_setting is None and any_repo_path_overrides:
+                path_result = dlp_policy.PathClassification(
+                    "sensitive",
+                    "unbound-path-policy",
+                    False,
+                    "target_paths requires a bound or named repository when agents.yaml defines path overrides",
+                )
+            else:
+                path_policy = path_repo_setting.paths if path_repo_setting is not None else dlp_policy.PathPolicy()
+                effective_policy = (
+                    path_policy
+                    if data_class is None and repo_setting is not None and repo_setting.listed
+                    else dlp_policy.PathPolicy(path_policy.private_paths, path_policy.sensitive_paths, ())
+                )
+                path_result = dlp_policy.classify_paths(
+                    trusted_class, effective_policy, target_paths, repo_root=repo_root
+                )
         effective_class = _data_class_label(path_result.data_class)
     else:
         effective_class = trusted_class
@@ -1339,8 +1364,10 @@ def check_dispatch(
         provider_allowed = all(
             doc.dlp.provider_allowed(effective_class, prov, unclassified=False) for prov in providers
         )
+    elif not agents and (not raw or unknown) and effective_class == "public" and doc.dlp.allows_all_providers("public"):
+        provider_allowed = True
     else:
-        provider_allowed = doc.dlp.allows_all_providers(effective_class)
+        provider_allowed = False
     private_content = provider_allowed and _has_private_content(prompt, terms, deadline)
     local_only = (not provider_allowed) or private_content
     rules: list[str] = []
@@ -1679,7 +1706,7 @@ def decide(verdict: Verdict, mode: str) -> str:
     rules = verdict.rules
     if not rules:
         return "allow"
-    if any(rule in ALWAYS_BLOCK for rule in rules):
+    if verdict.pace_route_error or any(rule in ALWAYS_BLOCK for rule in rules):
         return "deny"
     dlp_block = set(verdict.dlp_block_rules)
     dlp_warn = set(verdict.dlp_warn_rules) - set(ALWAYS_BLOCK) - dlp_block

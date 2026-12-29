@@ -38,19 +38,22 @@ def describe(r: Result) -> str:
     return f"{r.status:<10} {r.name:<28} {detail}"
 
 
-def _load_agents_safe(ctx: LocalContext, args: argparse.Namespace) -> AgentsFile | None:
-    """Read trusted agents config offline without contacting any endpoint or leaking errors."""
+def _load_agents_safe(ctx: LocalContext, args: argparse.Namespace) -> tuple[AgentsFile | None, bool]:
+    """Read trusted agents config offline without contacting any endpoint or leaking errors.
+
+    Returns (doc, load_failed).
+    """
     try:
-        return load_agents_for(ctx, args)
+        return load_agents_for(ctx, args), False
     except (ConfigError, OSError, ValueError):
-        return None
+        return None, True
 
 
 def local_configured(ctx: LocalContext, doc: AgentsFile | None = None) -> bool:
     """Check the same trusted files as local run without contacting any endpoint."""
     if "local" not in LOCAL:
         return False
-    loaded = doc if doc is not None else _load_agents_safe(ctx, argparse.Namespace(agents="", agents_local=""))
+    loaded = doc if doc is not None else _load_agents_safe(ctx, argparse.Namespace(agents="", agents_local=""))[0]
     if loaded is None:
         return False
     return any(
@@ -68,7 +71,9 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     limited = prereqs.sandbox_hides_config(ctx.env)
     if limited:
         ctx.say("Hint: SAFO config unavailable in this sandbox. Verify Claude and Codex on the host.")
-    agents_doc = _load_agents_safe(ctx, args)
+    agents_doc, agents_failed = _load_agents_safe(ctx, args)
+    explicit_agents = bool(getattr(args, "agents", "") or getattr(args, "agents_local", ""))
+    strict_flag = bool(getattr(args, "strict_data_class", False))
     for tool in prereqs.TOOLS:
         result = prereqs.check_tool(tool, ctx.env, ctx.run)
         if tool.name == "llm-local" and result.status == "missing" and local_configured(ctx, agents_doc):
@@ -95,20 +100,23 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if not routing_failures:
         ctx.say("Routing selftest: PASS")
     drift_findings: tuple[dlp_policy.DriftFinding, ...] = ()
-    if agents_doc is not None and (agents_doc.repos or agents_doc.hooks.tracking_repos):
+    agents_config_error = agents_failed and (strict_flag or explicit_agents)
+    if agents_config_error:
+        ctx.say("FAIL: data_class drift: agents configuration could not be loaded (missing or invalid)")
+    elif agents_doc is not None and (agents_doc.repos or agents_doc.hooks.tracking_repos):
         drift_findings = dlp_policy.check_data_class_drift(agents_doc)
         if drift_findings:
             for line in dlp_policy.format_drift_findings(drift_findings):
                 ctx.say(line)
         else:
             ctx.say("DLP data_class drift: OK")
-    strict_drift = bool(getattr(args, "strict_data_class", False)) and bool(drift_findings)
+    strict_drift = strict_flag and bool(drift_findings)
     if strict_drift:
         ctx.say(f"FAIL: data_class drift: {len(drift_findings)} repository classification issue(s) found")
     failing = [r.name for r in results if r.failing]
     if failing:
         ctx.say(f"FAIL: required and not satisfied: {', '.join(failing)}. See docs/prerequisites.md")
-    if failing or not routing_ok or routing_failures or strict_drift:
+    if failing or not routing_ok or routing_failures or strict_drift or agents_config_error:
         return EXIT_DRIFT
     ctx.say("OK: every required prerequisite is present")
     return EXIT_OK
