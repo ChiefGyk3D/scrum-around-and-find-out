@@ -119,3 +119,10 @@ A config used by the Action should hold only what that job needs, because every 
 trust boundary around the App key is in the README.
 
 `safo doctor` also checks routing health, including the pace cache and required guard rules. A missing or stale pace cache fails this read-only check; see [routing health](pace-route.md#routing-health).
+
+When `agents.yaml` is readable and defines `repos:` or `hooks.tracking_repos`, `safo doctor` also runs a read-only,
+offline `data_class` drift check (`safo.dlp_policy.check_data_class_drift`). It warns when a tracked repository is
+missing from `repos:` or when a configured repository omits an explicit `data_class:` field (causing accidental
+fail-closed `local-only` lockouts on public repositories). Pass `--strict-data-class`, repeatable
+`--expect-data-class OWNER/REPO=CLASS`, and optional `--agents` / `--agents-local` to check expected classifications
+offline and exit non-zero on drift or unreadable configuration.

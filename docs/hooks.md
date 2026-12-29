@@ -81,10 +81,16 @@ step you run yourself after the release (`safo hooks install`, then `safo hooks 
    prompt-injected model, or any quoted source material, can forge it. `block` mode therefore does not prove a human said
    yes; it only makes forgetting visible.
 3. **Name a local step or explain why you skipped it.** Keep private, sensitive, or unclassified material on `llm-local`.
-   External dispatch requires a trusted `public` or `internal` classification at the dispatch boundary (via `--data-class`
-   on wrappers/CLI or `repos:<owner/repo>.data_class` in `agents.yaml`); absence fails closed as `local-only` even in warn mode.
-   A brief marked `data-class: private` or `data-class: sensitive`, or carrying secret shapes or configured private terms,
-   also blocks external dispatch even in warn mode.
+   External dispatch requires a trusted classification at the dispatch boundary (via `--data-class`
+   on wrappers/CLI or `repos:<owner/repo>.data_class` in `agents.yaml`) and an allowed provider under
+   `dlp.provider_allowlist`; absence, unlisted repositories, or disallowed providers fail closed as `local-only`
+   even in warn mode.
+   A brief header `data-class: private` or `data-class: sensitive` downgrades the effective classification (one-way,
+   never upgrades): under the default fail-closed `dlp.provider_allowlist` (`private: [local]`, `sensitive: [local]`)
+   both block external dispatch even in warn mode; if `dlp.provider_allowlist.private` explicitly permits paid
+   zero-training cloud providers, `data-class: private` evaluates against that `private` allowlist (denying any
+   disallowed provider even in warn mode), while `data-class: sensitive`, secret shapes, and configured private terms
+   always block external dispatch even in warn mode.
    Start a separate line with `local-llm: llm-local` or `local-llm: safo local run` to name a local step; any negation or
    skip instruction anywhere in the step statement invalidates it.
    A local step in a cloud brief can refer to work on local files. Keep the material itself out of that brief.
@@ -116,6 +122,57 @@ step you run yourself after the release (`safo hooks install`, then `safo hooks 
    state-I/O bound and skipped when under one second of the hook's budget is left. The write happens after the verdict is
    out, inside the post-delivery worker (temporary file in the same directory, an atomic rename, no fsync); a skipped, failed
    or cut-off write never changes the verdict.
+
+## 3-axis DLP policy (`dlp:` and per-repo path overrides)
+
+`agents.yaml` (and `agents.local.yaml`) support an optional top-level `dlp:` block and per-repository path lists
+under `repos.<owner/name>:` (`safo.dlp_policy`, #1291). When omitted, every default preserves fail-closed local-only
+behavior for `private`, `sensitive`, unlisted, and unbound repositories.
+
+```yaml
+dlp:
+  default_data_class: private          # private (default) or sensitive; never public or internal
+  provider_allowlist:
+    public: [local, claude, codex, antigravity, gemini-free, kimi, subq, copilot, chatgpt]
+    internal: [local, claude, codex, antigravity, copilot, chatgpt]
+    private: [local]                   # optional paid zero-training tiers; never free/overflow tiers
+    sensitive: [local]                 # strictly local only (cloud providers are rejected)
+  rule_strictness:                     # block | warn | off for non-immutable policy rules only
+    public:
+      research-route: warn
+  classifier:                          # optional; Tier-0 deterministic DLP works 100% offline
+    enabled: false
+    endpoints: []
+    on_unavailable: degrade_to_deterministic   # degrade_to_deterministic | fail_closed | prompt_owner
+
+repos:
+  owner/mixed-repo:
+    stage: development
+    data_class: private
+    private_paths: ["ops/**"]
+    sensitive_paths: ["secrets/**"]
+    public_paths: ["assets/public/**"]
+```
+
+Security invariants enforced in schema validation and at runtime:
+
+- **Axis 1 (provider allowlist matrix)**: `sensitive` accepts only `local`. Public-only pools (`gemini-free`, `kimi`,
+  `subq`) are rejected on `internal`, `private`, and `sensitive`. Unbound sessions and unlisted repositories stay
+  strictly local-only even when `provider_allowlist.private` enables paid cloud providers.
+- **Axis 2 (per-class rule strictness)**: Only non-immutable policy rules (`no-local-step`, `no-issue`,
+  `issue-unusable`, `issue-unverified`, `lead-waits`, `research-route`, `research-ladder`, `pace-route`) accept
+  `block`, `warn`, or `off`. Immutable rules (`local-only`, `gemini-paid`, `gemini-material`, `approval`,
+  `approval-unavailable`, `approval-required`, `no-model`, `unknown-model`, `secret-shape`, `private-term`,
+  `unclassified`) can never be downgraded below `block`.
+- **Axis 3 (sub-repo path overrides)**: Patterns must be repo-relative POSIX globs without `..`, absolute prefixes,
+  backslashes, or control characters. `public_paths` requires a literal first segment, rejects sensitive segments, and
+  is disallowed on `sensitive` repositories. At runtime, symlinks, special files, and multi-link hardlinks on
+  `public_paths` fail closed to `sensitive`, and `public_paths` relaxation requires an existing single-link regular
+  file (directories and non-existent paths never relax the repo default). Precedence is always `sensitive_paths` >
+  `private_paths` > `public_paths` (with `repo_root` verification) > repo default, and prompt headers only downgrade trust.
+- **Hardware-agnostic 6-state classifier**: Optional model-backed classifiers report one of `disabled`,
+  `unconfigured`, `ready`, `busy`, `unavailable`, or `unknown`, and follow `on_unavailable` without ever weakening
+  cloud provider restrictions.
 
 ## Research rules (warn only)
 

@@ -89,8 +89,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--data-class",
         choices=DATA_CLASSES,
-        default="private",
-        help="trusted data classification at the dispatch boundary (default: private)",
+        default=None,
+        help="trusted data classification at the dispatch boundary (default: unset, fails closed to policy default)",
     )
     add_agents_arguments(parser)
 

@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from safo import guardcapture, netguard, tracking
+from safo import dlp_policy, guardcapture, netguard, tracking
 from safo.cyber_tier import check_agents_document
 from safo.errors import ConfigError
 from safo.leadwait import MAX_SLEEP_THRESHOLD_SECONDS, MIN_REASON_ALNUM, MIN_REASON_CHARS, real_reason
@@ -249,6 +249,8 @@ class RepoSetting:
     listed: bool = False
     gate_app_id: int | None = None  # when set, the gate check run must come from this GitHub App
     data_class: str = "private"  # fail-closed default: unlisted or omitted repos stay local
+    data_class_explicit: bool = False  # True when `data_class:` was explicitly set in agents.yaml
+    paths: dlp_policy.PathPolicy = field(default_factory=dlp_policy.PathPolicy)
 
 
 @dataclass(frozen=True)
@@ -306,12 +308,13 @@ class AgentsFile:
     evidence_sources: EvidenceSources = field(default_factory=EvidenceSources)
     guard_capture: guardcapture.Config = field(default_factory=guardcapture.Config)
     repos: tuple[RepoSetting, ...] = ()  # the per-repo stage marker; a repo not listed is production
+    dlp: dlp_policy.DlpPolicy = field(default_factory=dlp_policy.DlpPolicy)
 
     def repo_setting(self, repo: str) -> RepoSetting:
         """The setting of `owner/name` (no case); a repo that is not listed is production with the default gate."""
         wanted = repo.lower()
         found = next((s for s in self.repos if s.repo.lower() == wanted), None)
-        return found if found is not None else RepoSetting(repo)
+        return found if found is not None else RepoSetting(repo, data_class=self.dlp.default_data_class)
 
     def agent(self, agent_id: str) -> Agent:
         found = next((a for a in self.agents if a.id == agent_id), None)
@@ -697,8 +700,8 @@ def _evidence_sources(r: Reader, value: object) -> EvidenceSources:
     return EvidenceSources(**out)
 
 
-def _repos(r: Reader, value: object) -> tuple[RepoSetting, ...]:
-    """`repos:` maps owner/name to {stage, gate}. A stage is required and must be one of STAGES; nothing is guessed."""
+def _repos(r: Reader, value: object, default_data_class: str = "private") -> tuple[RepoSetting, ...]:
+    """`repos:` maps owner/name to {stage, gate, data_class, *_paths}. A stage is required; nothing is guessed."""
     if value is None:
         return ()
     if not isinstance(value, dict):
@@ -712,7 +715,12 @@ def _repos(r: Reader, value: object) -> tuple[RepoSetting, ...]:
         if name.lower() in seen:
             raise r.fail(path, "the repository is listed twice (names match without regard to case)")
         seen.add(name.lower())
-        m = r.mapping(raw, path, {"stage", "gate", "gate_app_id", "data_class"}, {"stage"})
+        m = r.mapping(
+            raw,
+            path,
+            {"stage", "gate", "gate_app_id", "data_class", "private_paths", "sensitive_paths", "public_paths"},
+            {"stage"},
+        )
         stage = r.choice(m["stage"], f"{path}.stage", STAGES)
         gate = r.string(m.get("gate", DEFAULT_GATE), f"{path}.gate")
         if gate != gate.strip() or len(gate) > 100 or not gate.isprintable():
@@ -720,8 +728,10 @@ def _repos(r: Reader, value: object) -> tuple[RepoSetting, ...]:
         app_id = None
         if "gate_app_id" in m:
             app_id = r.integer(m["gate_app_id"], f"{path}.gate_app_id", minimum=1)
-        data_class = r.choice(m.get("data_class", "private"), f"{path}.data_class", DATA_CLASSES)
-        out.append(RepoSetting(name, stage, gate, True, app_id, data_class))
+        data_class_explicit = "data_class" in m
+        data_class = r.choice(m.get("data_class", default_data_class), f"{path}.data_class", DATA_CLASSES)
+        paths = dlp_policy.parse_repo_paths(r, m, path, data_class)
+        out.append(RepoSetting(name, stage, gate, True, app_id, data_class, data_class_explicit, paths))
     return tuple(out)
 
 
@@ -782,6 +792,7 @@ def parse_agents(
             "evidence_sources",
             "guard_capture",
             "repos",
+            "dlp",
         },
         {"version", "agents", "shapes"},
     )
@@ -929,6 +940,8 @@ def parse_agents(
             if not any(reviewer != author for reviewer in shape.reviewer):
                 raise r.fail(f"shapes.{shape.name}.reviewer", f"{author} has no distinct reviewer")
     check_profiles(r, tuple(agents), tuple(shapes), warnings)
+    known_ollama_endpoints = frozenset(ep.id for a in agents if a.kind == "ollama" for ep in a.endpoints)
+    dlp = dlp_policy.parse_dlp(r, top.get("dlp"), known_ollama_endpoints=known_ollama_endpoints)
     return AgentsFile(
         tuple(agents),
         tuple(shapes),
@@ -940,7 +953,8 @@ def parse_agents(
         migrating,
         _evidence_sources(r, top.get("evidence_sources")),
         _guard_capture(r, top.get("guard_capture")),
-        _repos(r, top.get("repos")),
+        _repos(r, top.get("repos"), dlp.default_data_class),
+        dlp,
     )
 
 

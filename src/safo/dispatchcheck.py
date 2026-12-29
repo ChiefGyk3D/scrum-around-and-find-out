@@ -17,7 +17,9 @@ A wrapper has no session state to confirm an outage. The guard's paid-service an
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from safo import hooks, tracking
@@ -63,6 +65,9 @@ def check_brief(
     text: str,
     *,
     data_class: str | None = None,
+    target_paths: Sequence[str] = (),
+    repo_root: Path | None = None,
+    repo: str | None = None,
 ) -> Result:
     """Run the dispatch rules over `text` for `client`. Never raises: a failure of any kind is a deny."""
     try:
@@ -89,6 +94,9 @@ def check_brief(
             deadline=time.monotonic() + CHECK_SECONDS,
             client=dispatch_client,
             data_class=effective_data_class,
+            target_paths=target_paths,
+            repo_root=repo_root,
+            path_repo=repo,
         )
         decision = hooks.decide(verdict, "block")
         return Result(decision != "deny", tuple(verdict.reasons))

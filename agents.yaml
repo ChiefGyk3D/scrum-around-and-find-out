@@ -477,6 +477,14 @@ hooks:
 #     stage: development
 #     data_class: public
 #     gate: CI green
+#     private_paths: []
+#     sensitive_paths: []
+#     public_paths: []
+# Optional 3-axis DLP policy (#1291, docs/hooks.md): when omitted, fail-closed defaults keep private/sensitive local.
+# dlp:
+#   default_data_class: private
+#   provider_allowlist: {private: [local], sensitive: [local]}
+#   rule_strictness: {}
 
 rules_of_thumb:
   - "Routing order 1: private or sensitive material stays on llm-local and never goes to cloud, including for quality or during outages. For token savings, use the local LLM first for CI and log digests, triage, classification, bulk summaries and repetitive drafts. Verify every result before applying it."
