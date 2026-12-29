@@ -59,11 +59,16 @@ _GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
 
 # ---- Secret patterns (reusing safo.gemini.SECRET_SHAPES + draftscan/briefscan shapes) --------------------------
 
-_B = r"(?<![A-Za-z0-9_])"
+_B = r"(?<![A-Za-z0-9])"
 _EXTRA_SECRET_SHAPES: tuple[re.Pattern[str], ...] = (
+    re.compile(rf"{_B}(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{{20,200}}"),
+    re.compile(rf"{_B}github_pat_[A-Za-z0-9_]{{20,200}}"),
     re.compile(rf"{_B}glpat-[A-Za-z0-9_-]{{16,200}}"),
     re.compile(rf"{_B}npm_[A-Za-z0-9]{{30,200}}"),
     re.compile(rf"{_B}[sr]k_(?:live|test)_[A-Za-z0-9]{{16,200}}"),
+    re.compile(rf"{_B}sk-[A-Za-z0-9_-]{{20,200}}"),
+    re.compile(rf"{_B}xox[abprs]-[A-Za-z0-9-]{{10,200}}"),
+    re.compile(rf"{_B}dp\.(?:pt|st|sa|ct)\.[A-Za-z0-9]{{20,200}}"),
     re.compile(rf"{_B}(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[A-Z0-9]{{16}}(?![A-Z0-9])"),
 )
 _PEM_BEGIN = re.compile(
