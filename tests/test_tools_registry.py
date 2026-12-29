@@ -14,6 +14,7 @@ import socket
 import stat
 import subprocess
 import threading
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -89,6 +90,7 @@ def test_semver_ordering_and_ranges() -> None:
     assert not matches_semver_range(parse_semver("1.0.0"), ">=0.164.0,<1.0.0")
     assert extract_semver("codex-cli 0.177.4 (abc123)") == SemVer(0, 177, 4)
     assert extract_semver("git version 2.47.3") == SemVer(2, 47, 3)
+    assert extract_semver("malformed 1.2") is None
 
 
 @pytest.mark.parametrize("bad", ["", "1.2", "01.2.3", "1.2.3-01", "1.2.3\n", "not-a-ver", "9999999.0.0"])
@@ -690,11 +692,12 @@ def test_check_updates_parses_all_upstream_formats_and_writes_0600_cache(
     )
 
     def fake_fetcher(url: str, **_: Any) -> Any:
-        if "registry.npmjs.org" in url:
+        host = urllib.parse.urlsplit(url).hostname
+        if host == "registry.npmjs.org":
             return {"dist-tags": {"latest": "0.178.0"}, "time": {"0.178.0": "2026-12-15T00:00:00Z"}}
-        if "api.github.com" in url:
+        if host == "api.github.com":
             return {"tag_name": "v2.101.0", "published_at": "2026-12-27T00:00:00Z"}
-        if "pypi.org" in url:
+        if host == "pypi.org":
             return {
                 "info": {"version": "2.1.0"},
                 "releases": {"2.1.0": [{"upload_time_iso_8601": "2026-12-10T00:00:00Z"}]},
@@ -1278,3 +1281,48 @@ def test_write_cache_enforces_max_tools_cap_before_persisting(tmp_path: Path) ->
     assert loaded is not None
     assert len(loaded.tools) == tools_registry.MAX_TOOLS
     assert "tool-extra" not in loaded.tools
+
+
+def test_allow_loopback_still_rejects_private_and_cgnat_https_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """5082574940 regression: allow_loopback permits loopback only, never RFC1918/CGNAT."""
+    for bad_url in ("https://10.0.0.5/release.json", "https://100.64.0.1/release.json"):
+        with pytest.raises(ToolsRegistryError, match="not a public address"):
+            fetch_json_safe(bad_url, timeout=2.0, allow_loopback=True)
+
+    def fake_resolver(host: str, port: int, *args: Any, **kwargs: Any) -> list[Any]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))]
+
+    monkeypatch.setattr(netguard, "resolver", fake_resolver)
+    with pytest.raises(ToolsRegistryError, match=r"non-public|upstream fetch failed"):
+        fetch_json_safe("https://private.example.invalid/release.json", timeout=2.0, allow_loopback=True)
+
+
+def test_manifest_enforces_max_tools_on_merged_defaults(tmp_path: Path) -> None:
+    """5082575062 regression: merged default + custom tool count > MAX_TOOLS is rejected at load time."""
+    cfg = _private_dir(tmp_path, "cfg")
+    too_many = {f"custom-{idx:03d}": {} for idx in range(tools_registry.MAX_TOOLS)}
+    manifest_path = _write_0600_json(cfg / "too_many.json", {"schema_version": 1, "tools": too_many})
+    with pytest.raises(ConfigError, match="merged tool count"):
+        load_manifest(manifest_path, required=True, include_defaults=True)
+
+
+def test_pricing_staleness_checks_full_timedelta_boundary(tmp_path: Path) -> None:
+    """5082575094 regression: 30 days and 23 hours exceeds a 30-day pricing threshold."""
+    cfg = _private_dir(tmp_path, "cfg")
+    state = _private_dir(tmp_path, "state")
+    # NOW is 2026-12-29T12:00:00Z; 30d 23h earlier is 2026-11-28T13:00:00Z
+    manifest_path = _write_0600_json(
+        cfg / "stale_boundary.json",
+        {
+            "schema_version": 1,
+            "api_registries": {
+                "gemini": {
+                    "availability": "ready",
+                    "pricing_updated_at": "2026-11-28T13:00:00Z",
+                    "max_pricing_age_days": 30,
+                }
+            },
+        },
+    )
+    report = read_advisory(manifest_path=manifest_path, cache_path=state / "missing.json", now=NOW)
+    assert any(item.name == "gemini" and item.state == "stale_pricing" for item in report.advisories)

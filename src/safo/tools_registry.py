@@ -122,7 +122,7 @@ _SEMVER_RE = re.compile(
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
 _SEMVER_SEARCH_RE = re.compile(
-    r"(?<![0-9A-Za-z])v?(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:\.(0|[1-9][0-9]{0,5}))?"
+    r"(?<![0-9A-Za-z])v?(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?![0-9A-Za-z])"
 )
 _RANGE_PART_RE = re.compile(r"^(>=|<=|==|!=|>|<)\s*(\S+)$")
@@ -298,7 +298,7 @@ def extract_semver(text: str) -> SemVer | None:
         return None
     major = int(match.group(1))
     minor = int(match.group(2))
-    patch = int(match.group(3) or "0")
+    patch = int(match.group(3))
     pre_raw = match.group(4)
     pre = tuple(pre_raw.split(".")) if pre_raw else ()
     for ident in pre:
@@ -867,7 +867,6 @@ def _ensure_trusted_parent_dir(folder: Path, *, label: str) -> None:
             except FileNotFoundError:
                 os.mkdir(part, 0o700, dir_fd=dir_fd)
                 nxt = os.open(part, trust._DIR_FLAGS, dir_fd=dir_fd)
-                os.fchmod(nxt, 0o700)
             except OSError as exc:
                 raise ConfigError(f"{label}: parent directory cannot be opened without following symlinks") from exc
             os.close(dir_fd)
@@ -1192,6 +1191,8 @@ def parse_manifest(data: Any, *, include_defaults: bool = True, from_file: bool 
         if type(name) is not str:
             raise ConfigError("manifest.tools: tool names must be strings")
         tools[name] = _parse_tool_spec(name, raw_spec, base=tools.get(name))
+    if len(tools) > MAX_TOOLS:
+        raise ConfigError(f"manifest.tools: merged tool count ({len(tools)}) exceeds maximum ({MAX_TOOLS})")
 
     artifacts_raw = data.get("artifacts", [])
     if not isinstance(artifacts_raw, list) or len(artifacts_raw) > MAX_ARTIFACTS:
@@ -1449,6 +1450,14 @@ def _is_public_global_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) ->
     )
 
 
+def _is_allowed_fetch_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if allow_loopback and addr.is_loopback:
+        return True
+    return _is_public_global_ip(addr)
+
+
 def validate_fetch_url(url: str, *, allow_loopback: bool = False) -> urllib.parse.SplitResult:
     """Validate an upstream HTTP(S) URL: https only (loopback http allowed strictly when opted in)."""
     if _CTRL_RE.search(url) or len(url) > 2048:
@@ -1466,10 +1475,9 @@ def validate_fetch_url(url: str, *, allow_loopback: bool = False) -> urllib.pars
     if not host:
         raise ToolsRegistryError("upstream URL must specify a hostname")
     if parts.scheme == "https":
-        if not allow_loopback:
-            ip = netguard.literal(host)
-            if ip is not None and not _is_public_global_ip(ip):
-                raise ToolsRegistryError("upstream URL host is not a public address")
+        ip = netguard.literal(host)
+        if ip is not None and not _is_allowed_fetch_ip(ip, allow_loopback=allow_loopback):
+            raise ToolsRegistryError("upstream URL host is not a public address")
         return parts
     if parts.scheme == "http" and allow_loopback and host in LOOPBACK_HOSTS:
         return parts
@@ -1534,6 +1542,8 @@ def _read_http_body_bounded(
 class _PublicPinnedHTTPSConnection(netguard.PinnedHTTPSConnection):
     """Single-resolution HTTPS connection that enforces globally routable public IPs without a second DNS lookup."""
 
+    _allow_loopback: bool = False
+
     def _connect_pinned(self, address: tuple[str, int], timeout: float | None = None, source: Any = None) -> Any:
         import socket as _socket
 
@@ -1549,7 +1559,7 @@ class _PublicPinnedHTTPSConnection(netguard.PinnedHTTPSConnection):
         )
         for addr_str in addresses:
             addr = ipaddress.ip_address(addr_str)
-            if not _is_public_global_ip(addr):
+            if not _is_allowed_fetch_ip(addr, allow_loopback=self._allow_loopback):
                 raise netguard.BlockedDestinationError("upstream hostname resolved to a non-public address")
         last: OSError | None = None
         for ip_str in addresses:
@@ -1572,6 +1582,12 @@ class _PublicPinnedHTTPSConnection(netguard.PinnedHTTPSConnection):
                 sock.settimeout(left if timeout is None else min(timeout, left))
             return sock
         raise last or netguard.BlockedDestinationError("destination did not resolve")
+
+
+class _LoopbackAwarePinnedHTTPSConnection(_PublicPinnedHTTPSConnection):
+    """Test-only HTTPS connection allowing globally routable public IPs or loopback (still blocking RFC1918/CGNAT)."""
+
+    _allow_loopback: bool = True
 
 
 def fetch_json_safe(
@@ -1619,7 +1635,7 @@ def fetch_json_safe(
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         conn: http.client.HTTPConnection
         if scheme == "https":
-            conn_cls = netguard.PinnedHTTPSConnection if allow_loopback else _PublicPinnedHTTPSConnection
+            conn_cls = _LoopbackAwarePinnedHTTPSConnection if allow_loopback else _PublicPinnedHTTPSConnection
             pinned_https = conn_cls(host, port, timeout=remaining, context=ssl_ctx)
             pinned_https.bind_deadline(deadline)
             conn = pinned_https
@@ -1956,14 +1972,15 @@ def _evaluate_api_registries(manifest: ToolManifest, now: dt.datetime) -> list[A
             continue
         if entry.pricing_updated_at is not None:
             updated = parse_utc_timestamp(entry.pricing_updated_at, "pricing_updated_at")
-            age_days = (now - updated).days
-            if age_days > entry.max_pricing_age_days:
+            elapsed = now - updated
+            if elapsed > dt.timedelta(days=entry.max_pricing_age_days):
+                age_days = elapsed.days
                 items.append(
                     AdvisoryItem(
                         kind="api_registry",
                         name=name,
                         state="stale_pricing",
-                        summary=f"{name} pricing table stale ({age_days}d > {entry.max_pricing_age_days}d)",
+                        summary=f"{name} pricing table stale ({age_days}d+ > {entry.max_pricing_age_days}d)",
                     )
                 )
         deprecated_set = set(entry.deprecated_models)
