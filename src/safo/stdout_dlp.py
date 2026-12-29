@@ -1,0 +1,778 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Streaming real-time worker stdout and artifact DLP redactor (Gap 28, #1305).
+
+Deterministic Tier-0 redactor (100% offline, zero GPU or external dependency) that reuses SAFO's secret and
+private-data shapes (`safo.gemini.SECRET_SHAPES`, `safo.draftscan`, `safo.localdraft`) to mask sensitive spans in
+real time across chunked streams and artifact files.
+
+Key guarantees:
+- Split-boundary safety: `StreamRedactor` maintains a bounded sliding overlap window (default 256 chars) so secrets
+  and private terms split across arbitrary chunk boundaries (even 1 byte at a time) are still caught and redacted
+  with deterministic placeholders `[REDACTED:<class>]`.
+- Multi-line PEM private keys: once a `-----BEGIN ... PRIVATE KEY-----` header appears, all subsequent bytes until
+  the matching `-----END ... PRIVATE KEY-----` (or EOF) are collapsed into one `[REDACTED:private-key]` with
+  bounded memory.
+- Obfuscation resistance: matches run on both raw text and an NFKC + invisible-character-stripped projection mapped
+  back to raw character offsets so zero-width or full-width lookalike smuggling is caught.
+- Zero secret echo: `RedactionSummary` and errors report only redaction classes and counts, never matched secret text.
+- Safe artifact I/O: `redact_file` opens the source without following symlinks (`O_NOFOLLOW | O_NONBLOCK`, `fstat`
+  regular file check) and writes the redacted destination atomically with mode `0600`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import ipaddress
+import math
+import os
+import re
+import secrets
+import stat
+import unicodedata
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, TextIO
+
+from safo.errors import ConfigError, SafoError
+from safo.gemini import SECRET_SHAPES
+
+DEFAULT_OVERLAP_CHARS = 256
+MIN_OVERLAP_CHARS = 64
+MAX_OVERLAP_CHARS = 4096
+MAX_WINDOW_STEP = 16_384
+MAX_TOKEN_HOLD = 1024
+MAX_FILE_BYTES = 16 * 1024 * 1024
+MAX_DENY_TERMS = 500
+MAX_DENY_TERM_LEN = 200
+PEM_END_OVERLAP = 96
+
+BUILTIN_ALLOW_TERMS: frozenset[str] = frozenset({"N0CALL", "N0TST", "FN31pr", "W3C"})
+_INVISIBLE_CATS: frozenset[str] = frozenset({"Cf", "Mn", "Me"})
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+# ---- Secret patterns (reusing safo.gemini.SECRET_SHAPES + draftscan/briefscan shapes) --------------------------
+
+_B = r"(?<![A-Za-z0-9_])"
+_EXTRA_SECRET_SHAPES: tuple[re.Pattern[str], ...] = (
+    re.compile(rf"{_B}glpat-[A-Za-z0-9_-]{{16,200}}"),
+    re.compile(rf"{_B}npm_[A-Za-z0-9]{{30,200}}"),
+    re.compile(rf"{_B}[sr]k_(?:live|test)_[A-Za-z0-9]{{16,200}}"),
+    re.compile(rf"{_B}(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[A-Z0-9]{{16}}(?![A-Z0-9])"),
+)
+_PEM_BEGIN = re.compile(
+    r"(?<!-)-{3,10}[ \t]{0,5}BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?[ \t]{0,5}-{3,10}",
+    re.IGNORECASE,
+)
+_PEM_END = re.compile(
+    r"(?<!-)-{3,10}[ \t]{0,5}END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?[ \t]{0,5}-{3,10}",
+    re.IGNORECASE,
+)
+_JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,200}\.eyJ[A-Za-z0-9_-]{8,200}\.[A-Za-z0-9_-]{4,200}")
+_AUTH_HEADER = re.compile(
+    r"(?i)\bauthorization[ \t]{0,3}[:=][ \t]{0,3}(?:bearer|basic|token|digest)[ \t]{1,3}[^\s'\"`]{6,200}"
+)
+_BEARER = re.compile(r"(?i)\bbearer[ \t]{1,3}(?=[A-Za-z0-9._~+/=-]{0,200}\d)[A-Za-z0-9._~+/=-]{16,200}")
+_BASIC = re.compile(r"(?i)\bbasic[ \t]{1,3}(?=[A-Za-z0-9+/]{0,200}\d)[A-Za-z0-9+/]{12,200}={0,2}")
+_URL_CRED = re.compile(
+    r"(?i)\b(?:https?|ftp|ssh|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?)://([^\s/@:]{1,64}:[^\s/@]{4,128})@"
+)
+_ASSIGN = re.compile(
+    r"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential)[\w-]{0,20}"
+    r"[ \t]{0,3}[:=][ \t]{0,3}['\"`]?([A-Za-z0-9+/_.=~!@#$%^&*-]{12,200})"
+)
+
+# ---- Private network / host / identifier patterns --------------------------------------------------------------
+
+_UUID = re.compile(
+    r"(?<![0-9A-Fa-f-])[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}(?![0-9A-Fa-f-])",
+    re.IGNORECASE,
+)
+_PRIVATE_IPV4 = re.compile(
+    r"(?<![0-9.])(?:10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+    r"|192\.168"
+    r"|172\.(?:1[6-9]|2\d|3[01])"
+    r"|169\.254"
+    r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))"
+    r"\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9.])"
+)
+_IPV6_CANDIDATE = re.compile(
+    r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[A-Za-z0-9_.-]{1,32})?(?![0-9A-Fa-f:])"
+)
+_PRIVATE_HOST = re.compile(
+    r"(?i)(?<![A-Za-z0-9.-])[a-z0-9][a-z0-9-]{0,62}(?:\.[a-z0-9][a-z0-9-]{0,62}){0,5}"
+    r"\.(?:lan|local|internal|home|corp|intranet|ts\.net|tailscale\.net|home\.arpa)(?![A-Za-z0-9.-])"
+)
+_MACHINE_ID = re.compile(
+    r"(?i)\b(?:serial(?:[ \t]+(?:number|no\.?|num))?|service[ \t]+tag|asset[ \t]+tag|s/n)[ \t]*[:#=][ \t]*"
+    r"(?=[A-Z0-9-]*\d)[A-Z0-9-]{6,40}"
+)
+_HOME_PATH = re.compile(
+    r"(?i)(?:/(?:home|Users)/([A-Za-z][A-Za-z0-9._-]{0,63})/|[A-Za-z]:\\Users\\([A-Za-z][A-Za-z0-9._-]{0,63})\\)"
+)
+_PLACEHOLDER_USERS: frozenset[str] = frozenset({"user", "someone", "runner", "ci"})
+_CALLSIGN_CTX = re.compile(r"(?i)\b(?:call[ \t]*sign|de)[ \t:=]+([A-Z]{1,2}[0-9][A-Z]{1,3})(?![A-Za-z0-9])")
+_CALLSIGN_STRICT = re.compile(r"\b(?:[AKNW][A-Z]?)[0-9][A-Z]{2,3}\b")
+_GRID_CTX = re.compile(
+    r"(?i)\b(?:grid(?:[ \t]*square)?|locator|maidenhead)[ \t:=]+([A-R]{2}[0-9]{2}(?:[A-X]{2})?)(?![A-Za-z0-9])"
+)
+_GRID6 = re.compile(r"(?<![A-Za-z0-9])[A-R]{2}[0-9]{2}[a-x]{2}(?![A-Za-z0-9])")
+
+# Priority order when two spans overlap (lower number wins class label).
+_CLASS_PRIORITY: Mapping[str, int] = {
+    "private-key": 0,
+    "secret": 1,
+    "jwt": 2,
+    "bearer": 3,
+    "url-credential": 4,
+    "assignment": 5,
+    "private-term": 6,
+    "machine-id": 7,
+    "private-ip": 8,
+    "private-host": 9,
+    "callsign": 10,
+    "grid-square": 11,
+    "home-path": 12,
+}
+
+# Pre-filter SECRET_SHAPES to exclude the PEM header (handled by stateful PEM block scanner).
+_NON_PEM_SECRET_SHAPES: tuple[re.Pattern[str], ...] = (
+    tuple(p for p in SECRET_SHAPES if "PRIVATE KEY" not in p.pattern) + _EXTRA_SECRET_SHAPES
+)
+
+
+class DlpRedactionError(SafoError):
+    """Fail-closed error in stdout/artifact DLP configuration or file I/O."""
+
+
+@dataclass(frozen=True)
+class RedactionSummary:
+    """Counts-only redaction summary. Never holds raw secret or private text."""
+
+    counts: tuple[tuple[str, int], ...] = ()
+    total: int = 0
+    chars_in: int = 0
+    chars_out: int = 0
+    chunks: int = 0
+
+    @property
+    def redacted(self) -> bool:
+        return self.total > 0
+
+    @property
+    def classes(self) -> tuple[str, ...]:
+        return tuple(cls for cls, count in self.counts if count > 0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "redacted": self.redacted,
+            "total": self.total,
+            "counts": dict(self.counts),
+            "classes": list(self.classes),
+            "chars_in": self.chars_in,
+            "chars_out": self.chars_out,
+            "chunks": self.chunks,
+        }
+
+
+@dataclass(frozen=True)
+class _Span:
+    start: int
+    end: int
+    cls: str
+
+
+def placeholder_for(cls: str) -> str:
+    """Return the deterministic placeholder for a redaction class."""
+    return f"[REDACTED:{cls}]"
+
+
+def _entropy(value: str) -> float:
+    if not value:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in value:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = len(value)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def _looks_secret_value(raw: str) -> bool:
+    """Conservative check that an assigned value looks like a real secret rather than prose."""
+    value = raw.rstrip(".,;:!)")
+    if len(value) < 12:
+        return False
+    low = value.lower()
+    if low.startswith("[redacted:") or low in ("changeme1234", "placeholder123", "example_value_1"):
+        return False
+    has_digit = any(c.isdigit() for c in value)
+    has_alpha = any(c.isalpha() for c in value)
+    return (has_digit and has_alpha and len(set(value)) >= 6 and _entropy(value) >= 2.8) or (
+        len(value) >= 20 and _entropy(value) >= 3.8
+    )
+
+
+def _normalize_with_map(text: str) -> tuple[str, list[int]]:
+    """Return (NFKC-and-invisible-stripped text, map from normalized index -> original index)."""
+    chars: list[str] = []
+    idx_map: list[int] = []
+    for orig_idx, ch in enumerate(text):
+        if ch not in ("\n", "\r", "\t") and unicodedata.category(ch) in _INVISIBLE_CATS:
+            continue
+        expanded = unicodedata.normalize("NFKC", ch)
+        for out_ch in expanded:
+            if out_ch not in ("\n", "\r", "\t") and unicodedata.category(out_ch) in _INVISIBLE_CATS:
+                continue
+            chars.append(out_ch)
+            idx_map.append(orig_idx)
+    return "".join(chars), idx_map
+
+
+def _is_private_ipv6(token: str) -> bool:
+    addr_part = token.split("%", 1)[0]
+    if ":" not in addr_part or addr_part.count(":") < 2:
+        return False
+    try:
+        ip = ipaddress.IPv6Address(addr_part)
+    except ValueError:
+        return False
+    return bool(ip.is_private or ip.is_link_local or ip.is_site_local) and not ip.is_loopback and not ip.is_unspecified
+
+
+def _compile_deny_patterns(deny_terms: Sequence[str]) -> tuple[re.Pattern[str], ...]:
+    if len(deny_terms) > MAX_DENY_TERMS:
+        raise ConfigError(f"at most {MAX_DENY_TERMS} private deny terms are allowed")
+    patterns: list[re.Pattern[str]] = []
+    seen: set[str] = set()
+    for raw in deny_terms:
+        if not isinstance(raw, str):
+            raise ConfigError("private deny terms must be strings")
+        term = unicodedata.normalize("NFKC", raw.strip())
+        if not term or len(term) < 3 or len(term) > MAX_DENY_TERM_LEN:
+            continue
+        key = term.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        patterns.append(re.compile(re.escape(term), re.IGNORECASE))
+    return tuple(patterns)
+
+
+def load_private_terms_from_env(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Load optional operator-configured private deny terms from SAFO_DRAFT_DENY and SAFO_DRAFT_DENY_FILE.
+
+    Never raises raw path or secret values in errors. Fails closed with ConfigError if a configured
+    SAFO_DRAFT_DENY_FILE exists as a symlink or non-regular file.
+    """
+    source = os.environ if env is None else env
+    terms: list[str] = []
+    raw_inline = source.get("SAFO_DRAFT_DENY", "").strip()
+    if raw_inline:
+        for part in raw_inline.split(","):
+            cleaned = part.strip()
+            if len(cleaned) >= 3:
+                terms.append(cleaned)
+    deny_file = source.get("SAFO_DRAFT_DENY_FILE", "").strip()
+    if deny_file:
+        path = Path(deny_file)
+        try:
+            fd = os.open(path, _FILE_READ_FLAGS)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ConfigError(f"cannot open SAFO_DRAFT_DENY_FILE ({type(exc).__name__})") from None
+        else:
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ConfigError("SAFO_DRAFT_DENY_FILE must be a regular file")
+                raw_bytes = os.read(fd, 65_537)
+            finally:
+                os.close(fd)
+            if len(raw_bytes) > 65_536:
+                raise ConfigError("SAFO_DRAFT_DENY_FILE exceeds 64 KiB limit")
+            try:
+                text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ConfigError("SAFO_DRAFT_DENY_FILE must be valid UTF-8") from None
+            for line in text.splitlines():
+                stripped = line.split(" #", 1)[0].strip()
+                if stripped and not stripped.startswith("#") and len(stripped) >= 3:
+                    terms.append(stripped)
+    return tuple(terms[:MAX_DENY_TERMS])
+
+
+def _find_spans_in_view(
+    view: str,
+    *,
+    deny_patterns: Sequence[re.Pattern[str]],
+    redact_private: bool,
+    allow_upper: frozenset[str],
+    allow_exact: frozenset[str],
+) -> list[_Span]:
+    spans: list[_Span] = []
+
+    # 1. Secret shapes
+    for pattern in _NON_PEM_SECRET_SHAPES:
+        for m in pattern.finditer(view):
+            spans.append(_Span(m.start(), m.end(), "secret"))
+    for m in _JWT.finditer(view):
+        spans.append(_Span(m.start(), m.end(), "jwt"))
+    for pattern in (_AUTH_HEADER, _BEARER, _BASIC):
+        for m in pattern.finditer(view):
+            spans.append(_Span(m.start(), m.end(), "bearer"))
+    for m in _URL_CRED.finditer(view):
+        spans.append(_Span(m.start(1), m.end(1), "url-credential"))
+    for m in _ASSIGN.finditer(view):
+        val = m.group(1)
+        if _looks_secret_value(val):
+            spans.append(_Span(m.start(1), m.end(1), "assignment"))
+
+    # 2. Operator-configured private deny terms (always redacted when configured)
+    for pattern in deny_patterns:
+        for m in pattern.finditer(view):
+            spans.append(_Span(m.start(), m.end(), "private-term"))
+
+    if not redact_private:
+        return spans
+
+    # 3. Private network, machine, home path, callsign, and grid shapes
+    uuid_ranges = [(m.start(), m.end()) for m in _UUID.finditer(view)]
+
+    def _inside_uuid(start: int, end: int) -> bool:
+        return any(us <= start and end <= ue for us, ue in uuid_ranges)
+
+    for m in _PRIVATE_IPV4.finditer(view):
+        spans.append(_Span(m.start(), m.end(), "private-ip"))
+    for m in _IPV6_CANDIDATE.finditer(view):
+        if _is_private_ipv6(m.group(0)):
+            spans.append(_Span(m.start(), m.end(), "private-ip"))
+    for m in _PRIVATE_HOST.finditer(view):
+        spans.append(_Span(m.start(), m.end(), "private-host"))
+    for m in _MACHINE_ID.finditer(view):
+        spans.append(_Span(m.start(), m.end(), "machine-id"))
+    for m in _HOME_PATH.finditer(view):
+        username = (m.group(1) or m.group(2) or "").lower()
+        if username and username not in _PLACEHOLDER_USERS:
+            spans.append(_Span(m.start(), m.end(), "home-path"))
+    for m in _CALLSIGN_CTX.finditer(view):
+        token = m.group(1)
+        if token.upper() not in allow_upper and not _inside_uuid(m.start(1), m.end(1)):
+            spans.append(_Span(m.start(1), m.end(1), "callsign"))
+    for m in _CALLSIGN_STRICT.finditer(view):
+        token = m.group(0)
+        if token.upper() not in allow_upper and not _inside_uuid(m.start(), m.end()):
+            spans.append(_Span(m.start(), m.end(), "callsign"))
+    for m in _GRID_CTX.finditer(view):
+        token = m.group(1)
+        if token not in allow_exact and token.upper() not in allow_upper and not _inside_uuid(m.start(1), m.end(1)):
+            spans.append(_Span(m.start(1), m.end(1), "grid-square"))
+    for m in _GRID6.finditer(view):
+        token = m.group(0)
+        if token not in allow_exact and token.upper() not in allow_upper and not _inside_uuid(m.start(), m.end()):
+            spans.append(_Span(m.start(), m.end(), "grid-square"))
+
+    return spans
+
+
+def _merge_spans(spans: list[_Span]) -> list[_Span]:
+    """Merge overlapping spans deterministically; highest-priority class label wins."""
+    if not spans:
+        return []
+    ordered = sorted(spans, key=lambda s: (s.start, -s.end, _CLASS_PRIORITY.get(s.cls, 99)))
+    merged: list[_Span] = [ordered[0]]
+    for span in ordered[1:]:
+        prev = merged[-1]
+        if span.start < prev.end:
+            best_cls = prev.cls if _CLASS_PRIORITY.get(prev.cls, 99) <= _CLASS_PRIORITY.get(span.cls, 99) else span.cls
+            merged[-1] = _Span(prev.start, max(prev.end, span.end), best_cls)
+        else:
+            merged.append(span)
+    return merged
+
+
+@dataclass
+class StreamRedactor:
+    """Stateful chunked DLP stream redactor with sliding overlap window and bounded memory."""
+
+    deny_terms: Sequence[str] = ()
+    allow_terms: Iterable[str] = BUILTIN_ALLOW_TERMS
+    redact_private: bool = True
+    overlap_chars: int = DEFAULT_OVERLAP_CHARS
+
+    _deny_patterns: tuple[re.Pattern[str], ...] = field(init=False, repr=False)
+    _allow_exact: frozenset[str] = field(init=False, repr=False)
+    _allow_upper: frozenset[str] = field(init=False, repr=False)
+    _buf: str = field(init=False, default="", repr=False)
+    _in_pem: bool = field(init=False, default=False, repr=False)
+    _counts: dict[str, int] = field(init=False, default_factory=dict, repr=False)
+    _chars_in: int = field(init=False, default=0, repr=False)
+    _chars_out: int = field(init=False, default=0, repr=False)
+    _chunks: int = field(init=False, default=0, repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.overlap_chars) is not int or not (MIN_OVERLAP_CHARS <= self.overlap_chars <= MAX_OVERLAP_CHARS):
+            raise ConfigError(f"overlap_chars must be an integer between {MIN_OVERLAP_CHARS} and {MAX_OVERLAP_CHARS}")
+        self._deny_patterns = _compile_deny_patterns(list(self.deny_terms))
+        if self._deny_patterns:
+            longest_term = max(len(t.strip()) for t in self.deny_terms if isinstance(t, str) and t.strip())
+            if longest_term * 2 > self.overlap_chars:
+                self.overlap_chars = min(MAX_OVERLAP_CHARS, longest_term * 2)
+        allowed = set(BUILTIN_ALLOW_TERMS)
+        for item in self.allow_terms:
+            if isinstance(item, str) and item.strip():
+                allowed.add(item.strip())
+        self._allow_exact = frozenset(allowed)
+        self._allow_upper = frozenset(x.upper() for x in allowed)
+
+    def _bump(self, cls: str) -> None:
+        self._counts[cls] = self._counts.get(cls, 0) + 1
+
+    def _detect_spans(self, text: str) -> list[_Span]:
+        raw_spans = _find_spans_in_view(
+            text,
+            deny_patterns=self._deny_patterns,
+            redact_private=self.redact_private,
+            allow_upper=self._allow_upper,
+            allow_exact=self._allow_exact,
+        )
+        norm_text, idx_map = _normalize_with_map(text)
+        if norm_text != text and idx_map:
+            norm_spans = _find_spans_in_view(
+                norm_text,
+                deny_patterns=self._deny_patterns,
+                redact_private=self.redact_private,
+                allow_upper=self._allow_upper,
+                allow_exact=self._allow_exact,
+            )
+            for sp in norm_spans:
+                if 0 <= sp.start < len(idx_map) and 0 < sp.end <= len(idx_map):
+                    raw_start = idx_map[sp.start]
+                    raw_end = idx_map[sp.end - 1] + 1
+                    raw_spans.append(_Span(raw_start, raw_end, sp.cls))
+        return _merge_spans(raw_spans)
+
+    def _apply_spans(self, text: str, spans: Sequence[_Span]) -> str:
+        if not spans:
+            return text
+        parts: list[str] = []
+        cursor = 0
+        for sp in spans:
+            if sp.start > cursor:
+                parts.append(text[cursor : sp.start])
+            self._bump(sp.cls)
+            parts.append(placeholder_for(sp.cls))
+            cursor = sp.end
+        if cursor < len(text):
+            parts.append(text[cursor:])
+        return "".join(parts)
+
+    def _search_pem(self, pattern: re.Pattern[str]) -> tuple[int, int] | None:
+        raw_match = pattern.search(self._buf)
+        if raw_match is not None:
+            return raw_match.start(), raw_match.end()
+        norm_text, idx_map = _normalize_with_map(self._buf)
+        if norm_text != self._buf and idx_map:
+            norm_match = pattern.search(norm_text)
+            if (
+                norm_match is not None
+                and 0 <= norm_match.start() < len(idx_map)
+                and 0 < norm_match.end() <= len(idx_map)
+            ):
+                return idx_map[norm_match.start()], idx_map[norm_match.end() - 1] + 1
+        return None
+
+    def _drain_pem_and_emit(self, *, final: bool) -> str:
+        out_parts: list[str] = []
+        while True:
+            if self._in_pem:
+                end_span = self._search_pem(_PEM_END)
+                if end_span is not None:
+                    self._buf = self._buf[end_span[1] :]
+                    self._in_pem = False
+                    continue
+                if final:
+                    self._buf = ""
+                    self._in_pem = False
+                    break
+                # Keep only a bounded tail so a split END header is still recognized without storing key body.
+                if len(self._buf) > PEM_END_OVERLAP:
+                    self._buf = self._buf[-PEM_END_OVERLAP:]
+                break
+
+            begin_span = self._search_pem(_PEM_BEGIN)
+            if begin_span is not None:
+                before = self._buf[: begin_span[0]]
+                if before:
+                    before_spans = self._detect_spans(before)
+                    out_parts.append(self._apply_spans(before, before_spans))
+                self._bump("private-key")
+                out_parts.append(placeholder_for("private-key"))
+                self._buf = self._buf[begin_span[1] :]
+                self._in_pem = True
+                continue
+
+            if final:
+                if self._buf:
+                    spans = self._detect_spans(self._buf)
+                    out_parts.append(self._apply_spans(self._buf, spans))
+                    self._buf = ""
+                break
+
+            if len(self._buf) <= self.overlap_chars:
+                break
+
+            spans = self._detect_spans(self._buf)
+            cut = len(self._buf) - self.overlap_chars
+            emit_spans: list[_Span] = []
+            for sp in spans:
+                if sp.end <= cut:
+                    emit_spans.append(sp)
+                elif sp.start < cut:
+                    if sp.end < len(self._buf) or (len(self._buf) - sp.start) >= MAX_TOKEN_HOLD:
+                        # Match already ended before buffer tail (or hit hard hold cap): redact and advance cut.
+                        emit_spans.append(sp)
+                        cut = max(cut, sp.end)
+                    else:
+                        # Match reaches the very end of the buffer and may continue in the next chunk: hold it.
+                        cut = sp.start
+                    break
+
+            if cut <= 0:
+                break
+            prefix = self._buf[:cut]
+            out_parts.append(self._apply_spans(prefix, emit_spans))
+            self._buf = self._buf[cut:]
+            break
+
+        emitted = "".join(out_parts)
+        self._chars_out += len(emitted)
+        return emitted
+
+    def feed(self, chunk: str) -> str:
+        """Feed one text chunk and return the safely redacted prefix ready for emission."""
+        if not isinstance(chunk, str):
+            raise TypeError("chunk must be a str")
+        self._chunks += 1
+        self._chars_in += len(chunk)
+        if not chunk:
+            return ""
+        pieces: list[str] = []
+        for offset in range(0, len(chunk), MAX_WINDOW_STEP):
+            self._buf += chunk[offset : offset + MAX_WINDOW_STEP]
+            emitted = self._drain_pem_and_emit(final=False)
+            if emitted:
+                pieces.append(emitted)
+        return "".join(pieces)
+
+    def flush(self) -> str:
+        """Flush any buffered tail at end-of-stream and return the remaining redacted text."""
+        return self._drain_pem_and_emit(final=True)
+
+    def summary(self) -> RedactionSummary:
+        """Return counts-only summary (never includes raw matched values)."""
+        items = tuple(sorted(self._counts.items()))
+        return RedactionSummary(
+            counts=items,
+            total=sum(self._counts.values()),
+            chars_in=self._chars_in,
+            chars_out=self._chars_out,
+            chunks=self._chunks,
+        )
+
+
+def redact_text(
+    text: str,
+    *,
+    deny_terms: Sequence[str] = (),
+    allow_terms: Iterable[str] = BUILTIN_ALLOW_TERMS,
+    redact_private: bool = True,
+    overlap_chars: int = DEFAULT_OVERLAP_CHARS,
+) -> tuple[str, RedactionSummary]:
+    """One-shot redaction convenience wrapper using `StreamRedactor`."""
+    redactor = StreamRedactor(
+        deny_terms=deny_terms,
+        allow_terms=allow_terms,
+        redact_private=redact_private,
+        overlap_chars=overlap_chars,
+    )
+    out = redactor.feed(text) + redactor.flush()
+    return out, redactor.summary()
+
+
+def scan_for_secrets(
+    text: str,
+    *,
+    deny_terms: Sequence[str] = (),
+    allow_terms: Iterable[str] = BUILTIN_ALLOW_TERMS,
+    redact_private: bool = True,
+) -> RedactionSummary:
+    """Return counts-only DLP summary for `text` without exposing matched values."""
+    _, summary = redact_text(
+        text,
+        deny_terms=deny_terms,
+        allow_terms=allow_terms,
+        redact_private=redact_private,
+    )
+    return summary
+
+
+def redact_stream(
+    src: TextIO,
+    dst: TextIO,
+    *,
+    chunk_size: int = 4096,
+    deny_terms: Sequence[str] = (),
+    allow_terms: Iterable[str] = BUILTIN_ALLOW_TERMS,
+    redact_private: bool = True,
+    overlap_chars: int = DEFAULT_OVERLAP_CHARS,
+) -> RedactionSummary:
+    """Stream text from `src` to `dst`, redacting in real time with bounded memory."""
+    if type(chunk_size) is not int or not (1 <= chunk_size <= MAX_WINDOW_STEP):
+        raise ConfigError(f"chunk_size must be an integer between 1 and {MAX_WINDOW_STEP}")
+    redactor = StreamRedactor(
+        deny_terms=deny_terms,
+        allow_terms=allow_terms,
+        redact_private=redact_private,
+        overlap_chars=overlap_chars,
+    )
+    while True:
+        chunk = src.read(chunk_size)
+        if not chunk:
+            break
+        emitted = redactor.feed(chunk)
+        if emitted:
+            dst.write(emitted)
+    tail = redactor.flush()
+    if tail:
+        dst.write(tail)
+    return redactor.summary()
+
+
+def _open_parent_dir_nofollow(directory: Path) -> int:
+    abs_dir = Path(os.path.abspath(directory))
+    parts = abs_dir.parts
+    if not parts or ".." in parts:
+        raise DlpRedactionError("invalid directory path")
+    fd = os.open(parts[0], _DIR_FLAGS)
+    try:
+        for part in parts[1:]:
+            nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except OSError as exc:
+        os.close(fd)
+        raise DlpRedactionError(f"cannot open directory without following symlinks ({type(exc).__name__})") from None
+
+
+def redact_file(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    max_bytes: int = MAX_FILE_BYTES,
+    deny_terms: Sequence[str] = (),
+    allow_terms: Iterable[str] = BUILTIN_ALLOW_TERMS,
+    redact_private: bool = True,
+    overlap_chars: int = DEFAULT_OVERLAP_CHARS,
+) -> RedactionSummary:
+    """Redact a regular UTF-8 file (`O_NOFOLLOW`, bounded read) and write atomically to `dst_path` (mode 0600)."""
+    if type(max_bytes) is not int or not (1 <= max_bytes <= MAX_FILE_BYTES):
+        raise ConfigError(f"max_bytes must be between 1 and {MAX_FILE_BYTES}")
+
+    src_dir_fd = _open_parent_dir_nofollow(src_path.parent)
+    try:
+        try:
+            in_fd = os.open(src_path.name, _FILE_READ_FLAGS, dir_fd=src_dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise DlpRedactionError("source file must not be a symbolic link") from None
+            raise DlpRedactionError(f"cannot open source file ({type(exc).__name__})") from None
+        try:
+            info = os.fstat(in_fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise DlpRedactionError("source path must be a regular file")
+            if info.st_size > max_bytes:
+                raise DlpRedactionError(f"source file exceeds {max_bytes} byte limit")
+            chunks: list[bytes] = []
+            total = 0
+            while total <= max_bytes:
+                piece = os.read(in_fd, min(65_536, max_bytes + 1 - total))
+                if not piece:
+                    break
+                chunks.append(piece)
+                total += len(piece)
+            if total > max_bytes:
+                raise DlpRedactionError(f"source file exceeds {max_bytes} byte limit")
+        finally:
+            os.close(in_fd)
+    finally:
+        os.close(src_dir_fd)
+
+    try:
+        raw_text = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        raise DlpRedactionError("source file is not valid UTF-8") from None
+
+    redacted_text, summary = redact_text(
+        raw_text,
+        deny_terms=deny_terms,
+        allow_terms=allow_terms,
+        redact_private=redact_private,
+        overlap_chars=overlap_chars,
+    )
+
+    dst_dir_fd = _open_parent_dir_nofollow(dst_path.parent)
+    tmp_name = f".{dst_path.name}.{secrets.token_hex(8)}.tmp"
+    out_fd: int | None = None
+    try:
+        dst_dir_info = os.fstat(dst_dir_fd)
+        if dst_dir_info.st_uid != os.geteuid() or (dst_dir_info.st_mode & 0o022):
+            raise DlpRedactionError("destination directory must be owned by this user and not group/other writable")
+        out_fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dst_dir_fd,
+        )
+        os.fchmod(out_fd, 0o600)
+        encoded = redacted_text.encode("utf-8")
+        view = memoryview(encoded)
+        written = 0
+        while written < len(view):
+            written += os.write(out_fd, view[written:])
+        os.fsync(out_fd)
+        os.close(out_fd)
+        out_fd = None
+        os.replace(tmp_name, dst_path.name, src_dir_fd=dst_dir_fd, dst_dir_fd=dst_dir_fd)
+        os.fsync(dst_dir_fd)
+    except BaseException:
+        if out_fd is not None:
+            os.close(out_fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name, dir_fd=dst_dir_fd)
+        raise
+    finally:
+        os.close(dst_dir_fd)
+
+    return summary
+
+
+__all__ = [
+    "BUILTIN_ALLOW_TERMS",
+    "DEFAULT_OVERLAP_CHARS",
+    "MAX_FILE_BYTES",
+    "MAX_OVERLAP_CHARS",
+    "MIN_OVERLAP_CHARS",
+    "DlpRedactionError",
+    "RedactionSummary",
+    "StreamRedactor",
+    "load_private_terms_from_env",
+    "placeholder_for",
+    "redact_file",
+    "redact_stream",
+    "redact_text",
+    "scan_for_secrets",
+]
