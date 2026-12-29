@@ -1355,9 +1355,7 @@ def check_dispatch(
     prompt_downgrade = dlp_policy.prompt_downgrade_class(prompt)
     if prompt_downgrade is not None:
         effective_class = _data_class_label(dlp_policy.stricter_class(effective_class, prompt_downgrade))
-    providers = dlp_policy.resolve_dispatch_providers(
-        agents, raw, client, concrete_gemini=_concrete_gemini_model(raw_model)
-    )
+    providers = dlp_policy.resolve_dispatch_providers(agents, client, concrete_gemini=_concrete_gemini_model(raw_model))
     if unclassified or (path_result is not None and not path_result.confined):
         provider_allowed = False
     elif providers:

@@ -767,12 +767,16 @@ def provider_for_agent(agent_id: str, kind: str, *, free_tier: bool = False) -> 
 
 def resolve_dispatch_providers(
     agents: Sequence[Any],
-    raw_model: str,
     client: str,
     *,
     concrete_gemini: bool = False,
 ) -> tuple[str, ...]:
-    """Resolve canonical Axis-1 provider pool(s) for a dispatch call. Empty tuple means unknown."""
+    """Resolve canonical Axis-1 provider pool(s) for a dispatch call. Empty tuple means unknown.
+
+    Only registered agents (from agents.yaml) or verified concrete Antigravity Gemini models on
+    the antigravity-cli client resolve to a provider; unregistered model strings always return ()
+    so non-public and restricted allowlists fail closed.
+    """
     providers: list[str] = []
     for agent in agents:
         free_tier = agent.limit("free_tier") is not None if hasattr(agent, "limit") else False
@@ -785,9 +789,6 @@ def resolve_dispatch_providers(
         return tuple(providers)
     if client == "antigravity-cli" and concrete_gemini:
         return ("antigravity",)
-    lowered = raw_model.strip().lower()
-    if lowered in ("sonnet", "haiku", "opus") or lowered.startswith("claude-"):
-        return ("claude",)
     return ()
 
 

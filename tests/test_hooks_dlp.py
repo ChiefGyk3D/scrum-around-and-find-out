@@ -302,6 +302,36 @@ def test_f1_unmapped_agent_kind_and_restricted_unknown_model_fail_closed_in_warn
     assert hooks.LOCAL_ONLY in unknown_int.rules
     assert hooks.decide(unknown_int, "warn") == "deny"
 
+    # R2-1 regression: unregistered claude-* prefix model fails closed on private repo allowing claude
+    doc_priv_claude = _doc_with(
+        dlp={"provider_allowlist": {"private": ["local", "claude"]}},
+        repos={"acme/priv": {"stage": "development", "data_class": "private"}},
+    )
+    unreg_priv = hooks.check_dispatch(
+        doc_priv_claude,
+        {"model": "claude-unregistered", "prompt": CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/priv",
+    )
+    assert hooks.LOCAL_ONLY in unreg_priv.rules
+    assert hooks.UNKNOWN_MODEL in unreg_priv.rules
+    assert hooks.decide(unreg_priv, "warn") == "deny"
+
+    # R2-1 regression: unregistered claude-* prefix model fails closed on restricted public allowlist allowing claude
+    doc_pub_claude = _doc_with(
+        dlp={"provider_allowlist": {"public": ["local", "claude"]}},
+        repos={"acme/pub": {"stage": "development", "data_class": "public"}},
+    )
+    unreg_pub = hooks.check_dispatch(
+        doc_pub_claude,
+        {"model": "claude-unregistered", "prompt": CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/pub",
+    )
+    assert hooks.LOCAL_ONLY in unreg_pub.rules
+    assert hooks.UNKNOWN_MODEL in unreg_pub.rules
+    assert hooks.decide(unreg_pub, "warn") == "deny"
+
 
 def test_f3_and_f4_directory_and_bare_string_target_paths_blocked(tmp_path: Path) -> None:
     """F3/F4 regressions: directory on public_paths stays private; bare string target_paths fails closed."""
