@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from agentsdata import agents_dict
-from safo import hooks
+from safo import hooks, paceroute
 from safo.agentsfile import parse_agents
 
 
@@ -356,10 +356,10 @@ def test_f6_pace_route_error_denies_even_in_warn_mode(monkeypatch: pytest.Monkey
     def _boom(*_args: object, **_kwargs: object) -> list[tuple[str, str]]:
         raise RuntimeError("pace check crashed")
 
-    monkeypatch.setattr(hooks.paceroute, "route_findings", _boom)
+    monkeypatch.setattr(paceroute, "route_findings", _boom)
     verdict = hooks.check_dispatch(doc, {"model": "sonnet", "prompt": CLEAN_PROMPT}, True, repo=lambda: "acme/pub")
     assert verdict.pace_route_error is True
-    assert hooks.paceroute.PACE_ROUTE in verdict.rules
+    assert paceroute.PACE_ROUTE in verdict.rules
     assert hooks.decide(verdict, "warn") == "deny"
     assert hooks.decide(verdict, "block") == "deny"
 
