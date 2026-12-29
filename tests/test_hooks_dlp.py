@@ -537,7 +537,7 @@ def test_daybreak_r1_f1_unverified_tightening_path_policy_fails_closed_in_check_
 
     import yaml
 
-    from hooksdata import bind_repo, dispatch, read_log, set_mode, set_probe
+    from hooksdata import dispatch, read_log, set_mode, set_probe
     from hooksdata import hooks as run_hooks
 
     # 1. check_dispatch: public repo with private_paths + no target_paths -> fail closed private (LOCAL_ONLY)
@@ -593,9 +593,8 @@ def test_daybreak_r1_f1_unverified_tightening_path_policy_fails_closed_in_check_
     monkeypatch.setattr(hooks, "MODEL_SIGNERS", tmp_path / "signers")
     monkeypatch.setattr(hooks, "MODEL_REVOKED", tmp_path / "revoked")
     monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", tmp_path / "policy")
-    set_probe(home)
+    set_probe(home, repo="acme/pub")
     set_mode(home, "warn")
-    bind_repo(home / ".local" / "state" / "safo" / "hooks", "session-a", "acme/pub")
 
     data = copy.deepcopy(agents_dict())
     data["repos"] = {"acme/pub": {"stage": "development", "data_class": "public", "private_paths": ["ops/**"]}}
@@ -621,7 +620,7 @@ def test_daybreak_r1_f2_unknown_and_missing_model_deny_in_warn_mode_live_guard(
 
     import yaml
 
-    from hooksdata import bind_repo, dispatch, read_log, set_mode, set_probe
+    from hooksdata import dispatch, read_log, set_mode, set_probe
     from hooksdata import hooks as run_hooks
 
     # 1. check_dispatch + decide in warn mode on listed public repo
@@ -640,9 +639,8 @@ def test_daybreak_r1_f2_unknown_and_missing_model_deny_in_warn_mode_live_guard(
     monkeypatch.setattr(hooks, "MODEL_SIGNERS", tmp_path / "signers")
     monkeypatch.setattr(hooks, "MODEL_REVOKED", tmp_path / "revoked")
     monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", tmp_path / "policy")
-    set_probe(home)
+    set_probe(home, repo="acme/pub")
     set_mode(home, "warn")
-    bind_repo(home / ".local" / "state" / "safo" / "hooks", "session-a", "acme/pub")
 
     data = copy.deepcopy(agents_dict())
     data["repos"] = {"acme/pub": {"stage": "development", "data_class": "public"}}

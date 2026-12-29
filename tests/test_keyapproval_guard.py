@@ -175,17 +175,17 @@ def test_warn_mode_blocks_missing_key_but_warns_for_token(monkeypatch: pytest.Mo
 
 
 @pytest.mark.parametrize("event", [{"subagent_type": "fork"}, {"model": "inherit"}, {"model": "invented"}])
-def test_warn_mode_unknown_model_requires_key_mode_denial(
+def test_warn_mode_unknown_model_denies_in_every_approval_mode(
     event: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
     monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: pytest.fail("unknown model consumed approval"))
     doc = agents_with()
-    for method, expected in (("key", "deny"), ("token", "warn")):
+    for method in ("key", "token"):
         configured = replace(doc, hooks=replace(doc.hooks, approval_method=method))
         verdict = hooks.check_dispatch(configured, event, False, data_class="public")
         assert hooks.UNKNOWN_MODEL in verdict.rules
-        assert hooks.decide(verdict, "warn") == expected
+        assert hooks.decide(verdict, "warn") == "deny"
 
 
 @pytest.mark.parametrize("model", ["sonnet", "haiku"])
@@ -364,9 +364,10 @@ def test_potentially_gated_matrix(
     verdict = hooks.check_dispatch(
         doc, {**event, "prompt": "local-llm: n/a - code implementation"}, False, data_class="public"
     )
-    expected = "allow" if ungated else ("deny" if method == "key" or mode == "block" else "warn")
+    known_gated = event.get("model") in ("opus", "claude-opus-5-5")
+    expected = "allow" if ungated else ("warn" if known_gated and method == "token" and mode == "warn" else "deny")
     assert hooks.decide(verdict, mode) == expected
-    if method == "key" and not ungated and event.get("model") not in ("opus", "claude-opus-5-5"):
+    if method == "key" and not ungated and not known_gated:
         assert "a model that may be gated needs an explicit model and a key approval" in verdict.reasons
         assert not list(Path(str(tmp_path)).rglob("challenge*"))
 
@@ -406,15 +407,19 @@ def test_near_prefix_guard_event(
 
 
 @pytest.mark.parametrize(
-    "event,expected_rules,expected_reason",
+    "event,expected_rules,expected_reason,warn_decision",
     [
-        ({}, (hooks.NO_MODEL,), "no explicit `model` (name a known agent or model from agents.yaml)"),
-        ({"model": "invented"}, (hooks.UNKNOWN_MODEL,), "unknown-model:"),
-        ({"model": "opus"}, (hooks.APPROVAL,), "with his reason, only once he has said yes"),
+        ({}, (hooks.NO_MODEL,), "no explicit `model` (name a known agent or model from agents.yaml)", "deny"),
+        ({"model": "invented"}, (hooks.UNKNOWN_MODEL,), "unknown-model:", "deny"),
+        ({"model": "opus"}, (hooks.APPROVAL,), "with his reason, only once he has said yes", "warn"),
     ],
 )
 def test_token_mode_preserves_original_rules(
-    event: dict[str, str], expected_rules: tuple[str, ...], expected_reason: str, monkeypatch: pytest.MonkeyPatch
+    event: dict[str, str],
+    expected_rules: tuple[str, ...],
+    expected_reason: str,
+    warn_decision: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
     monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
@@ -423,7 +428,7 @@ def test_token_mode_preserves_original_rules(
     verdict = hooks.check_dispatch(doc, event, False, data_class="public")
     assert verdict.rules == expected_rules
     assert expected_reason in " ".join(verdict.reasons)
-    assert hooks.decide(verdict, "warn") == "warn"
+    assert hooks.decide(verdict, "warn") == warn_decision
     assert hooks.decide(verdict, "block") == "deny"
 
 

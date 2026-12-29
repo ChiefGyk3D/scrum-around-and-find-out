@@ -1419,7 +1419,7 @@ def test_the_mode_is_warn_unless_the_file_says_block(_private_home: Path, agents
     for text in (None, "panic", ""):
         if text is not None:
             set_mode(_private_home, text)
-        out = guard(_private_home, agents, dispatch(model=None))[1]
+        out = guard(_private_home, agents, dispatch(model="sonnet", prompt=NO_STEP))[1]
         assert "permissionDecision" not in out and "warn mode" in out
 
 
@@ -1621,9 +1621,9 @@ def test_mode_writes_the_mode_the_guard_reads(_private_home: Path, agents: Path)
     set_probe(_private_home)
     code, out, _ = hooks("mode", "block", home=_private_home)
     assert code == 0 and "guard mode: block (denies a dispatch that breaks a rule)" in out
-    assert "deny" in guard(_private_home, agents, dispatch(model=None))[1]
+    assert "deny" in guard(_private_home, agents, dispatch(model="sonnet", prompt=NO_STEP))[1]
     assert "reports a broken rule" in hooks("mode", "warn", home=_private_home)[1]
-    assert "deny" not in guard(_private_home, agents, dispatch(model=None))[1]
+    assert "deny" not in guard(_private_home, agents, dispatch(model="sonnet", prompt=NO_STEP))[1]
 
 
 def test_mode_rejects_anything_but_warn_or_block_and_a_dry_run_writes_nothing(_private_home: Path) -> None:
