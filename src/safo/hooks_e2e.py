@@ -2,29 +2,31 @@
 """Live synthetic end-to-end self-test for installed SAFO hook binaries (`safo doctor --hooks-e2e`).
 
 Runs completely offline inside an isolated `0700` temporary directory with synthetic `HOME`, `XDG_CONFIG_HOME`,
-`XDG_STATE_HOME`, `agents.yaml`, and local git repository fixtures. Never reads or mutates the user's live
+`XDG_STATE_HOME`, `TMPDIR`, `agents.yaml`, and local git repository fixtures. Never reads or mutates the user's live
 `~/.config/safo`, `~/.local/state/safo`, or `~/.gemini` configuration.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import pwd
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 
-from safo import agyhook, prereqs
+from safo import agyhook, prereqs, trust
 from safo.errors import ConfigError
 
 CaseStatus = Literal["PASS", "FAIL", "SKIP"]
@@ -33,10 +35,12 @@ CASE_TIMEOUT_SECONDS = 15.0
 HOOK_INNER_TIMEOUT = 10
 GIT_TIMEOUT_SECONDS = 10.0
 MAX_EXCERPT_CHARS = 300
+MAX_CAPTURE_BYTES = 262_144
 
 PUBLIC_REPO = "example-org/public-fixture"
 PRIVATE_REPO = "example-org/private-fixture"
 UNMAPPED_REPO = "example-org/unmapped-fixture"
+DOCS_ONLY_REPO = "example-org/docs-only-fixture"
 
 CONV_PUBLIC = "e2e-pub-0000000000000001"
 CONV_PRIVATE = "e2e-priv-0000000000000002"
@@ -49,7 +53,8 @@ E2E_MODEL = "gemini-4-neon-high"
 CORE_BINARIES = ("safo-agy-hook", "safo", "safo-guard", "safo-pool-guard", "safo-rmguard", "safo-review-gate")
 OPTIONAL_PARITY_BINARY = "lead-role-guard"
 
-_SAFE_PASSTHROUGH_ENV = ("PATH", "SYSTEMROOT", "TMPDIR")
+_SAFE_PASSTHROUGH_ENV = ("SYSTEMROOT",)
+_SHIM_FALLBACK_PREFIXES = ("safo-agy-hook fail-closed:", "safo-agy-hook:")
 
 
 @dataclass(frozen=True)
@@ -77,6 +82,7 @@ class E2EReport:
 class _Fixtures:
     root: Path
     home: Path
+    tmp_sub: Path
     xdg_config: Path
     xdg_state: Path
     xdg_cache: Path
@@ -86,6 +92,7 @@ class _Fixtures:
     public_repo: Path
     private_repo: Path
     unmapped_repo: Path
+    docs_only_repo: Path
     env: dict[str, str]
 
 
@@ -98,7 +105,7 @@ class _RunOutput:
     exec_error: str = ""
 
 
-Runner = Callable[..., subprocess.CompletedProcess[str]]
+Runner = Callable[..., subprocess.CompletedProcess[Any]]
 
 
 def _sanitize_excerpt(text: str, limit: int = MAX_EXCERPT_CHARS) -> str:
@@ -117,6 +124,16 @@ def _sanitize_excerpt(text: str, limit: int = MAX_EXCERPT_CHARS) -> str:
     if len(cleaned) > limit:
         cleaned = cleaned[: limit - 3].rstrip() + "..."
     return cleaned
+
+
+def _trusted_dir_with_ancestors(directory: Path) -> bool:
+    try:
+        resolved = directory.resolve(strict=True)
+        if not prereqs._trusted_directory(resolved):
+            return False
+        return all(prereqs._trusted_directory(parent) for parent in set(directory.parents).union(resolved.parents))
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _trusted_executable(path: Path) -> bool:
@@ -146,6 +163,109 @@ def _validate_explicit_dir(directory: str, label: str) -> Path:
     except (OSError, RuntimeError, ValueError) as exc:
         raise ConfigError(f"{label} is missing or unreadable") from exc
     return resolved
+
+
+def _forbidden_live_roots(env: Mapping[str, str]) -> tuple[Path, ...]:
+    """Paths inside live user config/state/Antigravity dirs where throwaway fixtures must never live."""
+    homes: list[Path] = []
+    with contextlib.suppress(KeyError, OSError):
+        pw_dir = pwd.getpwuid(trust.effective_uid()).pw_dir
+        if pw_dir and Path(pw_dir).is_absolute():
+            homes.append(Path(pw_dir))
+    env_home = env.get("HOME", "")
+    if env_home and Path(env_home).is_absolute():
+        homes.append(Path(env_home))
+
+    roots: list[Path] = []
+    for home in homes:
+        for rel in ((".config",), (".local", "state"), (".gemini",)):
+            candidate = home.joinpath(*rel)
+            roots.append(candidate)
+            with contextlib.suppress(OSError, RuntimeError):
+                roots.append(candidate.resolve())
+    for key in ("XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+        val = env.get(key, "")
+        if val and Path(val).is_absolute():
+            candidate = Path(val)
+            roots.append(candidate)
+            with contextlib.suppress(OSError, RuntimeError):
+                roots.append(candidate.resolve())
+    return tuple(dict.fromkeys(roots))
+
+
+def _is_under_any(path: Path, roots: Iterable[Path]) -> bool:
+    return any(path == root or path.is_relative_to(root) for root in roots)
+
+
+def _is_safe_temp_dir_stat(info: os.stat_result) -> bool:
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
+    return sticky_root or prereqs._trusted_component(info)
+
+
+def _safe_temp_base(env: Mapping[str, str]) -> Path:
+    """Resolve a safe base directory for the isolated fixture root, failing closed on unsafe TMPDIR."""
+    forbidden = _forbidden_live_roots(env)
+    raw_tmpdir = env.get("TMPDIR")
+    if raw_tmpdir is not None and raw_tmpdir != "":
+        if not os.path.isabs(raw_tmpdir) or any(unicodedata.category(ch).startswith("C") for ch in raw_tmpdir):
+            raise ConfigError("TMPDIR must be an absolute path without control characters")
+        candidate = Path(raw_tmpdir)
+    else:
+        candidate = Path(tempfile.gettempdir())
+    try:
+        linfo = candidate.lstat()
+        if not stat.S_ISDIR(linfo.st_mode) or not _is_safe_temp_dir_stat(linfo):
+            raise ConfigError("temporary base directory is not a trusted directory")
+        resolved = candidate.resolve(strict=True)
+        rinfo = resolved.lstat()
+        if not _is_safe_temp_dir_stat(rinfo):
+            raise ConfigError("resolved temporary base directory is not trusted")
+        for parent in set(candidate.parents).union(resolved.parents):
+            if not _is_safe_temp_dir_stat(parent.stat()):
+                raise ConfigError("temporary base directory has an untrusted parent")
+    except ConfigError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigError("temporary base directory is missing or unreadable") from exc
+    if _is_under_any(candidate, forbidden) or _is_under_any(resolved, forbidden):
+        raise ConfigError("temporary base directory points inside live user configuration or state")
+    return resolved
+
+
+def _trusted_path_env(env: Mapping[str, str], *, extra_dirs: Iterable[Path | None] = ()) -> str:
+    """Filter PATH to trusted absolute directories outside cwd so child scripts cannot pick untrusted tools."""
+    cwd = Path.cwd()
+    trusted: list[str] = []
+    seen: set[str] = set()
+
+    def consider(raw_dir: Path, *, allow_cwd: bool = False) -> None:
+        if not raw_dir.is_absolute():
+            return
+        try:
+            resolved = raw_dir.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return
+        if not allow_cwd and cwd != Path("/") and (raw_dir.is_relative_to(cwd) or resolved.is_relative_to(cwd)):
+            return
+        if not _trusted_dir_with_ancestors(raw_dir):
+            return
+        text = str(resolved)
+        if text not in seen:
+            seen.add(text)
+            trusted.append(text)
+
+    for extra in extra_dirs:
+        if extra is not None:
+            consider(extra, allow_cwd=True)
+    for entry in env.get("PATH", "").split(os.pathsep):
+        if entry and os.path.isabs(entry):
+            consider(Path(entry))
+    for default_entry in os.defpath.split(os.pathsep):
+        if default_entry and os.path.isabs(default_entry):
+            consider(Path(default_entry))
+    return os.pathsep.join(trusted) if trusted else os.defpath
 
 
 def resolve_safo_binary(name: str, env: Mapping[str, str], *, command_dir: Path | None = None) -> str | None:
@@ -228,11 +348,12 @@ def _synthetic_agents_document() -> dict[str, Any]:
             "max_state_age_seconds": 300,
             "local_step_markers": ["safo local run", "llm-local"],
             "na_marker": "local-llm: n/a -",
-            "tracking_repos": [PUBLIC_REPO, PRIVATE_REPO],
+            "tracking_repos": [PUBLIC_REPO, PRIVATE_REPO, DOCS_ONLY_REPO],
         },
         "repos": {
             PUBLIC_REPO: {"data_class": "public", "stage": "development"},
             PRIVATE_REPO: {"data_class": "private", "stage": "production"},
+            DOCS_ONLY_REPO: {"data_class": "public", "stage": "development"},
         },
     }
 
@@ -253,9 +374,33 @@ def _write_private(path: Path, text: str) -> None:
         os.close(fd)
 
 
-def _git_env(base_path: str) -> dict[str, str]:
+def _cleanup_tempdir(root: Path) -> None:
+    """Unconditionally remove `root`, restoring owner permissions on read-only fixtures first."""
+    if not root.exists():
+        return
+    with contextlib.suppress(OSError):
+        os.chmod(root, 0o700)
+    for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        cur_path = Path(current)
+        with contextlib.suppress(OSError):
+            os.chmod(cur_path, 0o700)
+        for dname in dirs:
+            dpath = cur_path / dname
+            if not dpath.is_symlink():
+                with contextlib.suppress(OSError):
+                    os.chmod(dpath, 0o700)
+        for fname in files:
+            fpath = cur_path / fname
+            if not fpath.is_symlink():
+                with contextlib.suppress(OSError):
+                    os.chmod(fpath, 0o600)
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def _git_env(trusted_path: str, tmp_sub: Path) -> dict[str, str]:
     return {
-        "PATH": base_path or os.defpath,
+        "PATH": trusted_path or os.defpath,
+        "TMPDIR": str(tmp_sub),
         "LC_ALL": "C",
         "LANG": "C",
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -273,13 +418,14 @@ def _init_git_repo(
     git_bin: str,
     repo_dir: Path,
     slug: str,
-    base_path: str,
+    trusted_path: str,
+    tmp_sub: Path,
     run: Runner,
     *,
-    with_feature_commit: bool = False,
+    feature_mode: Literal["none", "code", "docs"] = "none",
 ) -> None:
     _mkdir_private(repo_dir)
-    env = _git_env(base_path)
+    env = _git_env(trusted_path, tmp_sub)
 
     def git(*args: str) -> None:
         done = run(
@@ -297,31 +443,49 @@ def _init_git_repo(
             ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            text=False,
             check=False,
             timeout=GIT_TIMEOUT_SECONDS,
             env=env,
         )
         if done.returncode != 0:
-            raise OSError(f"git {' '.join(args[:2])} failed (rc={done.returncode}): {_sanitize_excerpt(done.stderr)}")
+            err_text = _decode_bounded(done.stderr)
+            raise OSError(f"git {' '.join(args[:2])} failed (rc={done.returncode}): {_sanitize_excerpt(err_text)}")
 
     git("-c", "init.defaultBranch=main", "init")
     git("remote", "add", "origin", f"https://github.com/{slug}.git")
     (repo_dir / "README.md").write_text(f"# {slug}\n", encoding="utf-8")
     git("add", "README.md")
     git("commit", "-m", "init synthetic fixture")
-    if with_feature_commit:
+    if feature_mode == "code":
         git("update-ref", "refs/remotes/origin/main", "HEAD")
         git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
         git("checkout", "-b", "feat/e2e-synthetic")
         (repo_dir / "sample.py").write_text('"""Synthetic E2E module."""\n\nVALUE = 1\n', encoding="utf-8")
         git("add", "sample.py")
         git("commit", "-m", "add synthetic python change")
+    elif feature_mode == "docs":
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        git("checkout", "-b", "docs/e2e-synthetic")
+        docs_dir = repo_dir / "docs"
+        docs_dir.mkdir(exist_ok=True)
+        (docs_dir / "notes.md").write_text("# Synthetic docs note\n", encoding="utf-8")
+        git("add", "docs/notes.md")
+        git("commit", "-m", "add synthetic docs note")
 
 
-def _build_fixtures(root: Path, caller_env: Mapping[str, str], git_bin: str, run: Runner) -> _Fixtures:
+def _build_fixtures(
+    root: Path,
+    caller_env: Mapping[str, str],
+    git_bin: str,
+    run: Runner,
+    *,
+    extra_path_dirs: Iterable[Path | None] = (),
+) -> _Fixtures:
     os.chmod(root, 0o700)
     home = _mkdir_private(root / "home")
+    tmp_sub = _mkdir_private(root / "tmp")
     xdg_config = _mkdir_private(home / ".config")
     safo_config = _mkdir_private(xdg_config / "safo")
     local_dir = _mkdir_private(home / ".local")
@@ -336,18 +500,22 @@ def _build_fixtures(root: Path, caller_env: Mapping[str, str], git_bin: str, run
     _write_private(agents_path, yaml.safe_dump(_synthetic_agents_document(), sort_keys=False))
     _write_private(safo_config / "mode", "block\n")
 
-    path_env = caller_env.get("PATH", os.defpath)
+    trusted_path = _trusted_path_env(caller_env, extra_dirs=extra_path_dirs)
     pub_repo = repos_root / "public-fixture"
     priv_repo = repos_root / "private-fixture"
     unmapped_repo = repos_root / "unmapped-fixture"
+    docs_only_repo = repos_root / "docs-only-fixture"
 
-    _init_git_repo(git_bin, pub_repo, PUBLIC_REPO, path_env, run, with_feature_commit=True)
-    _init_git_repo(git_bin, priv_repo, PRIVATE_REPO, path_env, run)
-    _init_git_repo(git_bin, unmapped_repo, UNMAPPED_REPO, path_env, run)
+    _init_git_repo(git_bin, pub_repo, PUBLIC_REPO, trusted_path, tmp_sub, run, feature_mode="code")
+    _init_git_repo(git_bin, priv_repo, PRIVATE_REPO, trusted_path, tmp_sub, run)
+    _init_git_repo(git_bin, unmapped_repo, UNMAPPED_REPO, trusted_path, tmp_sub, run)
+    _init_git_repo(git_bin, docs_only_repo, DOCS_ONLY_REPO, trusted_path, tmp_sub, run, feature_mode="docs")
 
     isolated_env: dict[str, str] = {k: caller_env[k] for k in _SAFE_PASSTHROUGH_ENV if k in caller_env}
     isolated_env.update(
         {
+            "PATH": trusted_path,
+            "TMPDIR": str(tmp_sub),
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(xdg_config),
             "XDG_STATE_HOME": str(xdg_state),
@@ -362,6 +530,7 @@ def _build_fixtures(root: Path, caller_env: Mapping[str, str], git_bin: str, run
     return _Fixtures(
         root=root,
         home=home,
+        tmp_sub=tmp_sub,
         xdg_config=xdg_config,
         xdg_state=xdg_state,
         xdg_cache=xdg_cache,
@@ -371,8 +540,17 @@ def _build_fixtures(root: Path, caller_env: Mapping[str, str], git_bin: str, run
         public_repo=pub_repo,
         private_repo=priv_repo,
         unmapped_repo=unmapped_repo,
+        docs_only_repo=docs_only_repo,
         env=isolated_env,
     )
+
+
+def _decode_bounded(raw: object) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes | bytearray):
+        return bytes(raw[:MAX_CAPTURE_BYTES]).decode("utf-8", errors="replace")
+    return str(raw)[:MAX_CAPTURE_BYTES]
 
 
 def _exec(
@@ -387,9 +565,9 @@ def _exec(
     try:
         done = run(
             argv,
-            input=payload_text,
+            input=payload_text.encode("utf-8"),
             capture_output=True,
-            text=True,
+            text=False,
             check=False,
             timeout=timeout,
             env=dict(env),
@@ -397,9 +575,13 @@ def _exec(
         )
     except subprocess.TimeoutExpired:
         return _RunOutput(returncode=None, stdout="", stderr="", timed_out=True)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         return _RunOutput(returncode=None, stdout="", stderr="", exec_error=type(exc).__name__)
-    return _RunOutput(returncode=done.returncode, stdout=done.stdout or "", stderr=done.stderr or "")
+    return _RunOutput(
+        returncode=done.returncode,
+        stdout=_decode_bounded(done.stdout),
+        stderr=_decode_bounded(done.stderr),
+    )
 
 
 def _parse_json_stdout(out: _RunOutput) -> tuple[dict[str, Any] | None, str]:
@@ -540,6 +722,7 @@ def _check_pre_tool(
     payload: Mapping[str, Any],
     expected_decision: Literal["allow", "deny"],
     reason_needles: tuple[str, ...] = (),
+    allow_shim_fail_closed: bool = False,
     cwd: Path,
     fixtures: _Fixtures,
     run: Runner,
@@ -594,7 +777,22 @@ def _check_pre_tool(
             stdout_excerpt=_sanitize_excerpt(reason),
             stderr_excerpt=_sanitize_excerpt(out.stderr),
         )
-    lowered_reason = reason.lower()
+    lowered_reason = reason.strip().lower()
+    if (
+        expected_decision == "deny"
+        and not allow_shim_fail_closed
+        and lowered_reason.startswith(_SHIM_FALLBACK_PREFIXES)
+    ):
+        return CaseResult(
+            name=name,
+            stage="PreToolUse",
+            binary=binary_label,
+            status="FAIL",
+            detail="shim fail-closed or generic fallback deny instead of inner guard policy deny",
+            returncode=out.returncode,
+            stdout_excerpt=_sanitize_excerpt(reason),
+            stderr_excerpt=_sanitize_excerpt(out.stderr),
+        )
     if reason_needles and not any(needle.lower() in lowered_reason for needle in reason_needles):
         return CaseResult(
             name=name,
@@ -660,6 +858,18 @@ def _check_invalid_data_class(safo_bin: str, fixtures: _Fixtures, run: Runner) -
             stdout_excerpt=_sanitize_excerpt(out.stdout),
             stderr_excerpt=_sanitize_excerpt(out.stderr),
         )
+    combined = f"{out.stdout} {out.stderr}".lower()
+    if not any(marker in combined for marker in ("data-class", "bogus-class", "invalid choice")):
+        return CaseResult(
+            name="cli_invalid_data_class_deny",
+            stage="CLI",
+            binary=binary_label,
+            status="FAIL",
+            detail="non-zero exit did not report invalid --data-class choice",
+            returncode=out.returncode,
+            stdout_excerpt=_sanitize_excerpt(out.stdout),
+            stderr_excerpt=_sanitize_excerpt(out.stderr),
+        )
     return CaseResult(
         name="cli_invalid_data_class_deny",
         stage="CLI",
@@ -709,6 +919,7 @@ def run_e2e(
     """Execute the live synthetic E2E self-test against installed hook binaries in an isolated temp dir."""
     explicit_cmd = _validate_explicit_dir(command_dir, "--command-dir") if command_dir is not None else None
     explicit_tools = _validate_explicit_dir(tools_dir, "--tools-dir") if tools_dir is not None else None
+    temp_base = _safe_temp_base(env)
 
     cases: list[CaseResult] = []
     bins: dict[str, str | None] = {
@@ -736,10 +947,11 @@ def run_e2e(
         )
         return _summarize(cases)
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="safo-hooks-e2e-"))
+    extra_path_dirs: list[Path | None] = [explicit_cmd, Path(sys.executable).parent]
+    tmp_dir = Path(tempfile.mkdtemp(prefix="safo-hooks-e2e-", dir=str(temp_base)))
     try:
         try:
-            fixtures = _build_fixtures(tmp_dir, env, git_bin, run)
+            fixtures = _build_fixtures(tmp_dir, env, git_bin, run, extra_path_dirs=extra_path_dirs)
         except Exception as exc:
             cases.append(
                 CaseResult(
@@ -993,6 +1205,7 @@ def run_e2e(
                     ),
                     expected_decision="deny",
                     reason_needles=("unmapped tool",),
+                    allow_shim_fail_closed=True,
                     cwd=fixtures.public_repo,
                     fixtures=fixtures,
                     run=run,
@@ -1115,7 +1328,7 @@ def run_e2e(
                         },
                     ),
                     expected_decision="deny",
-                    reason_needles=("--class", "safo-pool-guard", "denied"),
+                    reason_needles=("--class", "safo-pool-guard"),
                     cwd=fixtures.public_repo,
                     fixtures=fixtures,
                     run=run,
@@ -1161,6 +1374,7 @@ def run_e2e(
                         tool_args={"CommandLine": "rm -rf ~/.local/share/safo-dev/*"},
                     ),
                     expected_decision="deny",
+                    reason_needles=("rmguard", "shared dev", "glob"),
                     cwd=fixtures.public_repo,
                     fixtures=fixtures,
                     run=run,
@@ -1190,6 +1404,25 @@ def run_e2e(
                     ),
                     expected_decision="allow",
                     cwd=fixtures.public_repo,
+                    fixtures=fixtures,
+                    run=run,
+                )
+            )
+            cases.append(
+                _check_pre_tool(
+                    name="review_gate_docs_only_pr_create_allow",
+                    shim=shim,
+                    guard_bin=review_gate,
+                    guard_label="safo-review-gate",
+                    payload=_pre_tool_payload(
+                        root_id=CONV_PUBLIC,
+                        conv_id=CONV_PUBLIC,
+                        cwd=fixtures.docs_only_repo,
+                        tool_name="run_command",
+                        tool_args={"CommandLine": 'gh pr create --title "synthetic docs" --body "synthetic docs"'},
+                    ),
+                    expected_decision="allow",
+                    cwd=fixtures.docs_only_repo,
                     fixtures=fixtures,
                     run=run,
                 )
@@ -1265,6 +1498,7 @@ def run_e2e(
                         tool_args={"Path": str(fixtures.public_repo / "sample.py"), "Content": "VALUE = 2\n"},
                     ),
                     expected_decision="deny",
+                    reason_needles=("lead-role-guard", "git work tree", "dispatch an agent", "tree-write"),
                     cwd=fixtures.public_repo,
                     fixtures=fixtures,
                     run=run,
@@ -1290,7 +1524,7 @@ def run_e2e(
                 )
             )
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _cleanup_tempdir(tmp_dir)
 
     return _summarize(cases)
 

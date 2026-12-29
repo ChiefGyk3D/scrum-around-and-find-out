@@ -28,9 +28,13 @@ def _fake_exec(directory: Path, name: str) -> Path:
     return path
 
 
-def _make_fake_bin_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, with_lead_guard: bool = False) -> Path:
+def _make_fake_world(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, with_lead_guard: bool = False
+) -> tuple[Path, Path]:
     bindir = tmp_path / "bin"
     bindir.mkdir(mode=0o700)
+    tmpdir = tmp_path / "safe-tmp"
+    tmpdir.mkdir(mode=0o700)
     for name in ("git", *hooks_e2e.CORE_BINARIES):
         _fake_exec(bindir, name)
     if with_lead_guard:
@@ -41,7 +45,16 @@ def _make_fake_bin_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, with_
         "_trusted_directory",
         lambda path: path in tmp_path.parents or real_trusted_dir(path),
     )
-    return bindir
+    real_safe_stat = hooks_e2e._is_safe_temp_dir_stat
+
+    def patched_safe_stat(info: os.stat_result) -> bool:
+        # Allow ancestor dirs above tmp_path in user-namespace sandboxes while checking tmp_path and below strictly.
+        if info.st_ino in {p.stat().st_ino for p in tmp_path.parents}:
+            return True
+        return real_safe_stat(info)
+
+    monkeypatch.setattr(hooks_e2e, "_is_safe_temp_dir_stat", patched_safe_stat)
+    return bindir, tmpdir
 
 
 def _stub_runner(
@@ -53,25 +66,39 @@ def _stub_runner(
     """Deterministic subprocess stub exercising `hooks_e2e` without touching live binaries or git."""
     over = dict(overrides or {})
 
-    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def _cp(argv: list[str], rc: int, out: str | bytes, err: str | bytes = b"") -> subprocess.CompletedProcess[bytes]:
+        out_b = out.encode("utf-8") if isinstance(out, str) else out
+        err_b = err.encode("utf-8") if isinstance(err, str) else err
+        return subprocess.CompletedProcess(argv, rc, out_b, err_b)
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         env: dict[str, str] = dict(kwargs.get("env") or {})
         if recorded_envs is not None:
             recorded_envs.append(env)
-        stdin_text = str(kwargs.get("input") or "")
+        raw_input = kwargs.get("input") or b""
+        stdin_text = raw_input.decode("utf-8", errors="replace") if isinstance(raw_input, bytes) else str(raw_input)
         prog = Path(argv[0]).name
 
         if prog == "git":
-            return subprocess.CompletedProcess(argv, 0, "", "")
+            return _cp(argv, 0, b"", b"")
 
         if prog == "safo" and len(argv) >= 2 and argv[1] == "dispatch-check":
             if "cli_invalid_data_class_deny" in over:
                 res = over["cli_invalid_data_class_deny"]
-                return subprocess.CompletedProcess(argv, res[0], res[1], res[2])
-            return subprocess.CompletedProcess(argv, 2, "", "invalid choice: 'bogus-class'")
+                return _cp(argv, res[0], res[1], res[2])
+            return _cp(argv, 2, b"", b"error: argument --data-class: invalid choice: 'bogus-class'")
 
         if prog == "safo-agy-hook":
             if recorded_roots is not None and "HOME" in env:
-                recorded_roots.append(Path(env["HOME"]).parent)
+                root = Path(env["HOME"]).parent
+                recorded_roots.append(root)
+                if over.get("plant_readonly_fixture") and not (root / "ro-subdir").exists():
+                    ro_dir = root / "ro-subdir"
+                    ro_dir.mkdir()
+                    ro_file = ro_dir / "locked.txt"
+                    ro_file.write_text("locked\n", encoding="utf-8")
+                    ro_file.chmod(0o400)
+                    ro_dir.chmod(0o500)
             payload = json.loads(stdin_text)
             event = payload.get("hookEventName")
             sep = argv.index("--")
@@ -81,7 +108,7 @@ def _stub_runner(
                 session = str(payload["rootConversationId"])
                 cwd = Path(payload["cwd"])
                 slug = f"example-org/{cwd.name}"
-                dc = "public" if cwd.name == "public-fixture" else "private"
+                dc = "public" if cwd.name in ("public-fixture", "docs-only-fixture") else "private"
                 if over.get("omit_repo_binding") and cwd.name == "public-fixture":
                     pass
                 else:
@@ -93,16 +120,28 @@ def _stub_runner(
                 if over.get("degraded_session_start"):
                     msg = "safo-agy-hook degraded: synthetic failure"
                 body = {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
-                return subprocess.CompletedProcess(argv, 0, json.dumps(body) + "\n", "")
+                return _cp(argv, 0, json.dumps(body) + "\n")
 
             if event == "PreToolUse":
                 if over.get("timeout_pre_tool"):
                     raise subprocess.TimeoutExpired(argv, 1.0)
+                if over.get("invalid_utf8_on") == inner:
+                    return _cp(argv, 0, b"\xff\xfe\x80invalid-json", b"\xff\xfeerr")
                 tool_call = payload.get("toolCall", {})
                 tool_name = tool_call.get("name", "")
                 tool_args = tool_call.get("args", {})
                 root_id = payload.get("rootConversationId")
                 conv_id = payload.get("conversationId")
+                cwd_name = Path(str(payload.get("cwd", ""))).name
+
+                if over.get("shim_fallback_on") == inner:
+                    return _cp(argv, 0, json.dumps({"decision": "deny", "reason": "safo-agy-hook: denied by guard"}))
+                if over.get("shim_fail_closed_on") == inner:
+                    return _cp(
+                        argv,
+                        0,
+                        json.dumps({"decision": "deny", "reason": "safo-agy-hook fail-closed: guard crashed"}),
+                    )
 
                 if inner == "safo-guard":
                     if tool_name == "unmapped_hostile_tool":
@@ -147,41 +186,49 @@ def _stub_runner(
                             out = {"decision": "allow"}
                     else:
                         out = {"decision": "deny", "reason": "unexpected tool"}
-                    return subprocess.CompletedProcess(argv, 0, json.dumps(out) + "\n", "")
+                    return _cp(argv, 0, json.dumps(out) + "\n")
 
                 if inner == "safo-pool-guard":
                     cmd = str(tool_args.get("CommandLine", ""))
                     out = (
-                        {"decision": "deny", "reason": "safo-pool-guard: duplicate --class denied"}
+                        {"decision": "deny", "reason": "safo-pool-guard: ambiguous repeated --class flag"}
                         if cmd.count("--class") > 1
                         else {"decision": "allow"}
                     )
-                    return subprocess.CompletedProcess(argv, 0, json.dumps(out) + "\n", "")
+                    return _cp(argv, 0, json.dumps(out) + "\n")
 
                 if inner == "safo-rmguard":
                     cmd = str(tool_args.get("CommandLine", ""))
                     out = (
-                        {"decision": "deny", "reason": "safo rmguard: blocked wildcard in shared dev zone"}
+                        {"decision": "deny", "reason": "safo rmguard: blocked, a glob inside a shared dev directory"}
                         if "safo-dev/*" in cmd
                         else {"decision": "allow"}
                     )
-                    return subprocess.CompletedProcess(argv, 0, json.dumps(out) + "\n", "")
+                    return _cp(argv, 0, json.dumps(out) + "\n")
 
                 if inner == "safo-review-gate":
                     cmd = str(tool_args.get("CommandLine", ""))
-                    out = (
-                        {"decision": "deny", "reason": "safo-review-gate: missing review receipt"}
-                        if "gh pr create" in cmd
-                        else {"decision": "allow"}
-                    )
-                    return subprocess.CompletedProcess(argv, 0, json.dumps(out) + "\n", "")
+                    if "gh pr create" in cmd:
+                        if cwd_name == "docs-only-fixture" and not over.get("break_review_gate_docs"):
+                            out = {"decision": "allow", "reason": "Docs-only changes do not require a review receipt."}
+                        else:
+                            out = {
+                                "decision": "deny",
+                                "reason": "Cannot verify the hook input, Git state or review receipt.",
+                            }
+                    else:
+                        out = {"decision": "allow"}
+                    return _cp(argv, 0, json.dumps(out) + "\n")
 
                 if inner == "lead-role-guard":
                     if tool_name == "write_file" and root_id == conv_id:
-                        out = {"decision": "deny", "reason": "lead-role-guard: lead write denied"}
+                        out = {
+                            "decision": "deny",
+                            "reason": "lead-role-guard: The target is inside a git work tree. Dispatch an agent.",
+                        }
                     else:
                         out = {"decision": "allow"}
-                    return subprocess.CompletedProcess(argv, 0, json.dumps(out) + "\n", "")
+                    return _cp(argv, 0, json.dumps(out) + "\n")
 
         raise AssertionError(f"Unexpected subprocess invocation: {argv}")
 
@@ -202,6 +249,7 @@ def test_synthetic_agents_document_validates_offline(tmp_path: Path) -> None:
     assert doc.repo_setting(hooks_e2e.PUBLIC_REPO).data_class == "public"
     assert doc.repo_setting(hooks_e2e.PRIVATE_REPO).data_class == "private"
     assert doc.repo_setting(hooks_e2e.UNMAPPED_REPO).data_class == "private"
+    assert doc.repo_setting(hooks_e2e.DOCS_ONLY_REPO).data_class == "public"
 
 
 def test_doctor_rejects_e2e_only_flags_without_hooks_e2e(tmp_path: Path) -> None:
@@ -236,9 +284,47 @@ def test_explicit_dir_validation_rejects_world_writable_dir(tmp_path: Path, monk
         hooks_e2e.run_e2e({"PATH": ""}, command_dir=str(unsafe))
 
 
+@pytest.mark.parametrize("bad_kind", ["relative", "world_writable", "symlink", "live_config", "live_state", "live_xdg"])
+def test_unsafe_tmpdir_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_kind: str) -> None:
+    bindir, safe_tmp = _make_fake_world(tmp_path, monkeypatch)
+    live_home = tmp_path / "live-home"
+    (live_home / ".config" / "safo").mkdir(parents=True, mode=0o700)
+    (live_home / ".local" / "state" / "safo").mkdir(parents=True, mode=0o700)
+    xdg_cfg = tmp_path / "custom-xdg-config"
+    xdg_cfg.mkdir(mode=0o700)
+
+    if bad_kind == "relative":
+        bad_tmp = "relative/tmp"
+    elif bad_kind == "world_writable":
+        ww = tmp_path / "ww"
+        ww.mkdir()
+        ww.chmod(0o777)
+        bad_tmp = str(ww)
+    elif bad_kind == "symlink":
+        link = tmp_path / "link-tmp"
+        link.symlink_to(safe_tmp)
+        bad_tmp = str(link)
+    elif bad_kind == "live_config":
+        bad_tmp = str(live_home / ".config" / "safo")
+    elif bad_kind == "live_state":
+        bad_tmp = str(live_home / ".local" / "state" / "safo")
+    else:
+        bad_tmp = str(xdg_cfg)
+
+    env = {
+        "PATH": str(bindir),
+        "HOME": str(live_home),
+        "XDG_CONFIG_HOME": str(xdg_cfg),
+        "TMPDIR": bad_tmp,
+    }
+    with pytest.raises(ConfigError):
+        hooks_e2e.run_e2e(env, command_dir=str(bindir), run=_stub_runner())
+
+
 def test_missing_git_reports_fail_without_crashing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, safe_tmp = _make_fake_world(tmp_path, monkeypatch)
     monkeypatch.setattr(hooks_e2e, "_trusted_executable", lambda path: False)
-    report = hooks_e2e.run_e2e({"PATH": str(tmp_path)})
+    report = hooks_e2e.run_e2e({"PATH": str(tmp_path), "TMPDIR": str(safe_tmp)})
     assert not report.ok
     assert report.failed == 1
     assert report.cases[0].name == "fixture_setup"
@@ -246,22 +332,26 @@ def test_missing_git_reports_fail_without_crashing(tmp_path: Path, monkeypatch: 
 
 
 def test_missing_safo_agy_hook_reports_fail_without_crashing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    bindir = _make_fake_bin_dir(tmp_path, monkeypatch)
+    bindir, safe_tmp = _make_fake_world(tmp_path, monkeypatch)
     (bindir / "safo-agy-hook").unlink()
     monkeypatch.setattr(hooks_e2e, "resolve_safo_binary", lambda name, env, command_dir=None: None)
-    report = hooks_e2e.run_e2e({"PATH": str(bindir)})
+    report = hooks_e2e.run_e2e({"PATH": str(bindir), "TMPDIR": str(safe_tmp)})
     assert not report.ok
     assert report.failed == 1
     assert report.cases[0].name == "binary_safo_agy_hook"
 
 
-def test_full_e2e_flow_with_optional_skip_and_tempdir_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    bindir = _make_fake_bin_dir(tmp_path, monkeypatch, with_lead_guard=False)
+def test_full_e2e_flow_isolation_path_filtering_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bindir, safe_tmp = _make_fake_world(tmp_path, monkeypatch, with_lead_guard=False)
     live_home = tmp_path / "live-home"
     live_home.mkdir(mode=0o700)
+    untrusted_bin = tmp_path / "untrusted-bin"
+    untrusted_bin.mkdir()
+    untrusted_bin.chmod(0o777)
     secret = "-".join(["synthetic", "ambient", "secret", "sentinel"])
     env = {
-        "PATH": str(bindir),
+        "PATH": f".:{untrusted_bin}:{bindir}",
+        "TMPDIR": str(safe_tmp),
         "HOME": str(live_home),
         "XDG_CONFIG_HOME": str(live_home / ".config"),
         "XDG_STATE_HOME": str(live_home / ".local" / "state"),
@@ -275,24 +365,34 @@ def test_full_e2e_flow_with_optional_skip_and_tempdir_cleanup(tmp_path: Path, mo
     report = hooks_e2e.run_e2e(
         env,
         command_dir=str(bindir),
-        run=_stub_runner(recorded_envs=seen_envs, recorded_roots=seen_roots),
+        run=_stub_runner(
+            overrides={"plant_readonly_fixture": True}, recorded_envs=seen_envs, recorded_roots=seen_roots
+        ),
     )
 
     assert report.ok, hooks_e2e.format_text(report)
     assert report.failed == 0
     assert report.skipped == 3  # lead-role-guard cases skipped when absent
-    assert report.passed == 21
+    assert report.passed == 22  # includes review_gate_docs_only_pr_create_allow
     assert list(live_home.iterdir()) == []  # zero mutation to caller's live HOME
     assert seen_roots
-    assert all(not root.exists() for root in seen_roots)  # unconditional cleanup
+    # Even with read-only files/dirs planted inside the fixture root, cleanup removes everything (F6).
+    assert all(not root.exists() for root in seen_roots)
 
-    # Ambient secrets and live HOME never reached any hook subprocess.
     for child_env in seen_envs:
         assert "GH_TOKEN" not in child_env
         assert "SAFO_TOKEN" not in child_env
         assert "SAFO_ROLE" not in child_env
         assert "SAFO_RUNNER_STATUS" not in child_env
         assert child_env.get("HOME") != str(live_home)
+        # Child TMPDIR is confined to the isolated fixture root, never caller's TMPDIR (F3).
+        assert child_env.get("TMPDIR") != str(safe_tmp)
+        assert Path(child_env["TMPDIR"]).parent == seen_roots[0]
+        # Untrusted and relative PATH entries are stripped (F3).
+        path_parts = child_env.get("PATH", "").split(os.pathsep)
+        assert "." not in path_parts
+        assert str(untrusted_bin) not in path_parts
+        assert str(bindir.resolve()) in path_parts
 
     text_out = "\n".join(hooks_e2e.format_text(report))
     json_out = hooks_e2e.format_json(report)
@@ -300,33 +400,44 @@ def test_full_e2e_flow_with_optional_skip_and_tempdir_cleanup(tmp_path: Path, mo
     assert secret not in json_out
     parsed = json.loads(json_out)
     assert parsed["ok"] is True
-    assert parsed["summary"]["passed"] == 21
+    assert parsed["summary"]["passed"] == 22
     assert parsed["summary"]["skipped"] == 3
 
 
 def test_full_e2e_flow_with_lead_role_guard_present(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    bindir = _make_fake_bin_dir(tmp_path, monkeypatch, with_lead_guard=True)
+    bindir, safe_tmp = _make_fake_world(tmp_path, monkeypatch, with_lead_guard=True)
     report = hooks_e2e.run_e2e(
-        {"PATH": str(bindir), "HOME": str(tmp_path)},
+        {"PATH": str(bindir), "HOME": str(tmp_path), "TMPDIR": str(safe_tmp)},
         command_dir=str(bindir),
         tools_dir=str(bindir),
         run=_stub_runner(),
     )
     assert report.ok, hooks_e2e.format_text(report)
     assert report.skipped == 0
-    assert report.passed == 24
+    assert report.passed == 25
 
 
 @pytest.mark.parametrize(
-    ("override", "expected_failing_case"),
+    ("override", "expected_failing_case", "with_lead_guard"),
     [
-        ({"omit_repo_binding": True}, "session_start_public_repo"),
-        ({"degraded_session_start": True}, "session_start_public_repo"),
-        ({"force_private_allow": True}, "pre_tool_private_repo_cloud_dispatch_deny"),
-        ({"force_public_deny": True}, "pre_tool_public_readonly_dispatch_allow"),
-        ({"degraded_public_allow": True}, "pre_tool_public_readonly_dispatch_allow"),
-        ({"timeout_pre_tool": True}, "pre_tool_public_readonly_dispatch_allow"),
-        ({"cli_invalid_data_class_deny": (0, "allowed", "")}, "cli_invalid_data_class_deny"),
+        ({"omit_repo_binding": True}, "session_start_public_repo", False),
+        ({"degraded_session_start": True}, "session_start_public_repo", False),
+        ({"force_private_allow": True}, "pre_tool_private_repo_cloud_dispatch_deny", False),
+        ({"force_public_deny": True}, "pre_tool_public_readonly_dispatch_allow", False),
+        ({"degraded_public_allow": True}, "pre_tool_public_readonly_dispatch_allow", False),
+        ({"timeout_pre_tool": True}, "pre_tool_public_readonly_dispatch_allow", False),
+        ({"cli_invalid_data_class_deny": (0, "allowed", "")}, "cli_invalid_data_class_deny", False),
+        # F4: unrelated non-zero exit must FAIL instead of false-passing.
+        ({"cli_invalid_data_class_deny": (1, "", "unrelated crash")}, "cli_invalid_data_class_deny", False),
+        # F1: shim fail-closed/generic fallback denies must NOT satisfy inner-guard deny cases.
+        ({"shim_fallback_on": "safo-pool-guard"}, "pool_guard_hostile_duplicate_class_deny", False),
+        ({"shim_fail_closed_on": "safo-rmguard"}, "rmguard_shared_zone_wildcard_deny", False),
+        ({"shim_fallback_on": "lead-role-guard"}, "lead_role_guard_lead_write_deny", True),
+        ({"shim_fail_closed_on": "safo-guard"}, "pre_tool_private_repo_cloud_dispatch_deny", False),
+        # F2: broken review-gate git/receipt inspection fails the positive docs-only allow case.
+        ({"break_review_gate_docs": True}, "review_gate_docs_only_pr_create_allow", False),
+        # F5: invalid UTF-8 bytes from a hook fail cleanly without crashing.
+        ({"invalid_utf8_on": "safo-rmguard"}, "rmguard_safe_bash_allow", False),
     ],
 )
 def test_regressions_are_caught_loudly_and_tempdir_still_cleaned(
@@ -334,22 +445,27 @@ def test_regressions_are_caught_loudly_and_tempdir_still_cleaned(
     monkeypatch: pytest.MonkeyPatch,
     override: dict[str, Any],
     expected_failing_case: str,
+    with_lead_guard: bool,
 ) -> None:
-    bindir = _make_fake_bin_dir(tmp_path, monkeypatch)
+    bindir, safe_tmp = _make_fake_world(tmp_path, monkeypatch, with_lead_guard=with_lead_guard)
     seen_roots: list[Path] = []
     report = hooks_e2e.run_e2e(
-        {"PATH": str(bindir), "HOME": str(tmp_path)},
+        {"PATH": str(bindir), "HOME": str(tmp_path), "TMPDIR": str(safe_tmp)},
         command_dir=str(bindir),
+        tools_dir=str(bindir) if with_lead_guard else None,
         run=_stub_runner(overrides=override, recorded_roots=seen_roots),
     )
     assert not report.ok
     failed_names = {c.name for c in report.cases if c.status == "FAIL"}
     assert expected_failing_case in failed_names
     assert seen_roots and all(not root.exists() for root in seen_roots)
+    # JSON output always stays valid even on invalid UTF-8 / control characters.
+    parsed = json.loads(hooks_e2e.format_json(report))
+    assert parsed["ok"] is False
 
 
 def test_doctor_cli_hooks_e2e_json_is_valid_with_double_colons(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    bindir = _make_fake_bin_dir(tmp_path, monkeypatch)
+    bindir, safe_tmp = _make_fake_world(tmp_path, monkeypatch)
     real_run_e2e = hooks_e2e.run_e2e
 
     def patched_run_e2e(
@@ -367,7 +483,12 @@ def test_doctor_cli_hooks_e2e_json_is_valid_with_double_colons(tmp_path: Path, m
 
     monkeypatch.setattr(hooks_e2e, "run_e2e", patched_run_e2e)
     out, err = io.StringIO(), io.StringIO()
-    code = main(["doctor", "--hooks-e2e", "--json"], env={"PATH": str(bindir), "HOME": str(tmp_path)}, out=out, err=err)
+    code = main(
+        ["doctor", "--hooks-e2e", "--json"],
+        env={"PATH": str(bindir), "HOME": str(tmp_path), "TMPDIR": str(safe_tmp)},
+        out=out,
+        err=err,
+    )
     assert code == 1
     assert err.getvalue() == ""
     data = json.loads(out.getvalue())
@@ -378,8 +499,8 @@ def test_doctor_cli_hooks_e2e_json_is_valid_with_double_colons(tmp_path: Path, m
     assert "::error::" in failing["stdout_excerpt"]
 
 
-def test_doctor_cli_hooks_e2e_text_exit_0_and_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    bindir = _make_fake_bin_dir(tmp_path, monkeypatch)
+def test_doctor_cli_hooks_e2e_text_exit_0(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bindir, safe_tmp = _make_fake_world(tmp_path, monkeypatch)
     real_run_e2e = hooks_e2e.run_e2e
     monkeypatch.setattr(
         hooks_e2e,
@@ -389,7 +510,12 @@ def test_doctor_cli_hooks_e2e_text_exit_0_and_1(tmp_path: Path, monkeypatch: pyt
         ),
     )
     out, err = io.StringIO(), io.StringIO()
-    code = main(["doctor", "--hooks-e2e"], env={"PATH": str(bindir), "HOME": str(tmp_path)}, out=out, err=err)
+    code = main(
+        ["doctor", "--hooks-e2e"],
+        env={"PATH": str(bindir), "HOME": str(tmp_path), "TMPDIR": str(safe_tmp)},
+        out=out,
+        err=err,
+    )
     assert code == 0
     assert err.getvalue() == ""
     assert "Hooks E2E: PASS" in out.getvalue()
@@ -411,7 +537,7 @@ def test_live_installed_hooks_e2e() -> None:
     report = hooks_e2e.run_e2e(env, command_dir=str(install_dir))
     assert report.ok, "\n".join(hooks_e2e.format_text(report))
     assert report.failed == 0
-    assert report.passed >= 21
+    assert report.passed >= 22
 
     # Verify CLI JSON round-trip end-to-end against real binaries.
     out, err = io.StringIO(), io.StringIO()

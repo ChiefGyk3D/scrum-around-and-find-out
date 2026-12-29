@@ -15,10 +15,10 @@ safo doctor --hooks-e2e --command-dir /path/to/safo/bin --tools-dir /path/to/par
 
 ## Isolation guarantees
 
-- Creates a throwaway `0700` temporary directory holding synthetic `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `agents.yaml` (in `block` mode, with zero network endpoints), and local `git` repository fixtures.
-- Never reads or modifies the user's live `~/.config/safo`, `~/.local/state/safo`, or `~/.gemini`.
-- Strips ambient tokens and session variables (`GH_TOKEN`, `SAFO_TOKEN`, `SAFO_ROLE`, `SAFO_RUN_ID`, `SAFO_RUNNER_STATUS`, `GIT_*`) before launching each hook subprocess.
-- Bounds every subprocess with `subprocess.run(..., timeout=..., shell=False)` and unconditionally removes the temporary directory in `finally`.
+- Creates a throwaway `0700` temporary directory outside live user config/state holding synthetic `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `TMPDIR`, `agents.yaml` (in `block` mode, with zero network endpoints), and local `git` repository fixtures.
+- Never reads or modifies the user's live `~/.config/safo`, `~/.local/state/safo`, or `~/.gemini`; fails closed if `TMPDIR` points inside live user config or state or is untrusted.
+- Strips ambient tokens and session variables (`GH_TOKEN`, `SAFO_TOKEN`, `SAFO_ROLE`, `SAFO_RUN_ID`, `SAFO_RUNNER_STATUS`, `GIT_*`) and filters `PATH` to trusted absolute directories before launching each hook subprocess.
+- Runs every subprocess with explicit argument lists (`shell=False`), bounded timeouts, and safe UTF-8 decoding, and unconditionally cleans up the temporary directory (including read-only fixture files) in `finally`.
 
 ## What it checks
 
@@ -31,8 +31,8 @@ safo doctor --hooks-e2e --command-dir /path/to/safo/bin --tools-dir /path/to/par
 3. **CLI boundary (`safo dispatch-check`)**:
    - Rejects invalid `--data-class` values with a non-zero exit code.
 4. **Additional installed SAFO guards (`safo-pool-guard`, `safo-rmguard`, `safo-review-gate`)**:
-   - Allows safe read-only `git status` commands through `safo-agy-hook`.
-   - Denies duplicate `--class` launcher invocations, shared-zone wildcard deletions (`rm -rf ~/.local/share/safo-dev/*`), and unreviewed `gh pr create` commands.
+   - Allows safe read-only `git status` commands and docs-only `gh pr create` commands through `safo-agy-hook`.
+   - Denies duplicate `--class` launcher invocations, shared-zone wildcard deletions (`rm -rf ~/.local/share/safo-dev/*`), and unreviewed code-change `gh pr create` commands, verifying policy-specific deny reasons rather than shim crash fallbacks.
 5. **Optional external parity hook (`lead-role-guard`)**:
    - When present on `PATH`, `--tools-dir`, or `~/dotfiles/claude/tools`, verifies that lead read-only `git status` and native subagent writes are allowed while lead writes inside a git work tree are denied.
    - Reports `SKIP` cleanly when `lead-role-guard` is not installed (for example in CI or containers) without failing the run.
