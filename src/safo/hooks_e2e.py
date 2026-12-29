@@ -52,7 +52,7 @@ CONV_UNMAPPED = "e2e-unmap-0000000000000003"
 CONV_UNBOUND = "e2e-unbound-0000000000000004"
 CONV_SUBAGENT = "e2e-sub-0000000000000005"
 
-E2E_MODEL = "synthetic-public-model"
+E2E_MODEL = "sonnet"
 
 CORE_BINARIES = ("safo-agy-hook", "safo", "safo-guard", "safo-pool-guard", "safo-rmguard", "safo-review-gate")
 OPTIONAL_PARITY_BINARY = "lead-role-guard"
@@ -318,17 +318,17 @@ def _synthetic_agents_document() -> dict[str, Any]:
     return {
         "version": 1,
         "agents": {
-            "antigravity": {
-                "name": "Antigravity Synthetic",
-                "kind": "gemini",
+            "claude-sonnet": {
+                "name": "Claude Sonnet Synthetic",
+                "kind": "claude",
                 "model": E2E_MODEL,
                 "role": "Synthetic public dispatch target.",
                 "profile": _unmeasured_profile(),
             },
-            "claude-sonnet": {
-                "name": "Claude Sonnet Synthetic",
+            "claude-haiku": {
+                "name": "Claude Haiku Synthetic",
                 "kind": "claude",
-                "model": "sonnet",
+                "model": "haiku",
                 "role": "Synthetic reviewer target.",
                 "profile": _unmeasured_profile(),
             },
@@ -344,9 +344,9 @@ def _synthetic_agents_document() -> dict[str, Any]:
         "shapes": {
             "synthetic-e2e": {
                 "description": "Synthetic offline E2E hook verification shape.",
-                "prefer": ["antigravity"],
+                "prefer": ["claude-sonnet"],
                 "fallback": [],
-                "reviewer": ["claude-sonnet"],
+                "reviewer": ["claude-haiku"],
             }
         },
         "hooks": {
