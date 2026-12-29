@@ -1300,7 +1300,7 @@ def test_allow_loopback_still_rejects_private_and_cgnat_https_targets(monkeypatc
 def test_manifest_enforces_max_tools_on_merged_defaults(tmp_path: Path) -> None:
     """5082575062 regression: merged default + custom tool count > MAX_TOOLS is rejected at load time."""
     cfg = _private_dir(tmp_path, "cfg")
-    too_many = {f"custom-{idx:03d}": {} for idx in range(tools_registry.MAX_TOOLS)}
+    too_many: dict[str, dict[str, Any]] = {f"custom-{idx:03d}": {} for idx in range(tools_registry.MAX_TOOLS)}
     manifest_path = _write_0600_json(cfg / "too_many.json", {"schema_version": 1, "tools": too_many})
     with pytest.raises(ConfigError, match="merged tool count"):
         load_manifest(manifest_path, required=True, include_defaults=True)
