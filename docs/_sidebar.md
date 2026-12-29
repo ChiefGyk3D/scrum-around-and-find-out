@@ -92,6 +92,8 @@
 - [Multi-framework review](multi-framework-review.md)
 - [safo-ship](ship.md)
 - [safo merge](merge.md)
+- [safo merge-queue](merge-queue.md)
+- [safo revert-proof](revert-proof.md)
 - [safo-threads](threads.md)
 - [safo-protect-threads](protect-threads.md)
 - [safo-remerge](remerge.md)
