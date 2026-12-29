@@ -616,3 +616,50 @@ def test_dispatchcheck_forwards_target_paths_for_axis3(tmp_path: Path) -> None:
         ctx, args, "codex", "gpt-6-sol", brief, data_class="public", target_paths=["src/app.py"], repo_root=repo
     )
     assert good.allowed is True
+
+
+def test_apply_rule_strictness_never_weakens_immutable_or_skip_rules() -> None:
+    d = _doc()
+    d["dlp"] = {
+        "rule_strictness": {
+            "public": {
+                "research-route": "off",
+                "no-local-step": "warn",
+                "pace-route": "off",
+                "no-issue": "block",
+            }
+        }
+    }
+    policy = parse_agents(d).dlp
+    rules = ["local-only", "research-route", "no-local-step", "pace-route", "no-issue"]
+    reasons = ["r1", "r2", "r3", "r4", "r5"]
+    kept_r, kept_m, block_r, warn_r = dlp_policy.apply_rule_strictness(
+        policy, "public", rules, reasons, skip_rules=frozenset({"pace-route"})
+    )
+    assert kept_r == ["local-only", "no-local-step", "pace-route", "no-issue"]
+    assert kept_m == ["r1", "r3", "r4", "r5"]
+    assert block_r == ("no-issue",)
+    assert warn_r == ("no-local-step",)
+
+    # Length mismatch fails closed (drops nothing)
+    same_r, same_m, b2, w2 = dlp_policy.apply_rule_strictness(policy, "public", ["research-route"], [])
+    assert same_r == ["research-route"] and same_m == [] and b2 == () and w2 == ()
+
+
+def test_dlp_module_docs_and_tests_contain_no_em_dashes() -> None:
+    em_dash = chr(8212)
+    for rel in (
+        "src/safo/dlp_policy.py",
+        "src/safo/agentsfile.py",
+        "src/safo/hooks.py",
+        "src/safo/dispatchcheck.py",
+        "src/safo/routing.py",
+        "src/safo/modes/doctor.py",
+        "docs/hooks.md",
+        "docs/prerequisites.md",
+        "agents.yaml",
+        "tests/test_dlp_policy.py",
+        "tests/test_hooks_dlp.py",
+    ):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert em_dash not in text, f"em dash found in {rel}"

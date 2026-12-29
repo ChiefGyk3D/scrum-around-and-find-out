@@ -1345,19 +1345,6 @@ def check_dispatch(
     local_only = (not provider_allowed) or private_content
     rules: list[str] = []
     reasons: list[str] = []
-    dlp_block_rules: list[str] = []
-    dlp_warn_rules: list[str] = []
-
-    def _add_policy_rule(rule: str, reason_text: str) -> None:
-        strictness = doc.dlp.strictness_for(effective_class, rule)
-        if strictness == "off" and rule not in dlp_policy.IMMUTABLE_BLOCK_RULES:
-            return
-        rules.append(rule)
-        reasons.append(reason_text)
-        if strictness == "block" and rule not in dlp_policy.IMMUTABLE_BLOCK_RULES:
-            dlp_block_rules.append(rule)
-        elif strictness == "warn" and rule not in dlp_policy.IMMUTABLE_BLOCK_RULES:
-            dlp_warn_rules.append(rule)
 
     # A hand-typed token can approve a resolved agent, but it cannot establish model identity.
     token = bool(agents) and method == "token" and policy_state != "invalid" and hooks.approval_token.lower() in lowered
@@ -1442,11 +1429,11 @@ def check_dispatch(
     else:
         missing_local = False
     if missing_local and not gui_research:
-        _add_policy_rule(
-            NO_LOCAL_STEP,
+        rules.append(NO_LOCAL_STEP)
+        reasons.append(
             "the brief names no local step or lacks a valid reason for skipping it. "
             "Give one specific reason, such as quality: user-facing copy or mechanical: one-line correction. "
-            "An outage exception requires a confirmed outage and timestamp.",
+            "An outage exception requires a confirmed outage and timestamp."
         )
     read_only_issue_exempt = False
     # A supplied marker anywhere in a research brief must reach the strict tracking parser.
@@ -1478,9 +1465,11 @@ def check_dispatch(
                 read_only_marker=hooks.read_only_issue_marker,
             )
             if broken:
-                _add_policy_rule(broken[0], "no hidden work: " + broken[1])
+                rules.append(broken[0])
+                reasons.append("no hidden work: " + broken[1])
     for rule, why in research_findings(hooks, prompt, tool_input.get("subagent_type")):
-        _add_policy_rule(rule, why)
+        rules.append(rule)
+        reasons.append(why)
     pace_class = None
     pace_mode = None
     pace_route = None
@@ -1498,7 +1487,8 @@ def check_dispatch(
             subagent_type = subagent_type.lower()
         operator_types = frozenset(kind.lower() for kind in hooks.research.search_types)
         for rule, why in paceroute.route_findings(prompt, claude, pace_mode, token, subagent_type, operator_types):
-            _add_policy_rule(rule, why)
+            rules.append(rule)
+            reasons.append(why)
         pace_class = paceroute.parse_class(prompt)
         if pace_class is not None:
             pace_route = pace.route(pace_class, pace_mode)
@@ -1527,6 +1517,13 @@ def check_dispatch(
     for rule, why in gemini_findings:
         rules.append(rule)
         reasons.append(f"{rule}: {why}")
+    rules, reasons, dlp_block_rules, dlp_warn_rules = dlp_policy.apply_rule_strictness(
+        doc.dlp,
+        effective_class,
+        rules,
+        reasons,
+        skip_rules=frozenset({paceroute.PACE_ROUTE}) if pace_route_error else frozenset(),
+    )
     gated = any(a.approval_required for a in agents) or raw.lower() in policy_models
     if gated and method == "key" and policy_state != "invalid":
         brief_digest = keyapproval.digest(raw.lower(), prompt)
@@ -1624,8 +1621,8 @@ def check_dispatch(
         True,
         outage_exception,
         read_only_issue_exempt,
-        tuple(dlp_block_rules),
-        tuple(dlp_warn_rules),
+        dlp_block_rules,
+        dlp_warn_rules,
     )
 
 

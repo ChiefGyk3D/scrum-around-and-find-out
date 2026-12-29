@@ -761,6 +761,43 @@ def resolve_dispatch_providers(
     return ()
 
 
+def apply_rule_strictness(
+    policy: DlpPolicy,
+    data_class: str,
+    rules: Sequence[str],
+    reasons: Sequence[str],
+    *,
+    skip_rules: frozenset[str] = frozenset(),
+) -> tuple[list[str], list[str], tuple[str, ...], tuple[str, ...]]:
+    """Apply Axis-2 per-class rule strictness (`block` | `warn` | `off`) to non-immutable rules.
+
+    Immutable rules (`IMMUTABLE_BLOCK_RULES`) and `skip_rules` (such as fail-closed error rules)
+    are never suppressed or downgraded. Fails closed (drops nothing) if `rules` and `reasons`
+    lengths disagree.
+    """
+    if len(rules) != len(reasons):
+        return list(rules), list(reasons), (), ()
+    kept_rules: list[str] = []
+    kept_reasons: list[str] = []
+    block_rules: list[str] = []
+    warn_rules: list[str] = []
+    for rule, reason in zip(rules, reasons, strict=True):
+        if rule in IMMUTABLE_BLOCK_RULES or rule in skip_rules:
+            kept_rules.append(rule)
+            kept_reasons.append(reason)
+            continue
+        strictness = policy.strictness_for(data_class, rule)
+        if strictness == "off":
+            continue
+        kept_rules.append(rule)
+        kept_reasons.append(reason)
+        if strictness == "block" and rule not in block_rules:
+            block_rules.append(rule)
+        elif strictness == "warn" and rule not in warn_rules:
+            warn_rules.append(rule)
+    return kept_rules, kept_reasons, tuple(block_rules), tuple(warn_rules)
+
+
 def evaluate_classifier(
     cfg: ClassifierConfig,
     probes: Mapping[str, Any] | None = None,
