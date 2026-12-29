@@ -32,10 +32,10 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from safo import gemini, geminisign, keyapproval, pace, paceroute, tracking
-from safo.agentsfile import CLOUD_DATA_CLASSES, DATA_CLASSES, Agent, AgentsFile, Endpoint, Hooks
+from safo.agentsfile import CLOUD_DATA_CLASSES, DATA_CLASSES, REPO_SLUG, Agent, AgentsFile, Endpoint, Hooks
 from safo.bounded import loads
 from safo.cyber_tier import may_use_cyber_tier, names_cyber_tier
 from safo.errors import ConfigError
@@ -509,6 +509,7 @@ def session_message(
     runner_backends: Sequence[str] = (),
     kvm_reminder: str = "",
     allowlist_notice: str = "",
+    bound_repo: str | None = None,
 ) -> str:
     """The one line the session starts with: whether the local LLM and the runner are there, and what the briefs must
     then say. A thing not seen is reported to the owner with four choices; a hook line never approves a workaround."""
@@ -530,12 +531,24 @@ def session_message(
     extra = runner_message(runner, runner_backends)
     from safo import routing_health
 
-    prefix = f"{local} {extra}" if extra else local
     try:
         _, routing = routing_health.current_routing_status()
     except Exception:
         routing = "ROUTING FAIL: the routing check itself failed to run"
-    parts = [f"{prefix} {routing}"]
+    bound_repo = _canonical_repo(bound_repo)
+    policy = (
+        f"Repo policy: {bound_repo} (data_class={_data_class_label(_trusted_data_class(doc, bound_repo, None))})"
+        if doc is not None and bound_repo
+        else "Repo policy: unbound (fail-closed data_class=private)"
+    )
+    parts = [
+        local,
+        policy,
+        "local-llm: n/a - examples: quality: <detail> (e.g., user-facing copy); "
+        "mechanical: <detail> (e.g., one-line correction); "
+        "code and implementation work; read-only local inspection.",
+        f"{extra} {routing}" if extra else routing,
+    ]
     for notice in (kvm_reminder, allowlist_notice):
         cleaned = _sanitize_session_notice(notice)
         if cleaned:
@@ -590,8 +603,18 @@ def state_path(folder: Path, session: str, doc: AgentsFile) -> Path:
     return folder / ("probe-" + state_key(session, doc) + ".json")
 
 
+def session_repo_path(folder: Path, session: str) -> Path:
+    """Binding base path keyed only by the host session, independent of policy edits."""
+    return folder / ("session-" + hashlib.sha256(session.encode()).hexdigest())
+
+
 def repo_path(path: Path) -> Path:
     return path.with_name(path.name + ".repo")
+
+
+def _canonical_repo(value: object) -> str | None:
+    """Accept only the repository identity syntax shared with agents.yaml."""
+    return value if isinstance(value, str) and REPO_SLUG.fullmatch(value) else None
 
 
 def touch(path: Path) -> None:
@@ -639,7 +662,7 @@ def read_bound_repo(path: Path | None, refresh: bool = True) -> str | None:
     value = bound.get("repo") if isinstance(bound, dict) else None
     if refresh:
         touch(repo_path(path))  # the session is alive: keep its binding out of the age-based prune
-    return value if isinstance(value, str) else None
+    return _canonical_repo(value)
 
 
 def refresh_bound_repo(path: Path | None) -> None:
@@ -663,7 +686,10 @@ def save_state(path: Path, state: dict[str, Any]) -> bool:
     return True
 
 
-STATE_FILE = re.compile(r"probe-[0-9a-f]{64}\.json(?:\.lock|\.attempt|\.attempt\.lock|\.notice|\.repo|\.repo\.lock)?")
+STATE_FILE = re.compile(
+    r"(?:probe-[0-9a-f]{64}\.json(?:\.lock|\.attempt|\.attempt\.lock|\.notice|\.repo|\.repo\.lock)?"
+    r"|session-[0-9a-f]{64}\.repo(?:\.lock)?)"
+)
 STATE_KEEP_SECONDS = 7 * 86400  # a probe file nobody has touched for a week belongs to a session that is long over
 PRUNE_SCAN_LIMIT = 2000  # entries looked at per call, so a folder full of files cannot make a session start slow
 
@@ -1104,6 +1130,20 @@ def _step_negated(rest: str) -> bool:
     return any(_LOCAL_NEGATION.match(clause) for clause in _LOCAL_CLAUSE_SPLIT.split(rest)[1:])
 
 
+def _data_class_label(value: object) -> Literal["public", "internal", "sensitive", "private"]:
+    """Render classification with literal labels, never text from the policy document."""
+    label: Literal["public", "internal", "sensitive", "private"]
+    if value == "public":
+        label = "public"
+    elif value == "internal":
+        label = "internal"
+    elif value == "sensitive":
+        label = "sensitive"
+    else:
+        label = "private"
+    return label
+
+
 def _trusted_data_class(doc: AgentsFile, bound_repo: str | None, data_class: str | None) -> str:
     """Resolve trusted boundary classification; absence or unknown values fail closed to private."""
     if data_class is not None:
@@ -1111,8 +1151,8 @@ def _trusted_data_class(doc: AgentsFile, bound_repo: str | None, data_class: str
             return "private"
         norm = data_class.strip().lower()
         return norm if norm in DATA_CLASSES else "private"
-    if isinstance(bound_repo, str) and bound_repo.strip():
-        return doc.repo_setting(bound_repo.strip()).data_class
+    if valid_repo := _canonical_repo(bound_repo):
+        return doc.repo_setting(valid_repo).data_class
     return "private"
 
 
@@ -1262,8 +1302,8 @@ def check_dispatch(
     notes = na_re.findall(prompt)
     note = notes[0].strip(" \t") if len(notes) == 1 else ""
     na, direct = _local_reason(note.lower()) if note.partition(":")[0].isascii() else (False, False)
-    bound_repo = repo()
-    trusted_class = _trusted_data_class(doc, bound_repo, data_class)
+    bound_repo = _canonical_repo(repo())
+    trusted_class = _data_class_label(_trusted_data_class(doc, bound_repo, data_class))
     prompt_local_only = (
         re.search(
             r"(?im)^[ \t]*(?:data[-_ ]class|sensitivity|classification)[ \t]*:[ \t]*(?:private|sensitive)\b",
@@ -1271,9 +1311,10 @@ def check_dispatch(
         )
         is not None
     )
-    local_only = (
-        trusted_class not in CLOUD_DATA_CLASSES or prompt_local_only or _has_private_content(prompt, terms, deadline)
+    private_content = (
+        trusted_class in CLOUD_DATA_CLASSES and not prompt_local_only and _has_private_content(prompt, terms, deadline)
     )
+    local_only = trusted_class not in CLOUD_DATA_CLASSES or prompt_local_only or private_content
     rules: list[str] = []
     reasons: list[str] = []
     # A hand-typed token can approve a resolved agent, but it cannot establish model identity.
@@ -1307,9 +1348,24 @@ def check_dispatch(
     if local_only:
         # Agent and wrapper dispatches go to external workers, even when the brief names a local step.
         rules.append(LOCAL_ONLY)
+        if data_class is None and not bound_repo:
+            cause = "session repo is unbound (SessionStart repo binding missing); fail-closed data_class=private"
+        elif trusted_class not in CLOUD_DATA_CLASSES:
+            cause = (
+                f"agents.yaml repos.{bound_repo}.data_class={trusted_class}"
+                if data_class is None
+                else f"CLI --data-class resolves to {trusted_class}"
+            )
+        else:
+            cause = (
+                "prompt header downgraded sensitivity"
+                if prompt_local_only
+                else "private-content/secret-shape check matched"
+            )
         reasons.append(
-            "private, sensitive, or unclassified material must stay local. "
-            "Run llm-local directly, or supply a trusted public/internal classification."
+            f"{cause}. Private, sensitive, or unclassified material must stay local; run llm-local directly. "
+            "Classification comes from agents.yaml repos.<owner/repo>.data_class for session hooks or "
+            "--data-class on CLI wrappers. A prompt header cannot grant public/internal classification."
         )
     elif confirmed_outage and not reachable and text_class and not direct:
         match = re.search(

@@ -2462,3 +2462,98 @@ def test_screen_coord_text_fails_closed_on_missing_text_or_expired_deadline() ->
         agyhook._screen_coord_text("   ")
     with pytest.raises(agyhook.PayloadError, match="coordination text blocked"):
         agyhook._screen_coord_text("normal message", deadline=0.0)
+
+
+@pytest.mark.parametrize("source", [None, "startup", "resume", "compact", "clear", "fork", "", 7, False])
+def test_session_start_preserves_explicit_source_and_defaults_only_missing_root_source(source: object) -> None:
+    payload = session_start_payload()
+    payload["source"] = source
+    translated = agyhook.translate_payload("session-start", payload, {})
+    assert translated is not None
+    expected = "startup" if source is None else source if isinstance(source, str) and source else None
+    assert translated.get("source") == expected
+    payload.pop("source")
+    translated_default = agyhook.translate_payload("session-start", payload, {})
+    assert translated_default is not None
+    assert translated_default["source"] == "startup"
+
+
+@pytest.mark.parametrize("source", [None, "resume", "compact"])
+def test_child_session_start_does_not_infer_startup(source: object) -> None:
+    payload = {**session_start_payload(), "conversationId": CHILD_ID, "source": source}
+    translated = agyhook.translate_payload("session-start", payload, {})
+    assert translated is not None and translated["agent_id"] == CHILD_ID
+    assert translated.get("source") == source
+
+
+@pytest.mark.parametrize(
+    ("data_class", "source", "allowed"),
+    [
+        ("public", None, True),
+        ("internal", None, True),
+        ("private", None, False),
+        ("sensitive", None, False),
+        ("public", "resume", False),
+        ("public", "compact", False),
+    ],
+)
+def test_real_session_start_probe_binds_repo_before_invoke_subagent(
+    tmp_path: Path, _private_home: Path, data_class: str, source: str | None, allowed: bool
+) -> None:
+    """Exercise the actual adapter, CLI probe, persisted binding, and guard subprocesses together."""
+    from hooksdata import read_log, set_mode, state_folder
+    from safo.hooks import read_bound_repo, session_repo_path
+
+    data = agents_dict()
+    data["hooks"]["tracking_exempt_repos"] = []
+    data["repos"] = {"acme/widgets": {"stage": "development", "data_class": data_class}}
+    config_dir = _private_home / ".config" / "safo"
+    config_dir.mkdir(mode=0o700, parents=True)
+    config_dir.parent.chmod(0o700)
+    config = config_dir / "agents.yaml"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    assert not config.is_relative_to(workspace)
+    config.write_text(yaml.safe_dump(data))
+    config.chmod(0o600)
+    set_mode(_private_home, "block")
+    cli = write_fake_guard(tmp_path, "real_cli", "from safo.cli import run\nrun()", binary="safo")
+    guard = write_fake_guard(tmp_path, "real_guard", "from safo.guard import run\nrun()")
+    git_dir = tmp_path / "git_bin"
+    git_dir.mkdir(mode=0o700)
+    git = git_dir / "git"
+    git.write_text(f"#!{sys.executable}\nprint('https://github.com/acme/widgets.git')\n")
+    git.chmod(0o700)
+    env = {"PATH": str(git_dir), "GITHUB_ACTIONS": "true", "GITHUB_WORKSPACE": str(workspace)}
+    payload = {**session_start_payload(), "cwd": str(tmp_path)}
+    if source is not None:
+        payload["source"] = source
+    start = parse_out(
+        run_shim(["--event", "session-start", "--", str(cli), "hooks", "probe"], json.dumps(payload), extra_env=env)
+    )
+    bound = session_repo_path(state_folder(_private_home), ROOT_ID)
+    assert read_bound_repo(bound) == ("acme/widgets" if source is None else None)
+    context = start["injectSteps"][0]["systemMessage"]["systemMessage"]
+    if source is None:
+        assert f"Repo policy: acme/widgets (data_class={data_class})" in context
+    else:
+        assert "Repo policy: unbound (fail-closed data_class=private)" in context
+    brief = "issue: TEST-1\nlocal-llm: n/a - code and implementation work\nImplement parser."
+    event = pre_tool_payload("invoke_subagent", {"TypeName": "general", "Prompt": brief, "Model": "gemini-2.5-flash"})
+    decision = parse_out(run_shim(["--event", "pre-tool", "--", str(guard)], json.dumps(event), extra_env=env))
+    assert decision["decision"] == ("allow" if allowed else "deny"), decision
+    row = read_log(_private_home)[-1]
+    assert ("local-only" in row["rules"]) is not allowed
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"conversationId": "invalid"},
+        {"rootConversationId": "invalid"},
+        {"rootConversationId": CHILD_ID},
+    ],
+)
+def test_session_start_does_not_infer_startup_for_invalid_or_child_identity(overrides: dict[str, str]) -> None:
+    translated = agyhook.translate_payload("session-start", {**session_start_payload(), **overrides}, {})
+    assert translated is not None and "source" not in translated

@@ -698,6 +698,21 @@ def translate_payload(
             translated["agent_type"] = envelope.agent_type or "subagent"
 
     if event == "session-start":
+        source = payload.get("source")
+        if isinstance(source, str) and source:
+            translated["source"] = source
+        elif (
+            source is None
+            and "agent_id" not in translated
+            and conv_id is not None
+            and (
+                payload.get("rootConversationId") is None
+                or validated(payload.get("rootConversationId"), SESSION_ID) == conv_id
+            )
+        ):
+            # Antigravity omits source on a fresh root SessionStart. Child sessions
+            # must never create or replace the root session's repository binding.
+            translated["source"] = "startup"
         return translated
 
     if event == "stop":
