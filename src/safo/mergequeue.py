@@ -344,13 +344,16 @@ def verify_review_gate(
     receipts_dir: Path,
     ledger_path: Path,
     expected_changed_files: int | None = None,
+    allow_docs_only: bool = True,
 ) -> tuple[bool, str, str]:
     """Verify Daybreak `safo-review-gate` receipt bound to `(head_sha, tree_hash)` or strictly docs-only PR.
 
     Returns `(cleared, status_label_and_tree, detail)`. Fails closed on any missing or invalid evidence.
+    When `allow_docs_only` is False (used by `--merge-dev`), a Daybreak receipt bound to `(head_sha, tree_hash)` is
+    always required so base-branch movement cannot create a TOCTOU gap against `--match-head-commit`.
     """
     tree_hash = _read_commit_tree_sha(gh, repo, head_sha)
-    if _pr_is_docs_only(
+    if allow_docs_only and _pr_is_docs_only(
         gh,
         repo,
         base_sha,
@@ -457,6 +460,7 @@ def _evaluate_head_pr(
     ledger_path: Path,
     clock: Callable[[], float],
     sleep: Callable[[float], None],
+    allow_docs_only: bool = True,
 ) -> tuple[QueuePullRequest | None, QueueItemResult]:
     """Check one PR through all five gates with optional one-shot `--update-behind` and bounded `--wait`."""
     start = clock()
@@ -585,6 +589,7 @@ def _evaluate_head_pr(
             receipts_dir=receipts_dir,
             ledger_path=ledger_path,
             expected_changed_files=qpr.changed_files,
+            allow_docs_only=allow_docs_only,
         )
         rg_status, _, tree_hash = gate_meta.partition(":")
         if not cleared:
@@ -727,6 +732,7 @@ def run_queue(
             ledger_path=ledger_path,
             clock=clock,
             sleep=sleep,
+            allow_docs_only=not merge_dev,
         )
         if item.status == "already-merged":
             results.append(item)
@@ -806,12 +812,6 @@ def run_queue(
                 elif fresh_qpr.pr.base_ref != qpr.pr.base_ref:
                     fresh_reason = "base-branch"
                     fresh_detail = f"base branch changed from {qpr.pr.base_ref} to {fresh_qpr.pr.base_ref} before merge"
-                elif item.review_gate == "docs-only" and fresh_qpr.base_sha != qpr.base_sha:
-                    fresh_reason = "review-gate"
-                    fresh_detail = (
-                        f"base SHA moved from {qpr.base_sha[:12]} to {fresh_qpr.base_sha[:12]} "
-                        "before merge; docs-only verification is stale"
-                    )
         if fresh_reason:
             refused_code = EXIT[fresh_reason]
             refused_item = QueueItemResult(

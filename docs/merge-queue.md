@@ -44,9 +44,10 @@ Any production or public repository refuses `--merge-dev` without calling `gh pr
    unresolved thread refuses with exit 17.
 5. **Daybreak review gate (`safo-review-gate`):** reads the head commit's tree SHA from GitHub and verifies a matching
    `S1`/`S2` receipt bound to `(head_sha, tree_hash)` in `~/.local/state/safo/review-receipts/` against
-   `~/.local/state/safo/codex-runs.jsonl`, or verifies strictly via pinned commit comparison (`base_sha...head_sha`)
-   that every added, modified, or removed file is a regular `100644` documentation blob in the head and base trees. Any
-   missing, tampered, or mismatched receipt refuses with exit 31 (`review-gate`).
+   `~/.local/state/safo/codex-runs.jsonl`, or (in read-only owner handoff mode only) verifies strictly via pinned commit
+   comparison (`base_sha...head_sha`) that every added, modified, or removed file is a regular `100644` documentation
+   blob in the head and base trees. `--merge-dev` auto-merge always requires a verified Daybreak receipt bound to
+   `(head_sha, tree_hash)`. Any missing, tampered, or mismatched receipt refuses with exit 31 (`review-gate`).
 
 Policy files and review receipts are read strictly from the password-database account home directory. Passing
 `--agents`, `--agents-local`, `$SAFO_AGENTS`, `$SAFO_AGENTS_LOCAL`, `$SAFO_REVIEW_RECEIPTS_DIR`,

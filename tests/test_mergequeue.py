@@ -580,8 +580,8 @@ def test_merge_dev_refuses_when_repo_becomes_public_before_merge_call(tmp_path: 
     assert rig.gh.merge_calls() == []
 
 
-def test_merge_dev_refuses_docs_only_pr_when_base_sha_moves_before_merge_call(tmp_path: Path) -> None:
-    """MQ-1: docs-only PR under --merge-dev refuses if base.sha moves before merge."""
+def test_merge_dev_refuses_docs_only_pr_without_daybreak_receipt(tmp_path: Path) -> None:
+    """MQ-1: --merge-dev always requires a Daybreak (head_sha, tree_hash) receipt; docs-only applies to handoff only."""
     rig = Rig(tmp_path, repo=REPO)
     rig.gh.set_pr(
         101,
@@ -589,12 +589,6 @@ def test_merge_dev_refuses_docs_only_pr_when_base_sha_moves_before_merge_call(tm
         tree_hash=TREE1,
         files=[{"filename": "docs/guide.md", "status": "modified"}],
     )
-    moved = make_pr(101, HEAD1, repo=REPO, private=True)
-    moved["base"]["sha"] = "8" * 40
-    rig.gh.prs[101] = [
-        make_pr(101, HEAD1, repo=REPO, private=True),
-        moved,
-    ]
     rig.gh.git_trees[TREE1] = {
         "truncated": False,
         "tree": [{"path": "docs/guide.md", "mode": "100644", "type": "blob"}],
