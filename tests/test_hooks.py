@@ -4247,6 +4247,10 @@ def test_1298_image_generator_classification_requires_trusted_public_or_cli_data
     assert safo_hooks.LOCAL_ONLY not in cli_pub.rules and safo_hooks.NO_LOCAL_STEP not in cli_pub.rules
     # Private and sensitive repos WITHOUT explicit CLI --data-class public MUST stay fail-closed LOCAL_ONLY.
     for repo_name in ("test/private-site", "test/sensitive-site"):
+
+        def _repo(name: str = repo_name) -> str:
+            return name
+
         blocked = safo_hooks.check_dispatch(
             doc,
             {
@@ -4256,7 +4260,7 @@ def test_1298_image_generator_classification_requires_trusted_public_or_cli_data
             },
             True,
             resolve=lambda ref: "open",
-            repo=lambda r=repo_name: r,
+            repo=_repo,
             client=safo_hooks.ANTIGRAVITY_CLIENT,
         )
         assert safo_hooks.LOCAL_ONLY in blocked.rules
