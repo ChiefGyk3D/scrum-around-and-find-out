@@ -1140,6 +1140,55 @@
    "expect": "deny",
    "why": "non-prose span mixed with a result-closing span stays blocked (#1297, 2A-1)",
    "text": "$BIN --paid `; 7 failed`\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-allow-1293-bold-codespan-label",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "bold Markdown label ending in a benign code span with an option flag is prose (#1293)",
+   "text": "- **`shared/rules.md` and `bin/gen-rules --check`:** `~/project/rules.md` exists.\n"
+  },
+  {
+   "id": "b-deny-1293-bold-codespan-real-cmd",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "real paid Gemini command after a bold Markdown code-span label stays blocked (#1293)",
+   "text": "- **`shared/rules.md` and `bin/gen-rules --check`:** {WRAP} ask --paid --model m --prompt-file p.md\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1293-bold-codespan-expansion-paid",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "shell expansion with --paid beside a bold-closing code span stays blocked (#1293)",
+   "text": "$BIN --paid `bin/gen-rules --check`:**\n{PUBLIC}\n"
+  },
+  {
+   "id": "s-allow-1293-importlib-metadata-inspect",
+   "kind": "shell",
+   "expect": "allow",
+   "why": "read-only importlib.metadata inspection of installed safo package is not a dynamic broker import (#1293)",
+   "text": "/opt/safo/bin/python -c \"import importlib.metadata as m, json; d = m.distribution('safo'); print(d.version)\" && diff -rq /opt/safo/lib/site-packages/safo src/safo"
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-plus-dynamic-import",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "importlib.metadata does not exempt a dynamic importlib.import_module call in the same command (#1293)",
+   "text": "python -c \"import importlib.metadata; importlib.import_module('safo')\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-plus-broker",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "importlib.metadata does not exempt importing the broker client module (#1293)",
+   "text": "python -c \"import importlib.metadata; import {BROKER}\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-plus-bare-importlib",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "importlib.metadata does not exempt a separate importlib import in the same command (#1293)",
+   "text": "python -c \"import importlib.metadata, importlib; importlib.util.find_spec('safo')\""
   }
  ]
 }

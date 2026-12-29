@@ -1629,7 +1629,11 @@ def _adjacent_length(norm: str) -> int:
     # #1177: the backtick count and the escaped-backtick test are kept incrementally, so the scan stays linear.
     has_escaped_tick = "\\`" in norm
     total_ticks = norm.count("`")
-    bold_label = re.match(r"\s*(?:[-*+] )?\*\*`", norm) if total_ticks % 2 == 0 else None
+    bold_label = (
+        re.match(r"\s*(?:[-*+] )?\*\*`", norm)
+        if total_ticks % 2 == 0 and all(kind == -1 for _, _, kind in spans)
+        else None
+    )
     ticks_before = 0
     cursor = 0
     for word in re.finditer(r"(?<![\w-])--\S*", norm):
@@ -1644,7 +1648,12 @@ def _adjacent_length(norm: str) -> int:
         # Guard against real subshell command substitution (`$BIN --pa`) by refusing closing )/] when the span
         # before the option contains shell expansion/wild characters.
         # A bold Markdown label may end with a code span and a colon.
-        if opened and bold_label and re.fullmatch(r"--[a-zA-Z0-9-]+`:?\*\*", text):
+        if (
+            opened
+            and bold_label
+            and "**" not in norm[bold_label.end() : word.start()]
+            and re.fullmatch(r"--[a-zA-Z0-9-]+`:?\*\*", text)
+        ):
             open_idx = norm.rfind("`", 0, word.start())
             if _codespan_body_safe(norm[open_idx + 1 : word.start()]):
                 text = text[:-2]

@@ -11,7 +11,7 @@ import gemini_corpus as corpus
 # BASELINE-BEGIN
 # The floor lives HERE, in code, not in the fixture: editing the fixture alone can neither drop an entry nor lower
 # this number. Adding entries means adding them to BASELINE in the same change, which a reviewer sees.
-MIN_ENTRIES = 163
+MIN_ENTRIES = 170
 BASELINE = {
     "s-deny-vendor-host": "deny",
     "s-deny-key-name": "deny",
@@ -176,6 +176,13 @@ BASELINE = {
     "b-allow-1297-quoted-ci-result-prose": "allow",
     "b-deny-1297-quoted-ci-result-real-cmd": "deny",
     "b-deny-1297-mixed-span-kind-result-closing": "deny",
+    "b-allow-1293-bold-codespan-label": "allow",
+    "b-deny-1293-bold-codespan-real-cmd": "deny",
+    "b-deny-1293-bold-codespan-expansion-paid": "deny",
+    "s-allow-1293-importlib-metadata-inspect": "allow",
+    "s-deny-1293-importlib-metadata-plus-dynamic-import": "deny",
+    "s-deny-1293-importlib-metadata-plus-broker": "deny",
+    "s-deny-1293-importlib-metadata-plus-bare-importlib": "deny",
 }
 # BASELINE-END
 

@@ -31,6 +31,8 @@ def test_coordination_report(text: str) -> None:
         REPORT + " safo gemini paid job",
         BOLD.replace("--check", "--paid"),
         BOLD.replace("bin/gen-rules --check", "$BIN --pa"),
+        "- **`a`** $BIN `echo --pa`**",
+        "- **`a`** `echo --pa`**",
         REPORT.replace("a...", "$BIN ask..."),
     ],
 )
