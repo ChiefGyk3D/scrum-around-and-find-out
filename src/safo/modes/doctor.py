@@ -70,8 +70,12 @@ def _load_agents_safe(ctx: LocalContext, args: argparse.Namespace) -> tuple[Agen
 
     Returns (doc, load_failed).
     """
+    normalized = argparse.Namespace(
+        agents=getattr(args, "agents", "") or "",
+        agents_local=getattr(args, "agents_local", "") or "",
+    )
     try:
-        return load_agents_for(ctx, args), False
+        return load_agents_for(ctx, normalized), False
     except (ConfigError, OSError, ValueError):
         return None, True
 

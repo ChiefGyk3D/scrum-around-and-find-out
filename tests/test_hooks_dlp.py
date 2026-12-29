@@ -507,4 +507,17 @@ def test_copilot_regressions_classifier_public_paths_gemini_free_and_dispatch_cl
     dispatch_check.add_arguments(parser)
     parsed = parser.parse_args(["--client", "claude", "--brief-file", "-"])
     assert parsed.data_class is None
-    assert tmp_path is not None and monkeypatch is not None
+
+    # 5. doctor._load_agents_safe tolerates programmatic empty argparse.Namespace()
+    from safo.context import LocalContext
+    from safo.modes import doctor as doctor_mode
+
+    ctx = LocalContext(
+        env={"HOME": str(tmp_path), "SAFO_AGENTS": str(tmp_path / "missing.yaml")},
+        run=lambda argv, timeout: (0, "", ""),
+        say=lambda msg: None,
+        warn=lambda msg: None,
+    )
+    loaded, failed = doctor_mode._load_agents_safe(ctx, argparse.Namespace())
+    assert loaded is None and failed is True
+    assert monkeypatch is not None
