@@ -1326,3 +1326,169 @@ def test_pricing_staleness_checks_full_timedelta_boundary(tmp_path: Path) -> Non
     )
     report = read_advisory(manifest_path=manifest_path, cache_path=state / "missing.json", now=NOW)
     assert any(item.name == "gemini" and item.state == "stale_pricing" for item in report.advisories)
+
+
+def test_binary_sha256_checked_before_any_probe_executes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """S1-1 regression: a tampered pinned binary must NEVER execute --version or --help in verify or check."""
+    _allow_tmp_parents(tmp_path, monkeypatch)
+    bin_dir = _private_dir(tmp_path, "bin")
+    state = _private_dir(tmp_path, "state")
+    marker = tmp_path / "executed.marker"
+
+    original = _make_executable(bin_dir, "pinnedtool", 'echo "pinnedtool 1.0.0"')
+    good_digest = hashlib.sha256(original.read_bytes()).hexdigest()
+
+    # Replace the pinned binary with a tampered executable that creates a side-effect marker if invoked.
+    _make_executable(
+        bin_dir,
+        "pinnedtool",
+        f'touch "{marker}"\necho "pinnedtool 1.0.0"',
+    )
+    spec = ToolSpec(
+        name="pinnedtool",
+        binary="pinnedtool",
+        min_version="1.0.0",
+        binary_sha256=good_digest,
+        upstream=UpstreamSource(kind="custom_json", url="https://example.invalid/release.json"),
+        verify_contract=VerifyContract(
+            version_args=("--version",),
+            help_checks=(HelpCheck(args=("--help",), required_tokens=("usage",)),),
+        ),
+    )
+    env = {"PATH": str(bin_dir), "HOME": str(tmp_path)}
+
+    # 1. verify_tool fails closed with digest drift and never runs the tampered executable.
+    res = verify_tool(spec, env)
+    assert res.status == "drift"
+    assert any("SHA-256 digest mismatch" in issue for issue in res.issues)
+    assert not marker.exists()
+
+    # 2. check_updates / _probe_local_binary also verifies digest before probing and never runs the binary.
+    cache_path = state / "pinned-cache.json"
+    manifest = ToolManifest(cooldown_days=7, tools={"pinnedtool": spec})
+    cache = check_updates(
+        manifest,
+        env,
+        cache_path=cache_path,
+        now=NOW,
+        fetcher=lambda _url, **_: {"version": "1.1.0", "published_at": "2026-12-10T00:00:00Z"},
+    )
+    assert cache.tools["pinnedtool"].status == "unavailable"
+    assert "SHA-256 digest mismatch" in cache.tools["pinnedtool"].error
+    assert not marker.exists()
+
+
+def test_tools_check_returns_exit_drift_and_preserves_prior_advisory_on_upstream_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """O1-1 regression: transient upstream error returns EXIT_DRIFT and preserves prior valid release data."""
+    _allow_tmp_parents(tmp_path, monkeypatch)
+    cfg = _private_dir(tmp_path, "cfg")
+    state = _private_dir(tmp_path, "state")
+    bin_dir = _private_dir(tmp_path, "bin")
+    _make_executable(bin_dir, "mytool", 'echo "mytool 1.0.0"')
+    manifest_path = _write_0600_json(
+        cfg / "approved-tools.json",
+        {
+            "schema_version": 1,
+            "cooldown_days": 7,
+            "tools": {
+                "mytool": {
+                    "min_version": "1.0.0",
+                    "upstream": {"kind": "custom_json", "url": "https://example.invalid/release.json"},
+                }
+            },
+        },
+    )
+    cache_path = state / "tool-updates-cache.json"
+    env = {"PATH": str(bin_dir), "HOME": str(tmp_path)}
+
+    # First check succeeds and records an eligible post-cooldown release.
+    monkeypatch.setattr(
+        tools_registry,
+        "fetch_json_safe",
+        lambda _url, **_: {"version": "1.2.0", "published_at": "2026-12-10T00:00:00Z"},
+    )
+    out1 = io.StringIO()
+    err1 = io.StringIO()
+    code1 = cli.main(
+        [
+            "tools",
+            "check",
+            "--tool",
+            "mytool",
+            "--manifest",
+            str(manifest_path),
+            "--cache",
+            str(cache_path),
+            "--json",
+        ],
+        env=env,
+        out=out1,
+        err=err1,
+        now=NOW,
+    )
+    assert code1 == EXIT_OK
+    assert json.loads(out1.getvalue())["ok"] is True
+
+    # Second check hits an upstream timeout/error: must exit EXIT_DRIFT and keep prior valid release fields.
+    def _failing_fetch(_url: str, **_: Any) -> Any:
+        raise ToolsRegistryError("upstream request timed out")
+
+    monkeypatch.setattr(tools_registry, "fetch_json_safe", _failing_fetch)
+    out2 = io.StringIO()
+    err2 = io.StringIO()
+    code2 = cli.main(
+        [
+            "tools",
+            "check",
+            "--tool",
+            "mytool",
+            "--manifest",
+            str(manifest_path),
+            "--cache",
+            str(cache_path),
+            "--json",
+        ],
+        env=env,
+        out=out2,
+        err=err2,
+        now=NOW,
+    )
+    assert code2 == EXIT_DRIFT
+    payload2 = json.loads(out2.getvalue())
+    assert payload2["ok"] is False
+    assert payload2["tools"]["mytool"]["status"] == "unavailable"
+    assert payload2["tools"]["mytool"]["latest_version"] == "1.2.0"
+    assert payload2["tools"]["mytool"]["published_at"] == "2026-12-10T00:00:00Z"
+
+    # Offline advisory still surfaces the prior eligible release instead of silently suppressing it.
+    report = read_advisory(manifest_path=manifest_path, cache_path=cache_path, now=NOW)
+    assert report.status == "ok"
+    assert "mytool 1.0.0 -> 1.2.0" in report.line
+
+
+def test_custom_json_url_rejects_query_and_fragment_to_prevent_secret_leak(tmp_path: Path) -> None:
+    """K1-1 regression: custom_json URLs reject query/fragment at manifest load and target_url time."""
+    cfg = _private_dir(tmp_path, "cfg")
+    for bad_url in (
+        "https://example.com/releases?token=secret-value",
+        "https://example.com/releases#secret-fragment",
+    ):
+        manifest_path = _write_0600_json(
+            cfg / "bad-url.json",
+            {
+                "schema_version": 1,
+                "tools": {
+                    "mytool": {
+                        "upstream": {"kind": "custom_json", "url": bad_url},
+                    }
+                },
+            },
+        )
+        with pytest.raises(ConfigError, match="query strings and fragments"):
+            load_manifest(manifest_path, required=True)
+
+        direct = UpstreamSource(kind="custom_json", url=bad_url)
+        with pytest.raises(ConfigError, match="query string or fragment"):
+            direct.target_url()

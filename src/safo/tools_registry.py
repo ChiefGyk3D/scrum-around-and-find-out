@@ -414,6 +414,9 @@ class UpstreamSource:
         if self.kind == "custom_json":
             if not self.url:
                 raise ConfigError("custom_json upstream requires 'url'")
+            parts = urllib.parse.urlsplit(self.url)
+            if parts.query or parts.fragment:
+                raise ConfigError("custom_json upstream URL must not include query string or fragment")
             return self.url
         raise ConfigError(f"unsupported upstream kind: {self.kind}")
 
@@ -942,7 +945,9 @@ def _parse_upstream(raw: Any, label: str) -> UpstreamSource:
             raise ConfigError(f"{label}.package: invalid package name")
     else:
         url = _check_clean_str(raw.get("url"), f"{label}.url", max_len=512)
-        validate_fetch_url(url, allow_loopback=True)
+        parts = validate_fetch_url(url, allow_loopback=True)
+        if parts.query or parts.fragment:
+            raise ConfigError(f"{label}.url: query strings and fragments are not allowed")
     return UpstreamSource(
         kind=kind,
         repo=repo,
@@ -1359,29 +1364,78 @@ def read_cache(path: Path) -> ToolUpdatesCache | None:
     return parse_cache(decoded)
 
 
-def write_cache(path: Path, cache: ToolUpdatesCache, *, merge_existing: bool = False) -> ToolUpdatesCache:
+def write_cache(
+    path: Path,
+    cache: ToolUpdatesCache,
+    *,
+    merge_existing: bool = False,
+    preserve_prior_on_unavailable: bool = True,
+) -> ToolUpdatesCache:
     """Atomically persist the tool-updates cache as an 0600 regular file.
 
     When `merge_existing` is True, reads any existing trusted 0600 cache under the same advisory
     lock and merges `cache.tools` over it so partial `--tool` checks preserve untouched tools.
+    When `preserve_prior_on_unavailable` is True, transient upstream `unavailable` entries keep
+    the prior valid `latest_version` and `published_at` from the existing trusted cache so an
+    earlier eligible advisory is not silently suppressed.
     """
     _validate_file_path(path, "cache")
     _ensure_trusted_parent_dir(path.parent, label="cache")
     lock_path = path.with_name(f".{path.name}.lock")
     try:
         with file_lock(lock_path, check_dir=True, timeout=2.0):
-            final_cache = cache
+            existing: ToolUpdatesCache | None = None
             if merge_existing:
                 existing = read_cache(path)
-                if existing is not None:
-                    merged_tools = dict(existing.tools)
-                    merged_tools.update(cache.tools)
-                    final_cache = ToolUpdatesCache(
-                        schema_version=cache.schema_version,
-                        checked_at=cache.checked_at,
-                        cooldown_days=cache.cooldown_days,
-                        tools=merged_tools,
-                    )
+            elif preserve_prior_on_unavailable:
+                with contextlib.suppress(ConfigError):
+                    existing = read_cache(path)
+
+            updated_tools: dict[str, CachedToolEntry] = {}
+            for name, entry in cache.tools.items():
+                if (
+                    preserve_prior_on_unavailable
+                    and existing is not None
+                    and entry.status == "unavailable"
+                    and entry.latest_version is None
+                    and entry.published_at is None
+                    and entry.installed_version is not None
+                    and entry.binary_path is not None
+                ):
+                    prev = existing.tools.get(name)
+                    if (
+                        prev is not None
+                        and prev.latest_version is not None
+                        and prev.published_at is not None
+                        and (not prev.source or not entry.source or prev.source == entry.source)
+                    ):
+                        entry = CachedToolEntry(
+                            name=entry.name,
+                            installed_version=entry.installed_version,
+                            binary_path=entry.binary_path,
+                            binary_mtime_ns=entry.binary_mtime_ns,
+                            binary_size=entry.binary_size,
+                            latest_version=prev.latest_version,
+                            published_at=prev.published_at,
+                            source=entry.source,
+                            status=entry.status,
+                            availability=entry.availability,
+                            error=entry.error,
+                        )
+                updated_tools[name] = entry
+
+            if merge_existing and existing is not None:
+                merged_tools = dict(existing.tools)
+                merged_tools.update(updated_tools)
+            else:
+                merged_tools = updated_tools
+
+            final_cache = ToolUpdatesCache(
+                schema_version=cache.schema_version,
+                checked_at=cache.checked_at,
+                cooldown_days=cache.cooldown_days,
+                tools=merged_tools,
+            )
             if len(final_cache.tools) > MAX_TOOLS:
                 raise ConfigError(f"cache: tool entry count ({len(final_cache.tools)}) exceeds maximum ({MAX_TOOLS})")
             payload: dict[str, Any] = {
@@ -1489,6 +1543,19 @@ def _origin(parts: urllib.parse.SplitResult) -> tuple[str, str, int]:
     host = (parts.hostname or "").lower()
     port = parts.port if parts.port is not None else (443 if scheme == "https" else 80)
     return (scheme, host, port)
+
+
+def _sanitize_source_url(url: str) -> str:
+    """Return scheme://host[:port]path with any userinfo, query string, and fragment stripped."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parts.port
+    default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    netloc = f"{host}:{port}" if port is not None and port != default_port else host
+    return urllib.parse.urlunsplit((scheme, netloc, parts.path or "/", "", ""))
 
 
 def _strip_sensitive_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -1807,6 +1874,19 @@ def _run_probe(
     return int(done.returncode), combined
 
 
+def _verify_binary_sha256(spec: ToolSpec, resolved: str) -> str | None:
+    """Verify `spec.binary_sha256` against `resolved` before running any probe; None if ok or unpinned."""
+    if spec.binary_sha256 is None:
+        return None
+    try:
+        actual_hash = _sha256_regular_file(Path(resolved), label=f"binary {spec.name}", strict_ancestors=True)
+    except (OSError, ConfigError) as exc:
+        return f"binary digest check failed: {sanitize_text(str(exc), max_len=120)}"
+    if not hmac.compare_digest(actual_hash, spec.binary_sha256):
+        return "binary SHA-256 digest mismatch"
+    return None
+
+
 def _probe_local_binary(
     spec: ToolSpec,
     env: Mapping[str, str],
@@ -1826,6 +1906,10 @@ def _probe_local_binary(
         size = info.st_size
     except OSError:
         return resolved, None, None, None
+
+    digest_error = _verify_binary_sha256(spec, resolved)
+    if digest_error is not None:
+        raise ToolsRegistryError(digest_error)
 
     version_args = spec.verify_contract.version_args if spec.verify_contract else ("--version",)
     code, combined = _run_probe(resolved, version_args, env, runner=runner)
@@ -1848,7 +1932,7 @@ def check_updates(
     cooldown_days: int | None = None,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     only_tools: Sequence[str] = (),
-    fetcher: Callable[..., Any] = fetch_json_safe,
+    fetcher: Callable[..., Any] | None = None,
     runner: Callable[..., Any] = subprocess.run,
     finder: Callable[[str, Mapping[str, str]], str | None] = prereqs.find_tool,
     allow_loopback: bool = False,
@@ -1873,7 +1957,16 @@ def check_updates(
             )
             continue
 
-        resolved, installed_ver, mtime_ns, size = _probe_local_binary(spec, env, runner=runner, finder=finder)
+        try:
+            resolved, installed_ver, mtime_ns, size = _probe_local_binary(spec, env, runner=runner, finder=finder)
+        except ToolsRegistryError as exc:
+            entries[tool_name] = CachedToolEntry(
+                name=tool_name,
+                status="unavailable",
+                availability="unavailable",
+                error=sanitize_text(str(exc), max_len=160),
+            )
+            continue
         if spec.upstream is None:
             entries[tool_name] = CachedToolEntry(
                 name=tool_name,
@@ -1887,8 +1980,10 @@ def check_updates(
             continue
 
         target_url = spec.upstream.target_url()
+        safe_source = _sanitize_source_url(target_url)
+        active_fetcher = fetch_json_safe if fetcher is None else fetcher
         try:
-            payload = fetcher(target_url, timeout=timeout, allow_loopback=allow_loopback)
+            payload = active_fetcher(target_url, timeout=timeout, allow_loopback=allow_loopback)
             latest_ver, pub_dt = _extract_release_info(spec.upstream.kind, payload)
         except (ToolsRegistryError, ConfigError) as exc:
             entries[tool_name] = CachedToolEntry(
@@ -1897,7 +1992,7 @@ def check_updates(
                 binary_path=resolved,
                 binary_mtime_ns=mtime_ns,
                 binary_size=size,
-                source=target_url,
+                source=safe_source,
                 status="unavailable",
                 availability="unavailable",
                 error=sanitize_text(str(exc), max_len=160),
@@ -1920,7 +2015,7 @@ def check_updates(
             binary_size=size,
             latest_version=str(latest_ver),
             published_at=format_utc_timestamp(pub_dt),
-            source=target_url,
+            source=safe_source,
             status=status,
             availability=spec.availability or ("ready" if resolved else "unconfigured"),
         )
@@ -2270,6 +2365,18 @@ def verify_tool(
     issues: list[str] = []
     missing_flags: list[str] = []
 
+    # Verify pinned binary SHA-256 BEFORE executing any subprocess probe (--version or --help).
+    digest_error = _verify_binary_sha256(spec, resolved)
+    if digest_error is not None:
+        return ToolVerifyResult(
+            name=spec.name,
+            status="drift",
+            binary_path=resolved,
+            min_version=spec.min_version,
+            availability="unavailable" if spec.availability else None,
+            issues=(digest_error,),
+        )
+
     contract = spec.verify_contract or VerifyContract()
     code, combined = _run_probe(resolved, contract.version_args, env, runner=runner)
     if code is None or code != 0:
@@ -2300,15 +2407,6 @@ def verify_tool(
         issues.append(f"installed version {installed} is rejected by ai-hardening verdict")
     elif spec.has_approval_policy() and not spec.is_version_approved(installed):
         issues.append(f"installed version {installed} is not in approved versions/ranges")
-
-    if spec.binary_sha256 is not None:
-        try:
-            actual_hash = _sha256_regular_file(Path(resolved), label=f"binary {spec.name}", strict_ancestors=True)
-        except (OSError, ConfigError) as exc:
-            issues.append(f"binary digest check failed: {sanitize_text(str(exc), max_len=120)}")
-        else:
-            if not hmac.compare_digest(actual_hash, spec.binary_sha256):
-                issues.append("binary SHA-256 digest mismatch")
 
     for check in contract.help_checks:
         hcode, htext = _run_probe(resolved, check.args, env, runner=runner)

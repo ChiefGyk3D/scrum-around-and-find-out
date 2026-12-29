@@ -16,7 +16,7 @@ from typing import Any
 
 from safo import tools_registry
 from safo.context import LocalContext
-from safo.errors import EXIT_OK
+from safo.errors import EXIT_DRIFT, EXIT_OK
 from safo.modes import LocalMode, register_local
 
 
@@ -119,8 +119,12 @@ def _run_check(ctx: LocalContext, args: argparse.Namespace) -> int:
         only_tools=args.tool,
         runner=ctx.run,
     )
+    checked_names = set(args.tool) if args.tool else set(cache.tools)
+    has_unavailable = any(entry.status == "unavailable" for name, entry in cache.tools.items() if name in checked_names)
+    exit_code = EXIT_DRIFT if has_unavailable else EXIT_OK
     if args.as_json:
         payload: dict[str, Any] = {
+            "ok": not has_unavailable,
             "schema_version": cache.schema_version,
             "checked_at": cache.checked_at,
             "cooldown_days": cache.cooldown_days,
@@ -128,14 +132,14 @@ def _run_check(ctx: LocalContext, args: argparse.Namespace) -> int:
             "tools": {name: asdict(entry) for name, entry in sorted(cache.tools.items())},
         }
         ctx.say(json.dumps(payload, sort_keys=True, separators=(",", ":")).replace("::", ":\\u003a"))
-        return EXIT_OK
+        return exit_code
 
     for name, entry in sorted(cache.tools.items()):
         installed = entry.installed_version or "-"
         latest = entry.latest_version or "-"
         detail = f" ({entry.error})" if entry.error else ""
         ctx.say(f"{entry.status:<20} {name:<16} installed={installed} latest={latest}{detail}")
-    return EXIT_OK
+    return exit_code
 
 
 def _run_advisory(ctx: LocalContext, args: argparse.Namespace) -> int:

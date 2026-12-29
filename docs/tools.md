@@ -29,6 +29,11 @@ Security controls on `safo tools check`:
   (scheme, host, or port change) unconditionally strips `Authorization`, `Proxy-Authorization`, and `Cookie` headers.
 - Atomic `0600` cache writes under an advisory file lock inside a user-owned, non-group/world-writable directory;
   symlinks, hardlinks, FIFOs, and world-writable directories are refused fail-closed.
+- `custom_json` URLs reject query strings and fragments so credentials never enter the cache or JSON output, and
+  pinned `binary_sha256` digests are verified before any `--version` or `--help` subprocess probe runs.
+- Transient upstream outages preserve prior valid cached release fields so offline advisories are not silently
+  suppressed; `safo tools check` exits `1` (`EXIT_DRIFT`) when any checked tool is `unavailable` and `0` when all
+  checked tools succeed.
 
 ### `safo tools advisory` (strictly offline fast path)
 
