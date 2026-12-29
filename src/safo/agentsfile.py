@@ -249,7 +249,6 @@ class RepoSetting:
     listed: bool = False
     gate_app_id: int | None = None  # when set, the gate check run must come from this GitHub App
     data_class: str = "private"  # fail-closed default: unlisted or omitted repos stay local
-    public_brand_assets: bool = False  # operator-approved public-facing brand artwork for image-generator only
 
 
 @dataclass(frozen=True)
@@ -713,7 +712,7 @@ def _repos(r: Reader, value: object) -> tuple[RepoSetting, ...]:
         if name.lower() in seen:
             raise r.fail(path, "the repository is listed twice (names match without regard to case)")
         seen.add(name.lower())
-        m = r.mapping(raw, path, {"stage", "gate", "gate_app_id", "data_class", "public_brand_assets"}, {"stage"})
+        m = r.mapping(raw, path, {"stage", "gate", "gate_app_id", "data_class"}, {"stage"})
         stage = r.choice(m["stage"], f"{path}.stage", STAGES)
         gate = r.string(m.get("gate", DEFAULT_GATE), f"{path}.gate")
         if gate != gate.strip() or len(gate) > 100 or not gate.isprintable():
@@ -722,12 +721,7 @@ def _repos(r: Reader, value: object) -> tuple[RepoSetting, ...]:
         if "gate_app_id" in m:
             app_id = r.integer(m["gate_app_id"], f"{path}.gate_app_id", minimum=1)
         data_class = r.choice(m.get("data_class", "private"), f"{path}.data_class", DATA_CLASSES)
-        public_brand_assets = m.get("public_brand_assets", False)
-        if not isinstance(public_brand_assets, bool):
-            raise r.fail(f"{path}.public_brand_assets", "expected true or false")
-        if public_brand_assets and data_class == "sensitive":
-            raise r.fail(f"{path}.public_brand_assets", "cannot be enabled on a sensitive repository")
-        out.append(RepoSetting(name, stage, gate, True, app_id, data_class, public_brand_assets))
+        out.append(RepoSetting(name, stage, gate, True, app_id, data_class))
     return tuple(out)
 
 

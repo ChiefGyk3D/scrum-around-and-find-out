@@ -456,20 +456,3 @@ def test_a_shape_naming_a_local_model_no_endpoint_allows_warns_and_falls_back() 
     parsed = parse_agents(d)
     assert parsed.shape("ci-log-summary").local_model == ""
     assert len(parsed.warnings) == 1 and "falling back" in parsed.warnings[0]
-
-
-def test_repo_public_brand_assets_requires_bool_and_defaults_false() -> None:
-    d = doc()
-    d["repos"] = {"acme/site": {"stage": "development", "data_class": "private", "public_brand_assets": True}}
-    parsed = parse_agents(d)
-    assert parsed.repo_setting("acme/site").public_brand_assets is True
-    assert parsed.repo_setting("acme/unlisted").public_brand_assets is False
-    for bad in ("yes", 1, None, ["public"]):
-        d["repos"]["acme/site"]["public_brand_assets"] = bad
-        with pytest.raises(ConfigError, match=r"repos\.acme/site\.public_brand_assets: expected true or false"):
-            parse_agents(d)
-    d["repos"]["acme/site"] = {"stage": "development", "data_class": "sensitive", "public_brand_assets": True}
-    with pytest.raises(
-        ConfigError, match=r"repos\.acme/site\.public_brand_assets: cannot be enabled on a sensitive repository"
-    ):
-        parse_agents(d)

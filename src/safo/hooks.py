@@ -1161,23 +1161,6 @@ def _trusted_data_class(doc: AgentsFile, bound_repo: str | None, data_class: str
     return "private"
 
 
-def _approved_public_brand_asset_dispatch(
-    doc: AgentsFile,
-    bound_repo: str | None,
-    client: str,
-    tool_input: Mapping[str, Any],
-    data_class: str | None,
-) -> bool:
-    """True only when operator config explicitly approves public-facing brand artwork generation for this repo and
-    the trusted Antigravity envelope selects the image-generator subagent with no explicit CLI downgrade."""
-    if data_class is not None or client != ANTIGRAVITY_CLIENT:
-        return False
-    if tool_input.get("subagent_type") != "image-generator" or "extra_models" in tool_input:
-        return False
-    valid_repo = _canonical_repo(bound_repo)
-    return valid_repo is not None and doc.repo_setting(valid_repo).public_brand_assets is True
-
-
 def _has_private_content(prompt: str, terms: TermsSource, deadline: float | None) -> bool:
     """Defense-in-depth check for secret shapes or configured private terms in brief text."""
     if gemini.has_secret_shape(prompt):
@@ -1326,10 +1309,6 @@ def check_dispatch(
     na, direct = _local_reason(note.lower()) if note.partition(":")[0].isascii() else (False, False)
     bound_repo = _canonical_repo(repo())
     trusted_class = _data_class_label(_trusted_data_class(doc, bound_repo, data_class))
-    if trusted_class == "private" and _approved_public_brand_asset_dispatch(
-        doc, bound_repo, client, tool_input, data_class
-    ):
-        trusted_class = "public"
     prompt_local_only = (
         re.search(
             r"(?im)^[ \t]*(?:data[-_ ]class|sensitivity|classification)[ \t]*:[ \t]*(?:private|sensitive)\b",

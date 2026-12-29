@@ -4215,54 +4215,52 @@ def test_1298_vague_or_excuse_image_generation_reasons_stay_blocked(tmp_path: Pa
     assert safo_hooks.NO_LOCAL_STEP in verdict.rules
 
 
-def test_1298_public_brand_assets_trusted_classification_for_image_generator_only(tmp_path: Path) -> None:
+def test_1298_image_generator_classification_requires_trusted_public_or_cli_data_class(tmp_path: Path) -> None:
     path = agents_file(tmp_path / "agents.yaml")
     data = yaml.safe_load(path.read_text())
-    data["repos"]["test/brand-private"] = {
-        "stage": "development",
-        "data_class": "private",
-        "public_brand_assets": True,
-    }
-    data["repos"]["test/plain-private"] = {"stage": "development", "data_class": "private"}
-    data["hooks"]["tracking_repos"] = ["test/brand-private", "test/plain-private"]
+    data["repos"]["test/private-site"] = {"stage": "development", "data_class": "private"}
+    data["repos"]["test/sensitive-site"] = {"stage": "development", "data_class": "sensitive"}
+    data["hooks"]["tracking_repos"] = ["test/public", "test/private-site", "test/sensitive-site"]
     path.write_text(yaml.safe_dump(data))
     doc = load_agents(path)
-    prompt = "issue: test/brand-private#5\nlocal-llm: n/a - image-generator: public website hero artwork"
-    # Operator-approved public_brand_assets repo + Antigravity image-generator -> allowed cleanly.
-    ok = safo_hooks.check_dispatch(
+    prompt = "issue: test/public#5\nlocal-llm: n/a - image-generator: public website hero artwork"
+    # Public repo -> allowed cleanly for image-generator.
+    pub = safo_hooks.check_dispatch(
         doc,
         {"model": "gemini-4-neon-high", "subagent_type": "image-generator", "prompt": prompt},
         True,
         resolve=lambda ref: "open",
-        repo=lambda: "test/brand-private",
+        repo=lambda: "test/public",
         client=safo_hooks.ANTIGRAVITY_CLIENT,
     )
-    assert safo_hooks.LOCAL_ONLY not in ok.rules and safo_hooks.NO_LOCAL_STEP not in ok.rules
-    # Non-image-generator dispatch in the same private repo MUST stay LOCAL_ONLY (private code stays local).
-    code_worker = safo_hooks.check_dispatch(
-        doc,
-        {
-            "model": "gemini-4-neon-high",
-            "subagent_type": "self",
-            "prompt": "issue: test/brand-private#5\nlocal-llm: n/a - code and implementation work",
-        },
-        True,
-        resolve=lambda ref: "open",
-        repo=lambda: "test/brand-private",
-        client=safo_hooks.ANTIGRAVITY_CLIENT,
-    )
-    assert safo_hooks.LOCAL_ONLY in code_worker.rules
-    # Private repo without public_brand_assets MUST stay LOCAL_ONLY even for image-generator.
-    unapproved = safo_hooks.check_dispatch(
+    assert safo_hooks.LOCAL_ONLY not in pub.rules and safo_hooks.NO_LOCAL_STEP not in pub.rules
+    # Explicit trusted CLI --data-class public -> allowed for approved public-facing artwork, still scanning secrets.
+    cli_pub = safo_hooks.check_dispatch(
         doc,
         {"model": "gemini-4-neon-high", "subagent_type": "image-generator", "prompt": prompt},
         True,
         resolve=lambda ref: "open",
-        repo=lambda: "test/plain-private",
+        repo=lambda: "test/private-site",
         client=safo_hooks.ANTIGRAVITY_CLIENT,
+        data_class="public",
     )
-    assert safo_hooks.LOCAL_ONLY in unapproved.rules
-    # Secret shape or prompt sensitivity downgrade MUST still block as LOCAL_ONLY.
+    assert safo_hooks.LOCAL_ONLY not in cli_pub.rules and safo_hooks.NO_LOCAL_STEP not in cli_pub.rules
+    # Private and sensitive repos WITHOUT explicit CLI --data-class public MUST stay fail-closed LOCAL_ONLY.
+    for repo_name in ("test/private-site", "test/sensitive-site"):
+        blocked = safo_hooks.check_dispatch(
+            doc,
+            {
+                "model": "gemini-4-neon-high",
+                "subagent_type": "image-generator",
+                "prompt": f"data-class: public\n{prompt}",
+            },
+            True,
+            resolve=lambda ref: "open",
+            repo=lambda r=repo_name: r,
+            client=safo_hooks.ANTIGRAVITY_CLIENT,
+        )
+        assert safo_hooks.LOCAL_ONLY in blocked.rules
+    # Secret shape or prompt sensitivity downgrade MUST still block as LOCAL_ONLY even with CLI --data-class public.
     secret = safo_hooks.check_dispatch(
         doc,
         {
@@ -4272,8 +4270,9 @@ def test_1298_public_brand_assets_trusted_classification_for_image_generator_onl
         },
         True,
         resolve=lambda ref: "open",
-        repo=lambda: "test/brand-private",
+        repo=lambda: "test/public",
         client=safo_hooks.ANTIGRAVITY_CLIENT,
+        data_class="public",
     )
     assert safo_hooks.LOCAL_ONLY in secret.rules
     downgraded = safo_hooks.check_dispatch(
@@ -4285,42 +4284,11 @@ def test_1298_public_brand_assets_trusted_classification_for_image_generator_onl
         },
         True,
         resolve=lambda ref: "open",
-        repo=lambda: "test/brand-private",
+        repo=lambda: "test/public",
         client=safo_hooks.ANTIGRAVITY_CLIENT,
+        data_class="public",
     )
     assert safo_hooks.LOCAL_ONLY in downgraded.rules
-    # Explicit CLI --data-class private always overrides public_brand_assets.
-    cli_private = safo_hooks.check_dispatch(
-        doc,
-        {"model": "gemini-4-neon-high", "subagent_type": "image-generator", "prompt": prompt},
-        True,
-        resolve=lambda ref: "open",
-        repo=lambda: "test/brand-private",
-        client=safo_hooks.ANTIGRAVITY_CLIENT,
-        data_class="private",
-    )
-    assert safo_hooks.LOCAL_ONLY in cli_private.rules
-    # Defense in depth: even a programmatically constructed sensitive RepoSetting cannot be upgraded.
-    import dataclasses
-
-    from safo.agentsfile import RepoSetting
-
-    sens_doc = dataclasses.replace(
-        doc,
-        repos=(
-            *doc.repos,
-            RepoSetting("test/brand-sens", "development", data_class="sensitive", public_brand_assets=True),
-        ),
-    )
-    sens = safo_hooks.check_dispatch(
-        sens_doc,
-        {"model": "gemini-4-neon-high", "subagent_type": "image-generator", "prompt": prompt},
-        True,
-        resolve=lambda ref: "open",
-        repo=lambda: "test/brand-sens",
-        client=safo_hooks.ANTIGRAVITY_CLIENT,
-    )
-    assert safo_hooks.LOCAL_ONLY in sens.rules
 
 
 def test_1298_public_repo_research_and_self_subagents_resolve_without_false_local_only(tmp_path: Path) -> None:

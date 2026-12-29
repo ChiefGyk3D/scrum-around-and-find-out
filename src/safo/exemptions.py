@@ -2206,8 +2206,8 @@ def _loose_command(command: str) -> str:
 
 
 _LINK_CMD = re.compile(
-    r"(?<![\w.-])(?:ln|symlink|tar|unzip|rsync|mount)(?![\w-])"
-    r"|(?<![\w.-])cp\b[^\n;|&]*(?:\s-[A-Za-z]*s\b|\s--symbolic-link\b)"
+    r"(?<![\w.-])(?:ln|symlink|mv|rename|install|tar|bsdtar|cpio|pax|unzip|rsync|mount|git)(?![\w-])"
+    r"|(?<![\w.-])cp\b[^\n;|&]*(?:\s-[A-Za-z]*[sadPRr][A-Za-z]*\b|\s--(?:symbolic-link|archive|no-dereference|recursive|preserve(?:=[^\s;|&]*)?)\b)"
 )
 # Strictly literal, single-token paths under `/tmp/<subdir>/...` with no parent traversal, expansions, quotes or globs.
 _ISOLATED_TMP_TOKEN = re.compile(
