@@ -230,10 +230,10 @@ class FakeGitHub:
         if path == "graphql":
             num_arg = next(a for a in args if a.startswith("number="))
             num = int(num_arg.split("=", 1)[1])
-            seq = self.threads.get(num, [[]])
+            thread_pages = self.threads.get(num, [[]])
             idx = self.thread_read_counts.get(num, 0)
             self.thread_read_counts[num] = idx + 1
-            nodes = seq[min(idx, len(seq) - 1)]
+            nodes = thread_pages[min(idx, len(thread_pages) - 1)]
             block = {
                 "nodes": nodes,
                 "pageInfo": {"hasNextPage": False, "endCursor": ""},
