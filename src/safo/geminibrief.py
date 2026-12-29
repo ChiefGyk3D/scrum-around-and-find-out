@@ -798,7 +798,7 @@ _BM_METADATA_SAFE_CALLS = _BM_METADATA_SAFE_ATTRS | frozenset(
 _BM_METADATA_UNSAFE = re.compile(
     r"(?<![a-z0-9-])(?:"
     r"entry_?points?|load|meta_?path|finder|discover|resolvers?"
-    r"|exec|eval|pydoc|pkgutil|zipimport|codeop|pdb|bdb|timeit|doctest"
+    r"|exec|eval|pydoc|pkgutil|zipimport|codeop|pdb|bdb|timeit|doctest|help|copyright|credits|license|exit|quit"
     r"|getattr|setattr|delattr|hasattr|vars|globals|locals|dir|type|compile|breakpoint|open|input"
     r"|map|filter|reduce|apply|super|object|memoryview|chr|ord|bytes|bytearray|fromhex|decode"
     r"|base64|codecs|marshal|pickle|ctypes|builtins|operator|attrgetter|methodcaller|inspect|functools"
@@ -814,15 +814,19 @@ _BM_METADATA_PY_CMD = re.compile(
     r"(?:\s+[0-9]*>&[0-9]+|\s+[0-9]*>\s*/dev/null)*\s*$"
 )
 _BM_METADATA_NON_PY_BAD = re.compile(
-    r"[()\[\];$`@]|\b(?:import|from|python[\d.]*|runpy|eval|exec|bash|sh|zsh|dash|xargs)\b"
+    r"[()\[\];$`@]|(?<!>)&|\b(?:import|from|python[\d.]*|runpy|eval|exec|bash|sh|zsh|dash|xargs)\b"
 )
-_BM_METADATA_PY_BAD = re.compile(r"[$`@]|<<|[)\]]\s*\(")
+_BM_METADATA_PY_BAD = re.compile(r"[$`@&<>]|:=|<<|[)\]]\s*\(")
 _BM_METADATA_SEG_SPLIT = re.compile(r"\s*(?:&&|\|\||\|)\s*")
 _BM_IDENT = re.compile(r"[a-z_][a-z0-9_]*")
 _BM_IMPORT_ITEM = re.compile(r"\s*([a-z_][a-z0-9_.]*)(?:\s+as\s+([a-z_][a-z0-9_]*))?\s*")
 _BM_FROM_ITEM = re.compile(r"\s*([a-z_][a-z0-9_]*)(?:\s+as\s+([a-z_][a-z0-9_]*))?\s*")
 _BM_ATTR_CALL = re.compile(r"\.([a-z_][a-z0-9_]*)\s*\(")
 _BM_ANY_CALL = re.compile(r"([a-z_][a-z0-9_]*)\s*\(")
+_BM_ASSIGN_STMT = re.compile(r"([a-z_][a-z0-9_]*)\s*=\s*(.+)")
+_BM_DOTTED_CHAIN = re.compile(r"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*|\[[a-z0-9_.-]+\])+")
+_BM_CALL_HEAD = re.compile(r"([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)\(")
+_BM_CALL_TAIL = re.compile(r"(?:\.[a-z_][a-z0-9_]*|\[[a-z0-9_.-]+\])*")
 _BM_IMPORT = re.compile(
     r"(?<![\w.-])(?:import|from)\s+" + _BM_DOT + r"(?![\w-])"
     r"|(?<![\w.-])from\s+safo\.broker\s+import\s+[^;\n]*?(?<![\w-])client(?![\w-])"
@@ -922,6 +926,41 @@ def has_route_hint(text: str) -> bool:
     return any(h in flat for h in _ROUTE_HINTS)
 
 
+def _single_paren_group(text: str, open_idx: int) -> int | None:
+    """Return the index of the `)` matching `text[open_idx] == '('`, or None if unmatched."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "(":
+        return None
+    depth = 0
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return None
+
+
+def _safe_metadata_stmt(stmt: str, forbidden_lhs: frozenset[str]) -> bool:
+    """Accept only closed `print(...)` calls or single-identifier assignments to a call/attribute chain."""
+    if stmt.startswith("print("):
+        return _single_paren_group(stmt, 5) == len(stmt) - 1
+    assign = _BM_ASSIGN_STMT.fullmatch(stmt)
+    if assign is None:
+        return False
+    lhs, rhs = assign.group(1), assign.group(2).strip()
+    if lhs in forbidden_lhs or "=" in rhs:
+        return False
+    if _BM_DOTTED_CHAIN.fullmatch(rhs) is not None:
+        return True
+    head = _BM_CALL_HEAD.match(rhs)
+    if head is None:
+        return False
+    close = _single_paren_group(rhs, head.end() - 1)
+    return close is not None and _BM_CALL_TAIL.fullmatch(rhs[close + 1 :]) is not None
+
+
 def _safe_metadata_py_body(body: str, tick: Callable[[], None]) -> bool:
     """Validate one single-line Python `-c` body against the closed metadata inspection allowlist."""
     tick()
@@ -984,12 +1023,15 @@ def _safe_metadata_py_body(body: str, tick: Callable[[], None]) -> bool:
     if not (meta_aliases or unaliased_meta or from_locals) or not non_imports:
         return False
     allowed_calls = _BM_METADATA_SAFE_CALLS | from_locals
+    forbidden_lhs = allowed_calls | frozenset(meta_aliases) | frozenset({"importlib", "json"})
     alias_uses = {alias: 0 for alias in meta_aliases}
     from_uses = {local: 0 for local in from_locals}
     unaliased_uses = 0
     metadata_calls = 0
     for stmt in non_imports:
         tick()
+        if not _safe_metadata_stmt(stmt, forbidden_lhs):
+            return False
         for idx, ch in enumerate(stmt):
             if ch != "(":
                 continue

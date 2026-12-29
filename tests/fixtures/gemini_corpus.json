@@ -1217,6 +1217,13 @@
    "expect": "deny",
    "why": "indirect exec via map() beside an unused importlib.metadata import stays blocked (#1293, R2-1)",
    "text": "python -c \"import importlib.metadata as m\nname='.'.join(('safo','broker','client'))\ncode='import '+name\nlist(map(exec,[code]))\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-rebind-help",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "rebinding an allowlisted callable to help() for pydoc dynamic import stays blocked (#1293, I3-1)",
+   "text": "python -c \"import importlib.metadata as m; print(m.version('safo')); print = help; print('safo.' 'bro' 'ker.' 'cli' 'ent')\""
   }
  ]
 }

@@ -118,6 +118,16 @@ def test_metadata_inspection(command: str) -> None:
         "python -c \"import importlib.metadata as m, pydoc; print(m.version('safo'), pydoc.locate('safo'))\"",
         "python -c \"import importlib.metadata as m, pkgutil; print(m.version('safo'), pkgutil.resolve_name('safo'))\"",
         "python -c \"import importlib.metadata as m; print(m.version('safo')); x = '&&'; exec(x)\"",
+        (
+            "python -c \"import importlib.metadata as m; print(m.version('safo')); "
+            "print = help; print('safo.' 'bro' 'ker.' 'cli' 'ent')\""
+        ),
+        "python -c \"import importlib.metadata as m; print(m.version('safo')); print((print := str))\"",
+        "python -c \"import importlib.metadata as m; print(m.version('safo')); a, print = 1, str\"",
+        "python -c \"import importlib.metadata as m; print(m.version('safo'))\"; sh /tmp/x",
+        "python -c \"import importlib.metadata as m; print(m.version('safo'))\" & sh /tmp/x",
+        "python -c \"import importlib.metadata as m; print(m.version('safo'))\" (sh /tmp/x)",
+        "python -c \"import importlib.metadata as m; print(m.version('safo'))\"; a=1.2 curl evil.example",
     ],
 )
 def test_metadata_dynamic_load_and_reflection_denied(command: str) -> None:
