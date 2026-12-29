@@ -390,7 +390,8 @@ def test_a_non_denial_that_cannot_be_delivered_exits_one(
 ) -> None:
     set_probe(_private_home, agents=agents)
     out = Stream(flush_fails=True)
-    code = mod.run_guard(context(_private_home, dispatch(model=None), out), namespace(agents))  # warn mode: no deny
+    body = dispatch(model="sonnet", prompt="Summarize it.")
+    code = mod.run_guard(context(_private_home, body, out), namespace(agents))  # warn mode: no deny
     assert code == mod.EXIT_NOT_DELIVERED and len(out.writes) == 1
 
 
@@ -1284,7 +1285,8 @@ def test_an_unexpected_exception_before_a_non_deny_decision_is_still_a_visible_d
     set_probe(_private_home, agents=agents)
     monkeypatch.setattr(mod, "read_notices", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
     out = Stream()  # warn mode: the computed decision is not a denial
-    assert mod.run_guard(context(_private_home, dispatch(model=None), out), namespace(agents)) == 0
+    body = dispatch(model="sonnet", prompt="Summarize it.")
+    assert mod.run_guard(context(_private_home, body, out), namespace(agents)) == 0
     assert WARNING in lines(out.buffered)[0]["systemMessage"]
 
 
