@@ -1119,6 +1119,27 @@
    "expect": "deny",
    "why": "smuggled Gemini CLI command after a gemini-material declaration on the same line is still scanned and blocked (#1285, R3-3)",
    "text": "gemini-material: public; safo gemini ask --paid --model m --prompt-file private.md\n"
+  },
+  {
+   "id": "b-allow-1297-quoted-ci-result-prose",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "quoted CI test-result prose mentioning gemini beside a semicolon-separated failure count is prose (#1297)",
+   "text": "Check CI results: `pytest tests/test_gemini_cli.py`: `7 passed; 2 failed` (all under `src/safo/geminibrief.py`).\n"
+  },
+  {
+   "id": "b-deny-1297-quoted-ci-result-real-cmd",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "real gemini command chained after quoted CI result prose stays blocked (#1297)",
+   "text": "Results `7 passed; 2 failed`; {WRAP} ask --paid --model m --prompt-file p.md\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1297-mixed-span-kind-result-closing",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "non-prose span mixed with a result-closing span stays blocked (#1297, 2A-1)",
+   "text": "$BIN --paid `; 7 failed`\n{PUBLIC}\n"
   }
  ]
 }
