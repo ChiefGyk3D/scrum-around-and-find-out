@@ -553,6 +553,7 @@ def confine_repo_path(
     *,
     reject_multi_hardlink: bool = False,
     require_regular_file: bool = False,
+    reject_directory: bool = False,
 ) -> str | None:
     """Validate and confine `rel_path` strictly inside `repo_root`.
 
@@ -607,7 +608,7 @@ def confine_repo_path(
             if stat.S_ISLNK(info.st_mode):
                 return None
             if is_last:
-                if require_regular_file:
+                if require_regular_file or reject_directory:
                     if not stat.S_ISREG(info.st_mode):
                         return None
                 elif not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
@@ -659,13 +660,14 @@ def classify_path(
     if base_class not in CLASS_RANK:
         return PathClassification("sensitive", "invalid-base-class", False, "unknown base data_class; fail-closed")
 
-    confined = confine_repo_path(candidate, repo_root=repo_root)
+    has_tightening = bool(policy.sensitive_paths or policy.private_paths)
+    confined = confine_repo_path(candidate, repo_root=repo_root, reject_multi_hardlink=has_tightening)
     if confined is None:
         return PathClassification(
             "sensitive",
             "path-unconfined",
             False,
-            "path failed confinement or symlink check; fail-closed sensitive",
+            "path failed confinement, symlink, or hardlink check; fail-closed sensitive",
         )
 
     if any(glob_match(confined, pattern) for pattern in policy.sensitive_paths):
@@ -709,6 +711,47 @@ def classify_path(
                 "public_paths relaxation requires an existing single-link regular file",
             )
         return PathClassification("public", "public_paths", True, "matched operator-configured public_paths")
+    if has_tightening and repo_root is None:
+        if policy.sensitive_paths:
+            return PathClassification(
+                "sensitive",
+                "unverified-sensitive_paths",
+                False,
+                "sensitive_paths configured but repo_root was not provided; fail-closed sensitive",
+            )
+        downgraded = stricter_class(base_class, "private")
+        return PathClassification(
+            downgraded,
+            "unverified-private_paths",
+            False,
+            f"private_paths configured but repo_root was not provided; fail-closed {downgraded}",
+        )
+    if (
+        has_tightening
+        and repo_root is not None
+        and base_class in ("public", "internal")
+        and confine_repo_path(
+            candidate,
+            repo_root=repo_root,
+            reject_multi_hardlink=True,
+            reject_directory=True,
+        )
+        is None
+    ):
+        if policy.sensitive_paths:
+            return PathClassification(
+                "sensitive",
+                "unverified-sensitive_paths",
+                False,
+                "directory or non-regular target cannot bypass sensitive_paths; fail-closed sensitive",
+            )
+        downgraded = stricter_class(base_class, "private")
+        return PathClassification(
+            downgraded,
+            "unverified-private_paths",
+            False,
+            f"directory or non-regular target cannot bypass private_paths; fail-closed {downgraded}",
+        )
     return PathClassification(base_class, "repo-default", True)
 
 

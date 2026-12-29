@@ -355,9 +355,14 @@ def test_path_classification_precedence_and_confinement(tmp_path: Path) -> None:
     mixed = dlp_policy.classify_paths("private", policy, ["assets/public/banner.png", "ops/notes.md"], repo_root=repo)
     assert mixed.data_class == "private" and mixed.confined is True
 
-    # Downgrade on public repo works even without repo_root
+    # Downgrade on public repo works even without repo_root; non-matching path without repo_root fails closed
     down = dlp_policy.classify_path("public", policy, "ops/notes.md", repo_root=None)
     assert down.data_class == "private" and down.matched_rule == "private_paths"
+    unverified = dlp_policy.classify_path("public", policy, "src/link", repo_root=None)
+    assert unverified.data_class == "sensitive" and unverified.confined is False
+    priv_only = dlp_policy.PathPolicy(private_paths=("ops/**",))
+    unverified_priv = dlp_policy.classify_path("public", priv_only, "src/link", repo_root=None)
+    assert unverified_priv.data_class == "private" and unverified_priv.confined is False
 
 
 def test_path_confinement_blocks_symlinks_hardlinks_fifos_and_traversal(tmp_path: Path) -> None:

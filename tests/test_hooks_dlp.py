@@ -656,3 +656,72 @@ def test_daybreak_r1_f2_unknown_and_missing_model_deny_in_warn_mode_live_guard(
         assert decision["permissionDecision"] == "deny", expected_rule
         row = read_log(home)[-1]
         assert row["decision"] == "deny" and expected_rule in row["rules"], expected_rule
+
+
+def test_daybreak_r2_1_tightening_paths_fail_closed_without_repo_root_and_block_symlinks_hardlinks_dirs(
+    tmp_path: Path,
+) -> None:
+    """Daybreak R2-1: target_paths under private_paths/sensitive_paths fail closed when repo_root is None
+    and reject symlinks, multi-link hardlinks, and directory targets when repo_root is supplied."""
+    repo = tmp_path / "repo"
+    (repo / "ops").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+    secret = repo / "ops" / "secret.md"
+    secret.write_text("top-secret\n", encoding="utf-8")
+    clean = repo / "src" / "app.py"
+    clean.write_text("print('ok')\n", encoding="utf-8")
+    (repo / "src" / "link").symlink_to(secret)
+    os.link(secret, repo / "src" / "alias.py")
+
+    doc_priv = _doc_with(
+        dlp={"provider_allowlist": {"private": ["local", "claude"]}},
+        repos={"acme/pub": {"stage": "development", "data_class": "public", "private_paths": ["ops/**"]}},
+    )
+    doc_sens = _doc_with(
+        dlp={"provider_allowlist": {"private": ["local", "claude"]}},
+        repos={"acme/pub": {"stage": "development", "data_class": "public", "sensitive_paths": ["ops/**"]}},
+    )
+
+    # 1. repo_root=None fails closed even when target_paths does not lexically match and private allows claude
+    no_root_priv = hooks.check_dispatch(
+        doc_priv,
+        {"model": "sonnet", "prompt": CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/pub",
+        target_paths=["src/link"],
+        repo_root=None,
+    )
+    assert hooks.LOCAL_ONLY in no_root_priv.rules and hooks.decide(no_root_priv, "warn") == "deny"
+
+    no_root_sens = hooks.check_dispatch(
+        doc_sens,
+        {"model": "sonnet", "prompt": CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/pub",
+        target_paths=["src/app.py"],
+        repo_root=None,
+    )
+    assert hooks.LOCAL_ONLY in no_root_sens.rules and hooks.decide(no_root_sens, "warn") == "deny"
+
+    # 2. With repo_root: symlink, hardlink alias to ops/secret.md, and directory target all fail closed
+    for hostile in ("src/link", "src/alias.py", "src"):
+        blocked = hooks.check_dispatch(
+            doc_priv,
+            {"model": "sonnet", "prompt": CLEAN_PROMPT},
+            True,
+            repo=lambda: "acme/pub",
+            target_paths=[hostile],
+            repo_root=repo,
+        )
+        assert hooks.LOCAL_ONLY in blocked.rules and hooks.decide(blocked, "warn") == "deny", hostile
+
+    # 3. With repo_root: verified single-link regular non-matching file is allowed
+    allowed = hooks.check_dispatch(
+        doc_priv,
+        {"model": "sonnet", "prompt": CLEAN_PROMPT},
+        True,
+        repo=lambda: "acme/pub",
+        target_paths=["src/app.py"],
+        repo_root=repo,
+    )
+    assert hooks.LOCAL_ONLY not in allowed.rules and hooks.decide(allowed, "block") == "allow"
