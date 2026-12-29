@@ -38,7 +38,7 @@ MAX_QUEUE_PRS = 50
 DEFAULT_DISCOVER_LIMIT = 20
 UPDATE_WAIT_POLLS = 10
 DOCS_FILE_CAP = 100
-COMPARE_COMMIT_CAP = 250
+COMPARE_COMMIT_CAP = DOCS_FILE_CAP
 
 EXIT: dict[str, int] = {
     **leadmerge.EXIT,
@@ -56,6 +56,7 @@ class QueuePullRequest:
     title: str
     head_ref: str
     base_sha: str
+    changed_files: int | None = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +182,10 @@ def read_queue_pr(gh: Gh, repo: str, number: int) -> QueuePullRequest:
         if not isinstance(head_repo_obj, dict):
             raise leadmerge.Unreadable("the pull request answer has a head repository of the wrong kind")
         head_repo = leadmerge._name(head_repo_obj.get("full_name")).lower()
+    raw_changed = data.get("changed_files")
+    changed_files = (
+        raw_changed if isinstance(raw_changed, int) and not isinstance(raw_changed, bool) and raw_changed >= 0 else None
+    )
     pr = leadmerge.PullRequest(
         state=state,
         merged=merged,
@@ -194,7 +199,14 @@ def read_queue_pr(gh: Gh, repo: str, number: int) -> QueuePullRequest:
         base_repo=base_repo,
         head_repo=head_repo,
     )
-    return QueuePullRequest(pr=pr, private=private, title=title, head_ref=head_ref, base_sha=base_sha)
+    return QueuePullRequest(
+        pr=pr,
+        private=private,
+        title=title,
+        head_ref=head_ref,
+        base_sha=base_sha,
+        changed_files=changed_files,
+    )
 
 
 def discover_open_prs(gh: Gh, repo: str, *, limit: int = DEFAULT_DISCOVER_LIMIT) -> list[int]:
@@ -265,9 +277,19 @@ def _tree_modes_100644(gh: Gh, repo: str, tree_hash: str, paths: Sequence[str]) 
     return all(modes.get(path) == ("100644", "blob") for path in paths)
 
 
-def _pr_is_docs_only(gh: Gh, repo: str, base_sha: str, head_sha: str, head_tree_hash: str) -> bool:
+def _pr_is_docs_only(
+    gh: Gh,
+    repo: str,
+    base_sha: str,
+    head_sha: str,
+    head_tree_hash: str,
+    *,
+    expected_changed_files: int | None,
+) -> bool:
     """True only when every file changed in `base_sha...head_sha` is strictly a 100644 doc blob (fail closed)."""
-    compare = _get_json(gh, f"repos/{repo}/compare/{base_sha}...{head_sha}")
+    if expected_changed_files is None or not 1 <= expected_changed_files < DOCS_FILE_CAP:
+        return False
+    compare = _get_json(gh, f"repos/{repo}/compare/{base_sha}...{head_sha}?per_page={DOCS_FILE_CAP}&page=1")
     if not isinstance(compare, dict):
         return False
     total_commits = compare.get("total_commits")
@@ -278,7 +300,7 @@ def _pr_is_docs_only(gh: Gh, repo: str, base_sha: str, head_sha: str, head_tree_
     ):
         return False
     files = compare.get("files")
-    if not isinstance(files, list) or not files or len(files) >= DOCS_FILE_CAP:
+    if not isinstance(files, list) or not files or len(files) >= DOCS_FILE_CAP or len(files) != expected_changed_files:
         return False
     live_paths: list[str] = []
     base_checked_paths: list[str] = []
@@ -321,13 +343,21 @@ def verify_review_gate(
     *,
     receipts_dir: Path,
     ledger_path: Path,
+    expected_changed_files: int | None = None,
 ) -> tuple[bool, str, str]:
     """Verify Daybreak `safo-review-gate` receipt bound to `(head_sha, tree_hash)` or strictly docs-only PR.
 
     Returns `(cleared, status_label_and_tree, detail)`. Fails closed on any missing or invalid evidence.
     """
     tree_hash = _read_commit_tree_sha(gh, repo, head_sha)
-    if _pr_is_docs_only(gh, repo, base_sha, head_sha, tree_hash):
+    if _pr_is_docs_only(
+        gh,
+        repo,
+        base_sha,
+        head_sha,
+        tree_hash,
+        expected_changed_files=expected_changed_files,
+    ):
         return True, f"docs-only:{tree_hash}", "documentation-only PR cleared without Daybreak receipt"
     try:
         with review_gate._directory(receipts_dir, receipts=True) as directory:
@@ -554,6 +584,7 @@ def _evaluate_head_pr(
             pinned_head,
             receipts_dir=receipts_dir,
             ledger_path=ledger_path,
+            expected_changed_files=qpr.changed_files,
         )
         rg_status, _, tree_hash = gate_meta.partition(":")
         if not cleared:
@@ -749,20 +780,43 @@ def run_queue(
                 items=tuple(results),
             )
 
-        # --merge-dev requested: double-check GitHub API private flag before touching merge.
+        # --merge-dev requested: perform a fresh GitHub API visibility and head re-check right before touching merge.
+        fresh_qpr: QueuePullRequest | None = None
+        fresh_reason = ""
+        fresh_detail = ""
         if qpr is None or not qpr.private:
+            fresh_reason = "public-repo"
+            fresh_detail = "GitHub reports this repository is public; never auto-merging a public repository"
+        else:
+            try:
+                fresh_qpr = read_queue_pr(gh, setting.repo, number)
+            except leadmerge.Unreadable as exc:
+                fresh_reason = "cannot-tell"
+                fresh_detail = str(exc)
+            else:
+                if not fresh_qpr.private:
+                    fresh_reason = "public-repo"
+                    fresh_detail = "GitHub reports this repository became public; refusing --merge-dev"
+                elif fresh_qpr.pr.state != "open" or fresh_qpr.pr.merged:
+                    fresh_reason = "pr-closed"
+                    fresh_detail = "the pull request is no longer open"
+                elif fresh_qpr.pr.head != item.head:
+                    fresh_reason = "head-moved"
+                    fresh_detail = f"head moved from {item.head[:12]} to {fresh_qpr.pr.head[:12]} before merge"
+        if fresh_reason:
+            refused_code = EXIT[fresh_reason]
             refused_item = QueueItemResult(
                 number=number,
                 status="refused",
-                reason="public-repo",
-                detail="GitHub reports this repository is public; never auto-merging a public repository",
+                reason=fresh_reason,
+                detail=fresh_detail,
                 head=item.head,
                 tree_hash=item.tree_hash,
                 updated_branch=item.updated_branch,
                 review_gate=item.review_gate,
-                merge_command=item.merge_command,
-                owner_gh_command=item.owner_gh_command,
-                exit_code=EXIT["public-repo"],
+                merge_command=item.merge_command if fresh_reason == "public-repo" else "",
+                owner_gh_command=item.owner_gh_command if fresh_reason == "public-repo" else "",
+                exit_code=refused_code,
             )
             results.append(refused_item)
             for rest in queue[idx + 1 :]:
@@ -775,10 +829,10 @@ def run_queue(
                     )
                 )
             return QueueReport(
-                code=EXIT["public-repo"],
+                code=refused_code,
                 result="refused",
-                reason="public-repo",
-                detail=f"PR #{number} is in a public repository; use the head-pinned owner merge command",
+                reason=fresh_reason,
+                detail=fresh_detail,
                 repo=setting.repo,
                 stage=setting.stage,
                 gate=setting.gate,

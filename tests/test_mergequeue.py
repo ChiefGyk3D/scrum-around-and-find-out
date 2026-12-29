@@ -80,6 +80,7 @@ def make_pr(
     merge_commit_sha: str | None = None,
     base_ref: str = "main",
     created_at: str = "2026-12-28T01:00:00Z",
+    changed_files: int = 1,
 ) -> dict[str, Any]:
     return {
         "number": number,
@@ -88,6 +89,7 @@ def make_pr(
         "merged": merged,
         "draft": draft,
         "created_at": created_at,
+        "changed_files": changed_files,
         "head": {"sha": head, "ref": f"feat/{number}", "repo": {"full_name": repo}},
         "base": {
             "ref": base_ref,
@@ -242,7 +244,7 @@ class FakeGitHub:
         if path.startswith(f"repos/{self.repo}/pulls?"):
             return self.done(0, json.dumps(self.list_prs))
         if f"repos/{self.repo}/compare/" in path:
-            spec = path.split("/compare/", 1)[1]
+            spec = path.split("/compare/", 1)[1].split("?", 1)[0]
             base_sha, _, head_sha = spec.partition("...")
             payload = self.compare_files.get((base_sha, head_sha))
             if payload is None:
@@ -473,9 +475,35 @@ def test_docs_only_pr_with_regular_100644_blob_clears_without_receipt(tmp_path: 
     data = json.loads(out)
     assert code == 0
     assert data["items"][0]["review_gate"] == "docs-only"
-    # Verify pinned compare endpoint was used, never unpinned pulls/{number}/files (F2).
-    assert any(f"compare/{BASE_SHA}...{HEAD1}" in " ".join(c) for c in rig.gh.calls)
+    # Verify pinned compare endpoint with explicit pagination params was used, never unpinned pulls/{number}/files.
+    assert any(
+        f"compare/{BASE_SHA}...{HEAD1}?per_page={mergequeue.DOCS_FILE_CAP}&page=1" in " ".join(c) for c in rig.gh.calls
+    )
     assert not any("/pulls/101/files" in " ".join(c) for c in rig.gh.calls)
+
+
+def test_docs_only_paginated_or_truncated_compare_is_refused_without_receipt(tmp_path: Path) -> None:
+    """Compare returning fewer files than PR changed_files must fail closed instead of clearing as docs-only."""
+    rig = Rig(tmp_path, repo=PUB_REPO)
+    rig.gh.set_pr(
+        101,
+        make_pr(101, HEAD1, repo=PUB_REPO, private=False, changed_files=2),
+        tree_hash=TREE1,
+        files=[{"filename": "docs/guide.md", "status": "modified"}],
+    )
+    rig.gh.git_trees[TREE1] = {
+        "truncated": False,
+        "tree": [{"path": "docs/guide.md", "mode": "100644", "type": "blob"}],
+    }
+    rig.gh.git_trees[BASE_TREE] = {
+        "truncated": False,
+        "tree": [{"path": "docs/guide.md", "mode": "100644", "type": "blob"}],
+    }
+
+    code, out = rig.go("101", "--json")
+    data = json.loads(out)
+    assert code == mergequeue.EXIT["review-gate"]
+    assert data["reason"] == "review-gate"
 
 
 def test_docs_only_symlink_attack_is_refused_without_receipt(tmp_path: Path) -> None:
@@ -532,6 +560,23 @@ def test_merge_dev_refuses_when_review_thread_appears_before_merge_call(tmp_path
     data = json.loads(out)
     assert code == mergequeue.EXIT["threads"]
     assert data["reason"] == "threads"
+    assert rig.gh.merge_calls() == []
+
+
+def test_merge_dev_refuses_when_repo_becomes_public_before_merge_call(tmp_path: Path) -> None:
+    """Pre-merge fresh PR read refuses --merge-dev if repository visibility flipped to public."""
+    rig = Rig(tmp_path, repo=REPO)
+    rig.gh.set_pr(101, make_pr(101, HEAD1, repo=REPO, private=True), tree_hash=TREE1)
+    rig.gh.prs[101] = [
+        make_pr(101, HEAD1, repo=REPO, private=True),
+        make_pr(101, HEAD1, repo=REPO, private=False),
+    ]
+    write_valid_receipt(rig.home, HEAD1, TREE1)
+
+    code, out = rig.go("101", "--merge-dev", "--json")
+    data = json.loads(out)
+    assert code == mergequeue.EXIT["public-repo"]
+    assert data["reason"] == "public-repo"
     assert rig.gh.merge_calls() == []
 
 

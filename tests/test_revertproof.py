@@ -549,6 +549,41 @@ def test_rejects_unsafe_worktree_root_and_test_only_diff(tmp_path: Path) -> None
             worktree_root=readable_root,
             env=os.environ,
         )
+    # Non-writable 0o500 and sticky 0o1700 roots are refused (must be exact 0o700).
+    readonly_root = tmp_path / "readonly-wt"
+    readonly_root.mkdir()
+    readonly_root.chmod(0o500)
+    try:
+        with pytest.raises(ConfigError, match="exact 0o700"):
+            revertproof.run_revert_proof(
+                repo,
+                base_ref="main",
+                test_targets=("tests/test_placeholder.py",),
+                worktree_root=readonly_root,
+                env=os.environ,
+            )
+    finally:
+        readonly_root.chmod(0o700)
+    sticky_root = tmp_path / "sticky-wt"
+    sticky_root.mkdir()
+    sticky_root.chmod(0o1700)
+    with pytest.raises(ConfigError, match="exact 0o700"):
+        revertproof.run_revert_proof(
+            repo,
+            base_ref="main",
+            test_targets=("tests/test_placeholder.py",),
+            worktree_root=sticky_root,
+            env=os.environ,
+        )
+    # Filesystem root '/' is explicitly rejected.
+    with pytest.raises(ConfigError, match="filesystem root"):
+        revertproof.run_revert_proof(
+            repo,
+            base_ref="main",
+            test_targets=("tests/test_placeholder.py",),
+            worktree_root=Path("/"),
+            env=os.environ,
+        )
     # Test-only diff with no --target is refused.
     (repo / "tests" / "test_only.py").write_text("def test_x() -> None:\n    assert True\n", encoding="utf-8")
     git(repo, "add", "tests/test_only.py")
@@ -561,13 +596,15 @@ def test_rejects_unsafe_worktree_root_and_test_only_diff(tmp_path: Path) -> None
             worktree_root=wt_root,
             env=os.environ,
         )
-    # Passing a test file to --target is strictly rejected (F1).
-    with pytest.raises(ConfigError, match="production file"):
-        revertproof.run_revert_proof(
-            repo,
-            base_ref="main",
-            targets=("tests/test_only.py",),
-            test_targets=("tests/test_only.py",),
-            worktree_root=wt_root,
-            env=os.environ,
-        )
+    # Passing any test file pattern to --target is strictly rejected (F1).
+    for test_target in ("tests/test_only.py", "pkg/tests/unit.spec.py", "src/foo.test.py", "src/conftest.py"):
+        assert revertproof.is_test_path(test_target)
+        with pytest.raises(ConfigError, match="production file"):
+            revertproof.run_revert_proof(
+                repo,
+                base_ref="main",
+                targets=(test_target,),
+                test_targets=("tests/test_only.py",),
+                worktree_root=wt_root,
+                env=os.environ,
+            )

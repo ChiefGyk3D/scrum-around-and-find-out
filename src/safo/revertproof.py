@@ -217,10 +217,32 @@ def is_test_path(path: str) -> bool:
     parts = path.split("/")
     if not parts:
         return False
-    if parts[0] in ("tests", "test"):
+    if any(part in ("tests", "test", "__tests__") for part in parts[:-1]):
         return True
     name = parts[-1]
-    return name.startswith("test_") or name.endswith(("_test.py", ".test.ts", ".test.js", ".spec.ts", ".spec.js"))
+    return (
+        name == "conftest.py"
+        or name.startswith(("test_", "test-"))
+        or name.endswith(
+            (
+                "_test.py",
+                ".test.py",
+                "_spec.py",
+                ".spec.py",
+                ".test.ts",
+                ".test.tsx",
+                ".test.js",
+                ".test.jsx",
+                ".spec.ts",
+                ".spec.tsx",
+                ".spec.js",
+                ".spec.jsx",
+                "_test.go",
+                "_test.sh",
+                ".bats",
+            )
+        )
+    )
 
 
 def _clean_excerpt(stdout: str, stderr: str) -> str:
@@ -348,20 +370,22 @@ def run_test_command(
 
 
 def _ensure_private_root(root: Path, repo_real: Path) -> Path:
-    """Ensure `root` exists as a private (0o700) caller-owned directory outside `repo_real`, without following links."""
+    """Ensure `root` exists as an exact 0o700 caller-owned directory outside `repo_real`, without following links."""
     abs_root = Path(os.path.abspath(root))
     if not abs_root.is_absolute() or ".." in abs_root.parts:
         raise ConfigError("worktree root must be an absolute path without '..'")
+    parts = abs_root.parts
+    if len(parts) < 2:
+        raise ConfigError("worktree root must not be the filesystem root '/'")
     uid = os.geteuid()
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    parts = abs_root.parts
     fd = os.open(parts[0], flags)
     try:
         for idx, part in enumerate(parts[1:], start=1):
             try:
                 nxt = os.open(part, flags, dir_fd=fd)
             except FileNotFoundError:
-                os.mkdir(part, 0o700, dir_fd=fd)
+                os.mkdir(part, stat.S_IRWXU, dir_fd=fd)
                 nxt = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = nxt
@@ -375,8 +399,8 @@ def _ensure_private_root(root: Path, repo_real: Path) -> Path:
             if is_last:
                 if info.st_uid != uid:
                     raise ConfigError("worktree root must be owned by the current user")
-                if info.st_mode & 0o077:
-                    raise ConfigError("worktree root must have private 0o700 permissions (no group or other access)")
+                if stat.S_IMODE(info.st_mode) != stat.S_IRWXU:
+                    raise ConfigError("worktree root must have exact 0o700 permissions")
             elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not sticky_root:
                 raise ConfigError("worktree root has a parent directory writable by group or others")
     except OSError as exc:
@@ -532,12 +556,13 @@ def _revert_files_in_worktree(
 def _create_synthetic_home(root_real: Path) -> Path:
     """Create a private 0o700 synthetic HOME and XDG directories under `root_real`."""
     home_dir = root_real / f"rp-home-{secrets.token_hex(12)}"
-    os.mkdir(home_dir, 0o700)
-    os.chmod(home_dir, 0o700)
-    for rel in (Path(".config"), Path(".local"), Path(".local/state"), Path(".cache")):
-        sub = home_dir / rel
-        os.mkdir(sub, 0o700)
-        os.chmod(sub, 0o700)
+    os.mkdir(home_dir, stat.S_IRWXU)
+    try:
+        for rel in (Path(".config"), Path(".local"), Path(".local/state"), Path(".cache")):
+            os.mkdir(home_dir / rel, stat.S_IRWXU)
+    except BaseException:
+        shutil.rmtree(home_dir, ignore_errors=True)
+        raise
     return home_dir
 
 
