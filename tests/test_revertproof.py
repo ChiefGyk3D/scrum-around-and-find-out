@@ -442,6 +442,7 @@ def test_child_env_strips_ambient_secrets_and_pins_worktree_pythonpath(tmp_path:
 
     noisy_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": "/tmp/caller-real-home",
         "SAFO_TOKEN": "secret-safo-token",
         "GH_TOKEN": "secret-gh-token",
         "GITHUB_TOKEN": "secret-github-token",
@@ -464,7 +465,14 @@ def test_child_env_strips_ambient_secrets_and_pins_worktree_pythonpath(tmp_path:
     for env in seen_envs:
         for secret in ("SAFO_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY"):
             assert secret not in env
+        assert env["HOME"] != "/tmp/caller-real-home"
+        assert env["HOME"].startswith(str(wt_root) + os.sep)
+        assert env["XDG_CONFIG_HOME"].startswith(env["HOME"] + os.sep)
+        assert env["XDG_STATE_HOME"].startswith(env["HOME"] + os.sep)
+        assert env["XDG_CACHE_HOME"].startswith(env["HOME"] + os.sep)
         assert str(wt_root) in env["PYTHONPATH"].split(os.pathsep)[0]
+    # Both throwaway worktree and synthetic HOME were cleaned up unconditionally.
+    assert list(wt_root.iterdir()) == []
 
 
 def test_refuses_malicious_repo_git_config_via_safegit(tmp_path: Path) -> None:
@@ -521,12 +529,24 @@ def test_rejects_unsafe_worktree_root_and_test_only_diff(tmp_path: Path) -> None
     bad_root = tmp_path / "open-wt"
     bad_root.mkdir()
     bad_root.chmod(stat.S_IRWXU | stat.S_IWGRP)
-    with pytest.raises(ConfigError, match="writable"):
+    with pytest.raises(ConfigError, match="0o700"):
         revertproof.run_revert_proof(
             repo,
             base_ref="main",
             test_targets=("tests/test_placeholder.py",),
             worktree_root=bad_root,
+            env=os.environ,
+        )
+    # World-readable 0o755 worktree root is also refused (must be strictly 0o700).
+    readable_root = tmp_path / "readable-wt"
+    readable_root.mkdir()
+    readable_root.chmod(0o755)
+    with pytest.raises(ConfigError, match="0o700"):
+        revertproof.run_revert_proof(
+            repo,
+            base_ref="main",
+            test_targets=("tests/test_placeholder.py",),
+            worktree_root=readable_root,
             env=os.environ,
         )
     # Test-only diff with no --target is refused.
@@ -537,6 +557,16 @@ def test_rejects_unsafe_worktree_root_and_test_only_diff(tmp_path: Path) -> None
         revertproof.run_revert_proof(
             repo,
             base_ref="main",
+            test_targets=("tests/test_only.py",),
+            worktree_root=wt_root,
+            env=os.environ,
+        )
+    # Passing a test file to --target is strictly rejected (F1).
+    with pytest.raises(ConfigError, match="production file"):
+        revertproof.run_revert_proof(
+            repo,
+            base_ref="main",
+            targets=("tests/test_only.py",),
             test_targets=("tests/test_only.py",),
             worktree_root=wt_root,
             env=os.environ,

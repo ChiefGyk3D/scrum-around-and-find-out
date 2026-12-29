@@ -68,7 +68,6 @@ TEST_RUNNERS = ("pytest", "unittest")
 ALLOWED_CHILD_ENV = frozenset(
     {
         "PATH",
-        "HOME",
         "TMPDIR",
         "LANG",
         "TERM",
@@ -239,10 +238,14 @@ def _clean_excerpt(stdout: str, stderr: str) -> str:
     return joined
 
 
-def _safe_child_env(base_env: Mapping[str, str], worktree: Path) -> dict[str, str]:
-    """Allowlisted child environment for running tests inside `worktree` with zero ambient tokens."""
+def _safe_child_env(base_env: Mapping[str, str], worktree: Path, synthetic_home: Path) -> dict[str, str]:
+    """Allowlisted child environment for running tests inside `worktree` with a synthetic HOME and zero tokens."""
     env = {k: v for k, v in base_env.items() if k in ALLOWED_CHILD_ENV or SAFE_LC_RE.fullmatch(k)}
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    env["HOME"] = str(synthetic_home)
+    env["XDG_CONFIG_HOME"] = str(synthetic_home / ".config")
+    env["XDG_STATE_HOME"] = str(synthetic_home / ".local" / "state")
+    env["XDG_CACHE_HOME"] = str(synthetic_home / ".cache")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     # Prepend throwaway worktree paths so local/editable installs in site-packages never shadow reverted source files.
     py_entries: list[str] = []
@@ -369,10 +372,13 @@ def _ensure_private_root(root: Path, repo_real: Path) -> Path:
             sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
             if info.st_uid not in (0, uid):
                 raise ConfigError("worktree root has a parent owned by another user")
-            if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and (is_last or not sticky_root):
-                raise ConfigError("worktree root or a parent directory is writable by group or others")
-            if is_last and info.st_uid != uid:
-                raise ConfigError("worktree root must be owned by the current user")
+            if is_last:
+                if info.st_uid != uid:
+                    raise ConfigError("worktree root must be owned by the current user")
+                if info.st_mode & 0o077:
+                    raise ConfigError("worktree root must have private 0o700 permissions (no group or other access)")
+            elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not sticky_root:
+                raise ConfigError("worktree root has a parent directory writable by group or others")
     except OSError as exc:
         raise ConfigError(f"cannot prepare worktree root ({type(exc).__name__})") from None
     finally:
@@ -523,6 +529,32 @@ def _revert_files_in_worktree(
         _git_checked(wt_dir, "checkout", restore_sha, "--", *existing)
 
 
+def _create_synthetic_home(root_real: Path) -> Path:
+    """Create a private 0o700 synthetic HOME and XDG directories under `root_real`."""
+    home_dir = root_real / f"rp-home-{secrets.token_hex(12)}"
+    os.mkdir(home_dir, 0o700)
+    os.chmod(home_dir, 0o700)
+    for rel in (Path(".config"), Path(".local"), Path(".local/state"), Path(".cache")):
+        sub = home_dir / rel
+        os.mkdir(sub, 0o700)
+        os.chmod(sub, 0o700)
+    return home_dir
+
+
+def _cleanup_synthetic_home(root_real: Path, home_dir: Path | None) -> bool:
+    if home_dir is None:
+        return True
+    if not home_dir.exists() and not home_dir.is_symlink():
+        return True
+    if home_dir.parent != root_real or not home_dir.name.startswith("rp-home-") or home_dir.is_symlink():
+        return False
+    try:
+        shutil.rmtree(home_dir)
+    except OSError:
+        return False
+    return not home_dir.exists() and not home_dir.is_symlink()
+
+
 def _cleanup_worktree(repo_real: Path, root_real: Path, wt_dir: Path) -> bool:
     """Unconditionally remove `wt_dir` via git worktree remove + bounded fallback + prune."""
     ok = True
@@ -573,6 +605,9 @@ def run_revert_proof(
     clean_targets = tuple(dict.fromkeys(validate_repo_relpath(p) for p in targets))
     if len(clean_targets) > MAX_TARGETS:
         raise ConfigError(f"at most {MAX_TARGETS} --target paths are supported")
+    for target_path in clean_targets:
+        if is_test_path(target_path):
+            raise ConfigError(f"--target must name a production file, not a test file: {target_path}")
 
     validate_git_ref(base_ref, "--base")
     validate_git_ref(head_ref, "--head")
@@ -621,6 +656,7 @@ def run_revert_proof(
 
     reverted_files = tuple(sorted(selected))
     wt_dir = root_real / f"rp-{secrets.token_hex(12)}"
+    home_dir: Path | None = None
 
     baseline_run: CommandRun | None = None
     reverted_run: CommandRun | None = None
@@ -631,8 +667,9 @@ def run_revert_proof(
     cleaned_up = False
 
     try:
+        home_dir = _create_synthetic_home(root_real)
         _git_checked(repo_root, "worktree", "add", "--detach", str(wt_dir), head_sha)
-        child_env = _safe_child_env(env, wt_dir)
+        child_env = _safe_child_env(env, wt_dir, home_dir)
         argv = _build_test_argv(py, runner, clean_test_targets, wt_dir)
 
         baseline_passed = False
@@ -711,7 +748,9 @@ def run_revert_proof(
                             f"reverted test run exited with {reverted_run.rc}, which is not a valid test failure proof"
                         )
     finally:
-        cleaned_up = _cleanup_worktree(repo_root, root_real, wt_dir)
+        wt_cleaned = _cleanup_worktree(repo_root, root_real, wt_dir)
+        home_cleaned = _cleanup_synthetic_home(root_real, home_dir)
+        cleaned_up = wt_cleaned and home_cleaned
 
     if not cleaned_up:
         code = EXIT_CLEANUP_FAILED

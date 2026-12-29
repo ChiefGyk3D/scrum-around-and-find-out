@@ -24,6 +24,8 @@ from safo.modes import merge_queue as mq_mode
 
 REPO = "own/dev"
 PUB_REPO = "own/pub"
+BASE_SHA = "0" * 40
+BASE_TREE = "9" * 40
 HEAD1 = "a" * 40
 HEAD2 = "b" * 40
 HEAD3 = "c" * 40
@@ -87,7 +89,11 @@ def make_pr(
         "draft": draft,
         "created_at": created_at,
         "head": {"sha": head, "ref": f"feat/{number}", "repo": {"full_name": repo}},
-        "base": {"ref": base_ref, "repo": {"full_name": repo, "default_branch": "main", "private": private}},
+        "base": {
+            "ref": base_ref,
+            "sha": BASE_SHA,
+            "repo": {"full_name": repo, "default_branch": "main", "private": private},
+        },
         "mergeable": mergeable,
         "mergeable_state": mergeable_state,
         "merge_commit_sha": merge_commit_sha,
@@ -156,10 +162,11 @@ class FakeGitHub:
         self.repo = repo
         self.prs: dict[int, list[dict[str, Any]]] = {}
         self.runs: dict[str, list[list[dict[str, Any]]]] = {}
-        self.trees: dict[str, str] = {}
+        self.trees: dict[str, str] = {BASE_SHA: BASE_TREE}
         self.git_trees: dict[str, dict[str, Any]] = {}
-        self.files: dict[int, list[dict[str, Any]]] = {}
-        self.threads: dict[int, list[dict[str, Any]]] = {}
+        self.compare_files: dict[tuple[str, str], dict[str, Any]] = {}
+        self.threads: dict[int, list[list[dict[str, Any]]]] = {}
+        self.thread_read_counts: dict[int, int] = {}
         self.merge_commits: dict[int, str] = {}
         self.update_target: dict[int, dict[str, Any]] = {}
         self.update_rc: int = 0
@@ -178,14 +185,24 @@ class FakeGitHub:
         runs: list[list[dict[str, Any]]] | None = None,
         files: list[dict[str, Any]] | None = None,
         threads: list[dict[str, Any]] | None = None,
+        thread_seq: list[list[dict[str, Any]]] | None = None,
         merge_commit: str = MERGE1,
     ) -> None:
         self.prs[number] = [pr_dict]
         head = pr_dict["head"]["sha"]
+        base_sha = pr_dict["base"]["sha"]
         self.trees[head] = tree_hash
         self.runs[head] = runs if runs is not None else [[run_item(head=head)]]
-        self.files[number] = files if files is not None else [{"filename": "src/a.py", "status": "modified"}]
-        self.threads[number] = threads if threads is not None else [thread_node(True)]
+        file_list = files if files is not None else [{"filename": "src/a.py", "status": "modified"}]
+        self.compare_files[(base_sha, head)] = {
+            "total_commits": 1,
+            "merge_base_commit": {"sha": base_sha},
+            "files": file_list,
+        }
+        if thread_seq is not None:
+            self.threads[number] = thread_seq
+        else:
+            self.threads[number] = [threads if threads is not None else [thread_node(True)]]
         self.merge_commits[number] = merge_commit
 
     def __call__(self, argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
@@ -213,16 +230,24 @@ class FakeGitHub:
         if path == "graphql":
             num_arg = next(a for a in args if a.startswith("number="))
             num = int(num_arg.split("=", 1)[1])
+            seq = self.threads.get(num, [[]])
+            idx = self.thread_read_counts.get(num, 0)
+            self.thread_read_counts[num] = idx + 1
+            nodes = seq[min(idx, len(seq) - 1)]
             block = {
-                "nodes": self.threads.get(num, []),
+                "nodes": nodes,
                 "pageInfo": {"hasNextPage": False, "endCursor": ""},
             }
             return self.done(0, json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": block}}}}))
         if path.startswith(f"repos/{self.repo}/pulls?"):
             return self.done(0, json.dumps(self.list_prs))
-        if f"repos/{self.repo}/pulls/" in path and "/files" in path:
-            num = int(path.split("/pulls/", 1)[1].split("/", 1)[0])
-            return self.done(0, json.dumps(self.files.get(num, [])))
+        if f"repos/{self.repo}/compare/" in path:
+            spec = path.split("/compare/", 1)[1]
+            base_sha, _, head_sha = spec.partition("...")
+            payload = self.compare_files.get((base_sha, head_sha))
+            if payload is None:
+                return self.done(1, "")
+            return self.done(0, json.dumps(payload))
         if f"repos/{self.repo}/pulls/" in path:
             num = int(path.split("/pulls/", 1)[1].split("?", 1)[0])
             seq = self.prs.get(num)
@@ -439,11 +464,18 @@ def test_docs_only_pr_with_regular_100644_blob_clears_without_receipt(tmp_path: 
         "truncated": False,
         "tree": [{"path": "docs/guide.md", "mode": "100644", "type": "blob"}],
     }
+    rig.gh.git_trees[BASE_TREE] = {
+        "truncated": False,
+        "tree": [{"path": "docs/guide.md", "mode": "100644", "type": "blob"}],
+    }
 
     code, out = rig.go("101", "--json")
     data = json.loads(out)
     assert code == 0
     assert data["items"][0]["review_gate"] == "docs-only"
+    # Verify pinned compare endpoint was used, never unpinned pulls/{number}/files (F2).
+    assert any(f"compare/{BASE_SHA}...{HEAD1}" in " ".join(c) for c in rig.gh.calls)
+    assert not any("/pulls/101/files" in " ".join(c) for c in rig.gh.calls)
 
 
 def test_docs_only_symlink_attack_is_refused_without_receipt(tmp_path: Path) -> None:
@@ -463,6 +495,44 @@ def test_docs_only_symlink_attack_is_refused_without_receipt(tmp_path: Path) -> 
     data = json.loads(out)
     assert code == mergequeue.EXIT["review-gate"]
     assert data["reason"] == "review-gate"
+
+
+def test_docs_only_removed_symlink_in_base_tree_is_refused_without_receipt(tmp_path: Path) -> None:
+    """F3: deleting a symlink at docs/link.md must NOT clear as docs-only."""
+    rig = Rig(tmp_path, repo=PUB_REPO)
+    rig.gh.set_pr(
+        101,
+        make_pr(101, HEAD1, repo=PUB_REPO, private=False),
+        tree_hash=TREE1,
+        files=[{"filename": "docs/link.md", "status": "removed"}],
+    )
+    rig.gh.git_trees[BASE_TREE] = {
+        "truncated": False,
+        "tree": [{"path": "docs/link.md", "mode": "120000", "type": "blob"}],
+    }
+
+    code, out = rig.go("101", "--json")
+    data = json.loads(out)
+    assert code == mergequeue.EXIT["review-gate"]
+    assert data["reason"] == "review-gate"
+
+
+def test_merge_dev_refuses_when_review_thread_appears_before_merge_call(tmp_path: Path) -> None:
+    """F6: leadmerge.merge re-checks review threads right before gh pr merge, closing any thread race."""
+    rig = Rig(tmp_path, repo=REPO)
+    rig.gh.set_pr(
+        101,
+        make_pr(101, HEAD1, repo=REPO, private=True),
+        tree_hash=TREE1,
+        thread_seq=[[thread_node(True)], [thread_node(False)]],
+    )
+    write_valid_receipt(rig.home, HEAD1, TREE1)
+
+    code, out = rig.go("101", "--merge-dev", "--json")
+    data = json.loads(out)
+    assert code == mergequeue.EXIT["threads"]
+    assert data["reason"] == "threads"
+    assert rig.gh.merge_calls() == []
 
 
 def test_unresolved_threads_refuse_with_exit_17(tmp_path: Path) -> None:
@@ -510,6 +580,11 @@ def test_behind_refuses_without_flag_and_updates_once_with_update_behind(tmp_pat
     rig.gh.pr_read_counts.clear()
     rig.gh.update_target[101] = make_pr(101, NEW_HEAD, repo=PUB_REPO, private=False, mergeable_state="clean")
     rig.gh.trees[NEW_HEAD] = TREE_NEW
+    rig.gh.compare_files[(BASE_SHA, NEW_HEAD)] = {
+        "total_commits": 2,
+        "merge_base_commit": {"sha": BASE_SHA},
+        "files": [{"filename": "src/a.py", "status": "modified"}],
+    }
     rig.gh.runs[NEW_HEAD] = [
         [run_item(head=NEW_HEAD, status="in_progress", conclusion=None)],
         [run_item(head=NEW_HEAD, status="completed", conclusion="success")],
@@ -566,6 +641,11 @@ def test_merge_dev_private_development_repo_merges_sequentially(tmp_path: Path) 
     )
     rig.gh.update_target[102] = make_pr(102, NEW_HEAD, repo=REPO, private=True, mergeable_state="clean")
     rig.gh.trees[NEW_HEAD] = TREE_NEW
+    rig.gh.compare_files[(BASE_SHA, NEW_HEAD)] = {
+        "total_commits": 2,
+        "merge_base_commit": {"sha": BASE_SHA},
+        "files": [{"filename": "src/a.py", "status": "modified"}],
+    }
     rig.gh.runs[NEW_HEAD] = [[run_item(head=NEW_HEAD)]]
     write_valid_receipt(rig.home, HEAD1, TREE1, run_id="run-1")
     write_valid_receipt(rig.home, NEW_HEAD, TREE_NEW, run_id="run-2")

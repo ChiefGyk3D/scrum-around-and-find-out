@@ -38,6 +38,7 @@ MAX_QUEUE_PRS = 50
 DEFAULT_DISCOVER_LIMIT = 20
 UPDATE_WAIT_POLLS = 10
 DOCS_FILE_CAP = 100
+COMPARE_COMMIT_CAP = 250
 
 EXIT: dict[str, int] = {
     **leadmerge.EXIT,
@@ -54,6 +55,7 @@ class QueuePullRequest:
     private: bool
     title: str
     head_ref: str
+    base_sha: str
 
 
 @dataclass(frozen=True)
@@ -147,9 +149,17 @@ def read_queue_pr(gh: Gh, repo: str, number: int) -> QueuePullRequest:
     state, merged, draft = data.get("state"), data.get("merged"), data.get("draft")
     mergeable, mstate, mcommit = data.get("mergeable"), data.get("mergeable_state"), data.get("merge_commit_sha")
     sha = head.get("sha")
+    base_sha = base.get("sha")
     head_ref = head.get("ref")
     title = data.get("title", "")
-    if not (isinstance(state, str) and isinstance(sha, str) and isinstance(mstate, str) and isinstance(head_ref, str)):
+    if not (
+        isinstance(state, str)
+        and isinstance(sha, str)
+        and isinstance(base_sha, str)
+        and leadmerge.SHA.fullmatch(base_sha)
+        and isinstance(mstate, str)
+        and isinstance(head_ref, str)
+    ):
         raise leadmerge.Unreadable("the pull request answer is missing a field or has one of the wrong kind")
     if not (isinstance(merged, bool) and isinstance(draft, bool)):
         raise leadmerge.Unreadable("the pull request answer is missing a boolean field")
@@ -184,7 +194,7 @@ def read_queue_pr(gh: Gh, repo: str, number: int) -> QueuePullRequest:
         base_repo=base_repo,
         head_repo=head_repo,
     )
-    return QueuePullRequest(pr=pr, private=private, title=title, head_ref=head_ref)
+    return QueuePullRequest(pr=pr, private=private, title=title, head_ref=head_ref, base_sha=base_sha)
 
 
 def discover_open_prs(gh: Gh, repo: str, *, limit: int = DEFAULT_DISCOVER_LIMIT) -> list[int]:
@@ -235,13 +245,44 @@ def _read_commit_tree_sha(gh: Gh, repo: str, head_sha: str) -> str:
     return tree_sha
 
 
-def _pr_is_docs_only(gh: Gh, repo: str, number: int, tree_hash: str) -> bool:
-    """True only when every changed file in the PR is strictly a regular non-executable doc file (fail closed)."""
-    data = _get_json(gh, f"repos/{repo}/pulls/{number}/files?per_page={DOCS_FILE_CAP}")
-    if not isinstance(data, list) or not data or len(data) >= DOCS_FILE_CAP:
+def _tree_modes_100644(gh: Gh, repo: str, tree_hash: str, paths: Sequence[str]) -> bool:
+    """True only when the git tree is not truncated and every path in `paths` is a plain 100644 blob."""
+    if not paths:
+        return True
+    tree_data = _get_json(gh, f"repos/{repo}/git/trees/{tree_hash}?recursive=1")
+    if not isinstance(tree_data, dict) or tree_data.get("truncated") is not False:
+        return False
+    entries = tree_data.get("tree")
+    if not isinstance(entries, list):
+        return False
+    modes: dict[str, tuple[str, str]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return False
+        epath, emode, etype = entry.get("path"), entry.get("mode"), entry.get("type")
+        if isinstance(epath, str) and isinstance(emode, str) and isinstance(etype, str):
+            modes[epath] = (emode, etype)
+    return all(modes.get(path) == ("100644", "blob") for path in paths)
+
+
+def _pr_is_docs_only(gh: Gh, repo: str, base_sha: str, head_sha: str, head_tree_hash: str) -> bool:
+    """True only when every file changed in `base_sha...head_sha` is strictly a 100644 doc blob (fail closed)."""
+    compare = _get_json(gh, f"repos/{repo}/compare/{base_sha}...{head_sha}")
+    if not isinstance(compare, dict):
+        return False
+    total_commits = compare.get("total_commits")
+    if (
+        isinstance(total_commits, bool)
+        or not isinstance(total_commits, int)
+        or not 1 <= total_commits < COMPARE_COMMIT_CAP
+    ):
+        return False
+    files = compare.get("files")
+    if not isinstance(files, list) or not files or len(files) >= DOCS_FILE_CAP:
         return False
     live_paths: list[str] = []
-    for item in data:
+    base_checked_paths: list[str] = []
+    for item in files:
         if not isinstance(item, dict):
             return False
         filename = item.get("filename")
@@ -257,29 +298,25 @@ def _pr_is_docs_only(gh: Gh, repo: str, number: int, tree_hash: str) -> bool:
             return False
         if status != "removed":
             live_paths.append(filename)
-    if not live_paths:
-        return True
-    # Confirm every non-removed file is a plain 100644 blob (never a symlink 120000, executable 100755, or submodule).
-    tree_data = _get_json(gh, f"repos/{repo}/git/trees/{tree_hash}?recursive=1")
-    if not isinstance(tree_data, dict) or tree_data.get("truncated") is not False:
+        if status in ("modified", "removed"):
+            base_checked_paths.append(filename)
+    if not _tree_modes_100644(gh, repo, head_tree_hash, live_paths):
         return False
-    entries = tree_data.get("tree")
-    if not isinstance(entries, list):
-        return False
-    modes: dict[str, tuple[str, str]] = {}
-    for entry in entries:
-        if not isinstance(entry, dict):
+    if base_checked_paths:
+        merge_base_obj = compare.get("merge_base_commit")
+        merge_base_sha = merge_base_obj.get("sha") if isinstance(merge_base_obj, dict) else None
+        if not isinstance(merge_base_sha, str) or not leadmerge.SHA.fullmatch(merge_base_sha):
             return False
-        epath, emode, etype = entry.get("path"), entry.get("mode"), entry.get("type")
-        if isinstance(epath, str) and isinstance(emode, str) and isinstance(etype, str):
-            modes[epath] = (emode, etype)
-    return all(modes.get(path) == ("100644", "blob") for path in live_paths)
+        base_tree_hash = _read_commit_tree_sha(gh, repo, merge_base_sha)
+        if not _tree_modes_100644(gh, repo, base_tree_hash, base_checked_paths):
+            return False
+    return True
 
 
 def verify_review_gate(
     gh: Gh,
     repo: str,
-    number: int,
+    base_sha: str,
     head_sha: str,
     *,
     receipts_dir: Path,
@@ -290,7 +327,7 @@ def verify_review_gate(
     Returns `(cleared, status_label_and_tree, detail)`. Fails closed on any missing or invalid evidence.
     """
     tree_hash = _read_commit_tree_sha(gh, repo, head_sha)
-    if _pr_is_docs_only(gh, repo, number, tree_hash):
+    if _pr_is_docs_only(gh, repo, base_sha, head_sha, tree_hash):
         return True, f"docs-only:{tree_hash}", "documentation-only PR cleared without Daybreak receipt"
     try:
         with review_gate._directory(receipts_dir, receipts=True) as directory:
@@ -513,7 +550,7 @@ def _evaluate_head_pr(
         cleared, gate_meta, gate_detail = verify_review_gate(
             gh,
             setting.repo,
-            number,
+            qpr.base_sha,
             pinned_head,
             receipts_dir=receipts_dir,
             ledger_path=ledger_path,

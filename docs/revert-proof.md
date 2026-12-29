@@ -48,8 +48,8 @@ safo revert-proof [--repo DIR] [--base REF] [--head REF] [--commit SHA]
 
 ## CIA triad summary
 
-- **Confidentiality:** Runs tests with a minimal allowlisted environment (zero ambient tokens) inside a private `0o700`
-  worktree root.
+- **Confidentiality:** Runs tests with a minimal allowlisted environment (zero ambient tokens) and a throwaway private
+  `0o700` synthetic `HOME` and XDG directory tree inside a strictly `0o700` worktree root.
 - **Integrity:** Mechanically proves tests fail without the production fix, pins `PYTHONPATH` to the throwaway worktree,
   rejects vacuous pytest exits (3/4/5), and runs all git commands through `src/safo/safegit.py`.
 - **Availability:** Never mutates the caller's checkout, bounds test runtime with `--timeout` and process-group kill,
