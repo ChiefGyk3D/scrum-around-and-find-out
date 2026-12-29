@@ -508,16 +508,22 @@ def test_copilot_regressions_classifier_public_paths_gemini_free_and_dispatch_cl
     parsed = parser.parse_args(["--client", "claude", "--brief-file", "-"])
     assert parsed.data_class is None
 
-    # 5. doctor._load_agents_safe tolerates programmatic empty argparse.Namespace()
+    # 5. doctor._load_agents_safe tolerates programmatic empty argparse.Namespace() and Mock(spec=LocalContext)
+    import datetime as dt
+    import io
+    from unittest.mock import Mock
+
     from safo.context import LocalContext
     from safo.modes import doctor as doctor_mode
 
     ctx = LocalContext(
+        out=io.StringIO(),
         env={"HOME": str(tmp_path), "SAFO_AGENTS": str(tmp_path / "missing.yaml")},
-        run=lambda argv, timeout: (0, "", ""),
-        say=lambda msg: None,
-        warn=lambda msg: None,
+        now=dt.datetime(2026, 12, 29, tzinfo=dt.UTC),
     )
     loaded, failed = doctor_mode._load_agents_safe(ctx, argparse.Namespace())
     assert loaded is None and failed is True
+    mock_ctx = Mock(spec=LocalContext, env={})
+    mock_loaded, mock_failed = doctor_mode._load_agents_safe(mock_ctx, argparse.Namespace())
+    assert mock_loaded is None and mock_failed is True
     assert monkeypatch is not None

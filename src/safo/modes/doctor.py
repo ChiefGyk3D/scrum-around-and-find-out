@@ -74,6 +74,14 @@ def _load_agents_safe(ctx: LocalContext, args: argparse.Namespace) -> tuple[Agen
         agents=getattr(args, "agents", "") or "",
         agents_local=getattr(args, "agents_local", "") or "",
     )
+    has_explicit = bool(
+        normalized.agents
+        or normalized.agents_local
+        or ctx.env.get("SAFO_AGENTS", "")
+        or ctx.env.get("SAFO_AGENTS_LOCAL", "")
+    )
+    if not has_explicit and not ctx.env.get("HOME", ""):
+        return None, True
     try:
         return load_agents_for(ctx, normalized), False
     except (ConfigError, OSError, ValueError):
