@@ -1038,7 +1038,11 @@ def antigravity_model_denial(doc: AgentsFile, models: object, policy: tuple[str,
 _LOCAL_REASON = re.compile(
     r"(?:code|implementation|security|architecture|spec(?:ification)?|copy|state-change|credentials|"
     r"exact-owner-text|tiny|mechanical|(?:a[ \t]+)?(?:one-line[ \t]+)?(?:rename|tiny edit)|"
-    r"independent[ \t]+code[ \t]+review|unit test|test scripts|read-only local inspection)\b",
+    r"independent[ \t]+code[ \t]+review|unit test|test scripts|read-only local inspection|"
+    r"image-generator|image[ \t]+generation|"
+    r"(?:binary[/-]visual|visual[ \t]+(?:image[ \t]+generation|assets?|artwork|graphics?|illustrations?))|"
+    r"nano[ \t]+banana|pillow(?:/raster)?(?:[ \t]+(?:asset|image|artwork)(?:[ \t]+composition)?)?|"
+    r"raster[ \t]+(?:asset|image|artwork)(?:[ \t]+composition)?)\b",
     re.ASCII,
 )
 _LOCAL_EXCUSE = re.compile(
@@ -1108,7 +1112,8 @@ def _local_reason(note: str) -> tuple[bool, bool]:
         return False, False
     if category == "quality" and not re.search(
         r"\b(?:code|implementation|security|architecture|spec(?:ification)?s?|copy|review|design|"
-        r"judgment|analysis|wording|typo|fix|correction|rename|edit|formatting|replacement|refactor|patch|diff)\b",
+        r"judgment|analysis|wording|typo|fix|correction|rename|edit|formatting|replacement|refactor|patch|diff|"
+        r"visual|image|artwork|raster|illustration|graphic)\b",
         detail,
         re.ASCII,
     ):
@@ -1423,7 +1428,7 @@ def check_dispatch(
             if broken:
                 rules.append(broken[0])
                 reasons.append("no hidden work: " + broken[1])
-    for rule, why in research_findings(hooks, prompt, tool_input.get("subagent_type")):
+    for rule, why in research_findings(hooks, prompt, tool_input.get("subagent_type"), client=client):
         rules.append(rule)
         reasons.append(why)
     pace_class = None
@@ -1441,7 +1446,7 @@ def check_dispatch(
             subagent_type = "unlisted"
         else:
             subagent_type = subagent_type.lower()
-        operator_types = frozenset(kind.lower() for kind in hooks.research.search_types)
+        operator_types = frozenset(hooks.research.effective_search_types(client))
         for rule, why in paceroute.route_findings(prompt, claude, pace_mode, token, subagent_type, operator_types):
             rules.append(rule)
             reasons.append(why)
@@ -1593,7 +1598,9 @@ def _phrase_in(phrase: str, lowered: str) -> bool:
     return re.search(r"(?<!\w)(?:" + pattern + r")(?!\w)", lowered) is not None
 
 
-def research_findings(hooks: Hooks, prompt: str, subagent_type: object) -> list[tuple[str, str]]:
+def research_findings(
+    hooks: Hooks, prompt: str, subagent_type: object, *, client: str = "claude-code"
+) -> list[tuple[str, str]]:
     """(rule, why) for the research rules. Warn only; unknown types fail open with a visible warning."""
     cfg = hooks.research
     lowered = prompt.lower()
@@ -1603,7 +1610,8 @@ def research_findings(hooks: Hooks, prompt: str, subagent_type: object) -> list[
         return []  # a reason must follow on the same line
     out: list[tuple[str, str]] = []
     kind = subagent_type.strip() if isinstance(subagent_type, str) and subagent_type.strip() else "general-purpose"
-    if cfg.route and kind.lower() not in cfg.search_types:
+    search_types = cfg.effective_search_types(client)
+    if cfg.route and kind.lower() not in search_types:
         if kind.lower() in NO_SEARCH_TYPES:
             why = f"subagent type {kind} has no search tool"
         else:
@@ -1612,7 +1620,7 @@ def research_findings(hooks: Hooks, prompt: str, subagent_type: object) -> list[
             (
                 RESEARCH_ROUTE,
                 f"research-route: this brief asks for a fact about a vendor, product, standard or document, and {why}. "
-                f"Route the research to a type that can search ({', '.join(cfg.search_types)}), "
+                f"Route the research to a type that can search ({', '.join(search_types)}), "
                 "or write `research: n/a - <why>`",
             )
         )

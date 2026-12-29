@@ -444,7 +444,7 @@ def generate_config(
 
     shell.extend(
         handler("pre-tool", _cmd_path(name, command_dir))
-        for name in ("safo-rmguard", "safo-detachguard", "safo-merge-hint")
+        for name in ("safo-rmguard", "safo-clone-guard", "safo-detachguard", "safo-merge-hint")
     )
     if include_review_gate:
         shell.append(handler("pre-tool", _cmd_path("safo-review-gate", command_dir)))
@@ -795,6 +795,7 @@ _GUARD_COMMANDS: dict[EventMode, set[tuple[str, ...]]] = {
         ("safo-pool-guard",),
         ("safo-pace-guard",),
         ("safo-rmguard",),
+        ("safo-clone-guard",),
         ("safo-detachguard",),
         ("safo-merge-hint",),
         ("safo-review-gate",),

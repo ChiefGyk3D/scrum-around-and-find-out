@@ -40,7 +40,7 @@ from hooksdata import (
 )
 from meterdata import NOW
 from safo import hooks as safo_hooks
-from safo.agentsfile import Endpoint, parse_agents
+from safo.agentsfile import Endpoint, load_agents, parse_agents
 from safo.bounded import MAX_BYTES
 from safo.cli import main
 from safo.errors import ConfigError
@@ -4153,3 +4153,199 @@ def test_session_probe_with_tracking_exemption_reports_unbound_policy_without_gr
     )
     assert ("no-issue" in verdict.rules) is (source != "startup")
     assert (safo_hooks.LOCAL_ONLY in verdict.rules) is (source != "startup")
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "image-generator: render public hero banner PNG",
+        "image generation: website header artwork",
+        "visual assets: raster asset composition for public landing page",
+        "binary/visual image generation with Nano Banana",
+        "pillow/raster asset composition for social card",
+        "raster asset composition with Pillow",
+        "quality: visual asset generation for landing page",
+    ],
+)
+def test_1298_image_generation_local_llm_na_reasons_are_accepted(tmp_path: Path, reason: str) -> None:
+    doc = load_agents(agents_file(tmp_path / "agents.yaml"))
+    verdict = safo_hooks.check_dispatch(
+        doc,
+        {
+            "model": "gemini-4-neon-high",
+            "subagent_type": "image-generator",
+            "prompt": f"issue: test/public#1\nlocal-llm: n/a - {reason}",
+        },
+        True,
+        resolve=lambda ref: "open",
+        repo=lambda: "test/public",
+        client=safo_hooks.ANTIGRAVITY_CLIENT,
+    )
+    assert safo_hooks.NO_LOCAL_STEP not in verdict.rules
+    assert safo_hooks.LOCAL_ONLY not in verdict.rules
+    assert verdict.na is True
+
+
+@pytest.mark.parametrize(
+    "bad_reason",
+    [
+        "image-generator",
+        "visual",
+        "visual summary of logs",
+        "visual: summary of logs",
+        "image-generator: faster",
+        "visual: stuff",
+        "image-generator: no reason",
+        "quality: asset",
+    ],
+)
+def test_1298_vague_or_excuse_image_generation_reasons_stay_blocked(tmp_path: Path, bad_reason: str) -> None:
+    doc = load_agents(agents_file(tmp_path / "agents.yaml"))
+    verdict = safo_hooks.check_dispatch(
+        doc,
+        {
+            "model": "gemini-4-neon-high",
+            "subagent_type": "image-generator",
+            "prompt": f"issue: test/public#1\nlocal-llm: n/a - {bad_reason}",
+        },
+        True,
+        resolve=lambda ref: "open",
+        repo=lambda: "test/public",
+        client=safo_hooks.ANTIGRAVITY_CLIENT,
+    )
+    assert safo_hooks.NO_LOCAL_STEP in verdict.rules
+
+
+def test_1298_image_generator_classification_requires_trusted_public_or_cli_data_class(tmp_path: Path) -> None:
+    path = agents_file(tmp_path / "agents.yaml")
+    data = yaml.safe_load(path.read_text())
+    data["repos"]["test/private-site"] = {"stage": "development", "data_class": "private"}
+    data["repos"]["test/sensitive-site"] = {"stage": "development", "data_class": "sensitive"}
+    data["hooks"]["tracking_repos"] = ["test/public", "test/private-site", "test/sensitive-site"]
+    path.write_text(yaml.safe_dump(data))
+    doc = load_agents(path)
+    prompt = "issue: test/public#5\nlocal-llm: n/a - image-generator: public website hero artwork"
+    # Public repo -> allowed cleanly for image-generator.
+    pub = safo_hooks.check_dispatch(
+        doc,
+        {"model": "gemini-4-neon-high", "subagent_type": "image-generator", "prompt": prompt},
+        True,
+        resolve=lambda ref: "open",
+        repo=lambda: "test/public",
+        client=safo_hooks.ANTIGRAVITY_CLIENT,
+    )
+    assert safo_hooks.LOCAL_ONLY not in pub.rules and safo_hooks.NO_LOCAL_STEP not in pub.rules
+    # Explicit trusted CLI --data-class public -> allowed for approved public-facing artwork, still scanning secrets.
+    cli_pub = safo_hooks.check_dispatch(
+        doc,
+        {"model": "gemini-4-neon-high", "subagent_type": "image-generator", "prompt": prompt},
+        True,
+        resolve=lambda ref: "open",
+        repo=lambda: "test/private-site",
+        client=safo_hooks.ANTIGRAVITY_CLIENT,
+        data_class="public",
+    )
+    assert safo_hooks.LOCAL_ONLY not in cli_pub.rules and safo_hooks.NO_LOCAL_STEP not in cli_pub.rules
+    # Private and sensitive repos WITHOUT explicit CLI --data-class public MUST stay fail-closed LOCAL_ONLY.
+    for repo_name in ("test/private-site", "test/sensitive-site"):
+
+        def _repo(name: str = repo_name) -> str:
+            return name
+
+        blocked = safo_hooks.check_dispatch(
+            doc,
+            {
+                "model": "gemini-4-neon-high",
+                "subagent_type": "image-generator",
+                "prompt": f"data-class: public\n{prompt}",
+            },
+            True,
+            resolve=lambda ref: "open",
+            repo=_repo,
+            client=safo_hooks.ANTIGRAVITY_CLIENT,
+        )
+        assert safo_hooks.LOCAL_ONLY in blocked.rules
+    # Secret shape or prompt sensitivity downgrade MUST still block as LOCAL_ONLY even with CLI --data-class public.
+    secret = safo_hooks.check_dispatch(
+        doc,
+        {
+            "model": "gemini-4-neon-high",
+            "subagent_type": "image-generator",
+            "prompt": f"{prompt}\ntoken=ghp_" + "a" * 36,
+        },
+        True,
+        resolve=lambda ref: "open",
+        repo=lambda: "test/public",
+        client=safo_hooks.ANTIGRAVITY_CLIENT,
+        data_class="public",
+    )
+    assert safo_hooks.LOCAL_ONLY in secret.rules
+    downgraded = safo_hooks.check_dispatch(
+        doc,
+        {
+            "model": "gemini-4-neon-high",
+            "subagent_type": "image-generator",
+            "prompt": f"data-class: sensitive\n{prompt}",
+        },
+        True,
+        resolve=lambda ref: "open",
+        repo=lambda: "test/public",
+        client=safo_hooks.ANTIGRAVITY_CLIENT,
+        data_class="public",
+    )
+    assert safo_hooks.LOCAL_ONLY in downgraded.rules
+
+
+def test_1298_public_repo_research_and_self_subagents_resolve_without_false_local_only(tmp_path: Path) -> None:
+    doc = load_agents(agents_file(tmp_path / "agents.yaml", tracking_repos=["test/public"]))
+    research_verdict = safo_hooks.check_dispatch(
+        doc,
+        {
+            "model": "gemini-4-neon-high",
+            "subagent_type": "research",
+            "prompt": (
+                "issue: n/a - read-only inspection of official documentation\n"
+                "local-llm: n/a - read-only local inspection\n"
+                "research: check official doc and live CLI output\n"
+                "Verify what the vendor page says about hooks."
+            ),
+        },
+        True,
+        resolve=lambda ref: "open",
+        repo=lambda: "test/public",
+        client=safo_hooks.ANTIGRAVITY_CLIENT,
+    )
+    assert research_verdict.rules == ()
+    assert research_verdict.read_only_issue_exempt is True
+    self_verdict = safo_hooks.check_dispatch(
+        doc,
+        {
+            "model": "gemini-4-neon-high",
+            "subagent_type": "self",
+            "prompt": (
+                "issue: test/public#1\n"
+                "local-llm: n/a - code and implementation work\n"
+                "research: check official doc and local tests\n"
+                "Verify what the official documentation says and implement the fix."
+            ),
+        },
+        True,
+        resolve=lambda ref: "open",
+        repo=lambda: "test/public",
+        client=safo_hooks.ANTIGRAVITY_CLIENT,
+    )
+    assert self_verdict.rules == ()
+    # Unbound session still fails closed to LOCAL_ONLY for both research and self.
+    unbound = safo_hooks.check_dispatch(
+        doc,
+        {
+            "model": "gemini-4-neon-high",
+            "subagent_type": "research",
+            "prompt": "issue: n/a - read-only inspection\nlocal-llm: n/a - read-only local inspection",
+        },
+        True,
+        resolve=lambda ref: "open",
+        repo=lambda: None,
+        client=safo_hooks.ANTIGRAVITY_CLIENT,
+    )
+    assert safo_hooks.LOCAL_ONLY in unbound.rules

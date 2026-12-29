@@ -177,6 +177,17 @@ DEFAULT_SEARCH_TYPES = (
     "codex:codex-rescue",
     "ollama:ollama-rescue",
 )
+# Antigravity built-in subagent types that carry web/search capabilities (client-scoped, never granted to Claude Code).
+ANTIGRAVITY_DEFAULT_SEARCH_TYPES = ("self", "research")
+DEFAULT_SEARCH_TYPES_BY_CLIENT: dict[str, tuple[str, ...]] = {
+    "claude-code": DEFAULT_SEARCH_TYPES,
+    "antigravity-cli": (*DEFAULT_SEARCH_TYPES, *ANTIGRAVITY_DEFAULT_SEARCH_TYPES),
+}
+
+
+def default_search_types(client: str = "claude-code") -> tuple[str, ...]:
+    """Client-scoped built-in search subagent types (lowercased); unknown clients get the conservative base set."""
+    return tuple(kind.lower() for kind in DEFAULT_SEARCH_TYPES_BY_CLIENT.get(client, DEFAULT_SEARCH_TYPES))
 
 
 # Lead-side check (#84, `safo hooks stop`): phrases that relay a negative or deferred result about an external fact.
@@ -219,6 +230,13 @@ class Research:
     lead_check: bool = True  # research-lead: the Stop hook checks the final message of a turn (warn only)
     lead_phrases: tuple[str, ...] = DEFAULT_LEAD_PHRASES
     search_tools: tuple[str, ...] = tuple(x.lower() for x in DEFAULT_SEARCH_TOOLS)
+    custom_search_types: bool = False
+
+    def effective_search_types(self, client: str = "claude-code") -> tuple[str, ...]:
+        """Operator-configured search_types when explicitly set, else client-scoped built-in defaults."""
+        if self.custom_search_types:
+            return tuple(x.lower() for x in self.search_types)
+        return default_search_types(client)
 
 
 @dataclass(frozen=True)
@@ -617,6 +635,7 @@ def _research(r: Reader, value: object) -> Research:
         flags["lead_check"],
         tuple(x.strip().lower() for x in phrases),
         tuple(x.strip().lower() for x in tools),
+        custom_search_types="search_types" in m,
     )
 
 

@@ -129,16 +129,22 @@ def parse_daybreak_report(text: str, *, state: Data | None = None) -> Data:
                     raise Refusal("Expected a findings table with one severity column.")
                 header = cells
                 continue
+            if (
+                separated
+                and finding_rows == 0
+                and not empty_sentinel
+                and (len(cells) == len(header) or (len(cells) == 1 and line.startswith("|") and line.endswith("|")))
+                and _is_empty_table_row(cells)
+            ):
+                empty_sentinel = True
+                table_ended = True
+                continue
             if len(cells) != len(header):
                 raise Refusal("Malformed findings row.")
             if not separated:
                 if not all(re.fullmatch(":?-+:?", s) for s in cells):
                     raise Refusal("Missing Markdown table separator.")
                 separated = True
-                continue
-            if finding_rows == 0 and not empty_sentinel and _is_empty_table_row(cells):
-                empty_sentinel = True
-                table_ended = True
                 continue
             severity = cells[header.index("severity")].capitalize()
             if severity not in SEVERITIES:
