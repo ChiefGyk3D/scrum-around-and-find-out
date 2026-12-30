@@ -65,13 +65,14 @@ placeholders `[REDACTED:<class>]`.
 
 - Covers SAFO secret shapes (code-host tokens, cloud access keys, JWTs, Bearer/Basic/Authorization headers, URL
   credentials, high-entropy secret assignments), multi-line PEM private key blocks collapsed with bounded memory,
-  operator-configured deny terms (`SAFO_DRAFT_DENY`, `SAFO_DRAFT_DENY_FILE`, failing closed when a configured deny file
-  is missing or untrusted), and private network/host/identifier shapes while preserving the approved placeholders
-  `N0CALL`, `N0TST`, and `FN31pr`.
+  operator-configured deny terms (`SAFO_DRAFT_DENY`, `SAFO_DRAFT_DENY_FILE`, or `deny_terms`, failing closed when a
+  configured deny file is missing or untrusted or when a non-empty term has NFKC length `< 3` or `> 200` characters),
+  and private network/host/identifier shapes while preserving the approved placeholders `N0CALL`, `N0TST`, and `FN31pr`.
 - Measures overlap over visible characters, bounds consecutive invisible-character padding, holds open partial
-  multi-anchor prefixes (PEM, JWT up to 4000 characters, URL credentials, token prefixes) up to the bounded lookback
-  cap (4096 visible characters), and runs detection on both raw text and an NFKC + invisible-character-stripped view
-  mapped back to raw offsets.
+  multi-anchor prefixes (PEM, URL credentials, token prefixes, and linear-time open `eyJ` JWT tails up to
+  `MAX_ANCHOR_LOOKBACK` = 4096 visible characters; open `eyJ` tails exceeding 4096 characters fail closed by emitting
+  `[REDACTED:jwt]` and draining remaining continuation characters with bounded memory), and runs detection on both raw
+  text and an NFKC + invisible-character-stripped view mapped back to raw offsets.
 - `RedactionSummary` and errors report only redaction classes and counts, never raw secret text.
 - `redact_file` opens the source with `O_NOFOLLOW | O_NONBLOCK`, checks `S_ISREG` on the descriptor, caps read size,
   and writes the redacted artifact atomically with mode `0600`.
