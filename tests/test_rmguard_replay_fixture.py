@@ -87,7 +87,7 @@ def test_replay_counts_and_blocks_over_the_fixture(
     home = tmp_path.resolve()
     monkeypatch.setattr(rmguard, "SYSTEM_GITCONFIG", str(home / "etc-gitconfig"))
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     for name in list(os.environ):
         if name.startswith(("GIT_", "PYTHON", "LD_")) or name in {"EDITOR", "VISUAL", "PAGER", "SSH_ASKPASS"}:

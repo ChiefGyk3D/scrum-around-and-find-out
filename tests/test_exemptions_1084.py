@@ -2403,7 +2403,7 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, mo
     for k in list(os.environ):
         if k.startswith(("PYTHON", "LD_")):
             monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
     clean_dir = tmp_path / "clean"
     clean_dir.mkdir()
 
@@ -2416,10 +2416,30 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, mo
     for command in (
         "find src/safo -name '*.py' -exec python3 -m py_compile {} +",
         "git diff --name-only | grep safo | xargs python3 -m py_compile",
-        'uv run ruff check tests/test_exemptions_1084.py --select "$RULES"',
         "git add tests/test_exemptions_1084.py && bash -n scripts/check.sh",
     ):
         assert exemptions.writes_exemptions(call_in(command, str(clean_dir)), HOME) is False, command
+
+    # F1-1: group-writable PATH dir, group-writable ancestor, or missing python3 in PATH fails closed
+    gw_parent = tmp_path / "gw_parent"
+    gw_bin = gw_parent / "bin"
+    gw_bin.mkdir(parents=True)
+    fake_py = gw_bin / "python3"
+    fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    gw_bin.chmod(0o775)
+    monkeypatch.setenv("PATH", f"{gw_bin}:/usr/local/bin:/usr/bin:/bin")
+    assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+    gw_bin.chmod(0o755)
+    gw_parent.chmod(0o775)
+    assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+    gw_parent.chmod(0o755)
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+    empty_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", str(empty_bin))
+    assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
 
     # Transitive stdlib CWD shadow (re.py) blocks python3 -c 'import json' and py_compile without -I/-P
     (clean_dir / "re.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
@@ -2498,7 +2518,8 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, mo
         "env LD_''PRELOAD=/tmp/evil.so python3 -I -m py_compile safo exempt add",
         "env python3 -m py_compile safo exempt add",
         "P''YTHONPATH=/tmp/evil uv run ruff check tests/test_exemptions_1084.py --select \"$RULES\"",
-        # Copilot 5094706089 + 5094706128 + 5094706157: pytest removed, PATH= and non-bare binaries refused
+        # Copilot + S1-3: uv run fast path removed; PATH= and non-bare binaries refused
+        'uv run ruff check tests/test_exemptions_1084.py --select "$RULES"',
         'uv run pytest tests/test_exemptions_1084.py -k "$FILTER"',
         'uv run pytest attacker_test.py "$FILTER" # exempt',
         'PATH=/tmp/evil uv run ruff check tests/test_exemptions_1084.py --select "$RULES"',
@@ -2528,7 +2549,7 @@ def test_1339_ex04_and_ex05_cwd_aware_find_and_repo_local_config(
     for k in list(os.environ):
         if k.startswith(("PYTHON", "LD_")):
             monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
     home_dir = tmp_path / "home"
     repo_dir = home_dir / "src" / "myrepo"
     (repo_dir / ".config").mkdir(parents=True)

@@ -1389,7 +1389,6 @@ def _find_exec_subcommands(args: list[tuple[str, bool]]) -> list[list[tuple[str,
 
 
 _SAFE_PYTHON_MODULES = frozenset({"py_compile", "json.tool", "compileall"})
-_SAFE_RUNNER_TOOLS = frozenset({"ruff", "pyright"})
 _PY_SAFE_BOOL_FLAGS = frozenset("IPBEOqSsu")
 _SHELL_SYNTAX_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 _ANY_DIR_CHANGE_WORD = re.compile(r"(?<![\w.-])(?:cd|pushd|popd)(?![\w-])")
@@ -1410,15 +1409,103 @@ _AMBIENT_PYTHON_SAFE_ENV: dict[str, re.Pattern[str]] = {
 }
 
 
+def _dir_mode_trusted(st: os.stat_result, allowed_uids: frozenset[int]) -> bool:
+    """True when a directory is owned by root or effective UID and not group/world-writable (root sticky allowed)."""
+    if st.st_uid not in allowed_uids:
+        return False
+    if st.st_mode & 0o022:
+        return st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)
+    return True
+
+
+def _verify_trusted_node(
+    path: str,
+    *,
+    expect_dir: bool,
+    allowed_uids: frozenset[int],
+    cwd_real: str | None = None,
+    allow_missing_dir: bool = False,
+    _hops: int = 8,
+) -> tuple[str, bool] | None:
+    """Walk every component from `/` down to `path` via `lstat`, following trusted symlinks up to `_hops`.
+    Rejects `/tmp`/`/var/tmp`, `cwd_real`, untrusted owners, and group/world-writable dirs/binaries (`0o022`)."""
+    if _hops < 0 or not path or "\x00" in path or not path.startswith("/") or path.startswith("//"):
+        return None
+    trimmed = path[:-1] if len(path) > 1 and path.endswith("/") else path
+    parts = [] if trimmed == "/" else trimmed[1:].split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    if (
+        trimmed in _UNTRUSTED_PATH_TMP_ROOTS
+        or trimmed.startswith(_UNTRUSTED_PATH_TMP_PREFIXES)
+        or (cwd_real is not None and (trimmed == cwd_real or trimmed.startswith(cwd_real.rstrip("/") + "/")))
+    ):
+        return None
+    try:
+        root_st = os.lstat("/")
+    except OSError:
+        return None
+    if not stat.S_ISDIR(root_st.st_mode) or not _dir_mode_trusted(root_st, allowed_uids):
+        return None
+    cur = "/"
+    for idx, part in enumerate(parts):
+        nxt = "/" + part if cur == "/" else f"{cur}/{part}"
+        if (
+            nxt in _UNTRUSTED_PATH_TMP_ROOTS
+            or nxt.startswith(_UNTRUSTED_PATH_TMP_PREFIXES)
+            or (cwd_real is not None and (nxt == cwd_real or nxt.startswith(cwd_real.rstrip("/") + "/")))
+        ):
+            return None
+        try:
+            st = os.lstat(nxt)
+        except FileNotFoundError:
+            return (trimmed, False) if (expect_dir and allow_missing_dir) else None
+        except OSError:
+            return None
+        if st.st_uid not in allowed_uids:
+            return None
+        is_last = idx == len(parts) - 1
+        if stat.S_ISLNK(st.st_mode):
+            if _hops <= 0:
+                return None
+            try:
+                target = os.readlink(nxt)
+            except OSError:
+                return None
+            if not target or "\x00" in target:
+                return None
+            joined = os.path.normpath(target if target.startswith("/") else os.path.join(cur, target))
+            remaining = parts[idx + 1 :]
+            if remaining:
+                joined = os.path.join(joined, *remaining)
+            return _verify_trusted_node(
+                joined,
+                expect_dir=expect_dir,
+                allowed_uids=allowed_uids,
+                cwd_real=cwd_real,
+                allow_missing_dir=allow_missing_dir,
+                _hops=_hops - 1,
+            )
+        if is_last and not expect_dir:
+            if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022) or not (st.st_mode & 0o111):
+                return None
+            return nxt, True
+        if not stat.S_ISDIR(st.st_mode) or not _dir_mode_trusted(st, allowed_uids):
+            return None
+        cur = nxt
+    return (cur, True) if expect_dir else None
+
+
 def _safe_ambient_path(cmd: str, *, cwd: str | None = None) -> bool:
-    """True only when `cmd` is a bare command name (no `/`), ambient `PATH` holds only absolute non-tmp/non-cwd
-    directories owned by root or current user and not world-writable, and any resolved binary is likewise trusted."""
+    """True only when `cmd` is a bare command name (no `/`), every ambient `PATH` directory and ancestor up to the
+    resolved binary is owned by root or current user with no group/world write (`0o022`), outside `/tmp`/`/var/tmp`/
+    `cwd`, and `cmd` actually resolves to a trusted regular executable in `PATH`."""
     if not cmd or "/" in cmd or "\x00" in cmd or cmd in (".", ".."):
         return False
     raw_path = os.environ.get("PATH")
     if not raw_path:
         return False
-    allowed_uids = {0, os.geteuid()}
+    allowed_uids = frozenset({0, os.geteuid()})
     cwd_real: str | None = None
     if isinstance(cwd, str) and cwd and "\x00" not in cwd and os.path.isabs(cwd):
         try:
@@ -1426,59 +1513,25 @@ def _safe_ambient_path(cmd: str, *, cwd: str | None = None) -> bool:
         except OSError:
             return False
     for entry in raw_path.split(os.pathsep):
-        if not entry or "\x00" in entry or not os.path.isabs(entry) or ".." in entry.split("/"):
+        inspected = _verify_trusted_node(
+            entry, expect_dir=True, allowed_uids=allowed_uids, cwd_real=cwd_real, allow_missing_dir=True
+        )
+        if inspected is None:
             return False
-        try:
-            resolved = os.path.realpath(entry)
-        except OSError:
-            return False
-        if (
-            resolved in _UNTRUSTED_PATH_TMP_ROOTS
-            or resolved.startswith(_UNTRUSTED_PATH_TMP_PREFIXES)
-            or (cwd_real is not None and (resolved == cwd_real or resolved.startswith(cwd_real.rstrip("/") + "/")))
-        ):
-            return False
-        try:
-            st = os.stat(resolved)
-        except FileNotFoundError:
-            parent = os.path.dirname(resolved)
-            while parent and parent != os.sep and not os.path.exists(parent):
-                parent = os.path.dirname(parent)
-            try:
-                pst = os.stat(parent or os.sep)
-            except OSError:
-                return False
-            if pst.st_uid not in allowed_uids or (pst.st_mode & 0o002):
-                return False
+        resolved_dir, exists = inspected
+        if not exists:
             continue
-        except OSError:
-            return False
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in allowed_uids or (st.st_mode & 0o002):
-            return False
-        candidate = os.path.join(resolved, cmd)
+        candidate = os.path.join(resolved_dir, cmd)
         try:
-            cst = os.lstat(candidate)
+            os.lstat(candidate)
         except FileNotFoundError:
             continue
         except OSError:
             return False
-        try:
-            bin_real = os.path.realpath(candidate)
-            bst = os.stat(bin_real)
-        except OSError:
-            return False
-        if (
-            bin_real in _UNTRUSTED_PATH_TMP_ROOTS
-            or bin_real.startswith(_UNTRUSTED_PATH_TMP_PREFIXES)
-            or (cwd_real is not None and (bin_real == cwd_real or bin_real.startswith(cwd_real.rstrip("/") + "/")))
-            or not stat.S_ISREG(bst.st_mode)
-            or bst.st_uid not in allowed_uids
-            or (bst.st_mode & 0o002)
-            or not (bst.st_mode & 0o111)
-        ):
-            return False
-        return not (stat.S_ISLNK(cst.st_mode) and cst.st_uid not in allowed_uids)
-    return True
+        return (
+            _verify_trusted_node(candidate, expect_dir=False, allowed_uids=allowed_uids, cwd_real=cwd_real) is not None
+        )
+    return False
 
 
 def _has_cwd_module_shadow(cwd: str | None, top_modules: set[str]) -> bool:
@@ -1796,21 +1849,6 @@ def _command_mutates_exemptions(
             first_w, first_dyn = tail[0]
             if not first_dyn and not first_w.startswith("-"):
                 first_base = os.path.basename(first_w)
-                if (
-                    cmd_word == base
-                    and first_w == first_base
-                    and first_base in _SAFE_RUNNER_TOOLS
-                    and _safe_ambient_path(base, cwd=cwd)
-                    and _safe_ambient_path(first_base, cwd=cwd)
-                    and not _python_env_unsafe(raw_command, isolated=False)
-                    and not any(
-                        os.path.basename(w) in ("safo", "exempt")
-                        or _PYTHON_BIN.fullmatch(os.path.basename(w))
-                        or os.path.basename(w) in _INDIRECT_COMMANDS
-                        for w, _ in tail[1:]
-                    )
-                ):
-                    return False
                 if (
                     first_base == "safo"
                     or _PYTHON_BIN.fullmatch(first_base)
