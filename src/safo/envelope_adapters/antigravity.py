@@ -87,7 +87,47 @@ _FORBIDDEN_SCRIPT_NAMES = frozenset(
         "breakpoint",
     ]
 )
-_WORKFLOW_CALLS = frozenset({"agent", "parallel", "pipeline", "invoke_subagent", "swarm", "print", "dict"})
+_WORKFLOW_CALLS = frozenset({"agent", "parallel", "pipeline", "invoke_subagent", "swarm", "print", "dict", "phase"})
+_SAFE_SCRIPT_BUILTINS = frozenset(
+    {
+        "len",
+        "range",
+        "enumerate",
+        "sorted",
+        "zip",
+        "min",
+        "max",
+        "sum",
+        "str",
+        "int",
+        "bool",
+        "list",
+        "tuple",
+        "set",
+        "any",
+        "all",
+    }
+)
+_SAFE_SCRIPT_METHODS = frozenset(
+    {
+        "append",
+        "extend",
+        "get",
+        "items",
+        "keys",
+        "values",
+        "join",
+        "split",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "startswith",
+        "endswith",
+        "lower",
+        "upper",
+        "replace",
+    }
+)
 _MODEL_KEYS = frozenset({"model", "Model"})
 SWARM_ADD_KEYS = frozenset({"action", "name", "brief", "model", "tasks", "n", "fork", "workspace"})
 SWARM_MODEL_KEYS = frozenset({"action", "name", "model"})
@@ -237,7 +277,7 @@ def _read_script_path(path: object) -> str | None:
         return None
 
 
-def _script_models(source: str) -> list[str] | None:
+def _script_models(source: str, host_model: str | None = None) -> list[str] | None:
     """Collect approved literal models, rejecting indirect dispatch, unpacking and computed dictionary keys."""
     from safo import cyber_tier, hooks
 
@@ -250,28 +290,72 @@ def _script_models(source: str) -> list[str] | None:
     def literal(value: ast.expr) -> bool:
         if not (isinstance(value, ast.Constant) and isinstance(value.value, str)):
             return False
-        if not hooks.antigravity_model(value.value) or cyber_tier.names_cyber_tier(value.value):
+        candidate = _host_model(host_model) if value.value.strip().lower() == "inherit" else value.value
+        if not hooks.antigravity_model(candidate) or cyber_tier.names_cyber_tier(candidate):
             return False
-        models.append(value.value)
+        models.append(candidate)
         return True
+
+    user_defs: set[str] = set()
+    reserved = _FORBIDDEN_SCRIPT_NAMES | _WORKFLOW_CALLS | _SAFE_SCRIPT_BUILTINS
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            if node.decorator_list or node.args.vararg is not None or node.args.kwarg is not None:
+                return None
+            if node.name.startswith("__") or node.name in reserved:
+                return None
+            params = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            if any(p.arg.startswith("__") or p.arg in reserved for p in params):
+                return None
+            user_defs.add(node.name)
+
+    non_assignable = reserved | user_defs
+    allowed_callees = _WORKFLOW_CALLS | _SAFE_SCRIPT_BUILTINS | user_defs
+    direct_only = _WORKFLOW_CALLS | user_defs
+
+    def valid_target(target: ast.expr) -> bool:
+        if isinstance(target, (ast.Tuple, ast.List)):
+            return all(
+                isinstance(item, ast.Name) and not item.id.startswith("__") and item.id not in non_assignable
+                for item in target.elts
+            )
+        return isinstance(target, ast.Name) and not target.id.startswith("__") and target.id not in non_assignable
 
     # Match the exact expression so one direct call cannot authorize another reference to the same name.
     callees = {call.func for call in ast.walk(tree) if isinstance(call, ast.Call)}
     for node in ast.walk(tree):
         # Workflow primitives are supplied by the runtime. Only allow statements that cannot introduce
         # imports, decorators or bindings outside the Name checks below.
-        if isinstance(node, ast.stmt) and not isinstance(node, (ast.Expr, ast.Assign, ast.If, ast.For, ast.Pass)):
+        if isinstance(node, ast.stmt) and not isinstance(
+            node,
+            (
+                ast.Expr,
+                ast.Assign,
+                ast.AugAssign,
+                ast.If,
+                ast.For,
+                ast.Pass,
+                ast.Break,
+                ast.Continue,
+                ast.FunctionDef,
+                ast.Return,
+            ),
+        ):
             return None
         # Assignments and loop targets may bind names, never mutate an existing job through an alias.
         if isinstance(node, (ast.Assign, ast.For)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                if isinstance(target, (ast.Tuple, ast.List)):
-                    if not all(isinstance(item, ast.Name) for item in target.elts):
-                        return None
-                elif not isinstance(target, ast.Name):
+            if not all(valid_target(target) for target in targets):
+                return None
+        if isinstance(node, ast.AugAssign) and (
+            isinstance(node.op, ast.BitOr) or not isinstance(node.target, ast.Name) or not valid_target(node.target)
+        ):
+            return None
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
+            for comp in node.generators:
+                if comp.is_async or not valid_target(comp.target):
                     return None
-        if isinstance(node, (ast.Lambda, ast.NamedExpr, ast.DictComp, ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+        if isinstance(node, (ast.Lambda, ast.NamedExpr, ast.DictComp, ast.SetComp)):
             return None
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
             return None
@@ -279,13 +363,19 @@ def _script_models(source: str) -> list[str] | None:
             name = node.id if isinstance(node, ast.Name) else node.attr
             if name.startswith("__") or name in _FORBIDDEN_SCRIPT_NAMES:
                 return None
-            if name in _WORKFLOW_CALLS and node not in callees:
+            if name in direct_only and node not in callees:
                 return None
         if isinstance(node, ast.Call):
-            if not isinstance(node.func, ast.Name) or node.func.id not in _WORKFLOW_CALLS:
-                return None
-            # Positional mappings or pairs can supply model keys outside the literal checks.
-            if node.func.id == "dict" and node.args:
+            if isinstance(node.func, ast.Name):
+                if node.func.id not in allowed_callees:
+                    return None
+                # Positional mappings or pairs can supply model keys outside the literal checks.
+                if node.func.id == "dict" and node.args:
+                    return None
+            elif isinstance(node.func, ast.Attribute):
+                if node.func.attr not in _SAFE_SCRIPT_METHODS:
+                    return None
+            else:
                 return None
             if any(isinstance(arg, ast.Starred) for arg in node.args):
                 return None
@@ -515,7 +605,7 @@ def _run_workflow(args: dict[str, Any], malformed: bool, cwd: str | None, host_m
     texts = [text for text in (description, source) if text is not None]
     if any(_FORBIDDEN_WORKFLOW_MODEL.search(text) for text in texts) or cyber_tier.names_cyber_tier(texts):
         return unknown
-    models = _script_models(source)
+    models = _script_models(source, host_model=host_model)
     if models is None:
         return unknown
     try:

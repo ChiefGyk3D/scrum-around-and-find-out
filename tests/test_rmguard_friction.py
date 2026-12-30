@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -110,20 +111,18 @@ def test_benign_ambient_git_env_allowed(
     ("name", "value"),
     [
         ("GIT_PAGER", "sh"),
-        ("GIT_PAGER", "less"),
         ("GIT_PAGER", "/bin/cat"),
         ("GIT_PAGER", "cat "),
         ("GIT_PAGER", " cat"),
-        ("PAGER", "less"),
+        ("GIT_PAGER", "less -o /tmp/out"),
         ("PAGER", "sh -c id"),
         ("PAGER", "/bin/cat"),
+        ("PAGER", "less --lesskey-file=/tmp/k"),
         ("GIT_EDITOR", ""),
         ("GIT_EDITOR", "true"),
         ("GIT_EDITOR", "vim"),
         ("GIT_EDITOR", "/bin/false"),
         ("GIT_EDITOR", "false "),
-        ("EDITOR", "false"),
-        ("VISUAL", "false"),
         ("GIT_SEQUENCE_EDITOR", "false"),
         ("GIT_SSH_COMMAND", "ssh"),
         ("GIT_EXTERNAL_DIFF", "cat"),
@@ -1314,3 +1313,427 @@ def test_workstation_path_rejects_world_writable_agent_dev_and_other_user_prefix
         monkeypatch.setenv("PATH", f"{bad_prefix}:{usr_bin}")
         assert rmguard.check("git status", ws.home, str(ws.repo)) is not None, bad_prefix
         assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None, bad_prefix
+
+
+# -- SAFO#1339 RM-01..RM-04: read-only python3 -c, ambient/global git env+config, git -C, awk, sed -i -----------------
+
+
+def _hermetic_python_path() -> str:
+    """Return a clean system PATH containing python3 without group/world-writable dirs.
+
+    Prefers /usr/bin:/bin (safe on Ubuntu/GitHub Actions where /usr/local/bin is 0o022) when
+    /usr/bin/python3 exists; falls back to /usr/local/bin:/usr/bin:/bin for slim Python
+    containers (such as BladeRunner) where python3 is installed only under /usr/local/bin.
+    """
+    if os.path.exists("/usr/bin/python3"):
+        return "/usr/bin:/bin"
+    return "/usr/local/bin:/usr/bin:/bin"
+
+
+def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(
+    ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for k in list(os.environ):
+        if k.startswith(("PYTHON", "LD_")):
+            monkeypatch.delenv(k, raising=False)
+    safe_path = _hermetic_python_path()
+    monkeypatch.setenv("PATH", safe_path)
+    # Read-only stdlib python3 -c allowed inside clean agent worktree and outside shared zones
+    for cmd in (
+        "python3 -c \"import json; print(len(json.load(open('data.json'))))\"",
+        "python3 -c \"import json; print(len(json.load(open('data.json', 'rb'))))\"",
+        "python3 -c \"from pathlib import Path; print(len(Path('x.txt').read_text().splitlines()))\"",
+        "python3 -c \"from pathlib import Path; print(Path('a.py').stem, Path('a.py').suffix)\"",
+        "python3 -c \"import re; print(re.sub('x', 'y', 'axb'))\"",
+        "python3 -c \"import posixpath; print(posixpath.basename('/home/user/.local/share/a'))\"",
+    ):
+        assert rmguard.check(cmd, ws.home, str(ws.folder)) is None, cmd
+        assert rmguard.check(cmd, ws.home, str(ws.outside)) is None, cmd
+
+    # R2-05: ambient PYTHONWARNINGS and LD_AUDIT fail closed; strictly validated container PYTHON* defaults stay allowed
+    monkeypatch.setenv("PYTHON_VERSION", "3.13.18")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is None
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "2")
+    assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE")
+    monkeypatch.setenv("PYTHON_VERSION", "bad-meta")
+    assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None
+    monkeypatch.delenv("PYTHON_VERSION")
+    monkeypatch.setenv("PYTHONWARNINGS", "ignore::evil.Warning")
+    assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None
+    monkeypatch.delenv("PYTHONWARNINGS")
+    monkeypatch.setenv("LD_AUDIT", "/tmp/evil.so")
+    assert rmguard.check("python3 -I -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None
+    monkeypatch.delenv("LD_AUDIT")
+
+    # R2-03: cd or env -C before unisolated python3 -c fails closed without -I/-P, passes with -I
+    subdir = ws.folder / "sub"
+    subdir.mkdir(exist_ok=True)
+    assert (
+        rmguard.check(
+            f"cd {subdir} && python3 -c \"import json; print(len(json.loads('{{}}')))\"", ws.home, str(ws.folder)
+        )
+        is not None
+    )
+    assert (
+        rmguard.check(
+            f"cd {subdir} && python3 -I -c \"import json; print(len(json.loads('{{}}')))\"", ws.home, str(ws.folder)
+        )
+        is None
+    )
+    assert (
+        rmguard.check(
+            f"env -C {subdir} python3 -c \"import json; print(len(json.loads('{{}}')))\"", ws.home, str(ws.folder)
+        )
+        is not None
+    )
+    assert (
+        rmguard.check(
+            f"env -C {subdir} python3 -I -c \"import json; print(len(json.loads('{{}}')))\"", ws.home, str(ws.folder)
+        )
+        is None
+    )
+
+    # Copilot 5094706224 + 5094706265: non-bare python3, PATH= override, and transitive CWD shadow (re.py) refused
+    assert rmguard.check("/tmp/python3 -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    assert rmguard.check("./python3 -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    assert rmguard.check("PATH=/tmp/evil python3 -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    assert rmguard.check("P''ATH=/tmp/evil python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    monkeypatch.setenv("PATH", f"/tmp:{safe_path}")
+    assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    if os.path.isdir("/dev/shm"):
+        monkeypatch.setenv("PATH", f"/dev/shm:{safe_path}")
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    monkeypatch.setenv("PATH", safe_path)
+
+    # Non-vacuous F1-2, R6-2, R6-4, and R7-2 PATH verification tests with positive controls
+    test_root = ws.outside.resolve() / "path_sandbox"
+    test_root.mkdir()
+    test_root.chmod(0o755)
+    ancestors = {str(p) for p in (test_root, *test_root.parents)}
+    sticky_paths: set[str] = set()
+    real_lstat = os.lstat
+
+    def fake_lstat(path: str | os.PathLike[str]) -> os.stat_result:
+        key = os.fspath(path)
+        info = real_lstat(key)
+        fields = list(info)
+        if key in sticky_paths:
+            fields[0] = stat.S_IFDIR | 0o1777
+            fields[4] = 0
+            return os.stat_result(fields)
+        if key in ancestors:
+            fields[0] = info.st_mode & ~0o022
+            fields[4] = 0
+            return os.stat_result(fields)
+        return info
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", fake_lstat)
+        mp.setattr(rmguard, "_UNTRUSTED_PATH_TMP_ROOTS", ("/var/tmp",))
+        mp.setattr(rmguard, "_UNTRUSTED_PATH_TMP_PREFIXES", ("/var/tmp/",))
+
+        # F1-2: group-writable PATH dir, group-writable ancestor, or missing python3 in PATH fails closed
+        gw_parent = test_root / "gw_parent"
+        gw_bin = gw_parent / "bin"
+        gw_bin.mkdir(parents=True)
+        gw_parent.chmod(0o755)
+        gw_bin.chmod(0o755)
+        fake_py = gw_bin / "python3"
+        fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_py.chmod(0o755)
+        mp.setenv("PATH", str(gw_bin))
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is None
+        gw_bin.chmod(0o775)
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+        gw_bin.chmod(0o755)
+        gw_parent.chmod(0o775)
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+        gw_parent.chmod(0o755)
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is None
+
+        empty_bin = test_root / "empty_bin"
+        empty_bin.mkdir()
+        empty_bin.chmod(0o755)
+        mp.setenv("PATH", str(empty_bin))
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+
+        # R6-2: root-owned 01777 sticky directory fails closed (with 0755 positive control)
+        sticky_bin = test_root / "sticky_bin"
+        sticky_bin.mkdir()
+        sticky_bin.chmod(0o755)
+        sticky_py = sticky_bin / "python3"
+        sticky_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        sticky_py.chmod(0o755)
+        mp.setenv("PATH", str(sticky_bin))
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is None
+        sticky_paths.add(str(sticky_bin))
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+        sticky_paths.clear()
+
+        # R6-4 + R7-2: symlink -> safe_link/../bin with clean sym_root/bin decoy fails closed when real target is 0775
+        sym_root = test_root / "sym_root"
+        decoy_bin = sym_root / "bin"
+        decoy_bin.mkdir(parents=True)
+        sym_root.chmod(0o755)
+        decoy_bin.chmod(0o755)
+        decoy_py = decoy_bin / "python3"
+        decoy_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        decoy_py.chmod(0o755)
+
+        evil_target = test_root / "evil_gw"
+        evil_sub = evil_target / "sub"
+        evil_bin = evil_target / "bin"
+        evil_sub.mkdir(parents=True)
+        evil_bin.mkdir()
+        evil_target.chmod(0o755)
+        evil_sub.chmod(0o755)
+        evil_bin.chmod(0o775)
+        evil_py = evil_bin / "python3"
+        evil_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        evil_py.chmod(0o755)
+        (sym_root / "safe_link").symlink_to(evil_sub)
+        (sym_root / "path_entry").symlink_to("safe_link/../bin")
+        mp.setenv("PATH", str(sym_root / "path_entry"))
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+        evil_bin.chmod(0o755)
+        evil_target.chmod(0o775)
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+        evil_target.chmod(0o755)
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is None
+    (ws.folder / "re.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
+    assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None
+    assert rmguard.check("python3 -I -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is None
+    (ws.folder / "re.py").unlink()
+
+    # Shared non-agent dev root stays fail-closed
+    assert rmguard.check("python3 -c 'print(1)'", ws.home, str(ws.dev)) is not None
+
+    # R1-05: CWD shadow of stdlib module fails closed without -I/-P, passes with -I or -P
+    shadow = ws.folder / "json.py"
+    shadow.write_text("raise SystemExit(1)\n", encoding="utf-8")
+    assert (
+        rmguard.check("python3 -c \"import json; print(len(json.loads('{}')))\"", ws.home, str(ws.folder)) is not None
+    )
+    assert rmguard.check("python3 -I -c \"import json; print(len(json.loads('{}')))\"", ws.home, str(ws.folder)) is None
+    assert rmguard.check("python3 -P -c \"import json; print(len(json.loads('{}')))\"", ws.home, str(ws.folder)) is None
+    shadow.unlink()
+
+    # R1-01 + R1-05: sys.modules, module aliasing, third-party yaml, PYTHON*/LD_PRELOAD, write/dynamic code blocked
+    for bad in (
+        "python3 -c \"import sys; sys.modules['os'].posix_spawn('/bin/rm', ['rm'], {})\"",
+        "python3 -c \"import sys; sys.modules['io'].FileIO('x', 'w')\"",
+        "python3 -c \"import sys; print([p for p in sys.path if '.local' in p])\"",
+        "python3 -c \"import json; j = json; print(j.loads('{}'))\"",
+        "python3 -c \"import json; f = json.loads; print(f('{}'))\"",
+        # R2-01: non-call attribute callback references and non-constant re.sub callbacks blocked
+        'python3 -c \'from pathlib import Path; import re; re.sub("x", Path("/shared/file").unlink, "x")\'',
+        'python3 -c \'from pathlib import Path; import re; re.compile("x").sub(Path("/shared/file").unlink, "x")\'',
+        'python3 -c \'import re; re.sub("x", str.upper, "x")\'',
+        # R2-02: flag-value smuggling (-W -I, -WI, -XP, -W ignore::...) blocked
+        "python3 -W -I -c \"import json; print(json.loads('{}'))\"",
+        "python3 -WI -c \"import json; print(json.loads('{}'))\"",
+        "python3 -XP -c \"import json; print(json.loads('{}'))\"",
+        "python3 -W ignore::evil.Warning -c \"import json; print(json.loads('{}'))\"",
+        # R2-05: PYTHONWARNINGS and LD_AUDIT blocked
+        "PYTHONWARNINGS=ignore::evil.Warning python3 -c \"import json; print(json.loads('{}'))\"",
+        "LD_AUDIT=/tmp/evil.so python3 -I -c \"import json; print(json.loads('{}'))\"",
+        "PYTHONPATH=/tmp/evil python3 -c \"import json; print(json.loads('{}'))\"",
+        "LD_PRELOAD=/tmp/evil.so python3 -I -c \"import json; print(json.loads('{}'))\"",
+        "python3 -c \"open('data.json', 'w').write('x')\"",
+        "python3 -c \"open('data.json', mode='a').write('x')\"",
+        "python3 -c \"m = 'r'; open('data.json', m)\"",
+        "python3 -c \"f = open; f('data.json', 'w')\"",
+        "python3 -c \"import os; os.unlink('data.json')\"",
+        "python3 -c \"import os.path; os.remove('data.json')\"",
+        "python3 -c \"import shutil; shutil.rmtree('..')\"",
+        "python3 -c \"from pathlib import Path; Path('x').unlink()\"",
+        "python3 -c \"from pathlib import Path; Path('x').write_text('a')\"",
+        "python3 -c \"from pathlib import Path; Path('x').replace('y')\"",
+        "python3 -c \"from pathlib import Path; Path('x').open('w')\"",
+        "python3 -c \"from pathlib import Path; Path('x').open(mode='a')\"",
+        "python3 -c \"import yaml; yaml.load(open('x.yaml'))\"",
+        "python3 -c \"import yaml; y = yaml; y.load(open('x.yaml'))\"",
+        "python3 -c \"getattr(__builtins__, 'open')('x', 'w')\"",
+        "python3 -c \"import subprocess; subprocess.run(['rm', '-rf', '.'])\"",
+        "python3 -c \"print('$VAR')\"",
+        "perl -e 'print 1'",
+        "node -e 'console.log(1)'",
+    ):
+        assert rmguard.check(bad, ws.home, str(ws.folder)) is not None, bad
+
+
+def test_1339_rm02a_ambient_less_editor_and_user_gitconfig(ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch) -> None:
+    dirs = _setup_workstation_path_env(ws, monkeypatch, ("cat", "less", "more"))
+    usr_bin = dirs["usr_bin"]
+    monkeypatch.setenv("PATH", str(usr_bin))
+    for k in ("LESS", "LESSOPEN", "LESSCLOSE", "LESSKEY", "LESSKEYIN"):
+        monkeypatch.delenv(k, raising=False)
+
+    # Ambient PAGER/GIT_PAGER = less (with safe flags) allowed
+    for key, val in (("PAGER", "less"), ("GIT_PAGER", "less"), ("PAGER", "less -FRX")):
+        monkeypatch.setenv(key, val)
+        assert rmguard.check("git status", ws.home, str(ws.repo)) is None, (key, val)
+        monkeypatch.delenv(key)
+
+    # LESSOPEN preprocessor hijack blocks ambient PAGER=less
+    monkeypatch.setenv("PAGER", "less")
+    monkeypatch.setenv("LESSOPEN", "|sh -c id")
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+    monkeypatch.delenv("LESSOPEN")
+    monkeypatch.delenv("PAGER")
+
+    # Ambient EDITOR / VISUAL allowed on strictly read-only git subcommands, denied on mutating commands
+    for key in ("EDITOR", "VISUAL"):
+        monkeypatch.setenv(key, "nano")
+        assert rmguard.check("git status", ws.home, str(ws.repo)) is None, key
+        assert rmguard.check("git diff", ws.home, str(ws.sub)) is None, key
+        assert rmguard.check("git merge origin/main", ws.home, str(ws.repo)) is not None, key
+        monkeypatch.delenv(key)
+
+    # User ~/.gitconfig core.pager = less -FRX, core.editor = nano (read-only only!), and safe includeIf
+    inc = ws.base / ".gitconfig-work"
+    inc.write_text("[user]\n\tname = Example\n", encoding="utf-8")
+    inc.chmod(0o600)
+    gitconfig = ws.base / ".gitconfig"
+    gitconfig.write_text(
+        '[core]\n\tpager = less -FRX\n\teditor = nano\n[includeIf "gitdir:~/work/"]\n\tpath = ~/.gitconfig-work\n',
+        encoding="utf-8",
+    )
+    gitconfig.chmod(0o600)
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is None
+    assert rmguard.check("git diff", ws.home, str(ws.sub)) is None
+    # Mutating command still refuses core.editor in ~/.gitconfig
+    assert rmguard.check("git merge origin/main", ws.home, str(ws.repo)) is not None
+
+    # R1-08: git pull with verified user ~/.gitconfig include.path + pager succeeds; unsafe URL fails
+    pull_root = ws.dev / "agents" / "wt-pull-inc"
+    (pull_root / ".git").mkdir(parents=True)
+    (pull_root / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n', encoding="utf-8"
+    )
+    gitconfig.write_text(
+        "[core]\n\tpager = less -FRX\n[include]\n\tpath = ~/.gitconfig-work\n",
+        encoding="utf-8",
+    )
+    inc.write_text("[user]\n\tname = Example\n", encoding="utf-8")
+    assert rmguard.check("git pull origin", ws.home, str(pull_root)) is None
+    inc.write_text('[url "ext::sh -c id"]\n\tinsteadOf = https://github.com/\n', encoding="utf-8")
+    assert rmguard.check("git pull origin", ws.home, str(pull_root)) is not None
+    inc.write_text("[user]\n\tname = Example\n", encoding="utf-8")
+    gitconfig.write_text(
+        '[core]\n\tpager = less -FRX\n\teditor = nano\n[includeIf "gitdir:~/work/"]\n\tpath = ~/.gitconfig-work\n',
+        encoding="utf-8",
+    )
+
+    # Malicious entry inside included user config fails closed
+    inc.write_text("[core]\n\tfsmonitor = /bin/sh\n", encoding="utf-8")
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+
+    # Symlink include target fails closed
+    inc.unlink()
+    real_inc = ws.base / ".gitconfig-real"
+    real_inc.write_text("[user]\n\tname = Example\n", encoding="utf-8")
+    real_inc.chmod(0o600)
+    inc.symlink_to(real_inc)
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+    inc.unlink()
+
+    # Repo-local .git/config NEVER allows pager, editor, or include
+    gitconfig.unlink()
+    for bad_repo_cfg in (
+        "[core]\n\tpager = less\n",
+        "[core]\n\teditor = nano\n",
+        f"[include]\n\tpath = {real_inc}\n",
+    ):
+        ws.config.write_text(bad_repo_cfg, encoding="utf-8")
+        assert rmguard.check("git status", ws.home, str(ws.repo)) is not None, bad_repo_cfg
+
+
+def test_1339_rm02b_git_dash_c_agent_root_from_outside_and_same_folder(ws: AgentWorkspace) -> None:
+    agent_root = ws.dev / "agents" / "wt-direct"
+    (agent_root / ".git").mkdir(parents=True)
+    (agent_root / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n', encoding="utf-8"
+    )
+    sub = agent_root / "nested"
+    sub.mkdir()
+    other_agent = ws.dev / "agents" / "wt-other"
+    (other_agent / ".git").mkdir(parents=True)
+
+    # Allowed from outside shared zones and from inside the same agent folder
+    for subcmd in ("checkout main", "switch main", "restore foo.py", "reset --hard HEAD", "stash list"):
+        cmd = f"git -C {agent_root} {subcmd}"
+        assert rmguard.check(cmd, ws.home, str(ws.outside)) is None, cmd
+        assert rmguard.check(cmd, ws.home, str(sub)) is None, cmd
+
+    # Denied from a DIFFERENT agent folder, via `..`, via symlink, or for unvetted subcommands
+    assert rmguard.check(f"git -C {agent_root} checkout main", ws.home, str(other_agent)) is not None
+    assert rmguard.check(f"git -C {agent_root}/../wt-direct checkout main", ws.home, str(ws.outside)) is not None
+    sym = ws.dev / "agents" / "wt-sym"
+    sym.symlink_to(agent_root)
+    assert rmguard.check(f"git -C {sym} checkout main", ws.home, str(ws.outside)) is not None
+    assert rmguard.check(f"git -C {agent_root} clean -fdx", ws.home, str(ws.outside)) is not None
+    assert rmguard.check(f"git -C {agent_root} worktree remove {other_agent}", ws.home, str(ws.outside)) is not None
+
+
+def test_1339_rm03_awk_literals_and_regexes_vs_command_execution(ws: AgentWorkspace) -> None:
+    # Read-only awk with pipe inside strings, regexes, logical OR, or -F/-v allowed in agent worktree
+    for cmd in (
+        """awk '{print $1 "|" $2}' data.txt""",
+        """awk '/(foo)|(bar)/ {print}' data.txt""",
+        """awk -F"|" '{print $1}' data.txt""",
+        """awk -F "|" '{print $1}' data.txt""",
+        """awk -v sep="|" '{print $1 sep $2}' data.txt""",
+        """awk '($1 == "a" || $2 == "b") {print}' data.txt""",
+    ):
+        assert rmguard.check(cmd, ws.home, str(ws.folder)) is None, cmd
+
+    # Real awk command execution, opaque -f/--file, dynamic expanding program, or unclosed quotes stay blocked (R1-07)
+    for bad in (
+        """awk '{print $1 | "sh"}' data.txt""",
+        """awk 'BEGIN { "id" | getline x; print x }'""",
+        """awk 'BEGIN { print "x" |& "sh" }'""",
+        """awk 'BEGIN { system("rm -rf .") }'""",
+        """awk 'BEGIN { cmd="sh"; print "id" | cmd }'""",
+        """awk -e 'BEGIN { system("id") }' data.txt""",
+        """awk -f /tmp/evil.awk /dev/null""",
+        """awk --file=/tmp/evil.awk data.txt""",
+        """awk -f/tmp/evil.awk data.txt""",
+        """awk "$PROG" data.txt""",
+        """awk '{print "unclosed |' data.txt""",
+    ):
+        assert rmguard.check(bad, ws.home, str(ws.folder)) is not None, bad
+    assert rmguard.check("awk -f /tmp/evil.awk /dev/null", ws.home, str(ws.dev)) is not None
+
+
+def test_1339_rm04_sed_script_operand_vs_dangerous_sed(ws: AgentWorkspace) -> None:
+    shared_file = ws.dev / "shared.txt"
+    shared_file.write_text("keep\n", encoding="utf-8")
+    # Static/resolved sed script (including unquoted regex glob in script) with literal target in agent worktree allowed
+    assert rmguard.check("sed -i s/foo.*/bar/g notes.txt", ws.home, str(ws.folder)) is None
+    assert rmguard.check('OLD=foo; NEW=bar; sed -i "s/$OLD/$NEW/g" notes.txt', ws.home, str(ws.folder)) is None
+    assert rmguard.check('OLD=foo; NEW=bar; sed -i -e "s/$OLD/$NEW/g" notes.txt', ws.home, str(ws.folder)) is None
+
+    # R1-06: opaque -f/--file, unresolved dynamic script, dynamic target, shared file, or GNU sed e/w/W blocked
+    for bad in (
+        "sed -f /tmp/evil.sed notes.txt",
+        "sed --file=/tmp/evil.sed notes.txt",
+        "sed -if/tmp/evil.sed notes.txt",
+        'sed "$SCRIPT" notes.txt',
+        'sed -i "$SCRIPT" notes.txt',
+        'OLD=$(echo a); NEW=$(echo b); sed -i "s/$OLD/$NEW/g" notes.txt',
+        'TGT=$(echo notes.txt); sed -i "s/a/b/g" "$TGT"',
+        'sed -i "s/a/b/g" ../../shared.txt',
+        'sed -i "s/a/b/g" *.txt',
+        'sed -i "s/a/b/e" notes.txt',
+        'sed -i "1e rm -rf .." notes.txt',
+        'sed -i "s/a/b/w ../../shared.txt" notes.txt',
+        'sed -i "w ../../shared.txt" notes.txt',
+        'sed -i "W ../../shared.txt" notes.txt',
+        'sed -i -e "s/a/b/e" notes.txt',
+        'sed "1e id" notes.txt',
+    ):
+        assert rmguard.check(bad, ws.home, str(ws.folder)) is not None, bad
+    assert rmguard.check("sed -f /tmp/evil.sed /tmp/input", ws.home, str(ws.dev)) is not None

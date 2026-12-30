@@ -141,7 +141,7 @@ def test_a_model_layer_cannot_override_the_harness_gate() -> None:
 
 TABLE = "| id | severity | disposition |\n| --- | --- | --- |\n"
 END = "COVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1\nNOT COVERED: none\nStop rule: S1\n"
-CLEAN = TABLE + END
+CLEAN = TABLE + "| None | - | - |\n" + END
 
 
 @pytest.mark.parametrize("rule", ["S1", "S2"])
@@ -349,16 +349,20 @@ def test_unrelated(command: str) -> None:
         "repos/o/r/commits?per_page=5 -X POST",
         "repos/o/r/commits?per_page=5 -X PATCH",
         "repos/o/r/commits?per_page=5 --method=DELETE",
-        "repos/o/r/commits?per_page=5 -X GET",
         "repos/o/r/commits?per_page=5 -f x=y",
         "repos/o/r/commits?per_page=5 -F x=y",
         "repos/o/r/commits?per_page=5 --field x=y",
         "repos/o/r/commits?per_page=5 --raw-field x=y",
         "repos/o/r/commits?per_page=5 --input body",
         "repos/o/r/commits?per_page=5 --jq $filter",
-        "repos/o/r/pulls?per_page=5",
+        "repos/o/r/commits?per_page=5 --jq=$filter",
         "repos/o/r/graphql?per_page=5",
         "repos/o/r/pulls?per_page=5 -X POST",
+        "repos/o/r/pulls?state=open*",
+        "repos/o/r/../pulls?state=open",
+        "repos/o/r/%2e%2e/pulls?state=open",
+        "repos/o/r/pulls?state=open --unknown-flag",
+        "repos/o/r/commits?a=1 repos/o/r/pulls?b=2",
         "graphql?per_page=5 --input body",
         "repos/o/r/commits?per_page=5 --jq createPullRequest",
     ],
@@ -1265,3 +1269,427 @@ def test_s1_refuses_open_medium_while_fixed_medium_and_s2_pass() -> None:
     assert gate.parse_daybreak_report(fixed_med)["open_findings"]["Medium"] == 0
     s2_med = open_med.replace("Stop rule: S1", "Stop rule: S2")
     assert gate.parse_daybreak_report(s2_med)["open_findings"]["Medium"] == 1
+
+
+# -- SAFO #1338: actionable diagnostics, Daybreak contract, and wrapper boundary -----------------------------------
+
+
+_PENGUIN_383_VERDICT_CLEAR = (
+    "Verdict: CLEAR\n"
+    "\n"
+    "I found no remaining Critical, High, or Medium security defects in the 12-file diff from "
+    "`3642316` to `cbb8963`. The GitHub comparison matches the supplied patch. The stated lint "
+    "and 512-test results were supplied as evidence; I could not rerun them because this "
+    "workspace has no local checkout.\n"
+)
+
+
+def test_1338_verdict_clear_reproducer_refused_with_actionable_code(repo: Path) -> None:
+    commit(repo, "app.py")
+    head = git(repo, "rev-parse", "HEAD")
+    report = repo.parent / "report"
+    report.write_text(_PENGUIN_383_VERDICT_CLEAR)
+    ledger = repo.parent / "ledger"
+    row = bounded.loads(ledger.read_bytes())
+    row["reviewed_commit"] = head
+    ledger.write_text(json.dumps(row))
+
+    with pytest.raises(gate.Refusal) as exc_info:
+        gate.parse_daybreak_report(_PENGUIN_383_VERDICT_CLEAR, state={"head_sha": head, "tree_hash": "0" * 40})
+    assert exc_info.value.reason_code == "unstructured_verdict_clear"
+    assert exc_info.value.line == 1
+
+    proc = cli("record", "--worktree", str(repo), "--report", str(report))
+    assert proc.returncode == 2
+    data = bounded.loads(proc.stdout)
+    assert data["cleared"] is False
+    assert data["reason_code"] == "unstructured_verdict_clear"
+    assert data["line"] == 1
+    assert "3642316" not in data["reason"]
+    assert "512-test" not in data["reason"]
+
+
+@pytest.mark.parametrize(
+    "report_text,expected_code,expected_line",
+    [
+        (_PENGUIN_383_VERDICT_CLEAR, "unstructured_verdict_clear", 1),
+        ("Reviewed-Commit: " + "a" * 40 + "\nVerdict: CLEAR\n", "unstructured_verdict_clear", 2),
+        ("```text\n" + CLEAN + "```\n", "fenced_report", 1),
+        ("~~~\n" + CLEAN + "~~~\n", "fenced_report", 1),
+        ("Pre-table prose intro.\n" + CLEAN, "prose_outside_table", 1),
+        (TABLE + "\nStray commentary.\n" + END, "prose_outside_table", 4),
+        (CLEAN + "\nTrailing prose.\n", "prose_outside_table", 8),
+        (END, "missing_findings_table", 1),
+        ("Reviewed-Commit: " + "a" * 40 + "\nFRAMEWORKS_COVERED: CIA\n", "missing_findings_table", None),
+        ("Reviewed-Commit: " + "a" * 40 + "\n" + TABLE + END, "empty_findings_table", None),
+        (CLEAN, "missing_reviewed_commit", None),
+        ("Reviewed-Commit: " + "a" * 39 + "\n" + CLEAN, "malformed_binding", 1),
+        ("Reviewed-Commit: " + "a" * 40 + "\nReviewed-Commit: " + "a" * 40 + "\n" + CLEAN, "repeated_binding", 2),
+        ("Reviewed-Commit: " + "b" * 40 + "\n" + CLEAN, "binding_mismatch", 1),
+        ("  FRAMEWORKS_COVERED: CIA\n" + CLEAN, "malformed_frameworks_line", 1),
+        ("**FRAMEWORKS_COVERED:** CIA\n" + CLEAN, "malformed_frameworks_line", 1),
+        (
+            "Reviewed-Commit: " + "a" * 40 + "\n" + TABLE + "None\nCOVERED: F1\nNOT COVERED: none\nStop rule: S1\n",
+            "missing_class_coverage",
+            5,
+        ),
+        (
+            "Reviewed-Commit: "
+            + "a" * 40
+            + "\n"
+            + TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (X1 not assessed)\n"
+            + "NOT COVERED: none\nStop rule: S1\n",
+            "incomplete_class_coverage",
+            5,
+        ),
+        (
+            "Reviewed-Commit: "
+            + "a" * 40
+            + "\n"
+            + TABLE
+            + "None\nCOVERED: F1 F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1\n"
+            + "NOT COVERED: none\nStop rule: S1\n",
+            "duplicate_class_coverage",
+            5,
+        ),
+        (
+            "Reviewed-Commit: "
+            + "a" * 40
+            + "\n"
+            + TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1\nStop rule: S1\n",
+            "missing_not_covered",
+            None,
+        ),
+        (
+            "Reviewed-Commit: "
+            + "a" * 40
+            + "\n"
+            + TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1\nNOT COVERED: none\n",
+            "missing_stop_rule",
+            None,
+        ),
+        (
+            "Reviewed-Commit: " + "a" * 40 + "\n" + CLEAN.replace("Stop rule: S1", "Stop rule: S3"),
+            "ineligible_stop_rule",
+            None,
+        ),
+        (
+            "Reviewed-Commit: " + "a" * 40 + "\n" + CLEAN.replace("NOT COVERED: none", "NOT COVERED: auth.py"),
+            "uncovered_scope",
+            None,
+        ),
+        (
+            "Reviewed-Commit: " + "a" * 40 + "\n" + TABLE + "| f1 | High | FIX |\n" + END,
+            "open_blocking_findings",
+            None,
+        ),
+        ("Reviewed-Commit: " + "a" * 40 + "\n| id | note |\n| --- | --- |\n" + END, "invalid_findings_header", 2),
+        (
+            "Reviewed-Commit: " + "a" * 40 + "\n| id | severity | disposition |\n| f1 | Low | open |\n" + END,
+            "missing_table_separator",
+            3,
+        ),
+        (
+            "Reviewed-Commit: " + "a" * 40 + "\n" + TABLE + "| f1 | Low |\n" + END,
+            "malformed_findings_row",
+            4,
+        ),
+        (
+            "Reviewed-Commit: " + "a" * 40 + "\n" + TABLE + "| f1 | Bogus | FIX |\n" + END,
+            "unknown_severity",
+            4,
+        ),
+        (
+            "Reviewed-Commit: " + "a" * 40 + "\n" + CLEAN + "Stop rule: S1\n",
+            "repeated_report_field",
+            8,
+        ),
+        (
+            "Reviewed-Commit: " + "a" * 40 + "\n" + CLEAN + "| f1 | Low | open |\n",
+            "unexpected_table_after_coverage",
+            8,
+        ),
+    ],
+)
+def test_1338_diagnostic_reason_codes_and_lines(
+    report_text: str, expected_code: str, expected_line: int | None
+) -> None:
+    state = {"head_sha": "a" * 40, "tree_hash": "c" * 40}
+    with pytest.raises(gate.Refusal) as exc_info:
+        gate.parse_daybreak_report(report_text, state=state)
+    assert exc_info.value.reason_code == expected_code
+    assert exc_info.value.line == expected_line
+
+
+def test_1338_diagnostic_never_echoes_secret_or_raw_report_text(repo: Path) -> None:
+    commit(repo, "app.py")
+    head = git(repo, "rev-parse", "HEAD")
+    sentinel = "CANARY_SECRET_MARKER_987654"
+    report = repo.parent / "report"
+    report.write_text(f"Reviewed-Commit: {head}\nFRAMEWORKS_COVERED: CIA\n{sentinel}\n" + CLEAN)
+    ledger = repo.parent / "ledger"
+    row = bounded.loads(ledger.read_bytes())
+    row["reviewed_commit"] = head
+    ledger.write_text(json.dumps(row))
+    proc = cli("record", "--worktree", str(repo), "--report", str(report))
+    assert proc.returncode == 2
+    data = bounded.loads(proc.stdout)
+    assert data["reason_code"] == "prose_outside_table"
+    assert data["line"] == 3
+    assert sentinel not in proc.stdout
+    assert sentinel not in proc.stderr
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "**Reviewed-Commit:** `{head}`\nFRAMEWORKS_COVERED: CIA\n\n## Findings\n"
+        + TABLE
+        + "| No findings. | - | - |\n\n---\n## Coverage\n"
+        + END,
+        "**Reviewed-Commit**: {head}\nFRAMEWORKS_COVERED: CIA\n### Review Results\n" + TABLE + "None.\n" + END,
+        "Reviewed-Commit: `{head}`\nFRAMEWORKS_COVERED: CIA\n## Security Review\n---\n"
+        + TABLE
+        + "| None | - | - |\n### Review Coverage\n"
+        + "COVERED: F1 (CLEAR), S1: CLEAR, O1, L1, P1 (FOUND), B1, E1, K1, T1, D1, G1 (N/A), X1: CLEAR\n"
+        + "NOT COVERED: none\nStop rule: S1\n",
+    ],
+)
+def test_1338_benign_structural_wrappers_accepted(repo: Path, wrapper: str) -> None:
+    commit(repo, "app.py")
+    head = git(repo, "rev-parse", "HEAD")
+    report = repo.parent / "report"
+    report.write_text(wrapper.format(head=head))
+    ledger = repo.parent / "ledger"
+    row = bounded.loads(ledger.read_bytes())
+    row["reviewed_commit"] = head
+    ledger.write_text(json.dumps(row))
+    receipt = gate.record_receipt(repo, report)
+    assert receipt["stop_rule"] == "S1"
+    assert sum(receipt["open_findings"].values()) == 0
+    assert decision(repo) == "allow"
+
+
+@pytest.mark.parametrize(
+    "hostile",
+    [
+        "Verdict: CLEAR\n\nNo Critical or High, but command injection remains in app.py:42.\n",
+        "Verdict: CLEAR\n\nI could not review 8 files because of a cutoff.\n",
+        "Verdict: CLEAR\n\nRefused due to policy filter.\n",
+        "Verdict: CLEAR\n\nHigh: authentication bypass.\n",
+        "## Findings: 1 High auth bypass\n" + CLEAN,
+        "## Coverage (skipped F1)\n" + CLEAN,
+        "## Critical issue\n" + CLEAN,
+        "| id | severity | disposition |\n---\n| --- | --- | --- |\n" + END,
+        TABLE + "---\n| f1 | High | FIX |\n" + END,
+        TABLE + "## Coverage\n| f1 | High | FIX |\n" + END,
+        CLEAN + "## Coverage\n",
+        CLEAN + "---\n",
+        "**Reviewed-Commit:** `" + "a" * 40 + "\n" + CLEAN,
+        TABLE + END,
+        (
+            TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (X1 was not reviewed)\n"
+            + "NOT COVERED: none\nStop rule: S1\n"
+        ),
+        (
+            TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (X1 not assessed)\n"
+            + "NOT COVERED: none\nStop rule: S1\n"
+        ),
+        (
+            TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (X1 excluded)\n"
+            + "NOT COVERED: none\nStop rule: S1\n"
+        ),
+        (
+            TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (X1 untouched)\n"
+            + "NOT COVERED: none\nStop rule: S1\n"
+        ),
+        (
+            TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1; free-form prose\n"
+            + "NOT COVERED: none\nStop rule: S1\n"
+        ),
+        TABLE + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (skipped S1)\nNOT COVERED: none\nStop rule: S1\n",
+        TABLE
+        + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (partial review)\nNOT COVERED: none\nStop rule: S1\n",
+    ],
+)
+def test_1338_adversarial_wrapper_and_verdict_bypasses_refused(hostile: str) -> None:
+    with pytest.raises(gate.Refusal):
+        gate.parse_daybreak_report(hostile)
+
+
+def test_1338_framework_prompt_and_codexrun_contract(repo: Path) -> None:
+    from safo import codexrun
+
+    commit(repo, "app.py")
+    head = git(repo, "rev-parse", "HEAD")
+    prompt_data = gate.framework_prompt(repo)
+    assert f"Reviewed-Commit: {head}" in prompt_data["prompt"]
+    assert "SAFO REVIEW GATE OUTPUT CONTRACT" in prompt_data["prompt"]
+    assert "Verdict: CLEAR" in prompt_data["prompt"]
+    assert "COVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1" in prompt_data["prompt"]
+
+    raw = (
+        b"issue: ChiefGyk3D/scrum-around-and-find-out#1338\n"
+        b"local-llm: n/a - code\n"
+        b"Review diff mentioning SAFO REVIEW GATE OUTPUT CONTRACT.\n"
+    )
+    original = codexrun.Prompt(raw, "0" * 64)
+    framed = codexrun.append_review_gate_contract(original, head)
+    assert framed.data.startswith(raw)
+    assert f"\nReviewed-Commit: {head}\n".encode() in framed.data
+    assert b"\nFRAMEWORKS_COVERED: " in framed.data
+    assert b"Line 1: Reviewed-Commit:" not in framed.data
+    assert b"Line 2 " not in framed.data
+    assert b"Verdict: CLEAR" in framed.data
+    assert framed.sha256 != original.sha256
+    assert codexrun.append_review_gate_contract(framed, head) == framed
+    with pytest.raises(codexrun.CodexRunError, match="40 lowercase"):
+        codexrun.append_review_gate_contract(original, "ABCD")
+    oversized = codexrun.Prompt(b"x" * codexrun.MAX_PROMPT_BYTES, "0" * 64)
+    with pytest.raises(codexrun.CodexRunError, match="exceeds"):
+        codexrun.append_review_gate_contract(oversized, head)
+
+
+# -- SAFO #1339 Batch A: review_gate.py RG-01..RG-03 ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # RG-01: read-only gh api query-string GETs
+        "gh api repos/owner/repo/releases?per_page=5 --jq='.[0].tag_name'",
+        "gh api repos/owner/repo/releases?per_page=5 --paginate --jq '.[].tag_name'",
+        "gh api --jq '.[0].tag_name' repos/owner/repo/releases?per_page=5",
+        "gh api -H 'Accept: application/vnd.github+json' repos/owner/repo/releases?per_page=5",
+        "gh api repos/owner/repo/pulls?state=open --jq '.[].number'",
+        "gh api repos/o/r/pulls?per_page=5",
+        "gh api users/octocat/repos?per_page=5",
+        "gh api -X GET repos/o/r/commits?per_page=5",
+        "gh api --method=GET repos/o/r/commits?per_page=5",
+        "gh api repos/o/r/commits?per_page=5 -X GET",
+        "timeout 10 gh api repos/owner/repo/pulls?state=open --jq='.[].number'",
+        # RG-02: read-only GraphQL queries and non-creating /pulls/<N> endpoints
+        'gh api graphql -f query=\'query { repository(owner:"o", name:"r") { pullRequest(number:1) { state } } }\'',
+        (
+            "gh api graphql -F owner=o -F name=r "
+            "-f query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { name } }'"
+        ),
+        "gh api graphql -f query='{ viewer { login } }'",
+        "gh api graphql -f 'query=# read-only\nquery { viewer { login } }'",
+        "gh api graphql --paginate -f query='query($endCursor: String) { viewer { login } }'",
+        "gh api repos/owner/repo/pulls/123/comments -f body='Fixed in commit abc'",
+        "gh api repos/owner/repo/pulls/123/comments/456/replies -f body='Fixed'",
+        "gh api repos/owner/repo/pulls/123/reviews -f event=COMMENT -f body='LGTM'",
+        "gh api repos/owner/repo/pulls/123/requested_reviewers -f 'reviewers[]=alice'",
+        "gh api -X PATCH repos/owner/repo/pulls/123 -f state=closed",
+        "gh api --method=PATCH repos/owner/repo/pulls/123 -f title='Updated'",
+        "gh api -X GET repos/owner/repo/pulls -f state=open",
+        "bash -c \"gh api graphql -f query='query { viewer { login } }'\"",
+        "timeout 10 gh api repos/owner/repo/pulls/123/comments -f body='Fixed'",
+    ],
+)
+def test_1339_rg01_rg02_readonly_and_noncreating_api_allowed(command: str) -> None:
+    assert gate.evaluate_hook_event(event(Path("/missing"), command)) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # RG-02 hostile GraphQL and REST bypasses
+        "gh api graphql -f query='mutation { createPullRequest(input: {}) { pullRequest { url } } }'",
+        (
+            "gh api graphql -f "
+            "query='query { viewer { login } } mutation { createPullRequest(input: {}) { clientMutationId } }'"
+        ),
+        "gh api graphql -f query='query { viewer { login } }' -f query='mutation { x }'",
+        "gh api graphql -f query='subscription { x }'",
+        "gh api graphql -f query='query { viewer { login } }' -F vars=@file.json",
+        "gh api graphql -F query=@-",
+        'gh api graphql -f query="$Q"',
+        "gh api graphql -f query='query { viewer { login } }' --input body.json",
+        "gh api graphql -f query='query { viewer { login } }' -X DELETE",
+        "bash -c \"gh api graphql -f query='mutation { createPullRequest(input: {}) { clientMutationId } }'\"",
+        "bash -c 'gh api -X POST repos/owner/repo/pulls'",
+        "gh api repos/owner/repo/pulls/123/../../pulls -f title=hi",
+        "gh api repos/owner/repo/pulls/123/%2e%2e/pulls -f title=hi",
+        "gh api repos/owner/repo/pulls/123 -X POST",
+        "gh api repos/owner/repo/pulls/123 -f state=closed",
+        "gh api repos/owner/repo/pulls/ -X POST",
+        "gh api repos/owner/repo/pulls/123/comments --input payload.json",
+        "gh api repos/owner/repo/pulls/$NUM/comments -f body=hi",
+        "gh api -iXPOST repos/owner/repo/pulls",
+        # Round 1 Daybreak RG-01 + IND-01 + IND-02 regressions
+        "gh api repos/o/r/%70ulls -f title=hi -f head=h -f base=main",
+        "gh api repos/o/r/%2570ulls -f title=hi -f head=h -f base=main",
+        "gh api %67raphql -f query='mutation { createPullRequest(input: {}) { clientMutationId } }'",
+        "gh api repos/o/r/issues/..%2fpulls -f title=hi",
+        'ruby -e \'exec "gh", "api", "repos/o/r/%70ulls", "-f", "title=hi"\'',
+        "BASH_ENV=/tmp/p.sh bash -c 'gh api graphql -f query=\"query { viewer { login } }\"'",
+        "ENV=/tmp/p.sh sh -c 'gh api graphql -f query=\"query { viewer { login } }\"'",
+        "PATH=/tmp/evil bash -c 'gh api graphql -f query=\"query { viewer { login } }\"'",
+        "bash --rcfile /tmp/p.sh -i -c 'gh api graphql -f query=\"query { viewer { login } }\"'",
+        "bash -c 'gh api graphql -f query=\"query { viewer { login } }\"' _ extra_arg",
+        "gh api 'graphql?query=mutation{mergePullRequest(input:{}){clientMutationId}}'",
+        "gh api 'graphql?query=query{viewer{login}}'",
+        "gh api %67raphql",
+        "gh api repos/o/r/../graphql",
+    ],
+)
+def test_1339_rg02_hostile_api_bypasses_denied(command: str) -> None:
+    assert decision(Path("/missing"), command) == "deny"
+
+
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        "gh pr create --title 'Fix bug' --body 'Fixes #123' 2>&1",
+        "gh pr create --title 'Fix bug' --body-file - <<'EOF'\nFixes #123\nEOF",
+        "gh pr create --title 'Fix bug' -F - <<'EOF'\nFixes #123\nEOF",
+        "gh pr create --title 'Fix bug' --body-file=- <<'EOF'\nFixes #123\nEOF",
+        "gh pr create --title 'Fix bug' --body-file - <<-'EOF'\n\tFixes #123\n\tEOF",
+        "gh pr create --title 'Fix bug' --body-file - <<'EOF' 2>&1\nFixes #123\nEOF",
+        "gh pr create --title 'Fix bug' --body-file - 2>&1 <<'EOF'\nFixes #123\nEOF",
+        "cd '{repo}' && gh pr create --title 'Fix bug' --body-file - <<'EOF'\nFixes #123\nEOF",
+        "gh pr create --title 'Fix bug' --body-file - <<'EOF'\nMentions GH_REPO=foo safely\nEOF\n",
+    ],
+)
+def test_1339_rg03_pr_create_heredoc_and_stderr_merge_gated_then_allowed(repo: Path, command_template: str) -> None:
+    commit(repo, "app.py")
+    bind_report(repo)
+    command = command_template.format(repo=repo)
+    cwd = repo.parent if command.startswith("cd ") else repo
+    assert decision(cwd, command) == "deny"
+    gate.record_receipt(repo, repo.parent / "report")
+    assert decision(cwd, command) == "allow"
+
+
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        "gh pr create --title 'Fix' --body-file - <<EOF\n$(id)\nEOF",
+        "gh pr create --title 'Fix' --body-file - <<EOF\nFixes #123\nEOF",
+        "gh pr create --title 'Fix' --body-file - <<'EOF'\nFixes #123\nEOF\necho pwned",
+        "gh pr create --title 'Fix' --body-file - <<'EOF' && true\nFixes #123\nEOF",
+        "gh pr create --title 'Fix' --body-file - <<'EOF' | cat\nFixes #123\nEOF",
+        "gh pr create --title 'Fix' --body 'hi' > /tmp/out",
+        "gh pr create --title 'Fix' --body 'hi' 2>/dev/null",
+        "gh pr create --title 'Fix' --body 'hi' <<'EOF'\nFixes #123\nEOF",
+        "gh pr create --title -F --body - <<'EOF'\nFixes #123\nEOF",
+        "gh pr create --title 'Fix' --body-file - <<'A' <<'B'\nx\nA\ny\nB",
+        "cd '{repo}' <<'EOF'\nx\nEOF\ngh pr create",
+        "gh pr create --title 'Fix' --body-file - <<'EOF'\nFixes #123\nEOF ",
+    ],
+)
+def test_1339_rg03_hostile_heredoc_and_redirect_bypasses_denied(repo: Path, command_template: str) -> None:
+    recorded(repo)
+    command = command_template.format(repo=repo)
+    cwd = repo.parent if command.startswith("cd ") else repo
+    assert decision(cwd, command) == "deny"

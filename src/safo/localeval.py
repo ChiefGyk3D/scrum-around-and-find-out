@@ -1231,8 +1231,45 @@ def run_all(
     return runs
 
 
+def _dispatch_eval_loop_subcommand(raw_argv: Sequence[str]) -> int | None:
+    if not raw_argv:
+        return None
+    cmd, rest = raw_argv[0], list(raw_argv[1:])
+    if cmd in ("trajectory", "promote", "review"):
+        from safo import eval_loop
+
+        return eval_loop.main([cmd, *rest])
+    if cmd == "replay":
+        from safo import replay_gate
+
+        return replay_gate.main(rest)
+    if cmd == "redteam":
+        from safo import redteam
+
+        return redteam.main(rest)
+    if cmd == "diff-pack":
+        from safo import diff_pack
+
+        return diff_pack.main(rest)
+    if cmd == "handoff":
+        from safo import handoff_envelope
+
+        return handoff_envelope.main(rest)
+    return None
+
+
 def entry(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="safo-eval", description="Evaluate the local LLM and derive a routing table.")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    delegated = _dispatch_eval_loop_subcommand(raw_argv)
+    if delegated is not None:
+        return delegated
+    ap = argparse.ArgumentParser(
+        prog="safo-eval",
+        description=(
+            "Evaluate the local LLM and derive a routing table. Additional closed-loop subcommands: "
+            "trajectory, promote, review, replay, redteam, diff-pack, handoff."
+        ),
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--models", required=True)

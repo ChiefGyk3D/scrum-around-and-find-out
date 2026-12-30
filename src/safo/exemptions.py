@@ -18,18 +18,21 @@ logged. No message made here carries a value from the file, only fixed words and
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import datetime as dt
 import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import re
 import secrets
 import shlex
 import stat
 import sys
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -1387,7 +1390,325 @@ def _find_exec_subcommands(args: list[tuple[str, bool]]) -> list[list[tuple[str,
     return subcommands
 
 
-def _command_mutates_exemptions(words: list[tuple[str, bool]], has_mutation_hint: bool, depth: int = 0) -> bool:
+_SAFE_PYTHON_MODULES = frozenset({"py_compile", "json.tool", "compileall"})
+_PY_SAFE_BOOL_FLAGS = frozenset("IPBEOqSsu")
+_SHELL_SYNTAX_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_ANY_DIR_CHANGE_WORD = re.compile(r"(?<![\w.-])(?:cd|pushd|popd)(?![\w-])")
+_ENV_CHDIR_FLAG = re.compile(r"(?:^|\s)(?:-C|--chdir(?:=|\s))")
+_PY_ENV_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])PYTHON[A-Za-z0-9_]*(?![A-Za-z0-9_])")
+_LD_ENV_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])LD_[A-Za-z0-9_]*(?![A-Za-z0-9_])")
+_PATH_ENV_ASSIGN_RE = re.compile(r"(?<![A-Za-z0-9_])PATH=")
+_STDLIB_SHADOW_NAMES = sys.stdlib_module_names | frozenset({"sitecustomize", "usercustomize"})
+_UNTRUSTED_PATH_TMP_ROOTS = ("/tmp", "/var/tmp")  # noqa: S108 - static denylist for PATH verification only
+_UNTRUSTED_PATH_TMP_PREFIXES = tuple(root + "/" for root in _UNTRUSTED_PATH_TMP_ROOTS)
+# Strictly value-validated non-executing ambient PYTHON* vars (CI/container defaults and image metadata).
+_AMBIENT_PYTHON_SAFE_ENV: dict[str, re.Pattern[str]] = {
+    "PYTHONDONTWRITEBYTECODE": re.compile(r"^[01]$"),
+    "PYTHONUNBUFFERED": re.compile(r"^[01]$"),
+    "PYTHONUTF8": re.compile(r"^[01]$"),
+    "PYTHON_VERSION": re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:[a-z0-9.-]{0,16})?$"),
+    "PYTHON_SHA256": re.compile(r"^[0-9a-f]{64}$"),
+}
+
+
+def _path_untrusted(path: str, cwd_real: str | None) -> bool:
+    return (
+        path in _UNTRUSTED_PATH_TMP_ROOTS
+        or path.startswith(_UNTRUSTED_PATH_TMP_PREFIXES)
+        or (cwd_real is not None and (path == cwd_real or path.startswith(cwd_real.rstrip("/") + "/")))
+    )
+
+
+def _verify_trusted_node(
+    path: str,
+    *,
+    expect_dir: bool,
+    allowed_uids: frozenset[int],
+    cwd_real: str | None = None,
+    allow_missing_dir: bool = False,
+    max_hops: int = 8,
+) -> tuple[str, bool] | None:
+    """Iteratively walk every component from `/` down to `path` via `lstat`, matching kernel symlink resolution
+    without `normpath`. Rejects `/tmp`/`/var/tmp`, `cwd_real`, untrusted owners, and any group/world-writable
+    directory or binary (`0o022`, including sticky `01777` directories)."""
+    if not path or "\x00" in path or not path.startswith("/") or path.startswith("//"):
+        return None
+    trimmed = path[:-1] if len(path) > 1 and path.endswith("/") else path
+    initial_parts = [] if trimmed == "/" else trimmed[1:].split("/")
+    if any(part in ("", ".", "..") for part in initial_parts) or _path_untrusted(trimmed, cwd_real):
+        return None
+    try:
+        root_st = os.lstat("/")
+    except OSError:
+        return None
+    if not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid not in allowed_uids or (root_st.st_mode & 0o022):
+        return None
+    cur = "/"
+    pending: deque[str] = deque(initial_parts)
+    hops = max_hops
+    steps = 0
+    while pending:
+        steps += 1
+        if steps > 256:
+            return None
+        part = pending.popleft()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = posixpath.dirname(cur)
+            if _path_untrusted(cur, cwd_real):
+                return None
+            continue
+        nxt = "/" + part if cur == "/" else f"{cur}/{part}"
+        if _path_untrusted(nxt, cwd_real):
+            return None
+        try:
+            st = os.lstat(nxt)
+        except FileNotFoundError:
+            if not (expect_dir and allow_missing_dir) or any(rem in ("", ".", "..") for rem in pending):
+                return None
+            missing = nxt if not pending else posixpath.join(nxt, *pending)
+            return None if _path_untrusted(missing, cwd_real) else (missing, False)
+        except OSError:
+            return None
+        if st.st_uid not in allowed_uids:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            if hops <= 0:
+                return None
+            hops -= 1
+            try:
+                target = os.readlink(nxt)
+            except OSError:
+                return None
+            if not target or "\x00" in target:
+                return None
+            if target.startswith("/"):
+                cur = "/"
+            for tp in reversed([p for p in target.split("/") if p]):
+                pending.appendleft(tp)
+            continue
+        if not pending and not expect_dir:
+            if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022) or not (st.st_mode & 0o111):
+                return None
+            return nxt, True
+        if not stat.S_ISDIR(st.st_mode) or (st.st_mode & 0o022):
+            return None
+        cur = nxt
+    return (cur, True) if expect_dir else None
+
+
+def _safe_ambient_path(cmd: str, *, cwd: str | None = None) -> bool:
+    """True only when `cmd` is a bare command name (no `/`), every ambient `PATH` directory and ancestor up to the
+    resolved binary is owned by root or current user with no group/world write (`0o022`), outside `/tmp`/`/var/tmp`/
+    `cwd`, and `cmd` actually resolves to a trusted regular executable in `PATH`."""
+    if not cmd or "/" in cmd or "\x00" in cmd or cmd in (".", ".."):
+        return False
+    raw_path = os.environ.get("PATH")
+    if not raw_path:
+        return False
+    allowed_uids = frozenset({0, os.geteuid()})
+    cwd_real: str | None = None
+    if isinstance(cwd, str) and cwd and "\x00" not in cwd and os.path.isabs(cwd):
+        try:
+            cwd_real = os.path.realpath(cwd)
+        except OSError:
+            return False
+    for entry in raw_path.split(os.pathsep):
+        inspected = _verify_trusted_node(
+            entry, expect_dir=True, allowed_uids=allowed_uids, cwd_real=cwd_real, allow_missing_dir=True
+        )
+        if inspected is None:
+            return False
+        resolved_dir, exists = inspected
+        if not exists:
+            continue
+        candidate = os.path.join(resolved_dir, cmd)
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return (
+            _verify_trusted_node(candidate, expect_dir=False, allowed_uids=allowed_uids, cwd_real=cwd_real) is not None
+        )
+    return False
+
+
+def _has_cwd_module_shadow(cwd: str | None, top_modules: set[str]) -> bool:
+    """True (fail closed) when `cwd` is missing/unreadable or contains a file/dir/extension shadowing any stdlib
+    module (direct or transitive), `sitecustomize`/`usercustomize`, or any name in `top_modules`."""
+    if not isinstance(cwd, str) or not cwd or "\x00" in cwd or not os.path.isabs(cwd):
+        return True
+    targets = _STDLIB_SHADOW_NAMES | top_modules
+    try:
+        with os.scandir(cwd) as entries:
+            for entry in entries:
+                name = entry.name
+                if name in targets:
+                    return True
+                if name.endswith((".py", ".pyc", ".pyo")) and name.rsplit(".", 1)[0] in targets:
+                    return True
+                if name.endswith(".so") and name.split(".", 1)[0] in targets:
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+def _ambient_python_env_unsafe() -> bool:
+    """True when any non-empty `PYTHON*` env var (other than strictly formatted non-executing runtime/image vars)
+    is set."""
+    for k, v in os.environ.items():
+        if not v or not k.startswith("PYTHON"):
+            continue
+        meta_re = _AMBIENT_PYTHON_SAFE_ENV.get(k)
+        if meta_re is not None and meta_re.fullmatch(v) is not None:
+            continue
+        return True
+    return False
+
+
+def _python_env_unsafe(raw_command: str, *, isolated: bool) -> bool:
+    """True when any `LD_*` env var (always), any `PATH=` override (always), any `PYTHON*` env var (unless `-I`),
+    or an `env` wrapper (unless `-I`) is present in `os.environ`, raw/dequoted command text, or parsed unquoted
+    shell tokens."""
+    if any(k.startswith("LD_") and v for k, v in os.environ.items()):
+        return True
+    loose = _loose_command(raw_command)
+    if (
+        _LD_ENV_NAME_RE.search(raw_command) is not None
+        or _LD_ENV_NAME_RE.search(loose) is not None
+        or _PATH_ENV_ASSIGN_RE.search(raw_command) is not None
+        or _PATH_ENV_ASSIGN_RE.search(loose) is not None
+    ):
+        return True
+    if not isolated:
+        if _ambient_python_env_unsafe():
+            return True
+        if _PY_ENV_NAME_RE.search(raw_command) is not None or _PY_ENV_NAME_RE.search(loose) is not None:
+            return True
+    commands = _split_shell_commands(raw_command)
+    if commands is None:
+        return True
+    for stmt in commands:
+        for word, _ in stmt:
+            if _LD_ENV_NAME_RE.search(word) is not None or _PATH_ENV_ASSIGN_RE.search(word) is not None:
+                return True
+            if not isolated and (_PY_ENV_NAME_RE.search(word) is not None or os.path.basename(word) == "env"):
+                return True
+    return False
+
+
+def _command_has_dir_change(raw_command: str) -> bool:
+    """True (fail closed) when raw/dequoted command text or parsed unquoted shell tokens contain a directory change
+    (`cd`/`pushd`/`popd`), `env`, or `-C`/`--chdir` flag (including quote-spliced spellings like `env -''C`)."""
+    loose = _loose_command(raw_command)
+    for text in (raw_command, loose):
+        if _ANY_DIR_CHANGE_WORD.search(text) is not None or _ENV_CHDIR_FLAG.search(text) is not None:
+            return True
+    commands = _split_shell_commands(raw_command)
+    if commands is None:
+        return True
+    for stmt in commands:
+        for word, _ in stmt:
+            if os.path.basename(word) in ("cd", "pushd", "popd", "env"):
+                return True
+            if word in ("-C", "--chdir") or word.startswith(("-C", "--chdir=")):
+                return True
+    return False
+
+
+def _python_safe_module_args(args: list[tuple[str, bool]], *, raw_command: str = "", cwd: str | None = None) -> bool:
+    """True when `python*` invokes one static non-executing stdlib module via `-m <mod>` with only closed boolean
+    startup flags (no `-W`, `-X`, `-c`, or long options), no `PYTHON*`/`LD_*` env overrides, and (unless `-I`/`-P`)
+    no directory change or local CWD module shadow."""
+    idx = 0
+    isolated = False
+    safe_path = False
+    mod: str | None = None
+    while idx < len(args):
+        w, dyn = args[idx]
+        if dyn:
+            return False
+        if w == "-m":
+            if idx + 1 < len(args) and not args[idx + 1][1] and args[idx + 1][0] in _SAFE_PYTHON_MODULES:
+                mod = args[idx + 1][0]
+                break
+            return False
+        if not w.startswith("-") or w.startswith("--") or len(w) < 2:
+            return False
+        flags = w[1:]
+        if "m" in flags:
+            m_pos = flags.find("m")
+            prefix = flags[:m_pos]
+            candidate = flags[m_pos + 1 :]
+            if any(ch not in _PY_SAFE_BOOL_FLAGS for ch in prefix) or candidate not in _SAFE_PYTHON_MODULES:
+                return False
+            isolated = isolated or ("I" in prefix)
+            safe_path = safe_path or ("P" in prefix)
+            mod = candidate
+            break
+        if any(ch not in _PY_SAFE_BOOL_FLAGS for ch in flags):
+            return False
+        isolated = isolated or ("I" in flags)
+        safe_path = safe_path or ("P" in flags)
+        idx += 1
+    if mod is None:
+        return False
+    if _python_env_unsafe(raw_command, isolated=isolated):
+        return False
+    if not (isolated or safe_path):
+        if _command_has_dir_change(raw_command):
+            return False
+        top_mod = mod.split(".")[0]
+        if _has_cwd_module_shadow(cwd, {top_mod}):
+            return False
+    return True
+
+
+def _shell_syntax_check_only(args: list[tuple[str, bool]]) -> bool:
+    """True when a POSIX shell invocation is strictly `-n`/`--noexec` syntax checking on literal script files."""
+    if not args or any(dyn for _, dyn in args):
+        return False
+    saw_noexec = False
+    operands: list[str] = []
+    after_dd = False
+    for w, _ in args:
+        if not after_dd and w == "--":
+            after_dd = True
+            continue
+        if not after_dd and w.startswith("--"):
+            if w == "--noexec":
+                saw_noexec = True
+                continue
+            return False
+        if not after_dd and w.startswith("+"):
+            return False
+        if not after_dd and w.startswith("-") and len(w) > 1:
+            flags = w[1:]
+            if any(ch not in "nxvue" for ch in flags):
+                return False
+            if "n" in flags:
+                saw_noexec = True
+            continue
+        operands.append(w)
+    return (
+        saw_noexec
+        and bool(operands)
+        and all(op not in ("-", "/dev/stdin", "/proc/self/fd/0", "/dev/fd/0") for op in operands)
+    )
+
+
+def _command_mutates_exemptions(
+    words: list[tuple[str, bool]],
+    has_mutation_hint: bool,
+    depth: int = 0,
+    *,
+    raw_command: str = "",
+    cwd: str | None = None,
+) -> bool:
     """True when one parsed shell statement (or a nested `find -exec` / `xargs` utility) mutates exemptions."""
     if depth > 4:
         return True
@@ -1471,21 +1792,32 @@ def _command_mutates_exemptions(words: list[tuple[str, bool]], has_mutation_hint
     base = os.path.basename(cmd_word)
     if base == "find":
         return any(
-            _command_mutates_exemptions(sub, has_mutation_hint, depth + 1) for sub in _find_exec_subcommands(args)
+            _command_mutates_exemptions(sub, has_mutation_hint, depth + 1, raw_command=raw_command, cwd=cwd)
+            for sub in _find_exec_subcommands(args)
         )
     if base == "xargs":
         util = _xargs_utility_words(args)
         if util is None:
             return has_mutation_hint or any(dyn for _, dyn in args)
         # Stdin appends extra runtime arguments to the utility `xargs` invokes, so mark an extra dynamic arg.
-        return _command_mutates_exemptions([*util, ("$XARGS", True)], has_mutation_hint, depth + 1)
+        return _command_mutates_exemptions(
+            [*util, ("$XARGS", True)], has_mutation_hint, depth + 1, raw_command=raw_command, cwd=cwd
+        )
     if base in _INDIRECT_COMMANDS:
+        if base in _SHELL_SYNTAX_BINS and _shell_syntax_check_only(args):
+            return False
         return has_mutation_hint or any(
             dyn or os.path.basename(w) == "safo" or _PYTHON_BIN.fullmatch(os.path.basename(w)) for w, dyn in args
         )
     if base == "safo":
         return _has_exempt_mutation_args(args)
     if _PYTHON_BIN.fullmatch(base):
+        if (
+            cmd_word == base
+            and _safe_ambient_path(base, cwd=cwd)
+            and _python_safe_module_args(args, raw_command=raw_command, cwd=cwd)
+        ):
+            return False
         if any(dyn for _, dyn in args):
             return True
         vals = [w for w, _ in args]
@@ -1514,6 +1846,22 @@ def _command_mutates_exemptions(words: list[tuple[str, bool]], has_mutation_hint
         ):
             return True
         if tail is not None:
+            if not tail:
+                return False
+            first_w, first_dyn = tail[0]
+            if not first_dyn and not first_w.startswith("-"):
+                first_base = os.path.basename(first_w)
+                if (
+                    first_base == "safo"
+                    or _PYTHON_BIN.fullmatch(first_base)
+                    or first_base == "env"
+                    or first_base in _OPT_WRAPPERS
+                    or first_base in _INDIRECT_COMMANDS
+                    or first_w in _SIMPLE_WRAPPERS
+                ):
+                    return _command_mutates_exemptions(
+                        tail, has_mutation_hint, depth + 1, raw_command=raw_command, cwd=cwd
+                    )
             if any(dyn for _, dyn in tail):
                 return True
             for pos, (arg_w, _) in enumerate(tail):
@@ -1525,12 +1873,14 @@ def _command_mutates_exemptions(words: list[tuple[str, bool]], has_mutation_hint
                     or arg_base in _OPT_WRAPPERS
                     or arg_base in _INDIRECT_COMMANDS
                     or arg_w in _SIMPLE_WRAPPERS
-                ) and _command_mutates_exemptions(tail[pos:], has_mutation_hint, depth + 1):
+                ) and _command_mutates_exemptions(
+                    tail[pos:], has_mutation_hint, depth + 1, raw_command=raw_command, cwd=cwd
+                ):
                     return True
     return False
 
 
-def _changes_exemptions(command: str, squeezed: str) -> bool:
+def _changes_exemptions(command: str, squeezed: str, *, cwd: str | None = None) -> bool:
     """True when a command invokes `safo exempt add` or `safo exempt remove` (directly, via `python -m safo*`, via
     wrappers, or via dynamic/indirect execution). Ordinary paths or separate statements that happen to contain those
     substrings (such as `cd .../safo-1209-ro-exempt && git add ...`) are allowed; unparseable quoting, expansions in
@@ -1550,7 +1900,9 @@ def _changes_exemptions(command: str, squeezed: str) -> bool:
         return (has_mutation_hint or has_indirect_safo) and (
             "safo" in squeezed or any(ch in command for ch in "$`*?[{")
         )
-    return any(_command_mutates_exemptions(words, has_mutation_hint) for words in commands)
+    return any(
+        _command_mutates_exemptions(words, has_mutation_hint, raw_command=command, cwd=cwd) for words in commands
+    )
 
 
 _DOTGLOB_OPT = re.compile(r"(?<![\w.-])(?:dotglob|globdots|GLOBIGNORE)(?![\w-])")
@@ -1641,7 +1993,7 @@ def _unquoted_glob_tokens(command: str) -> set[str] | None:
     return tokens
 
 
-def _cd_targets(command: str, home: str) -> tuple[set[str], bool]:
+def _cd_targets(command: str, home: str, cwd: str | None = None) -> tuple[set[str], bool]:
     """Return `(resolved_dirs, dynamic_cd)` for every `cd`/`pushd` in `command`."""
     if not _ANY_CD_WORD.search(command):
         return set(), False
@@ -1649,6 +2001,12 @@ def _cd_targets(command: str, home: str) -> tuple[set[str], bool]:
     if commands is None:
         return set(), True
     home_norm = os.path.normpath(home)
+    cur_dir: str | None = None
+    if isinstance(cwd, str) and cwd and "\x00" not in cwd and os.path.isabs(cwd) and ".." not in cwd.split("/"):
+        try:
+            cur_dir = os.path.realpath(cwd)
+        except (OSError, ValueError):
+            cur_dir = None
     dirs: set[str] = set()
     dynamic = False
     for words in commands:
@@ -1678,24 +2036,43 @@ def _cd_targets(command: str, home: str) -> tuple[set[str], bool]:
                 break
         if arg_idx >= len(args):
             dirs.add(home_norm)
+            cur_dir = home_norm
             continue
         target, target_dyn = args[arg_idx]
         if target in ("~", "$HOME", "${HOME}"):
             dirs.add(home_norm)
+            cur_dir = home_norm
         elif target == "-":
             dynamic = True
+            cur_dir = None
         elif target.startswith(("~/", "$HOME/", "${HOME}/")):
             expanded = _HOME_PREFIX.sub(lambda _: home.rstrip("/") + "/", target)
             if any(ch in expanded for ch in "$*?[{"):
                 dynamic = True
+                cur_dir = None
             else:
-                dirs.add(os.path.normpath(expanded))
+                normed = os.path.normpath(expanded)
+                dirs.add(normed)
+                cur_dir = normed
         elif target_dyn or any(ch in target for ch in "$*?[{") or ".." in target.split("/"):
             dynamic = True
+            cur_dir = None
         elif target.startswith(os.sep):
-            dirs.add(os.path.normpath(target))
+            normed = os.path.normpath(target)
+            dirs.add(normed)
+            cur_dir = normed
+        elif cur_dir is not None and not dynamic:
+            try:
+                resolved = os.path.realpath(os.path.join(cur_dir, target))
+            except (OSError, ValueError):
+                dynamic = True
+                cur_dir = None
+            else:
+                dirs.add(resolved)
+                cur_dir = resolved
         else:
             dynamic = True
+            cur_dir = None
     return dirs, dynamic
 
 
@@ -1763,7 +2140,8 @@ def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> boo
     command = tool_input.get("command")
     if not isinstance(command, str):
         return False
-    return command_writes(command, files, folder, env.get("HOME", "~"))
+    cwd = payload.get("cwd")
+    return command_writes(command, files, folder, env.get("HOME", "~"), cwd=cwd if isinstance(cwd, str) else None)
 
 
 # A write verb or redirect in a command that also says "exempt" (any spelling of the file names, a glob that expands
@@ -1776,7 +2154,8 @@ _WRITE_VERB = re.compile(
 # An interpreter given code on its command line can build any file name at run time: with "exempt" anywhere in the
 # command it is refused whatever else the command says (a known nuisance for `python3 -c 'import safo.exemptions'`).
 _INTERPRETER_CODE = re.compile(
-    r"(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh)\s+(?:-\w*[ce]\b|--eval|--command)"
+    r"(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh)"
+    r"(?:\s+-(?:[WX](?:[ \t]+[^-\s]\S*|\S+)?|[^WX\s]\S*))*\s+(?:-\w*[ce]\b|--eval|--command)"
 )
 _CONCAT = re.compile(r"[\s\"'\\+,(){}\[\]!^`]")
 _FD_REDIRECT = re.compile(r"(?<![0-9])[0-9]*>&[0-9-]+|(?<![0-9&])[0-9&]*>>?\s*/dev/null")
@@ -1829,8 +2208,232 @@ _CONFIG_COMMANDS = {
     "jq",
 }
 _TIMEOUT = re.compile(r"timeout[ \t]+(?:-k[ \t]+[0-9]+[ \t]+)?[0-9]+[ \t]+")
-_CONFIG_REDIRECT = re.compile(r"(?:>&(?:[0-9]+-?|-)|>>?[ \t]*/dev/null)(?=[ \t|]|$)")
+_CONFIG_REDIRECT = re.compile(r"(?:[0-9]*>&(?:[0-9]+-?|-)|[0-9]*>>?[ \t]*/dev/null)(?=[ \t|]|$)")
 _ANCESTOR_VERB = re.compile(r"(?<![\w.-])(?:tar|unzip|git|sh|bash)(?![\w-])")
+_ANCESTOR_VERB_NON_GIT = re.compile(r"(?<![\w.-])(?:tar|unzip|sh|bash)(?![\w-])")
+_GIT_READONLY_SUBS = frozenset({"status", "diff", "log", "show", "grep", "ls-files", "rev-parse"})
+_READONLY_INSPECT_CMDS = frozenset({"ls", "stat", "cat", "head", "tail", "wc", "sha256sum", "file"})
+_READONLY_HOME_TOKEN = re.compile(r"\$(?:HOME|\{HOME\})(?=/|[\s\"']|\Z)")
+_FIND_SAFE_EXEC_CMDS = frozenset(
+    {
+        "wc",
+        "cat",
+        "head",
+        "tail",
+        "grep",
+        "egrep",
+        "fgrep",
+        "ls",
+        "stat",
+        "file",
+        "sha256sum",
+        "diff",
+        "echo",
+        "printf",
+        "basename",
+        "dirname",
+        "sort",
+        "rm",
+    }
+)
+_FIND_FILTER_PREDICATES = frozenset(
+    {"-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex"}
+)
+_EXEMPT_PY_STDLIB_ALLOW = frozenset(
+    {
+        "base64",
+        "collections",
+        "csv",
+        "datetime",
+        "difflib",
+        "fnmatch",
+        "hashlib",
+        "itertools",
+        "json",
+        "math",
+        "posixpath",
+        "pprint",
+        "re",
+        "statistics",
+        "string",
+        "textwrap",
+        "tomllib",
+        "unicodedata",
+        "urllib.parse",
+    }
+)
+_EXEMPT_PY_BUILTINS_ALLOW = frozenset(
+    {
+        "abs",
+        "all",
+        "any",
+        "ascii",
+        "bin",
+        "bool",
+        "chr",
+        "dict",
+        "divmod",
+        "enumerate",
+        "float",
+        "frozenset",
+        "hex",
+        "int",
+        "isinstance",
+        "len",
+        "list",
+        "max",
+        "min",
+        "oct",
+        "ord",
+        "pow",
+        "print",
+        "range",
+        "repr",
+        "reversed",
+        "round",
+        "set",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "zip",
+    }
+)
+_EXEMPT_PY_MOD_CALLS: dict[str, frozenset[str]] = {
+    "base64": frozenset({"b16decode", "b16encode", "b64decode", "b64encode", "urlsafe_b64decode", "urlsafe_b64encode"}),
+    "collections": frozenset({"Counter", "OrderedDict", "defaultdict", "deque"}),
+    "csv": frozenset({"DictReader", "reader"}),
+    "datetime": frozenset({"date", "datetime", "time", "timedelta"}),
+    "difflib": frozenset({"SequenceMatcher", "get_close_matches", "ndiff", "unified_diff"}),
+    "fnmatch": frozenset({"filter", "fnmatch", "fnmatchcase"}),
+    "hashlib": frozenset({"blake2b", "blake2s", "md5", "sha1", "sha256", "sha512"}),
+    "itertools": frozenset(
+        {
+            "accumulate",
+            "chain",
+            "combinations",
+            "dropwhile",
+            "groupby",
+            "islice",
+            "permutations",
+            "product",
+            "takewhile",
+        }
+    ),
+    "json": frozenset({"dumps", "loads"}),
+    "math": frozenset(
+        {
+            "ceil",
+            "fabs",
+            "floor",
+            "gcd",
+            "isfinite",
+            "isinf",
+            "isnan",
+            "isqrt",
+            "lcm",
+            "log",
+            "log10",
+            "log2",
+            "sqrt",
+            "trunc",
+        }
+    ),
+    "posixpath": frozenset(
+        {"basename", "commonpath", "dirname", "isabs", "join", "normpath", "relpath", "split", "splitext"}
+    ),
+    "pprint": frozenset({"pformat", "pprint"}),
+    "re": frozenset({"compile", "escape", "findall", "finditer", "fullmatch", "match", "search", "split", "sub"}),
+    "statistics": frozenset({"mean", "median", "mode", "quantiles", "stdev", "variance"}),
+    "textwrap": frozenset({"dedent", "fill", "indent", "shorten", "wrap"}),
+    "tomllib": frozenset({"loads"}),
+    "unicodedata": frozenset({"category", "name", "normalize"}),
+    "urllib.parse": frozenset({"parse_qs", "parse_qsl", "quote", "unquote", "urljoin", "urlparse", "urlsplit"}),
+}
+_EXEMPT_PY_MOD_CONSTS: dict[str, frozenset[str]] = {
+    "datetime": frozenset({"timezone"}),
+    "math": frozenset({"e", "inf", "pi"}),
+    "re": frozenset({"ASCII", "DOTALL", "I", "IGNORECASE", "M", "MULTILINE", "S", "VERBOSE"}),
+    "string": frozenset({"ascii_letters", "ascii_lowercase", "ascii_uppercase", "digits", "hexdigits"}),
+}
+_EXEMPT_PY_SAFE_DATA_ATTRS = frozenset(
+    {
+        "day",
+        "fragment",
+        "hour",
+        "microsecond",
+        "minute",
+        "month",
+        "netloc",
+        "path",
+        "query",
+        "scheme",
+        "second",
+        "utc",
+        "year",
+    }
+)
+_EXEMPT_PY_VALUE_METHODS = frozenset(
+    {
+        "append",
+        "casefold",
+        "copy",
+        "count",
+        "decode",
+        "digest",
+        "encode",
+        "end",
+        "endswith",
+        "extend",
+        "find",
+        "findall",
+        "fullmatch",
+        "get",
+        "group",
+        "groupdict",
+        "groups",
+        "hexdigest",
+        "index",
+        "isalnum",
+        "isalpha",
+        "isascii",
+        "isdigit",
+        "islower",
+        "isoformat",
+        "isspace",
+        "isupper",
+        "items",
+        "join",
+        "keys",
+        "lower",
+        "lstrip",
+        "match",
+        "most_common",
+        "partition",
+        "removeprefix",
+        "removesuffix",
+        "replace",
+        "rfind",
+        "rpartition",
+        "rsplit",
+        "rstrip",
+        "search",
+        "sort",
+        "span",
+        "split",
+        "splitlines",
+        "start",
+        "startswith",
+        "strftime",
+        "strip",
+        "sub",
+        "timestamp",
+        "title",
+        "upper",
+        "values",
+        "zfill",
+    }
+)
 _DELETE = re.compile(r"(?<![\w.-])-delete(?![\w-])")
 _FIND_CMD = re.compile(
     r"^\s*(?:(?:[A-Za-z_]\w*=\S+|env|sudo|nice|command|nohup|time|ionice|stdbuf|setsid|builtin|"
@@ -2093,6 +2696,481 @@ def _glob_component_match(pattern: str, target: str) -> bool:
     return len(parts) == len(names) and all(fnmatch.fnmatchcase(n, p) for n, p in zip(names, parts, strict=True))
 
 
+def _is_readonly_config_inspection(command: str) -> bool:
+    """True for one simple read-only command or pipeline (`ls`, `stat`, `cat`, `head`, `tail`, `wc`, `sha256sum`,
+    `file`) inspecting literal config paths (`~/`, `$HOME/`, `${HOME}/`, `--`, multiple paths, `stat -c '...'`,
+    `2>&1`/`2>/dev/null`), with zero writes, globs, `..`, `~user`, or command substitutions."""
+    stripped = command.strip()
+    if not stripped or len(stripped) > 4096 or "\x00" in stripped:
+        return False
+    spans = _shell_spans(stripped, "|")
+    if spans is None:
+        return False
+    outside_single, outside_any, segments = spans
+    if not 1 <= len(segments) <= 4:
+        return False
+    if "`" in outside_single or "$(" in outside_single:
+        return False
+    # Allow only literal `$HOME` / `${HOME}` expansions outside single quotes; reject all other `$`.
+    if "$" in _READONLY_HOME_TOKEN.sub("", outside_single):
+        return False
+    # Reject all glob/brace characters outside quotes (after stripping literal `${HOME}`).
+    no_home_any = outside_any.replace("${HOME}", "HOME")
+    if _GLOB.search(no_home_any):
+        return False
+    bare = _CONFIG_REDIRECT.sub(" ", no_home_any)
+    if any(ch in bare for ch in ";\r\n&<>()"):
+        return False
+    for segment in segments:
+        seg = _CONFIG_REDIRECT.sub(" ", segment).strip()
+        if not seg:
+            return False
+        try:
+            tokens = shlex.split(seg, posix=True)
+        except ValueError:
+            return False
+        if not tokens:
+            return False
+        cmd = os.path.basename(tokens[0])
+        if cmd not in _READONLY_INSPECT_CMDS or tokens[0] != cmd:
+            return False
+        args = tokens[1:]
+        if not args and cmd in ("ls", "stat", "cat", "sha256sum", "file"):
+            return False
+        skip_format_val = False
+        for tok in args:
+            if skip_format_val:
+                skip_format_val = False
+                continue
+            if cmd == "stat" and tok in ("-c", "--format", "--printf"):
+                skip_format_val = True
+                continue
+            if cmd == "stat" and tok.startswith(("--format=", "--printf=")):
+                continue
+            if ".." in tok.split("/") or _USER_HOME.search(tok):
+                return False
+            if "$" in _READONLY_HOME_TOKEN.sub("", tok):
+                return False
+            no_home_tok = tok.replace("${HOME}", "HOME")
+            if any(ch in no_home_tok for ch in "*?[{"):
+                return False
+    return True
+
+
+def _is_readonly_python_ast_for_exemptions(code: str) -> set[str] | None:
+    """Closed read-only Python AST allowlist for EX-02 (`python3 -c` mentioning `exempt`).
+    Returns the set of imported top-level stdlib module names on allow, or None to fail closed."""
+    if not code or len(code) > 8192 or "\x00" in code:
+        return None
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    nodes = list(ast.walk(tree))
+    if len(nodes) > 500:
+        return None
+
+    callees = {call.func for call in nodes if isinstance(call, ast.Call)}
+    attr_bases = {node.value for node in nodes if isinstance(node, ast.Attribute)}
+    imported_modules: dict[str, str] = {}
+    imported_callables: dict[str, tuple[str, str]] = {}
+    imported_consts: dict[str, tuple[str, str]] = {}
+    top_modules: set[str] = set()
+
+    for node in nodes:
+        if isinstance(node, ast.stmt) and not isinstance(
+            node,
+            (
+                ast.Expr,
+                ast.Assign,
+                ast.AugAssign,
+                ast.If,
+                ast.For,
+                ast.Pass,
+                ast.Break,
+                ast.Continue,
+                ast.Import,
+                ast.ImportFrom,
+                ast.Assert,
+            ),
+        ):
+            return None
+        if isinstance(node, (ast.Lambda, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
+            return None
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod = alias.name
+                top_mod = mod.split(".")[0]
+                if mod not in _EXEMPT_PY_STDLIB_ALLOW or top_mod not in sys.stdlib_module_names:
+                    return None
+                if "." in mod and not alias.asname:
+                    return None
+                bound = alias.asname or mod
+                if bound.startswith("__") or bound in _EXEMPT_PY_BUILTINS_ALLOW:
+                    return None
+                imported_modules[bound] = mod
+                top_modules.add(top_mod)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level != 0 or not node.module:
+                return None
+            mod = node.module
+            top_mod = mod.split(".")[0]
+            if mod not in _EXEMPT_PY_STDLIB_ALLOW or top_mod not in sys.stdlib_module_names:
+                return None
+            top_modules.add(top_mod)
+            for alias in node.names:
+                if alias.name == "*":
+                    return None
+                bound = alias.asname or alias.name
+                if bound.startswith("__") or bound in _EXEMPT_PY_BUILTINS_ALLOW:
+                    return None
+                if alias.name in _EXEMPT_PY_MOD_CALLS.get(mod, frozenset()):
+                    imported_callables[bound] = (mod, alias.name)
+                elif alias.name in _EXEMPT_PY_MOD_CONSTS.get(mod, frozenset()):
+                    imported_consts[bound] = (mod, alias.name)
+                else:
+                    return None
+
+    reserved_targets = (
+        _EXEMPT_PY_BUILTINS_ALLOW | set(imported_modules) | set(imported_callables) | set(imported_consts)
+    )
+
+    def _valid_bind(target: ast.expr) -> bool:
+        if isinstance(target, (ast.Tuple, ast.List)):
+            return all(_valid_bind(el) for el in target.elts)
+        return isinstance(target, ast.Name) and not target.id.startswith("__") and target.id not in reserved_targets
+
+    for node in nodes:
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            ident = node.id if isinstance(node, ast.Name) else node.attr
+            if ident.startswith("__"):
+                return None
+        if isinstance(node, ast.Name):
+            if node.id in imported_modules and node not in attr_bases:
+                return None
+            if node.id in imported_callables and node not in callees:
+                return None
+        if isinstance(node, (ast.Assign, ast.For)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if not all(_valid_bind(t) for t in targets):
+                return None
+        if isinstance(node, ast.AugAssign) and not _valid_bind(node.target):
+            return None
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            for comp in node.generators:
+                if comp.is_async or not _valid_bind(comp.target):
+                    return None
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id in imported_modules:
+                mod = imported_modules[node.value.id]
+                if node in callees:
+                    if node.attr not in _EXEMPT_PY_MOD_CALLS.get(mod, frozenset()):
+                        return None
+                elif node.attr not in _EXEMPT_PY_MOD_CONSTS.get(mod, frozenset()):
+                    return None
+            elif node not in callees and node.attr not in _EXEMPT_PY_SAFE_DATA_ATTRS:
+                return None
+        if isinstance(node, ast.Call):
+            if any(isinstance(arg, ast.Starred) for arg in node.args):
+                return None
+            if any(kw.arg is None for kw in node.keywords):
+                return None
+            if isinstance(node.func, ast.Name):
+                fname = node.func.id
+                if fname in _EXEMPT_PY_BUILTINS_ALLOW:
+                    if fname in ("sorted", "min", "max") and any(kw.arg == "key" for kw in node.keywords):
+                        return None
+                elif fname in imported_callables:
+                    if imported_callables[fname] == ("re", "sub"):
+                        repl_expr = node.args[1] if len(node.args) >= 2 else None
+                        for kw in node.keywords:
+                            if kw.arg == "repl":
+                                repl_expr = kw.value
+                        if not (isinstance(repl_expr, ast.Constant) and isinstance(repl_expr.value, (str, bytes))):
+                            return None
+                else:
+                    return None
+            elif isinstance(node.func, ast.Attribute):
+                val = node.func.value
+                attr = node.func.attr
+                if isinstance(val, ast.Name) and val.id in imported_modules:
+                    mod = imported_modules[val.id]
+                    if attr not in _EXEMPT_PY_MOD_CALLS.get(mod, frozenset()):
+                        return None
+                    if mod == "re" and attr == "sub":
+                        repl_expr = node.args[1] if len(node.args) >= 2 else None
+                        for kw in node.keywords:
+                            if kw.arg == "repl":
+                                repl_expr = kw.value
+                        if not (isinstance(repl_expr, ast.Constant) and isinstance(repl_expr.value, (str, bytes))):
+                            return None
+                elif attr not in _EXEMPT_PY_VALUE_METHODS or (
+                    attr == "sort" and any(kw.arg == "key" for kw in node.keywords)
+                ):
+                    return None
+                elif attr == "sub":
+                    repl_expr = node.args[0] if len(node.args) >= 1 else None
+                    for kw in node.keywords:
+                        if kw.arg == "repl":
+                            repl_expr = kw.value
+                    if not (isinstance(repl_expr, ast.Constant) and isinstance(repl_expr.value, (str, bytes))):
+                        return None
+            else:
+                return None
+    return top_modules
+
+
+def _is_readonly_python_exempt_cmd(
+    command: str,
+    raw_loose: str,
+    raw_squeezed: str,
+    files: list[Path],
+    folder: Path | None,
+    *,
+    cwd: str | None = None,
+) -> bool:
+    """True when a command hitting `_INTERPRETER_CODE` + `exempt` is strictly a read-only stdlib `python3 -c`
+    inspection with no `.config`/protected paths, no write redirects, no `PYTHON*`/`LD_*` overrides, and no CWD
+    module shadowing."""
+    if ".config" in raw_loose or ".config" in raw_squeezed:
+        return False
+    words = {"XDG_CONFIG_HOME", ENV_PATH, *_PROTECTED_NAMES}
+    if folder is not None and folder.parent.name:
+        words.add(str(folder.parent))
+    if files and folder is not None:
+        words |= {files[0].name, files[1].name, folder.name}
+        words |= {str(p) for p in (*files, folder)}
+    if any(w in raw_squeezed or _CONCAT.sub("", w) in raw_squeezed or w in raw_loose for w in words):
+        return False
+    if ">" in raw_loose and ">" in _FD_REDIRECT.sub(" ", raw_loose):
+        return False
+    commands = _split_shell_commands(command)
+    if not commands:
+        return False
+    saw_python = False
+    for stmt in commands:
+        idx = 0
+        while idx < len(stmt) and (stmt[idx][0] in _SIMPLE_WRAPPERS or _ASSIGNMENT.match(stmt[idx][0])):
+            if stmt[idx][1]:
+                return False
+            idx += 1
+        if idx >= len(stmt):
+            return False
+        cmd_w, cmd_dyn = stmt[idx]
+        if cmd_dyn:
+            return False
+        base = os.path.basename(cmd_w)
+        if cmd_w != base or not _PYTHON_BIN.fullmatch(base) or not _safe_ambient_path(base, cwd=cwd):
+            return False
+        args = stmt[idx + 1 :]
+        code_str: str | None = None
+        isolated = False
+        safe_path = False
+        i = 0
+        while i < len(args):
+            aw, adyn = args[i]
+            if adyn:
+                return False
+            if aw == "-c":
+                if i + 1 >= len(args) or args[i + 1][1] or code_str is not None:
+                    return False
+                code_str = args[i + 1][0]
+                i += 2
+                break
+            if not aw.startswith("-") or aw.startswith("--") or len(aw) < 2:
+                return False
+            flags = aw[1:]
+            if "c" in flags:
+                c_pos = flags.find("c")
+                prefix = flags[:c_pos]
+                if any(ch not in _PY_SAFE_BOOL_FLAGS for ch in prefix) or code_str is not None:
+                    return False
+                isolated = isolated or ("I" in prefix)
+                safe_path = safe_path or ("P" in prefix)
+                if c_pos + 1 < len(flags):
+                    code_str = flags[c_pos + 1 :]
+                    i += 1
+                    break
+                if i + 1 >= len(args) or args[i + 1][1]:
+                    return False
+                code_str = args[i + 1][0]
+                i += 2
+                break
+            if any(ch not in _PY_SAFE_BOOL_FLAGS for ch in flags):
+                return False
+            isolated = isolated or ("I" in flags)
+            safe_path = safe_path or ("P" in flags)
+            i += 1
+        if code_str is None:
+            return False
+        if _python_env_unsafe(command, isolated=isolated):
+            return False
+        top_modules = _is_readonly_python_ast_for_exemptions(code_str)
+        if top_modules is None:
+            return False
+        if not (isolated or safe_path):
+            if _command_has_dir_change(command):
+                return False
+            if _has_cwd_module_shadow(cwd, top_modules):
+                return False
+        saw_python = True
+    return saw_python
+
+
+def _has_destructive_ancestor_verb(command: str, loose: str) -> bool:
+    """True when `command` invokes `tar`/`unzip`/`sh`/`bash` or a mutating/unverified `git` subcommand.
+    Strictly read-only `git` (`status`, `diff`, `log`, `show`, `grep`, `ls-files`, `rev-parse`) is not destructive."""
+    if _ANCESTOR_VERB.search(loose) is None:
+        return False
+    if _ANCESTOR_VERB_NON_GIT.search(loose) is not None:
+        return True
+    commands = _split_shell_commands(command)
+    if commands is None:
+        return True
+    for stmt in commands:
+        idx = 0
+        while idx < len(stmt):
+            w, dyn = stmt[idx]
+            if dyn:
+                return True
+            if w in _SIMPLE_WRAPPERS or _ASSIGNMENT.match(w):
+                idx += 1
+                continue
+            break
+        if idx >= len(stmt):
+            continue
+        cmd_w, cmd_dyn = stmt[idx]
+        if cmd_dyn:
+            return True
+        if os.path.basename(cmd_w) != "git":
+            continue
+        args = stmt[idx + 1 :]
+        i = 0
+        while i < len(args):
+            aw, adyn = args[i]
+            if adyn:
+                return True
+            if aw == "-C":
+                if i + 1 >= len(args) or args[i + 1][1]:
+                    return True
+                i += 2
+                continue
+            if aw in ("--no-pager", "-P", "--no-optional-locks", "--no-advice", "-p", "--paginate"):
+                i += 1
+                continue
+            if aw.startswith("-"):
+                return True
+            break
+        if i >= len(args):
+            return True
+        sub, sub_dyn = args[i]
+        if sub_dyn or sub not in _GIT_READONLY_SUBS:
+            return True
+        for fw, _ in args[i + 1 :]:
+            if fw.startswith(("--output", "--ext-diff")):
+                return True
+    return False
+
+
+def _verified_safe_cwd(cwd: str | None, config: Path, targets: set[str], ancestor_dirs: set[str]) -> str | None:
+    """Return `os.path.realpath(cwd)` only when `cwd` is an absolute path strictly disjoint from `/`, `~`,
+    `~/.config`, and the config/exemptions directory tree. Otherwise return None (fail closed)."""
+    if not isinstance(cwd, str) or not cwd or "\x00" in cwd or not os.path.isabs(cwd):
+        return None
+    if ".." in cwd.split("/"):
+        return None
+    lex = os.path.normpath(cwd)
+    try:
+        real = os.path.realpath(cwd)
+        real_cfg = os.path.realpath(str(config))
+    except (OSError, ValueError):
+        return None
+    cfg_str = str(config)
+    for cand in (lex, real):
+        if not cand.startswith(os.sep) or cand == os.sep:
+            return None
+        if ".config" in cand.split(os.sep):
+            return None
+        if cand in ancestor_dirs or cand in targets:
+            return None
+        for c in (cfg_str, real_cfg):
+            if cand == c or cand.startswith(c + os.sep) or c.startswith(cand.rstrip(os.sep) + os.sep):
+                return None
+    return real
+
+
+def _find_dot_safe(raw_command: str | None, args_text: str, words: set[str], *, cwd: str | None = None) -> bool:
+    """True when `find . ...` in a verified disjoint `safe_cwd` does not follow symlinks, cannot inject flags via
+    unquoted expansions/command substitutions, and any `-exec` runs only read-only tools, `python3 -m py_compile`,
+    or `rm` (which never follows symlinks)."""
+    if words & {"-L", "-H", "-follow"}:
+        return False
+    if "`" in args_text or "$(" in args_text:
+        return False
+    if raw_command is None:
+        return False
+    commands = _split_shell_commands(raw_command)
+    if commands is None:
+        return False
+    saw_find = False
+    for stmt in commands:
+        idx = 0
+        while (
+            idx < len(stmt)
+            and not stmt[idx][1]
+            and (
+                stmt[idx][0] in _SIMPLE_WRAPPERS
+                or _ASSIGNMENT.match(stmt[idx][0])
+                or os.path.basename(stmt[idx][0]) in _OPT_WRAPPERS
+                or os.path.basename(stmt[idx][0]) == "env"
+            )
+        ):
+            idx += 1
+        if idx >= len(stmt):
+            continue
+        cmd_w, cmd_dyn = stmt[idx]
+        if cmd_dyn or os.path.basename(cmd_w) != "find":
+            continue
+        saw_find = True
+        fargs = stmt[idx + 1 :]
+        if any(w in ("-L", "-H", "-follow", "--") for w, _ in fargs):
+            return False
+        i = 0
+        while i < len(fargs):
+            fw, fdyn = fargs[i]
+            if fw in _FIND_EXEC:
+                sub: list[tuple[str, bool]] = []
+                i += 1
+                while i < len(fargs) and fargs[i][0] not in (";", "+"):
+                    sub.append(fargs[i])
+                    i += 1
+                if not sub or sub[0][1]:
+                    return False
+                sub_base = os.path.basename(sub[0][0])
+                if sub_base in _FIND_SAFE_EXEC_CMDS:
+                    if any(sdyn and sw != "{}" for sw, sdyn in sub[1:]):
+                        return False
+                elif sub[0][0] == sub_base and _PYTHON_BIN.fullmatch(sub_base):
+                    if not _safe_ambient_path(sub_base, cwd=cwd) or not _python_safe_module_args(
+                        sub[1:], raw_command=raw_command, cwd=cwd
+                    ):
+                        return False
+                else:
+                    return False
+                i += 1
+                continue
+            if fw in _FIND_FILTER_PREDICATES:
+                if i + 1 >= len(fargs):
+                    return False
+                # Filter predicate value may hold a quoted `$VAR` pattern (e.g. `-name "$PATTERN"`).
+                i += 2
+                continue
+            if fdyn:
+                return False
+            i += 1
+    return saw_find
+
+
 def _protected_token(
     loose: str,
     files: list[Path],
@@ -2105,20 +3183,9 @@ def _protected_token(
     dynamic_cd: bool = False,
     dotglob: bool = False,
     raw_command: str | None = None,
+    cwd: str | None = None,
 ) -> bool:
     """Check shell path spellings without consulting the filesystem or expanding arbitrary variables."""
-    # Even a read-only traversal of an explicit config root can enumerate protected files.
-    find = _FIND_CMD.match(loose)
-    if find:
-        args = loose[find.end() :]
-        words = set(re.split(r"[\s<>]+", args))
-        has_find_action = bool(words & _FIND_ACTIONS) or any(mark in args for mark in ("--", "$", "`"))
-        # The working directory is unknown, so deleting, executing, or dynamic actions on its descendants are unsafe.
-        if "." in words and has_find_action:
-            return True
-        destructive = destructive or has_find_action
-    elif not destructive and not _GLOB.search(loose):
-        return False
     base = Path(home) / ".config"
     config = folder.parent if folder else base / "safo"
     ancestors = {str(base)}
@@ -2143,9 +3210,37 @@ def _protected_token(
             ancestor_dirs.add(parent_str)
             destructive_targets.add(parent_str)
     active_cd_ancestors = {d for d in (cd_dirs or ()) if d in ancestor_dirs}
+    safe_cwd = _verified_safe_cwd(cwd, config, targets, ancestor_dirs)
+    # Even a read-only traversal of an explicit config root can enumerate protected files.
+    find = _FIND_CMD.match(loose)
+    if find:
+        args = loose[find.end() :]
+        words = set(re.split(r"[\s<>]+", args))
+        has_find_action = bool(words & _FIND_ACTIONS) or any(mark in args for mark in ("--", "$", "`"))
+        # Without a verified non-config cwd, deleting, executing, or dynamic actions on `.` are unsafe.
+        if (
+            "." in words
+            and has_find_action
+            and (
+                safe_cwd is None
+                or dynamic_cd
+                or active_cd_ancestors
+                or not _find_dot_safe(raw_command, args, words, cwd=safe_cwd)
+            )
+        ):
+            return True
+        destructive = destructive or has_find_action
+    elif not destructive and not _GLOB.search(loose):
+        return False
     unquoted_globstar = unquoted_globs is None or any("**" in g for g in unquoted_globs)
     protected_basenames = {os.path.basename(t) for t in destructive_targets if os.path.basename(t)}
     checked_root = False
+    try:
+        real_base_dir = os.path.realpath(str(base))
+        real_config_dir = os.path.realpath(str(config))
+    except (OSError, ValueError):
+        real_base_dir = str(base)
+        real_config_dir = str(config)
     for raw_token in set(_PROTECTED_TOK.findall(loose)):
         token = raw_token
         relative = not token.startswith(("/", "~", "$"))
@@ -2170,7 +3265,23 @@ def _protected_token(
             if ".." in parts and (normalized == os.sep or str(config).startswith(normalized.rstrip(os.sep) + os.sep)):
                 return True
             if relative and ".config" in normalized.split(os.sep):
-                return True
+                if safe_cwd is None or dynamic_cd or active_cd_ancestors or ".." in parts:
+                    return True
+                check_bases = [safe_cwd, *(cd_dirs or ())]
+                for bdir in check_bases:
+                    try:
+                        resolved_rel = os.path.realpath(os.path.join(bdir, normalized))
+                    except (OSError, ValueError):
+                        return True
+                    if (
+                        resolved_rel in destructive_targets
+                        or resolved_rel in (str(base), real_base_dir, str(config), real_config_dir)
+                        or resolved_rel.startswith(str(base) + os.sep)
+                        or resolved_rel.startswith(real_base_dir + os.sep)
+                        or resolved_rel.startswith(str(config) + os.sep)
+                        or resolved_rel.startswith(real_config_dir + os.sep)
+                    ):
+                        return True
             if relative and active_cd_ancestors:
                 for cd_dir in active_cd_ancestors:
                     joined = os.path.normpath(os.path.join(cd_dir, token))
@@ -2713,14 +3824,20 @@ def _build_tmp_context(files: list[Path], folder: Path | None, home: str) -> _Tm
     return _TmpContext(tmp_real=tmp_real, tmp_dev=tmp_stat.st_dev, tmp_mounts=tmp_mounts, protected_ids=protected_ids)
 
 
-def command_writes(command: str, files: list[Path], folder: Path | None, home: str = "~") -> bool:
+def command_writes(
+    command: str, files: list[Path], folder: Path | None, home: str = "~", *, cwd: str | None = None
+) -> bool:
     """The Bash text check on one command string (see writes_exemptions)."""
     command = _strip_quoted_heredoc_body(command)
     raw_loose = _loose_command(command)
     raw_squeezed = _CONCAT.sub("", raw_loose)
-    if _changes_exemptions(command, raw_squeezed):
+    if _changes_exemptions(command, raw_squeezed, cwd=cwd):
         return True
-    if "exempt" in raw_squeezed and _INTERPRETER_CODE.search(raw_loose):
+    if (
+        "exempt" in raw_squeezed
+        and _INTERPRETER_CODE.search(raw_loose)
+        and not _is_readonly_python_exempt_cmd(command, raw_loose, raw_squeezed, files, folder, cwd=cwd)
+    ):
         return True
     if _TMP_PREFIX in command:
         tmp_ctx = _build_tmp_context(files, folder, home)
@@ -2746,9 +3863,9 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
     redirect = ">" in loose and ">" in _FD_REDIRECT.sub(" ", loose)
     write = bool(write_verb or _SPONGE.search(loose) or redirect)
     interpreter = _INTERPRETER.search(loose) is not None
-    destructive = write or interpreter or bool(_ANCESTOR_VERB.search(loose))
+    destructive = write or interpreter or _has_destructive_ancestor_verb(command, loose)
     unquoted_globs = _unquoted_glob_tokens(command)
-    cd_dirs, dynamic_cd = _cd_targets(command, home)
+    cd_dirs, dynamic_cd = _cd_targets(command, home, cwd=cwd)
     dotglob = _DOTGLOB_OPT.search(loose) is not None
     spans = _shell_spans(command, "|;&\n") if "find" in loose else None
     segments = spans[2] if spans and len(spans[2]) <= 256 else [command]
@@ -2768,6 +3885,7 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
                 dynamic_cd=dynamic_cd,
                 dotglob=dotglob,
                 raw_command=seg,
+                cwd=cwd,
             )
             for seg in segments
         ):
@@ -2783,6 +3901,7 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
         dynamic_cd=dynamic_cd,
         dotglob=dotglob,
         raw_command=command,
+        cwd=cwd,
     ):
         return True
     directory = config and (
@@ -2790,7 +3909,11 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
     )
     if named or directory or _glob_under_config(loose) or _cd_into_config(loose):
         # A parent traversal is not a literal config read, even when the verb is cat.
-        return _PLAIN_READ.fullmatch(command.strip()) is None or (directory and ".." in loose.split("/"))
+        if _PLAIN_READ.fullmatch(command.strip()) is not None and not (directory and ".." in loose.split("/")):
+            return False
+        return not (
+            not _glob_under_config(loose) and not _cd_into_config(loose) and _is_readonly_config_inspection(command)
+        )
     return False
 
 
