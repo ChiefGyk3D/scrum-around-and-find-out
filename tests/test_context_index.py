@@ -485,6 +485,7 @@ def test_world_readable_refuses_issues_json_and_verifies_exact_root_and_blobs_mo
 def test_issues_json_key_value_secret_pair_skipped_by_dlp(tmp_path: Path) -> None:
     repo = _make_sample_repo(tmp_path)
     secret_val = "A1b2C3d4" + "E5f6G7h8"
+    zwsp = chr(0x200B)
     issues = tmp_path / "issues_kv.json"
     issues.write_text(
         json.dumps(
@@ -494,6 +495,9 @@ def test_issues_json_key_value_secret_pair_skipped_by_dlp(tmp_path: Path) -> Non
                 {"number": 3, "meta": {"api_key": secret_val}},
                 {"number": 4, "password": {"value": secret_val}},
                 {"number": 5, "token": [secret_val]},
+                {"number": 6, "password": {"value": "    " + secret_val}},
+                {"number": 7, "password: ": zwsp + "   " + secret_val},
+                {"number": 8, "secret": f"see ({secret_val}), rotate"},
             ]
         ),
         encoding="utf-8",
@@ -505,7 +509,5 @@ def test_issues_json_key_value_secret_pair_skipped_by_dlp(tmp_path: Path) -> Non
     assert secret_val not in manifest_text
     manifest = json.loads(manifest_text)
     skipped_paths = {item["path"]: item["classes"] for item in manifest["skipped_dlp"]}
-    assert "assignment" in skipped_paths["issues_cache[1]"]
-    assert "assignment" in skipped_paths["issues_cache[2]"]
-    assert "assignment" in skipped_paths["issues_cache[3]"]
-    assert "assignment" in skipped_paths["issues_cache[4]"]
+    for idx in range(1, 8):
+        assert "assignment" in skipped_paths[f"issues_cache[{idx}]"]

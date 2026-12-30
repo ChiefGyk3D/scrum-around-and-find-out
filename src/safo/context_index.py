@@ -35,6 +35,7 @@ import os
 import re
 import secrets
 import stat
+import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -474,18 +475,40 @@ def _write_readonly_file(dir_fd: int, filename: str, data: bytes, file_mode: int
         raise
 
 
+_INVISIBLE_CATS: frozenset[str] = frozenset({"Cf", "Mn", "Me"})
+
+
+def _clean_kv_text(text: str) -> str:
+    """NFKC-normalize `text`, strip non-whitespace invisible chars (`Cf`/`Mn`/`Me`), and trim whitespace."""
+    norm = unicodedata.normalize("NFKC", text)
+    return "".join(
+        ch for ch in norm if ch in ("\n", "\r", "\t") or unicodedata.category(ch) not in _INVISIBLE_CATS
+    ).strip()
+
+
 def _walk_json_strings(node: Any, key_context: tuple[str, ...] = ()) -> Iterable[str]:
     if isinstance(node, str):
         yield node
-        for k in key_context:
-            yield f"{k}={node}"
+        if key_context:
+            cleaned = _clean_kv_text(node)
+            stripped = cleaned.strip("\"'`")
+            long_tokens = [
+                cleaned_tok for tok in cleaned.split() if len(cleaned_tok := tok.strip("\"'`()[]{},;")) >= 12
+            ]
+            for clean_k in key_context:
+                if stripped:
+                    yield f"{clean_k}={stripped}"
+                for tok in long_tokens:
+                    if tok != stripped:
+                        yield f"{clean_k}={tok}"
     elif isinstance(node, dict):
         for k, v in node.items():
             next_ctx = key_context
             if isinstance(k, str):
                 yield k
-                if k not in key_context:
-                    next_ctx = (*key_context, k)
+                clean_k = _clean_kv_text(k).strip(":='\"`")
+                if clean_k and len(clean_k) <= 64 and clean_k not in key_context:
+                    next_ctx = (*key_context, clean_k)
             yield from _walk_json_strings(v, next_ctx)
     elif isinstance(node, list):
         for item in node:
@@ -537,9 +560,10 @@ def _load_issues_cache(
         if not isinstance(item, dict):
             raise ContextIndexError(f"issues-json[{idx}] must be a JSON object")
         classes: set[str] = set()
-        for text_val in _walk_json_strings(item):
+        walked_text = "\n".join(_walk_json_strings(item))
+        if walked_text:
             summary = scan_for_secrets(
-                text_val,
+                walked_text,
                 deny_terms=deny_terms,
                 allow_terms=allow_terms,
                 redact_private=redact_private,
