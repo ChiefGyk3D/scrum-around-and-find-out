@@ -20,7 +20,7 @@ safo-suite prune --dry-run --older-than-hours 1
 Everything after the first `--` is the command, passed as separate arguments; no shell ever sees it, so `;`, `$(...)` and
 quotes are plain text. In order it:
 
-1. reads the config and applies the command-line limits (`--timeout`, `--cpus`, `--memory`, `--py`, `--profile`, `--backend`, `--wait`, `--no-deps`);
+1. reads the config and applies the command-line limits (`--timeout`, `--cpus`, `--memory`, `--py`, `--profile`, `--backend`, `--wait`, `--no-deps`, `--no-editable`, `--require-tool`);
 2. resolves the worktree (it must be a worktree root) and the commit (`--commit REF`, default `HEAD`);
 3. makes, or reuses, a detached checkout of that exact commit under the allowed folder, named `suite-<16 hex of the
    commit>`, with `git worktree add --detach`. Your worktree is never changed. A checkout of that name that is a link, or
@@ -63,13 +63,30 @@ placeholders is `examples/heavy.example.yaml`. No file means these defaults.
 | `limits`: `profile` | empty | optional `run2` container profile: `py311`, `py312`, `py313`, `node` or `visual` |
 | `limits`: `wait_seconds` | `0` | 0 to 3600; bounded wait when all reachable backends return busy (`75`) |
 | `limits`: `no_deps` | `false` | skip the dependency install |
+| `limits`: `no_editable` | `false` | skip editable package install on the runner (`--no-editable`; also set automatically when neither `[build-system]` in `pyproject.toml` nor `setup.py`/`setup.cfg` is present; omitted when `no_deps` is true) |
 | `preflight` | `true` | check the target for the tools the tests call before a remote run |
+| `preflight_required_tools` | `[]` | optional extra tool names required by preflight (in addition to `git`, `bash`, `sh`, `python3`; up to 32) |
 | `pytest`: `compact`, `maxfail` | `true`, `500` | add compact pytest arguments to remote runs; the failure cap |
 | `ra_remote`: `command` | `ra-remote` | the tool, by name or absolute path |
 | `ra_remote`: `backend` | empty | optional backend name from `~/.config/ra-remote/backends/order` |
 | `ra_remote`: `host`, `key`, `user` | empty | optional single-runner settings; leave empty to use `~/.config/ra-remote/backends/order` or `RA_RUNNER_*` |
 
 The config holds a key path, never a key. A value still containing `REPLACE` is refused when the target is used.
+
+## Non-package Python repositories (`--no-editable`)
+
+When a remote run installs dependencies (`no_deps: false`), `safo-suite` inspects the checkout's top-level
+`pyproject.toml`, `setup.py`, and `setup.cfg` safely (descriptor-relative `O_NOFOLLOW` open, non-blocking regular-file
+check, 256 KiB size cap, strict UTF-8 and `tomllib` parse; symlinks, FIFOs, oversized files, and malformed TOML fail
+closed with exit 2). Whenever neither a `[build-system]` table in `pyproject.toml` nor `setup.py`/`setup.cfg` is present
+(including repositories with no `pyproject.toml` at all), `safo-suite` automatically skips editable install by forwarding
+`--no-editable` to `ra-remote` and logs why. Pass `--no-editable` (or set `heavy_work.limits.no_editable: true`) to skip
+editable install explicitly on any repository that should run tests directly against source paths. When `--no-deps` (or
+`limits.no_deps: true`) is active, `--no-editable` is cleared and omitted because `--no-deps` already skips both
+dependency and editable installs. Under `--with-uncommitted`, `safo-suite` records bounded SHA-256 digests of
+`pyproject.toml`, `setup.py`, and `setup.cfg` during inspection and re-verifies right before remote transfer, failing
+closed (exit 2) if packaging metadata changed mid-flight. If an older installed `ra-remote` rejects `--no-editable` as an unknown option
+during `--plan`, `safo-suite` fails closed with an actionable upgrade notice rather than silently dropping the flag.
 
 ## Before a long run: the tool check
 
@@ -79,11 +96,15 @@ tiny command through the same path (no dependency install, no network, 120 secon
 tests call are missing, and stops with exit 3 and a plain message if a required one is. `safo-suite --check [WORKTREE]`
 does only that and needs no command. Skip it with `--no-preflight` or `preflight: false`.
 
-- Required: `git`, `ssh-keygen`, `bash`, `sh`, `python3`. Optional (reported, never blocking): `gh`, `node`, `curl`, `jq`,
-  `rsync`, `unshare`, `nft`, `systemd-analyze`, `docker`. The list comes from grepping the tests and the source for
-  subprocess calls and `which` lookups; whether each test skips when a tool is absent was not checked one by one.
-- The runner image needs the OpenSSH client package (it provides `ssh-keygen`). That is an owner-side change to the runner,
-  not something this command does or can do.
+- Core required: `git`, `bash`, `sh`, `python3`. Optional (reported, never blocking unless declared required):
+  `ssh-keygen`, `gh`, `node`, `curl`, `jq`, `rsync`, `unshare`, `nft`, `systemd-analyze`, `docker`. Since SAFO #720,
+  tests that invoke `ssh-keygen` skip cleanly when the binary is absent, so `py313` runner containers without
+  `openssh-client` stay green on preflight by default while still reporting `ssh-keygen` under optional missing tools.
+- Extra required tools can be declared per repository in `pyproject.toml` under `[tool.safo.suite]` as
+  `required_tools = ["ssh-keygen"]`, in `heavy.yaml` under `heavy_work.preflight_required_tools`, or on the command line
+  with repeatable `--require-tool TOOL` (up to 32 extra tools, plain tool names only). When a required tool is missing on
+  the target, `safo-suite` stops with exit 3 (`preflight=missing-tools`); adding the package to the runner image is an
+  owner-side runner change.
 - If the target does not answer the check (the probe exits non-zero or prints incomplete/unusable output) the tools
   could not be verified; `safo-suite` stops with exit 3 (`preflight=unverified`) and runs nothing. Pass `--no-preflight`
   to bypass when you explicitly want to proceed without tool verification.

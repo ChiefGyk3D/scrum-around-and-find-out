@@ -23,6 +23,7 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import math
 import os
 import re
@@ -35,6 +36,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
@@ -45,8 +47,10 @@ from safo import gitconfig, idea_gate_io, output, safegit
 from safo.errors import ConfigError, SafoError
 from safo.heavy_report import (
     DEFAULT_MAXFAIL,
+    MAX_EXTRA_REQUIRED_TOOLS,
     OPTIONAL_TOOLS,
     REQUIRED_TOOLS,
+    TOOL_NAME_RE,
     Summary,
     compact_command,
     parse_probe,
@@ -59,6 +63,7 @@ EXIT_OK, EXIT_REFUSED, EXIT_PREREQ, EXIT_UNAVAILABLE = 0, 2, 3, 75
 EXIT_TIMEOUT, EXIT_INTERRUPTED = 124, 130
 NICE_LEVEL = 10
 MAX_CONFIG_BYTES = 65_536
+MAX_PYPROJECT_BYTES = 262_144
 MAX_LOG_BYTES = 256 * 1024 * 1024
 GIT_TIMEOUT = 120.0
 PLAN_WALL_SECONDS = 300.0
@@ -128,6 +133,7 @@ class Limits:
     memory: str = "32g"
     python: str = "3.13"
     no_deps: bool = False
+    no_editable: bool = False
     profile: str = ""
     wait_seconds: int = 0
 
@@ -151,11 +157,24 @@ class PytestSettings:
 class HeavyConfig:
     enabled: bool = True
     preflight: bool = True  # check the target for the tools the tests call before a remote run
+    preflight_required_tools: tuple[str, ...] = ()
     pytest: PytestSettings = field(default_factory=PytestSettings)
     target: str = TARGET_RA_REMOTE
     checkout_root: str = "~/.local/share/safo-dev/agents"
     limits: Limits = field(default_factory=Limits)
     ra_remote: RaRemoteSettings = field(default_factory=RaRemoteSettings)
+
+
+@dataclass(frozen=True)
+class CheckoutPyproject:
+    """Bounded, fail-closed summary of a checkout's Python packaging and suite tool metadata."""
+
+    present: bool
+    has_build_system: bool
+    has_setup_file: bool
+    required_tools: tuple[str, ...] = ()
+    setup_files: tuple[tuple[str, str], ...] = ()
+    pyproject_sha256: str = ""
 
 
 def limit_problem(limits: Limits) -> tuple[str, str] | None:
@@ -188,6 +207,48 @@ def _flag(reader: Reader, value: object, where: str) -> bool:
     return value
 
 
+def _validate_tool_list(raw: object, where: str, *, config_reader: Reader | None = None) -> tuple[str, ...]:
+    """Validate a bounded list of external tool names, failing closed on any invalid entry."""
+
+    def _fail(msg: str) -> NoReturn:
+        if config_reader is not None:
+            raise config_reader.fail(where, msg)
+        refuse(f"{where}: {msg}")
+
+    if not isinstance(raw, list):
+        _fail("expected a list of tool names")
+    if len(raw) > MAX_EXTRA_REQUIRED_TOOLS:
+        _fail(f"at most {MAX_EXTRA_REQUIRED_TOOLS} extra required tools are allowed")
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str) or not TOOL_NAME_RE.fullmatch(item):
+            _fail(f"entry {idx} must be a plain tool name matching [A-Za-z0-9][A-Za-z0-9._+-]{{0,63}}")
+        if item not in seen_set:
+            seen_set.add(item)
+            seen.append(item)
+    return tuple(seen)
+
+
+def effective_required_tools(*extra_lists: Sequence[str]) -> tuple[str, ...]:
+    """Merge default REQUIRED_TOOLS with validated extra lists, deduplicated and capped."""
+    result: list[str] = list(REQUIRED_TOOLS)
+    seen: set[str] = set(result)
+    extras = 0
+    for tools in extra_lists:
+        for tool in tools:
+            if not isinstance(tool, str) or not TOOL_NAME_RE.fullmatch(tool):
+                refuse("preflight required tool must be a plain tool name")
+            if tool in seen:
+                continue
+            extras += 1
+            if extras > MAX_EXTRA_REQUIRED_TOOLS:
+                refuse(f"at most {MAX_EXTRA_REQUIRED_TOOLS} extra required tools are allowed")
+            seen.add(tool)
+            result.append(tool)
+    return tuple(result)
+
+
 def parse_config(data: object, source: str) -> HeavyConfig:
     reader = Reader(source)
     top = reader.mapping(data, "", {"version", "heavy_work"}, {"version"})
@@ -196,11 +257,27 @@ def parse_config(data: object, source: str) -> HeavyConfig:
     section = reader.mapping(
         top.get("heavy_work", {}),
         "heavy_work",
-        {"enabled", "preflight", "pytest", "target", "checkout_root", "limits", "ra_remote"},
+        {
+            "enabled",
+            "preflight",
+            "preflight_required_tools",
+            "pytest",
+            "target",
+            "checkout_root",
+            "limits",
+            "ra_remote",
+        },
     )
     cfg = HeavyConfig()
     enabled = _flag(reader, section["enabled"], "heavy_work.enabled") if "enabled" in section else cfg.enabled
     preflight = _flag(reader, section["preflight"], "heavy_work.preflight") if "preflight" in section else cfg.preflight
+    preflight_required_tools = (
+        _validate_tool_list(
+            section["preflight_required_tools"], "heavy_work.preflight_required_tools", config_reader=reader
+        )
+        if "preflight_required_tools" in section
+        else cfg.preflight_required_tools
+    )
     pytest_cfg = cfg.pytest
     if "pytest" in section:
         raw_py = reader.mapping(section["pytest"], "heavy_work.pytest", {"compact", "maxfail"})
@@ -230,7 +307,7 @@ def parse_config(data: object, source: str) -> HeavyConfig:
         raw = reader.mapping(
             section["limits"],
             "heavy_work.limits",
-            {"timeout_seconds", "cpus", "memory", "python", "no_deps", "profile", "wait_seconds"},
+            {"timeout_seconds", "cpus", "memory", "python", "no_deps", "no_editable", "profile", "wait_seconds"},
         )
         limits = Limits(
             timeout=reader.integer(raw["timeout_seconds"], "heavy_work.limits.timeout_seconds")
@@ -240,6 +317,9 @@ def parse_config(data: object, source: str) -> HeavyConfig:
             memory=reader.string(raw["memory"], "heavy_work.limits.memory") if "memory" in raw else limits.memory,
             python=reader.string(raw["python"], "heavy_work.limits.python") if "python" in raw else limits.python,
             no_deps=_flag(reader, raw["no_deps"], "heavy_work.limits.no_deps") if "no_deps" in raw else limits.no_deps,
+            no_editable=_flag(reader, raw["no_editable"], "heavy_work.limits.no_editable")
+            if "no_editable" in raw
+            else limits.no_editable,
             profile=reader.string(raw["profile"], "heavy_work.limits.profile", empty=True)
             if "profile" in raw
             else limits.profile,
@@ -278,6 +358,7 @@ def parse_config(data: object, source: str) -> HeavyConfig:
     return HeavyConfig(
         enabled=enabled,
         preflight=preflight,
+        preflight_required_tools=preflight_required_tools,
         pytest=pytest_cfg,
         target=target,
         checkout_root=root,
@@ -404,6 +485,8 @@ class RaRemoteAdapter(Adapter):
             argv += ["--wait", str(limits.wait_seconds)]
         if limits.no_deps:
             argv.append("--no-deps")
+        elif limits.no_editable:
+            argv.append("--no-editable")
         for rel in job.fetch:
             argv += ["--fetch", rel]
         if job.with_uncommitted:
@@ -785,6 +868,167 @@ def _is_unsupported_probe_output(out_text: str, err_text: str) -> bool:
     if len(rest) == 2:
         return bool(_PROBE_USAGE_LINE.match(rest[0]) and _UNSUPPORTED_PROBE_ARGPARSE_LINE.fullmatch(rest[1]))
     return False
+
+
+def _is_unsupported_option_output(lines: Sequence[str], flag: str) -> bool:
+    """True only when `lines` (ignoring up to 2 harmless per-user fallback warnings) indicate `ra-remote`
+    rejected `flag` as an unknown/unrecognized/invalid option, including wrapped multiline argparse usage."""
+    escaped = re.escape(flag)
+    opt_re = re.compile(
+        rf"^(?:ra-remote:\s*)?(?:unknown|unrecognized|invalid)\s+option:?\s+['\"]?{escaped}['\"]?$",
+        re.IGNORECASE,
+    )
+    argparse_re = re.compile(
+        rf"^(?:[A-Za-z0-9._-]+:\s*)?error:\s+unrecognized arguments:\s+{escaped}$",
+        re.IGNORECASE,
+    )
+    non_empty = [ln.rstrip("\r\n") for ln in lines if ln.strip()]
+    if not non_empty:
+        return False
+    idx = 0
+    while idx < len(non_empty) and idx < 2 and _PROBE_WARNING_LINE.fullmatch(non_empty[idx].strip()):
+        idx += 1
+    rest = non_empty[idx:]
+    if len(rest) == 1:
+        return bool(opt_re.fullmatch(rest[0].strip()))
+    if 2 <= len(rest) <= 21 and _PROBE_USAGE_LINE.match(rest[0].strip()) and argparse_re.fullmatch(rest[-1].strip()):
+        return all(line[:1] in (" ", "\t") and not _PROBE_USAGE_LINE.match(line.strip()) for line in rest[1:-1])
+    return False
+
+
+def _read_bounded_fd(fd: int, limit: int) -> bytes:
+    """Read up to `limit + 1` bytes from an open file descriptor."""
+    chunks: list[bytes] = []
+    total = 0
+    while total <= limit:
+        chunk = os.read(fd, min(65_536, limit + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def _inspect_checkout_pyproject(checkout: Path) -> CheckoutPyproject:
+    """Inspect `checkout`'s packaging files (`pyproject.toml`, `setup.py`, `setup.cfg`) safely and fail closed.
+
+    Opens the checkout directory with O_NOFOLLOW, checks `setup.py`/`setup.cfg` without following symlinks,
+    and reads `pyproject.toml` with O_NOFOLLOW + O_NONBLOCK + fstat regular-file and size-cap checks before
+    parsing with stdlib `tomllib`.
+    """
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        dir_fd = os.open(checkout, dir_flags)
+    except OSError:
+        refuse("checkout directory could not be opened safely for packaging inspection")
+    raw: bytes | None = None
+    found_setup: list[tuple[str, str]] = []
+    try:
+        for setup_name in ("setup.py", "setup.cfg"):
+            try:
+                setup_fd = os.open(setup_name, file_flags, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                refuse(f"{setup_name} in checkout is a symlink or cannot be opened safely")
+            try:
+                st = os.fstat(setup_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    refuse(f"{setup_name} in checkout is a symlink or not a regular file")
+                if st.st_size > MAX_PYPROJECT_BYTES:
+                    refuse(f"{setup_name} in checkout exceeds maximum size ({MAX_PYPROJECT_BYTES} bytes)")
+                raw_setup = _read_bounded_fd(setup_fd, MAX_PYPROJECT_BYTES)
+            finally:
+                os.close(setup_fd)
+            if len(raw_setup) > MAX_PYPROJECT_BYTES:
+                refuse(f"{setup_name} in checkout exceeds maximum size ({MAX_PYPROJECT_BYTES} bytes)")
+            found_setup.append((setup_name, hashlib.sha256(raw_setup).hexdigest()))
+        setup_files = tuple(found_setup)
+        has_setup_file = bool(setup_files)
+        try:
+            py_fd = os.open("pyproject.toml", file_flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return CheckoutPyproject(
+                present=False, has_build_system=False, has_setup_file=has_setup_file, setup_files=setup_files
+            )
+        except OSError:
+            refuse("pyproject.toml in checkout is a symlink or cannot be opened safely")
+        try:
+            fst = os.fstat(py_fd)
+            if not stat.S_ISREG(fst.st_mode):
+                refuse("pyproject.toml in checkout is not a regular file")
+            if fst.st_size > MAX_PYPROJECT_BYTES:
+                refuse(f"pyproject.toml in checkout exceeds maximum size ({MAX_PYPROJECT_BYTES} bytes)")
+            raw = _read_bounded_fd(py_fd, MAX_PYPROJECT_BYTES)
+        finally:
+            os.close(py_fd)
+    finally:
+        os.close(dir_fd)
+
+    if len(raw) > MAX_PYPROJECT_BYTES:
+        refuse(f"pyproject.toml in checkout exceeds maximum size ({MAX_PYPROJECT_BYTES} bytes)")
+    pyproject_sha256 = hashlib.sha256(raw).hexdigest()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        refuse("pyproject.toml in checkout is not valid UTF-8")
+    try:
+        parsed = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, RecursionError, ValueError):
+        refuse("pyproject.toml in checkout is not valid TOML")
+
+    has_build_system = False
+    if "build-system" in parsed:
+        build_system = parsed["build-system"]
+        if not isinstance(build_system, dict):
+            refuse("pyproject.toml has a malformed [build-system] table")
+        requires = build_system.get("requires")
+        if requires is not None and (
+            not isinstance(requires, list) or not all(isinstance(r, str) and bool(r.strip()) for r in requires)
+        ):
+            refuse("pyproject.toml has a malformed [build-system].requires entry")
+        backend = build_system.get("build-backend")
+        if backend is not None and (not isinstance(backend, str) or not backend.strip()):
+            refuse("pyproject.toml has a malformed [build-system].build-backend entry")
+        has_build_system = bool(requires) or bool(backend)
+
+    required_tools: tuple[str, ...] = ()
+    if "tool" in parsed:
+        tool_tbl = parsed["tool"]
+        if not isinstance(tool_tbl, dict):
+            refuse("pyproject.toml has a malformed [tool] table")
+        if "safo" in tool_tbl:
+            safo_tbl = tool_tbl["safo"]
+            if not isinstance(safo_tbl, dict):
+                refuse("pyproject.toml has a malformed [tool.safo] table")
+            if "suite" in safo_tbl:
+                suite_tbl = safo_tbl["suite"]
+                if not isinstance(suite_tbl, dict):
+                    refuse("pyproject.toml has a malformed [tool.safo.suite] table")
+                unknown = sorted(set(suite_tbl) - {"required_tools"})
+                if unknown:
+                    refuse(f"pyproject.toml [tool.safo.suite] has unknown key(s): {', '.join(unknown)}")
+                if "required_tools" in suite_tbl:
+                    required_tools = _validate_tool_list(
+                        suite_tbl["required_tools"], "pyproject.toml [tool.safo.suite].required_tools"
+                    )
+
+    return CheckoutPyproject(
+        present=True,
+        has_build_system=has_build_system,
+        has_setup_file=has_setup_file,
+        required_tools=required_tools,
+        setup_files=setup_files,
+        pyproject_sha256=pyproject_sha256,
+    )
+
+
+def _verify_checkout_pyproject_unchanged(checkout: Path, baseline: CheckoutPyproject) -> None:
+    """Re-inspect a live `--with-uncommitted` worktree right before transfer and fail closed on any drift."""
+    current = _inspect_checkout_pyproject(checkout)
+    if current != baseline:
+        refuse("packaging metadata in worktree changed during the run; aborting before remote transfer")
 
 
 class LocalAdapter(Adapter):
@@ -1605,6 +1849,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wait", type=int, help=f"wait up to SECS (0..{MAX_WAIT_SECONDS}) while runners are busy")
     p.add_argument("--no-deps", action="store_true", help="skip the dependency install")
     p.add_argument(
+        "--no-editable",
+        action="store_true",
+        help="skip editable package install on the runner (run against source paths directly)",
+    )
+    p.add_argument(
+        "--require-tool",
+        action="append",
+        default=[],
+        help="require an extra tool during remote preflight; repeatable",
+    )
+    p.add_argument(
         "--probe",
         action="store_true",
         help="only probe configured runner backends (read-only); no worktree staging and no COMMAND",
@@ -1885,13 +2140,15 @@ def effective_limits(cfg: HeavyConfig, args: argparse.Namespace) -> Limits:
     profile = base.profile if args.profile is None else args.profile
     if args.py is not None and args.profile is None:
         profile = ""
+    no_deps = base.no_deps or args.no_deps
     limits = replace(
         base,
         timeout=base.timeout if args.timeout is None else args.timeout,
         cpus=base.cpus if args.cpus is None else args.cpus,
         memory=base.memory if args.memory is None else args.memory,
         python=base.python if args.py is None else args.py,
-        no_deps=base.no_deps or args.no_deps,
+        no_deps=no_deps,
+        no_editable=False if no_deps else (base.no_editable or args.no_editable),
         profile=profile,
         wait_seconds=base.wait_seconds if args.wait is None else args.wait,
     )
@@ -2053,29 +2310,41 @@ def _fast_fail_probe(
 
 
 def run_preflight(
-    adapter: Adapter, job: Job, env: dict[str, str], log: IO[bytes], log_path: Path, *, check: bool
+    adapter: Adapter,
+    job: Job,
+    env: dict[str, str],
+    log: IO[bytes],
+    log_path: Path,
+    *,
+    check: bool,
+    required_tools: tuple[str, ...] = REQUIRED_TOOLS,
 ) -> int | None:
     """Ask the target, through the same path as the job, which tools the tests call are missing. Returns an exit code
     to stop with, or None to go on (always an exit code in `check` mode)."""
     excludes = RaRemoteAdapter._exclude_roots(job)
+    required_set = set(required_tools)
+    optional_tools = tuple(t for t in OPTIONAL_TOOLS if t not in required_set)
+    asked_tools = (*required_tools, *optional_tools)
     probe = replace(
         job,
-        command=probe_command(),
+        command=probe_command(asked_tools),
         limits=Limits(
             timeout=120,
             cpus=1,
             memory="1g",
             python=job.limits.python,
             no_deps=True,
+            no_editable=False,
             profile=job.limits.profile,
             wait_seconds=job.limits.wait_seconds,
         ),
         fetch=(),
     )
     seen: list[str] = []
+    seen_cap = max(200, len(asked_tools) * 4 + 100)
 
     def keep(line: str) -> None:
-        if len(seen) < 200:
+        if len(seen) < seen_cap:
             seen.append(line)
 
     rc = stream(
@@ -2094,7 +2363,7 @@ def run_preflight(
         )
     transport = None if adapter.local else "reachable"
     present, missing = parse_probe(seen)
-    asked = {*REQUIRED_TOOLS, *OPTIONAL_TOOLS}
+    asked = set(asked_tools)
     if rc != 0 or not (present | missing) >= asked or present & missing:
         if transport is not None:
             say(f"transport={transport} preflight=unverified")
@@ -2104,8 +2373,8 @@ def run_preflight(
         )
         _report(adapter, "unverified", EXIT_PREREQ, log_path, transport=transport, preflight="unverified", log=log)
         return EXIT_PREREQ
-    absent_required = [t for t in REQUIRED_TOOLS if t in missing]
-    absent_optional = [t for t in OPTIONAL_TOOLS if t in missing]
+    absent_required = [t for t in required_tools if t in missing]
+    absent_optional = [t for t in optional_tools if t in missing]
     if absent_optional:
         say(
             f"preflight: optional tools missing on the target (some tests may skip or fail): "
@@ -2114,10 +2383,11 @@ def run_preflight(
     if absent_required:
         if transport is not None:
             say(f"transport={transport} preflight=missing-tools")
+        ssh_hint = " (the OpenSSH client package provides ssh-keygen)" if "ssh-keygen" in absent_required else ""
         warn(
             f"preflight: required tools missing on the target: {', '.join(absent_required)}. "
-            "Transport is reachable, but the runner image needs them (the OpenSSH client package provides "
-            "ssh-keygen); that is an owner-side runner change. Nothing ran."
+            f"Transport is reachable, but the runner image needs them{ssh_hint}; "
+            "that is an owner-side runner change. Nothing ran."
         )
         _report(
             adapter,
@@ -2193,6 +2463,7 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
         refuse("--local cannot be combined with --backend")
     cfg = load_config(args.config)
     limits = effective_limits(cfg, args)
+    cli_required_tools = _validate_tool_list(args.require_tool, "--require-tool")
     backend = effective_backend(cfg, args)
     fetch = check_fetch(args.fetch)
     if args.local or not cfg.enabled:
@@ -2209,9 +2480,7 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
             except (OSError, RuntimeError, ValueError):
                 refuse("the worktree path could not be resolved")
         return run_backend_probe(adapter, backend, exclude_roots=probe_excludes)
-    if args.check:
-        command = probe_command()
-    elif not adapter.local and cfg.pytest.compact and not args.no_compact:
+    if not args.check and not adapter.local and cfg.pytest.compact and not args.no_compact:
         command = compact_command(command, cfg.pytest.maxfail)
     worktree = resolve_worktree(args.worktree)
     root = checkout_root(cfg)
@@ -2241,6 +2510,35 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
                     "the worktree has uncommitted changes; they are not sent (the exact commit runs). "
                     "Use --with-uncommitted to send them."
                 )
+        need_editable_check = (
+            (not adapter.local) and (not args.check) and (not limits.no_deps) and (not limits.no_editable)
+        )
+        need_preflight_tools = (not adapter.local) and (args.check or (cfg.preflight and not args.no_preflight))
+        pyproject_info = (
+            _inspect_checkout_pyproject(checkout)
+            if (need_editable_check or need_preflight_tools)
+            else CheckoutPyproject(present=False, has_build_system=False, has_setup_file=False)
+        )
+        editable_note: str | None = None
+        if not adapter.local and not args.check and not limits.no_deps:
+            if limits.no_editable:
+                editable_note = "skipping editable install (--no-editable)"
+            elif need_editable_check and not pyproject_info.has_build_system and not pyproject_info.has_setup_file:
+                limits = replace(limits, no_editable=True)
+                if pyproject_info.present:
+                    editable_note = (
+                        "skipping editable install: pyproject.toml omits [build-system] "
+                        "and neither setup.py nor setup.cfg is present"
+                    )
+                else:
+                    editable_note = "skipping editable install: no pyproject.toml, setup.py, or setup.cfg is present"
+        required_tools = effective_required_tools(
+            cfg.preflight_required_tools, pyproject_info.required_tools, cli_required_tools
+        )
+        if args.check:
+            limits = replace(limits, no_editable=False)
+            optional_tools = tuple(t for t in OPTIONAL_TOOLS if t not in set(required_tools))
+            command = probe_command((*required_tools, *optional_tools))
         job = Job(
             checkout=checkout,
             command=command,
@@ -2253,15 +2551,35 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
         excludes = RaRemoteAdapter._exclude_roots(job)
         stream_out, log_path = open_log(logs, sha)
         with stream_out:
+            if editable_note is not None:
+                say(editable_note)
+                _write_log_line(stream_out, editable_note)
             say(f"plan: target={adapter.name} commit={sha[:12]} checkout={checkout}")
             env = _child_env(adapter.environment(job))
             plan = adapter.plan_argv(job)
             if plan is None:
                 say(f"plan: nice {NICE_LEVEL}, one local heavy job at a time, run in {checkout}: {shlex.join(command)}")
             else:
-                rc = stream(plan, env, None, stream_out, PLAN_WALL_SECONDS)
+                plan_lines: list[str] = []
+
+                def keep_plan(line: str) -> None:
+                    if len(plan_lines) < 200:
+                        plan_lines.append(line)
+
+                rc = stream(plan, env, None, stream_out, PLAN_WALL_SECONDS, keep_plan)
                 why = adapter.unavailable(rc, planning=True)
                 if why:
+                    if (
+                        rc == 2
+                        and job.limits.no_editable
+                        and _is_unsupported_option_output(plan_lines, "--no-editable")
+                    ):
+                        msg = (
+                            "installed ra-remote does not support --no-editable; upgrade ra-remote and the runner "
+                            "to skip editable installs on non-package Python repos, or rerun with --no-deps or --local."
+                        )
+                        warn(msg)
+                        _write_log_line(stream_out, msg)
                     return _stop_unavailable(
                         adapter,
                         why,
@@ -2282,12 +2600,22 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
                 if stopped is not None:
                     return stopped
             if args.check:
-                checked = run_preflight(adapter, job, env, stream_out, log_path, check=True)
+                if args.with_uncommitted and not adapter.local and (need_editable_check or need_preflight_tools):
+                    _verify_checkout_pyproject_unchanged(checkout, pyproject_info)
+                checked = run_preflight(
+                    adapter, job, env, stream_out, log_path, check=True, required_tools=required_tools
+                )
                 return EXIT_PREREQ if checked is None else checked
             if not adapter.local and cfg.preflight and not args.no_preflight:
-                stopped = run_preflight(adapter, job, env, stream_out, log_path, check=False)
+                if args.with_uncommitted and (need_editable_check or need_preflight_tools):
+                    _verify_checkout_pyproject_unchanged(checkout, pyproject_info)
+                stopped = run_preflight(
+                    adapter, job, env, stream_out, log_path, check=False, required_tools=required_tools
+                )
                 if stopped is not None:
                     return stopped
+            if args.with_uncommitted and not adapter.local and (need_editable_check or need_preflight_tools):
+                _verify_checkout_pyproject_unchanged(checkout, pyproject_info)
             summary = Summary()
             if adapter.local:
                 with local_slot(logs) as held:
