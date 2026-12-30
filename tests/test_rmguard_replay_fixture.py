@@ -87,7 +87,10 @@ def test_replay_counts_and_blocks_over_the_fixture(
     home = tmp_path.resolve()
     monkeypatch.setattr(rmguard, "SYSTEM_GITCONFIG", str(home / "etc-gitconfig"))
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    # Prefer /usr/bin:/bin when /usr/bin/python3 exists (avoids group-writable /usr/local/bin on Ubuntu/GHA);
+    # fall back to /usr/local/bin:/usr/bin:/bin on slim Python containers where python3 lives in /usr/local/bin.
+    safe_path = "/usr/bin:/bin" if os.path.exists("/usr/bin/python3") else "/usr/local/bin:/usr/bin:/bin"
+    monkeypatch.setenv("PATH", safe_path)
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     for name in list(os.environ):
         if name.startswith(("GIT_", "PYTHON", "LD_")) or name in {"EDITOR", "VISUAL", "PAGER", "SSH_ASKPASS"}:

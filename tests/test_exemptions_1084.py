@@ -13,6 +13,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import stat
 import sys
 import time
 from collections.abc import Callable
@@ -2291,10 +2292,23 @@ def test_1339_ex01_config_writes_and_bypasses_still_refused(command: str) -> Non
     assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
 
 
+def _hermetic_python_path() -> str:
+    """Return a clean system PATH containing python3 without group/world-writable dirs.
+
+    Prefers /usr/bin:/bin (safe on Ubuntu/GitHub Actions where /usr/local/bin is 0o022) when
+    /usr/bin/python3 exists; falls back to /usr/local/bin:/usr/bin:/bin for slim Python
+    containers (such as BladeRunner) where python3 is installed only under /usr/local/bin.
+    """
+    if os.path.exists("/usr/bin/python3"):
+        return "/usr/bin:/bin"
+    return "/usr/local/bin:/usr/bin:/bin"
+
+
 def test_1339_ex02_readonly_python_c_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for k in list(os.environ):
         if k.startswith(("PYTHON", "LD_")):
             monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PATH", _hermetic_python_path())
     clean_dir = tmp_path / "clean"
     clean_dir.mkdir()
 
@@ -2393,7 +2407,11 @@ def test_1339_ex02_readonly_python_c_allowed(tmp_path: Path, monkeypatch: pytest
         "python3 -c 'def (' # exempt",
     ],
 )
-def test_1339_ex02_unsafe_python_c_still_refused(tmp_path: Path, command: str) -> None:
+def test_1339_ex02_unsafe_python_c_still_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str) -> None:
+    for k in list(os.environ):
+        if k.startswith(("PYTHON", "LD_")):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PATH", _hermetic_python_path())
     payload = call("Bash", command=command)
     payload["cwd"] = str(tmp_path)
     assert exemptions.writes_exemptions(payload, HOME) is True
@@ -2403,7 +2421,8 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, mo
     for k in list(os.environ):
         if k.startswith(("PYTHON", "LD_")):
             monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    safe_path = _hermetic_python_path()
+    monkeypatch.setenv("PATH", safe_path)
     clean_dir = tmp_path / "clean"
     clean_dir.mkdir()
 
@@ -2420,47 +2439,109 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, mo
     ):
         assert exemptions.writes_exemptions(call_in(command, str(clean_dir)), HOME) is False, command
 
-    # F1-1: group-writable PATH dir, group-writable ancestor, or missing python3 in PATH fails closed
-    gw_parent = tmp_path / "gw_parent"
-    gw_bin = gw_parent / "bin"
-    gw_bin.mkdir(parents=True)
-    fake_py = gw_bin / "python3"
-    fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    fake_py.chmod(0o755)
-    gw_bin.chmod(0o775)
-    monkeypatch.setenv("PATH", f"{gw_bin}:/usr/local/bin:/usr/bin:/bin")
+    # Real /tmp and sticky world-writable PATH dir (/dev/shm) fail closed on real lstat
+    monkeypatch.setenv("PATH", f"/tmp:{safe_path}")
     assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
-    gw_bin.chmod(0o755)
-    gw_parent.chmod(0o775)
-    assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
-    gw_parent.chmod(0o755)
-    empty_bin = tmp_path / "empty_bin"
-    empty_bin.mkdir()
-    empty_bin.chmod(0o755)
-    monkeypatch.setenv("PATH", str(empty_bin))
-    assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
-    # R6-1 + R6-3: sticky world-writable PATH dir (/dev/shm) and symlink->symlink/../bin bypass both fail closed
     if os.path.isdir("/dev/shm"):
-        monkeypatch.setenv("PATH", "/dev/shm:/usr/local/bin:/usr/bin:/bin")
+        monkeypatch.setenv("PATH", f"/dev/shm:{safe_path}")
         assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
-    sym_root = tmp_path / "sym_root"
-    sym_root.mkdir()
-    sym_root.chmod(0o755)
-    evil_target = tmp_path / "evil_gw"
-    evil_sub = evil_target / "sub"
-    evil_sub.mkdir(parents=True)
-    evil_bin = evil_target / "bin"
-    evil_bin.mkdir()
-    evil_py = evil_bin / "python3"
-    evil_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    evil_py.chmod(0o755)
-    evil_target.chmod(0o775)
-    (sym_root / "safe_link").symlink_to(evil_sub)
-    (sym_root / "path_entry").symlink_to("safe_link/../bin")
-    monkeypatch.setenv("PATH", f"{sym_root / 'path_entry'}:/usr/local/bin:/usr/bin:/bin")
-    assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
-    evil_target.chmod(0o755)
-    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", safe_path)
+
+    # Non-vacuous F1-1, R6-1, R6-3, and R7-1 PATH verification tests with positive controls
+    test_root = tmp_path.resolve() / "path_sandbox"
+    test_root.mkdir()
+    test_root.chmod(0o755)
+    ancestors = {str(p) for p in (test_root, *test_root.parents)}
+    sticky_paths: set[str] = set()
+    real_lstat = os.lstat
+
+    def fake_lstat(path: str | os.PathLike[str]) -> os.stat_result:
+        key = os.fspath(path)
+        info = real_lstat(key)
+        fields = list(info)
+        if key in sticky_paths:
+            fields[0] = stat.S_IFDIR | 0o1777
+            fields[4] = 0
+            return os.stat_result(fields)
+        if key in ancestors:
+            fields[0] = info.st_mode & ~0o022
+            fields[4] = 0
+            return os.stat_result(fields)
+        return info
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", fake_lstat)
+        mp.setattr(exemptions, "_UNTRUSTED_PATH_TMP_ROOTS", ("/var/tmp",))
+        mp.setattr(exemptions, "_UNTRUSTED_PATH_TMP_PREFIXES", ("/var/tmp/",))
+
+        # F1-1: group-writable PATH dir, group-writable ancestor, or missing python3 in PATH fails closed
+        gw_parent = test_root / "gw_parent"
+        gw_bin = gw_parent / "bin"
+        gw_bin.mkdir(parents=True)
+        gw_parent.chmod(0o755)
+        gw_bin.chmod(0o755)
+        fake_py = gw_bin / "python3"
+        fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_py.chmod(0o755)
+        mp.setenv("PATH", str(gw_bin))
+        assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is False
+        gw_bin.chmod(0o775)
+        assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+        gw_bin.chmod(0o755)
+        gw_parent.chmod(0o775)
+        assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+        gw_parent.chmod(0o755)
+        assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is False
+
+        empty_bin = test_root / "empty_bin"
+        empty_bin.mkdir()
+        empty_bin.chmod(0o755)
+        mp.setenv("PATH", str(empty_bin))
+        assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+
+        # R6-1: root-owned 01777 sticky directory fails closed (with 0755 positive control)
+        sticky_bin = test_root / "sticky_bin"
+        sticky_bin.mkdir()
+        sticky_bin.chmod(0o755)
+        sticky_py = sticky_bin / "python3"
+        sticky_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        sticky_py.chmod(0o755)
+        mp.setenv("PATH", str(sticky_bin))
+        assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is False
+        sticky_paths.add(str(sticky_bin))
+        assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+        sticky_paths.clear()
+
+        # R6-3 + R7-1: symlink -> safe_link/../bin with clean sym_root/bin decoy fails closed when real target is 0775
+        sym_root = test_root / "sym_root"
+        decoy_bin = sym_root / "bin"
+        decoy_bin.mkdir(parents=True)
+        sym_root.chmod(0o755)
+        decoy_bin.chmod(0o755)
+        decoy_py = decoy_bin / "python3"
+        decoy_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        decoy_py.chmod(0o755)
+
+        evil_target = test_root / "evil_gw"
+        evil_sub = evil_target / "sub"
+        evil_bin = evil_target / "bin"
+        evil_sub.mkdir(parents=True)
+        evil_bin.mkdir()
+        evil_target.chmod(0o755)
+        evil_sub.chmod(0o755)
+        evil_bin.chmod(0o775)
+        evil_py = evil_bin / "python3"
+        evil_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        evil_py.chmod(0o755)
+        (sym_root / "safe_link").symlink_to(evil_sub)
+        (sym_root / "path_entry").symlink_to("safe_link/../bin")
+        mp.setenv("PATH", str(sym_root / "path_entry"))
+        assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+        evil_bin.chmod(0o755)
+        evil_target.chmod(0o775)
+        assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+        evil_target.chmod(0o755)
+        assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is False
 
     # Transitive stdlib CWD shadow (re.py) blocks python3 -c 'import json' and py_compile without -I/-P
     (clean_dir / "re.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
@@ -2558,7 +2639,13 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, mo
         "git add tests/test_exemptions_1084.py && bash -n -c 'safo exempt add'",
     ],
 )
-def test_1339_ex03_mutating_indirect_commands_still_refused(tmp_path: Path, command: str) -> None:
+def test_1339_ex03_mutating_indirect_commands_still_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    for k in list(os.environ):
+        if k.startswith(("PYTHON", "LD_")):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PATH", _hermetic_python_path())
     payload = call("Bash", command=command)
     payload["cwd"] = str(tmp_path)
     assert exemptions.writes_exemptions(payload, HOME) is True
@@ -2570,7 +2657,7 @@ def test_1339_ex04_and_ex05_cwd_aware_find_and_repo_local_config(
     for k in list(os.environ):
         if k.startswith(("PYTHON", "LD_")):
             monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", _hermetic_python_path())
     home_dir = tmp_path / "home"
     repo_dir = home_dir / "src" / "myrepo"
     (repo_dir / ".config").mkdir(parents=True)

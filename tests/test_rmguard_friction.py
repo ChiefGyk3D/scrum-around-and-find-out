@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -1317,13 +1318,26 @@ def test_workstation_path_rejects_world_writable_agent_dev_and_other_user_prefix
 # -- SAFO#1339 RM-01..RM-04: read-only python3 -c, ambient/global git env+config, git -C, awk, sed -i -----------------
 
 
+def _hermetic_python_path() -> str:
+    """Return a clean system PATH containing python3 without group/world-writable dirs.
+
+    Prefers /usr/bin:/bin (safe on Ubuntu/GitHub Actions where /usr/local/bin is 0o022) when
+    /usr/bin/python3 exists; falls back to /usr/local/bin:/usr/bin:/bin for slim Python
+    containers (such as BladeRunner) where python3 is installed only under /usr/local/bin.
+    """
+    if os.path.exists("/usr/bin/python3"):
+        return "/usr/bin:/bin"
+    return "/usr/local/bin:/usr/bin:/bin"
+
+
 def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(
     ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for k in list(os.environ):
         if k.startswith(("PYTHON", "LD_")):
             monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    safe_path = _hermetic_python_path()
+    monkeypatch.setenv("PATH", safe_path)
     # Read-only stdlib python3 -c allowed inside clean agent worktree and outside shared zones
     for cmd in (
         "python3 -c \"import json; print(len(json.load(open('data.json'))))\"",
@@ -1386,49 +1400,108 @@ def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(
     assert rmguard.check("./python3 -c 'print(1)'", ws.home, str(ws.folder)) is not None
     assert rmguard.check("PATH=/tmp/evil python3 -c 'print(1)'", ws.home, str(ws.folder)) is not None
     assert rmguard.check("P''ATH=/tmp/evil python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
-    monkeypatch.setenv("PATH", "/tmp:/usr/local/bin:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"/tmp:{safe_path}")
     assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
-    # F1-2: group-writable PATH dir, group-writable ancestor, or missing python3 in PATH fails closed
-    gw_parent = ws.outside / "gw_parent"
-    gw_bin = gw_parent / "bin"
-    gw_bin.mkdir(parents=True)
-    fake_py = gw_bin / "python3"
-    fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    fake_py.chmod(0o755)
-    gw_bin.chmod(0o775)
-    monkeypatch.setenv("PATH", f"{gw_bin}:/usr/local/bin:/usr/bin:/bin")
-    assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
-    gw_bin.chmod(0o755)
-    gw_parent.chmod(0o775)
-    assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
-    gw_parent.chmod(0o755)
-    empty_bin = ws.outside / "empty_bin"
-    empty_bin.mkdir()
-    empty_bin.chmod(0o755)
-    monkeypatch.setenv("PATH", str(empty_bin))
-    assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
-    # R6-2 + R6-4: sticky world-writable PATH dir (/dev/shm) and symlink->symlink/../bin bypass both fail closed
     if os.path.isdir("/dev/shm"):
-        monkeypatch.setenv("PATH", "/dev/shm:/usr/local/bin:/usr/bin:/bin")
+        monkeypatch.setenv("PATH", f"/dev/shm:{safe_path}")
         assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
-    sym_root = ws.outside / "sym_root"
-    sym_root.mkdir()
-    sym_root.chmod(0o755)
-    evil_target = ws.outside / "evil_gw"
-    evil_sub = evil_target / "sub"
-    evil_sub.mkdir(parents=True)
-    evil_bin = evil_target / "bin"
-    evil_bin.mkdir()
-    evil_py = evil_bin / "python3"
-    evil_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    evil_py.chmod(0o755)
-    evil_target.chmod(0o775)
-    (sym_root / "safe_link").symlink_to(evil_sub)
-    (sym_root / "path_entry").symlink_to("safe_link/../bin")
-    monkeypatch.setenv("PATH", f"{sym_root / 'path_entry'}:/usr/local/bin:/usr/bin:/bin")
-    assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
-    evil_target.chmod(0o755)
-    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", safe_path)
+
+    # Non-vacuous F1-2, R6-2, R6-4, and R7-2 PATH verification tests with positive controls
+    test_root = ws.outside.resolve() / "path_sandbox"
+    test_root.mkdir()
+    test_root.chmod(0o755)
+    ancestors = {str(p) for p in (test_root, *test_root.parents)}
+    sticky_paths: set[str] = set()
+    real_lstat = os.lstat
+
+    def fake_lstat(path: str | os.PathLike[str]) -> os.stat_result:
+        key = os.fspath(path)
+        info = real_lstat(key)
+        fields = list(info)
+        if key in sticky_paths:
+            fields[0] = stat.S_IFDIR | 0o1777
+            fields[4] = 0
+            return os.stat_result(fields)
+        if key in ancestors:
+            fields[0] = info.st_mode & ~0o022
+            fields[4] = 0
+            return os.stat_result(fields)
+        return info
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", fake_lstat)
+        mp.setattr(rmguard, "_UNTRUSTED_PATH_TMP_ROOTS", ("/var/tmp",))
+        mp.setattr(rmguard, "_UNTRUSTED_PATH_TMP_PREFIXES", ("/var/tmp/",))
+
+        # F1-2: group-writable PATH dir, group-writable ancestor, or missing python3 in PATH fails closed
+        gw_parent = test_root / "gw_parent"
+        gw_bin = gw_parent / "bin"
+        gw_bin.mkdir(parents=True)
+        gw_parent.chmod(0o755)
+        gw_bin.chmod(0o755)
+        fake_py = gw_bin / "python3"
+        fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_py.chmod(0o755)
+        mp.setenv("PATH", str(gw_bin))
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is None
+        gw_bin.chmod(0o775)
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+        gw_bin.chmod(0o755)
+        gw_parent.chmod(0o775)
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+        gw_parent.chmod(0o755)
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is None
+
+        empty_bin = test_root / "empty_bin"
+        empty_bin.mkdir()
+        empty_bin.chmod(0o755)
+        mp.setenv("PATH", str(empty_bin))
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+
+        # R6-2: root-owned 01777 sticky directory fails closed (with 0755 positive control)
+        sticky_bin = test_root / "sticky_bin"
+        sticky_bin.mkdir()
+        sticky_bin.chmod(0o755)
+        sticky_py = sticky_bin / "python3"
+        sticky_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        sticky_py.chmod(0o755)
+        mp.setenv("PATH", str(sticky_bin))
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is None
+        sticky_paths.add(str(sticky_bin))
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+        sticky_paths.clear()
+
+        # R6-4 + R7-2: symlink -> safe_link/../bin with clean sym_root/bin decoy fails closed when real target is 0775
+        sym_root = test_root / "sym_root"
+        decoy_bin = sym_root / "bin"
+        decoy_bin.mkdir(parents=True)
+        sym_root.chmod(0o755)
+        decoy_bin.chmod(0o755)
+        decoy_py = decoy_bin / "python3"
+        decoy_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        decoy_py.chmod(0o755)
+
+        evil_target = test_root / "evil_gw"
+        evil_sub = evil_target / "sub"
+        evil_bin = evil_target / "bin"
+        evil_sub.mkdir(parents=True)
+        evil_bin.mkdir()
+        evil_target.chmod(0o755)
+        evil_sub.chmod(0o755)
+        evil_bin.chmod(0o775)
+        evil_py = evil_bin / "python3"
+        evil_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        evil_py.chmod(0o755)
+        (sym_root / "safe_link").symlink_to(evil_sub)
+        (sym_root / "path_entry").symlink_to("safe_link/../bin")
+        mp.setenv("PATH", str(sym_root / "path_entry"))
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+        evil_bin.chmod(0o755)
+        evil_target.chmod(0o775)
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+        evil_target.chmod(0o755)
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is None
     (ws.folder / "re.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
     assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None
     assert rmguard.check("python3 -I -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is None
