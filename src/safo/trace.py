@@ -595,30 +595,41 @@ class TraceNode:
     children: list[TraceNode] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "node_id": self.node_id,
-            "kind": self.kind,
-            "source": self.source,
-            "label": self.label,
-            "ts": self.ts,
-            "session_id": self.session_id,
-            "run_id": self.run_id,
-            "parent_run_id": self.parent_run_id,
-            "issue": self.issue,
-            "client": self.client,
-            "model": self.model,
-            "role": self.role,
-            "status": self.status,
-            "decision": self.decision,
-            "rules": list(self.rules),
-            "diagnostic": self.diagnostic,
-            "exit_code": self.exit_code,
-            "seconds": self.seconds,
-            "tokens": self.tokens,
-            "attempt": self.attempt,
-            "retries": self.retries,
-            "children": [child.to_dict() for child in self.children],
-        }
+        """Iterative serialization so arbitrarily deep acyclic trees never hit RecursionError."""
+        out_map: dict[int, dict[str, Any]] = {}
+        stack: list[tuple[TraceNode, bool]] = [(self, False)]
+        while stack:
+            current, expanded = stack.pop()
+            if not expanded:
+                stack.append((current, True))
+                for child in reversed(current.children):
+                    stack.append((child, False))
+            else:
+                out_map[id(current)] = {
+                    "node_id": current.node_id,
+                    "kind": current.kind,
+                    "source": current.source,
+                    "label": current.label,
+                    "ts": current.ts,
+                    "session_id": current.session_id,
+                    "run_id": current.run_id,
+                    "parent_run_id": current.parent_run_id,
+                    "issue": current.issue,
+                    "client": current.client,
+                    "model": current.model,
+                    "role": current.role,
+                    "status": current.status,
+                    "decision": current.decision,
+                    "rules": list(current.rules),
+                    "diagnostic": current.diagnostic,
+                    "exit_code": current.exit_code,
+                    "seconds": current.seconds,
+                    "tokens": current.tokens,
+                    "attempt": current.attempt,
+                    "retries": current.retries,
+                    "children": [out_map[id(child)] for child in current.children],
+                }
+        return out_map[id(self)]
 
 
 def _coalesce_worker_runs(bundle: LedgerBundle) -> list[TraceNode]:
@@ -817,9 +828,12 @@ def _egress_nodes(bundle: LedgerBundle) -> list[TraceNode]:
 
 
 def _sort_tree(node: TraceNode) -> None:
-    node.children.sort(key=lambda child: (child.ts or "9999", child.node_id))
-    for child in node.children:
-        _sort_tree(child)
+    """Iterative sort so arbitrarily deep acyclic trees never hit RecursionError."""
+    stack: list[TraceNode] = [node]
+    while stack:
+        current = stack.pop()
+        current.children.sort(key=lambda child: (child.ts or "9999", child.node_id))
+        stack.extend(current.children)
 
 
 def _creates_cycle(child_id: str, parent_id: str, parent_of: Mapping[str, str]) -> bool:
@@ -858,18 +872,49 @@ def build_trace(
         *_egress_nodes(bundle),
     ]
 
-    filtered: list[TraceNode] = []
+    # Apply time-window filter first, then propagate issue/session along run links so linked children
+    # that omit their own issue/session inherit from their matching ancestor before issue/session filtering.
+    windowed: list[TraceNode] = []
     for node in all_nodes:
         node_dt = parse_timestamp(node.ts)
         if since_dt is not None and (node_dt is None or node_dt < since_dt):
             continue
-        if clean_issue and not issue_matches(node.issue, clean_issue):
+        windowed.append(node)
+
+    windowed.sort(key=lambda item: (item.ts or "9999", item.node_id))
+    runs_all: dict[str, TraceNode] = {}
+    for node in windowed:
+        if node.kind == "run" and node.run_id and node.run_id not in runs_all:
+            runs_all[node.run_id] = node
+
+    def _effective_anchor(node: TraceNode) -> tuple[str, str]:
+        eff_issue = node.issue
+        eff_session = node.session_id
+        seen_runs: set[str] = {node.run_id} if node.kind == "run" and node.run_id else set()
+        cursor_id = node.parent_run_id if node.kind == "run" else (node.run_id or node.parent_run_id)
+        while cursor_id and (not eff_issue or not eff_session):
+            if cursor_id in seen_runs:
+                break
+            seen_runs.add(cursor_id)
+            parent = runs_all.get(cursor_id)
+            if parent is None:
+                break
+            if not eff_issue and parent.issue:
+                eff_issue = parent.issue
+            if not eff_session and parent.session_id:
+                eff_session = parent.session_id
+            cursor_id = parent.parent_run_id
+        return eff_issue, eff_session
+
+    filtered: list[TraceNode] = []
+    for node in windowed:
+        eff_issue, eff_session = _effective_anchor(node)
+        if clean_issue and not issue_matches(eff_issue, clean_issue):
             continue
-        if clean_session and node.session_id != clean_session:
+        if clean_session and eff_session != clean_session:
             continue
         filtered.append(node)
 
-    filtered.sort(key=lambda item: (item.ts or "9999", item.node_id))
     truncated = len(filtered) > limit
     if truncated:
         filtered = filtered[-limit:]
@@ -997,26 +1042,30 @@ def build_trace(
 
 
 def _render_node_lines(node: Mapping[str, Any], prefix: str, is_last: bool, is_root: bool) -> list[str]:
-    connector = "" if is_root else ("`- " if is_last else "|- ")
-    parts = [str(node["label"])]
-    if node.get("ts"):
-        parts.append(str(node["ts"]))
-    if node.get("status") and node["kind"] == "run":
-        parts.append(f"status={node['status']}")
-    if node.get("exit_code") is not None:
-        parts.append(f"exit={node['exit_code']}")
-    if node.get("seconds") is not None:
-        parts.append(f"{node['seconds']}s")
-    if node.get("tokens") is not None:
-        parts.append(f"tokens={node['tokens']}")
-    if node.get("retries"):
-        parts.append(f"retries={node['retries']}")
-    line = f"{prefix}{connector}" + " | ".join(parts)
-    lines = [line]
-    children = node.get("children", [])
-    child_prefix = "" if is_root else (prefix + ("   " if is_last else "|  "))
-    for idx, child in enumerate(children):
-        lines.extend(_render_node_lines(child, child_prefix, idx == len(children) - 1, False))
+    """Iterative ASCII tree renderer so arbitrarily deep acyclic trees never hit RecursionError."""
+    lines: list[str] = []
+    stack: list[tuple[Mapping[str, Any], str, bool, bool]] = [(node, prefix, is_last, is_root)]
+    while stack:
+        current, cur_prefix, cur_last, cur_root = stack.pop()
+        connector = "" if cur_root else ("`- " if cur_last else "|- ")
+        parts = [str(current["label"])]
+        if current.get("ts"):
+            parts.append(str(current["ts"]))
+        if current.get("status") and current["kind"] == "run":
+            parts.append(f"status={current['status']}")
+        if current.get("exit_code") is not None:
+            parts.append(f"exit={current['exit_code']}")
+        if current.get("seconds") is not None:
+            parts.append(f"{current['seconds']}s")
+        if current.get("tokens") is not None:
+            parts.append(f"tokens={current['tokens']}")
+        if current.get("retries"):
+            parts.append(f"retries={current['retries']}")
+        lines.append(f"{cur_prefix}{connector}" + " | ".join(parts))
+        children = current.get("children", [])
+        child_prefix = "" if cur_root else (cur_prefix + ("   " if cur_last else "|  "))
+        for idx in range(len(children) - 1, -1, -1):
+            stack.append((children[idx], child_prefix, idx == len(children) - 1, False))
     return lines
 
 

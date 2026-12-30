@@ -600,3 +600,111 @@ def test_digest_flags_truncated_ledger_as_high_anomaly(tmp_path: Path, monkeypat
     assert code == 1, err
     doc = json.loads(out)
     assert any(a["kind"] == "truncated_ledger" and a["severity"] == "high" for a in doc["anomalies"])
+
+
+def test_trace_inherits_issue_for_linked_children_and_handles_deep_chain(tmp_path: Path) -> None:
+    safo_state, env = _base_env(tmp_path)
+    # Linked child run & guard row omit their own issue/session but attach to root-1 which carries both
+    _write_jsonl(
+        safo_state / "codex-runs.jsonl",
+        [
+            {
+                "run": "root-1",
+                "status": "finished",
+                "ts": "2026-12-29T16:00:00Z",
+                "class": "implementer",
+                "issue": "ChiefGyk3D/scrum-around-and-find-out#1307",
+                "session_id": "sess-parent",
+            },
+            {
+                "run": "child-2",
+                "parent_run_id": "root-1",
+                "status": "finished",
+                "ts": "2026-12-29T16:01:00Z",
+                "class": "review",
+            },
+        ],
+    )
+    _write_jsonl(
+        safo_state / "hooks" / "log.jsonl",
+        [
+            {
+                "ts": "2026-12-29T16:01:30",
+                "decision": "deny",
+                "mode": "block",
+                "model": "sonnet",
+                "local_reachable": True,
+                "local_step": False,
+                "na": False,
+                "rules": ["no-local-step"],
+                "health": "healthy",
+                "diagnostic": "",
+                "run_id": "child-2",
+            }
+        ],
+    )
+    code, out, err = _run_safo(["trace", "--issue", "#1307", "--session", "sess-parent", "--json"], env=env)
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["summary"]["total_runs"] == 2
+    assert payload["summary"]["guard_denies"] == 1
+
+    # Deep acyclic chain (> default Python recursion limit 1000) never raises RecursionError
+    safo_deep, env_deep = _base_env(tmp_path / "deep")
+    chain_rows = [
+        {
+            "run": f"n{i}",
+            "parent_run_id": f"n{i - 1}" if i > 0 else "",
+            "status": "finished",
+            "ts": "2026-12-29T17:00:00Z",
+            "class": "review",
+        }
+        for i in range(1200)
+    ]
+    _write_jsonl(safo_deep / "codex-runs.jsonl", chain_rows)
+    code_d, out_d, err_d = _run_safo(["trace", "--limit", "1500", "--json"], env=env_deep)
+    assert code_d == 0, err_d
+    assert json.loads(out_d)["summary"]["total_runs"] == 1200
+    code_dt, out_dt, err_dt = _run_safo(["trace", "--limit", "1500"], env=env_deep)
+    assert code_dt == 0, err_dt
+    assert "SAFO trace: 1200 events" in out_dt
+
+
+def test_digest_cli_wires_local_prose_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo import ollama
+    from safo.agentsfile import Agent, AgentsFile, Endpoint
+
+    _, env = _base_env(tmp_path)
+    ep = Endpoint(
+        id="local-box",
+        url="http://127.0.0.1:11434",
+        roles=("general",),
+        models=("gemma4:12b",),
+        num_ctx_max=8192,
+        think=False,
+        backend="ollama",
+        timeout_seconds=30,
+    )
+    fake_doc = AgentsFile(
+        agents=(Agent(id="local", name="Local", kind="ollama", role="worker", endpoints=(ep,)),),
+        shapes=(),
+        thresholds=(),
+        rules_of_thumb=(),
+    )
+    monkeypatch.setattr("safo.modes.digest.load_agents_for", lambda _ctx, _args: fake_doc)
+    monkeypatch.setattr(
+        ollama,
+        "probe",
+        lambda _ep: ollama.Probe("local-box", ep.url, True, loaded=("gemma4:12b",), available=("gemma4:12b",)),
+    )
+    monkeypatch.setattr(
+        ollama,
+        "generate",
+        lambda *_a, **_kw: ollama.Generation("Aggregate summary: zero anomalies.", "gemma4:12b", 10, 20, 1000000),
+    )
+
+    code, out, err = _run_safo(["digest", "--anomalies", "--prose", "--json"], env=env)
+    assert code == 0, err
+    doc = json.loads(out)
+    assert doc["prose_state"] == "ready"
+    assert doc["prose"] == "Aggregate summary: zero anomalies."

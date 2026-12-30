@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import re
 import sqlite3
 import time
@@ -317,6 +318,13 @@ def _populate_tables(
     max_rows: int = MAX_POPULATED_ROWS,
 ) -> None:
     inserted = 0
+    scanned = 0
+
+    def _tick_scan() -> None:
+        nonlocal scanned
+        scanned += 1
+        if scanned & 255 == 0 and time.monotonic() > deadline:
+            raise QueryRefusedError("ledger population aborted: execution time limit exceeded")
 
     def _insert(stmt: str, params: tuple[Any, ...]) -> None:
         nonlocal inserted
@@ -329,6 +337,7 @@ def _populate_tables(
 
     # hooks_log & hooks_rules
     for row in bundle.hooks.rows:
+        _tick_scan()
         ts = parse_timestamp(row.get("ts"))
         if since_dt is not None and (ts is None or ts < since_dt):
             continue
@@ -401,6 +410,7 @@ def _populate_tables(
         (bundle.claude_runs, "claude"),
     ):
         for row in ledger.rows:
+            _tick_scan()
             ts = parse_timestamp(row.get("ts"))
             if since_dt is not None and (ts is None or ts < since_dt):
                 continue
@@ -462,6 +472,7 @@ def _populate_tables(
 
     # outcomes
     for row in bundle.outcomes.rows:
+        _tick_scan()
         ts = parse_timestamp(row.get("date"))
         if since_dt is not None and (ts is None or ts < since_dt):
             continue
@@ -527,6 +538,7 @@ def _populate_tables(
 
     # audit_events (egress)
     for row in bundle.egress.rows:
+        _tick_scan()
         ts = parse_timestamp(row.get("ts"))
         if since_dt is not None and (ts is None or ts < since_dt):
             continue
@@ -571,6 +583,7 @@ def _populate_tables(
 
     # contextrot
     for row in bundle.contextrot.rows:
+        _tick_scan()
         start_ts = _safe_int(row.get("start_ts"))
         ts = parse_timestamp(start_ts)
         if since_dt is not None and (ts is None or ts < since_dt):
@@ -635,8 +648,10 @@ def _apply_engine_limits(conn: sqlite3.Connection) -> None:
 
 
 def _sanitize_cell(value: Any) -> Any:
-    if value is None or isinstance(value, (int, float, bool)):
+    if value is None or isinstance(value, (int, bool)):
         return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
     if isinstance(value, bytes):
         return value[:MAX_CELL_BYTES].decode("utf-8", errors="replace")
     return str(value)[:MAX_CELL_BYTES]

@@ -323,3 +323,25 @@ def test_query_contextrot_since_filters_stale_and_missing_start_ts(tmp_path: Pat
     assert code == 0, err
     doc = json.loads(out)
     assert doc["rows"] == [{"session_id": "fresh"}]
+
+
+def test_query_normalizes_nonfinite_float_for_json_and_checks_scan_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    safo_state, env = _seed_state(tmp_path)
+    # Non-finite SQLite overflow (1e999 -> inf) normalizes to null so --json never raises ValueError
+    code, out, err = _run(["query", "SELECT 1e999 AS big, -1e999 AS small", "--json"], env=env)
+    assert code == 0, err
+    doc = json.loads(out)
+    assert doc["rows"] == [{"big": None, "small": None}]
+
+    # Scan deadline check fires even when --since filters out all rows before _insert
+    _write_jsonl(
+        safo_state / "hooks" / "log.jsonl",
+        [{"ts": "2020-01-01T00:00:00", "decision": "allow", "rules": []} for _ in range(300)],
+    )
+    bundle = trace.load_ledgers(safo_state)
+    ticks = iter([100.0, 200.0, 200.0])
+    monkeypatch.setattr(ledger_query.time, "monotonic", lambda: next(ticks, 200.0))
+    with pytest.raises(ledger_query.QueryRefusedError, match="time limit"):
+        ledger_query.execute_query(bundle, "SELECT COUNT(*) FROM hooks_log", now=NOW, since="24h", timeout_s=0.1)

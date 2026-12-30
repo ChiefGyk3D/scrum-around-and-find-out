@@ -391,3 +391,43 @@ def test_hostile_tampered_symlink_fifo_and_duplicate_key_snapshots_refused(
     capsys.readouterr()
     reloaded = eval_diff.load_snapshot(snap)
     assert reloaded.label == "second"
+
+
+def test_diff_treats_busy_candidate_as_inconclusive_not_regression(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base_runs = tmp_path / "base.jsonl"
+    cand_runs = tmp_path / "cand.jsonl"
+    _write_runs(
+        base_runs,
+        [
+            _sample_run(
+                "issue-draft/01",
+                "issue-draft",
+                "gemma4:12b",
+                passed=True,
+                recall=1.0,
+                latency_s=2.0,
+                eval_tokens=100,
+                call_seconds=2.0,
+            )
+        ],
+    )
+    _write_runs(
+        cand_runs,
+        [
+            {
+                "fixture": "issue-draft/01",
+                "task": "issue-draft",
+                "model": "qwen4:35b",
+                "status": "busy",
+                "ts": "2026-12-29T16:00:00Z",
+                "latency_s": 0.5,
+            }
+        ],
+    )
+    assert localeval.entry(["diff", str(base_runs), str(cand_runs), "--fail-on-regression", "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["counts"]["regressions"] == 0
+    assert doc["counts"]["inconclusive"] == 1
+    assert doc["cases"][0]["status"] == "inconclusive"

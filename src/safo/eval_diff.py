@@ -501,7 +501,9 @@ def diff_snapshots(baseline: EvalSnapshot, candidate: EvalSnapshot) -> dict[str,
         b_case = base_map.get(cid)
         c_case = cand_map.get(cid)
         if b_case is not None and c_case is not None:
-            if b_case.passed and not c_case.passed:
+            if b_case.status == "busy" or c_case.status == "busy":
+                status = "inconclusive"
+            elif b_case.passed and not c_case.passed:
                 status = "regressed"
             elif not b_case.passed and c_case.passed:
                 status = "improved"
@@ -587,6 +589,7 @@ def diff_snapshots(baseline: EvalSnapshot, candidate: EvalSnapshot) -> dict[str,
             "total_cases": len(cases_out),
             "regressions": len(regressions),
             "improvements": len(improvements),
+            "inconclusive": sum(1 for c in cases_out if c["status"] == "inconclusive"),
             "both_pass": sum(1 for c in cases_out if c["status"] == "both_pass"),
             "both_fail": sum(1 for c in cases_out if c["status"] == "both_fail"),
             "only_baseline": sum(1 for c in cases_out if c["status"] == "only_baseline"),
