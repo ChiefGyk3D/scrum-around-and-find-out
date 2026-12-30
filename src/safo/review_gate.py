@@ -1312,7 +1312,7 @@ def _target(command: str, cwd: object) -> tuple[Path, str | None, str | None, st
             raise ambiguous
         # Match the original quoted words, so only the gap between units can be an operator.
         cursor = 0
-        literal = command.strip(" \t\n")
+        literal = command.lstrip(" \t\n").rstrip("\n") if units[-1].heredocs else command.strip(" \t\n")
         for position, unit in enumerate(units):
             if position < len(units) - 1 and (unit.redirs or unit.heredocs or unit.herestrings):
                 raise ambiguous
