@@ -1176,7 +1176,9 @@ def test_copilot_trip_fail_closed_fifo_race_does_not_block(tmp_path: Path, monke
     real_lstat = os.lstat
     calls = 0
 
-    def racing_lstat(path: object, *, dir_fd: int | None = None) -> os.stat_result:
+    def racing_lstat(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None
+    ) -> os.stat_result:
         nonlocal calls
         if dir_fd is not None and str(path).endswith(".trip"):
             calls += 1
@@ -1232,17 +1234,26 @@ def test_copilot_approve_doctor_and_downgrade_honor_broker_floor(
         approve_mode.run(ctx, policy_args)
 
     # safo approve method refuses downgrading broker floor to token or key.
+    overlay = tmp_path / "agents.local.yaml"
     for target_method in ("token", "key"):
-        method_args = argparse.Namespace(
-            agents=str(agents),
-            agents_local="",
-            label=target_method,
-            file="",
-            check=True,
-            accept_weaker=False,
+        err_m = io.StringIO()
+        rc_m = cli.main(
+            [
+                "approve",
+                "method",
+                target_method,
+                "--check",
+                "--agents",
+                str(agents),
+                "--agents-local",
+                str(overlay),
+            ],
+            env={"HOME": str(home), "PATH": ""},
+            out=io.StringIO(),
+            err=err_m,
         )
-        with pytest.raises(ConfigError, match="broker policy floor cannot be overridden"):
-            approve_mode._method(ctx, method_args)
+        assert rc_m != 0
+        assert "broker policy floor cannot be overridden" in err_m.getvalue()
 
 
 def test_copilot_enforce_allow_record_failure_fails_closed_in_agyhook_and_guard(
