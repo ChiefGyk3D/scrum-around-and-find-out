@@ -149,5 +149,7 @@ rows:
   state: 'Built for #1311; unreleased (after v0.2.0)'
 - piece: '`trace`, `query`, `digest`, windowed `hooks status`, and `safo-eval diff` (local-first hierarchical trace trees, read-only ephemeral SQLite queries over JSONL ledgers, deterministic Tier-0 anomaly and rule-attribution digests, immutable benchmark snapshots and side-by-side diffs, and uniform `--json`; see [`docs/observability.md`](docs/observability.md))'
   state: 'Built for #1307; unreleased (after v0.2.0)'
+- piece: '`budgets` and `context-index` (standalone Tier-0 per-task/swarm budget circuit breakers with atomic 0600 SHA-256 state, streaming stdout/artifact DLP redactor, and read-only SHA-256 shared context index bundles; see [`docs/budgets-dlp-context-index.md`](docs/budgets-dlp-context-index.md))'
+  state: 'Built for #1305; unreleased (after v0.2.0)'
 - piece: 'Approval broker design for complete-brief gated model approval'
   state: 'Proposed for #993; not implemented'
