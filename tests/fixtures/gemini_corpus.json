@@ -1336,6 +1336,20 @@
    "expect": "deny",
    "why": "CLI-flag regex spelling --paid stays blocked (#1335)",
    "text": "$BIN --paid(=|$)\n{PUBLIC}"
+  },
+  {
+   "id": "b-deny-1335-cond-regex-lex-split-cmdsub",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "_lex-split command substitution inside [[ ... =~ ... ]] stays blocked (#1335, R1)",
+   "text": "A=safo\nB=gemini\nC=ask\n[[ x =~ $($A${IFS}$B${IFS}$C) ]]\n{PUBLIC}"
+  },
+  {
+   "id": "b-deny-1335-array-subscript-lex-split-cmdsub",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "_lex-split command substitution inside array subscript assignment stays blocked (#1335, R1)",
+   "text": "A=safo\nB=gemini\nC=ask\na[$($A${IFS}$B${IFS}$C)]=1\n{PUBLIC}"
   }
  ]
 }

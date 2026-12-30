@@ -1434,6 +1434,8 @@ def _cond_regex_rhs_end(tokens: list[Tok], start_idx: int, close_idx: int, scan_
         raw = scan_text[tok.start : tok.end]
         if tok.op:
             if tok.value == "(":
+                if tok.start > 0 and scan_text[tok.start - 1] == "$":
+                    return None
                 paren_depth += 1
             elif tok.value == ")":
                 paren_depth -= 1
@@ -1466,6 +1468,9 @@ def _cond_end(tokens: list[Tok], open_idx: int, scan_text: str, *, diff_prefixed
             close_idx = j
             break
     if close_idx is None or close_idx == open_idx + 1:
+        return None
+    inner_raw = scan_text[tokens[open_idx].end : tokens[close_idx].start]
+    if any(marker in inner_raw for marker in ("$(", "`", "<(", ">(")):
         return None
     pos = open_idx + 1
 
@@ -1548,6 +1553,22 @@ def _cond_end(tokens: list[Tok], open_idx: int, scan_text: str, *, diff_prefixed
     return close_idx
 
 
+def _quoted_cmdsub_expands(value: str) -> bool:
+    """True when a quoted token contains `$(...)` whose command word is built by an expansion (`$($A ...)`)."""
+    pos = 0
+    while True:
+        idx = value.find("$(", pos)
+        if idx < 0:
+            return False
+        if value[idx : idx + 3] == "$((":
+            pos = idx + 3
+            continue
+        inner = value[idx + 2 :].lstrip()
+        if inner and (_DOLLAR.match(inner) or (inner.startswith("{") and _brace_list(inner.split(None, 1)[0]))):
+            return True
+        pos = idx + 2
+
+
 def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bool) -> bool:
     at_start = True
     can_cond = True
@@ -1558,12 +1579,21 @@ def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bo
     while i < n:
         t = tokens[i]
         if t.op:
-            at_start = _breaks(t.value)
+            cmdsub_open = (
+                t.value == "("
+                and i > 0
+                and not tokens[i - 1].op
+                and tokens[i - 1].value.endswith("$")
+                and tokens[i - 1].end == t.start
+            )
+            at_start = _breaks(t.value) or t.value in ("<(", ">(") or cmdsub_open
             can_cond = at_start
             wrapper = ""
             operand = False
             i += 1
             continue
+        if t.quoted and "$(" in t.value and _quoted_cmdsub_expands(t.value):
+            return True
         if at_start and operand:
             operand = False
             i += 1
@@ -1585,7 +1615,16 @@ def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bo
                 operand = False
                 i = close_idx + 1
                 continue
-        if at_start and _DOLLAR.search(t.value):
+        if at_start and (
+            _DOLLAR.search(t.value)
+            or (
+                t.value.endswith("$")
+                and i + 1 < n
+                and tokens[i + 1].op
+                and tokens[i + 1].value == "("
+                and tokens[i + 1].start == t.end
+            )
+        ):
             return True
         # Inspect the raw unlexed word so quotes around dict keys and real shell brace expansions stay distinct.
         if at_start and "{" in t.value and not (t.quoted and not t.mixed) and _brace_list(scan_text[t.start : t.end]):
@@ -1620,7 +1659,16 @@ def _expansion_at_command(text: str) -> bool:
         rest = scan_text[1:]
         rest_tokens = _lex(rest)
         if rest_tokens is not None:
-            if len(rest_tokens) == 1 and not rest_tokens[0].op and _is_assignment_token(rest_tokens[0]):
+            if (
+                len(rest_tokens) == 1
+                and not rest_tokens[0].op
+                and _is_assignment_token(rest_tokens[0])
+                and not (
+                    rest_tokens[0].quoted
+                    and "$(" in rest_tokens[0].value
+                    and _quoted_cmdsub_expands(rest_tokens[0].value)
+                )
+            ):
                 return False
             k = 0
             while (

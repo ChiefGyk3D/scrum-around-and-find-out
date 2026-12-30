@@ -241,6 +241,14 @@ ADVERSARIAL_DENIED = [
     "(`which safo` gemini ask)\n" + PUBLIC,
     "echo ok && (`which safo` gemini ask)\n" + PUBLIC,
     "$(`which safo` gemini ask)\n" + PUBLIC,
+    # Round 1 Daybreak findings (#320): _lex-split `$(` inside `[[ ... =~ ... ]]` and array subscripts
+    "A=safo\nB=gemini\nC=ask\n[[ x =~ $($A${IFS}$B${IFS}$C) ]]\n" + PUBLIC,
+    "A=safo\nB=gemini\nC=ask\n+[[ x =~ $($A${IFS}$B${IFS}$C) ]]\n" + PUBLIC,
+    "A=safo\nB=gemini\nC=ask\na[$($A${IFS}$B${IFS}$C)]=1\n" + PUBLIC,
+    "A=safo\nB=gemini\nC=ask\n+a[$($A${IFS}$B${IFS}$C)]=1\n" + PUBLIC,
+    'A=safo\nB=gemini\nC=ask\na["$($A${IFS}$B${IFS}$C)"]=1\n' + PUBLIC,
+    'A=safo\nB=gemini\nC=ask\n[[ x == "$($A${IFS}$B${IFS}$C)" ]]\n' + PUBLIC,
+    "A=safo\nB=gemini\nC=ask\n[[ -f <($A $B $C) && x == x ]]\n" + PUBLIC,
 ]
 
 
