@@ -266,21 +266,49 @@ _GIT_BENIGN_AMBIENT_ENV: dict[str, frozenset[str]] = {
 _LESS_BLOCKED_ENV = frozenset({"LESSOPEN", "LESSCLOSE", "LESSKEY", "LESSKEYIN", "LESSKEY_SYSTEM", "LESSKEYIN_SYSTEM"})
 _LESS_SAFE_FLAGS = re.compile(r"^-[FRXimqSMNcegsw]+$")
 _MORE_SAFE_FLAGS = re.compile(r"^-[dfpclsu]+$")
-_PYTHON_EXEC_ENV_VARS = frozenset(
+_PY_SAFE_BOOL_FLAGS = frozenset("IPBEOqSsu")
+_PY_RISK_ENV = re.compile(r"(?<![A-Za-z0-9_])PYTHON[A-Za-z0-9_]*(?![A-Za-z0-9_])")
+_LD_RISK_ENV = re.compile(r"(?<![A-Za-z0-9_])LD_[A-Za-z0-9_]*(?![A-Za-z0-9_])")
+# Strictly value-validated non-executing ambient PYTHON* vars (CI/container defaults and image metadata).
+_AMBIENT_PYTHON_SAFE_ENV: dict[str, re.Pattern[str]] = {
+    "PYTHONDONTWRITEBYTECODE": re.compile(r"^[01]$"),
+    "PYTHONUNBUFFERED": re.compile(r"^[01]$"),
+    "PYTHONUTF8": re.compile(r"^[01]$"),
+    "PYTHON_VERSION": re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:[a-z0-9.-]{0,16})?$"),
+    "PYTHON_SHA256": re.compile(r"^[0-9a-f]{64}$"),
+}
+_PY_RO_SAFE_DATA_ATTRS = frozenset(
     {
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "PYTHONHOME",
-        "PYTHONUSERBASE",
-        "PYTHONINSPECT",
-        "PYTHONBREAKPOINT",
-        "PYTHONEXECUTABLE",
-        "PYTHONPLATLIBDIR",
-        "PYTHONCASEOK",
+        "day",
+        "fragment",
+        "hour",
+        "microsecond",
+        "minute",
+        "month",
+        "name",
+        "netloc",
+        "parent",
+        "parents",
+        "parts",
+        "path",
+        "query",
+        "scheme",
+        "second",
+        "st_atime",
+        "st_ctime",
+        "st_gid",
+        "st_mode",
+        "st_mtime",
+        "st_nlink",
+        "st_size",
+        "st_uid",
+        "stem",
+        "suffix",
+        "suffixes",
+        "utc",
+        "year",
     }
 )
-_PY_RISK_ENV = re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(sorted(_PYTHON_EXEC_ENV_VARS)) + r")(?![A-Za-z0-9_])")
-_LD_RISK_ENV = re.compile(r"(?<![A-Za-z0-9_])(?:LD_PRELOAD|LD_LIBRARY_PATH)(?![A-Za-z0-9_])")
 _PY_RO_STDLIB_ALLOW = frozenset(
     {
         "base64",
@@ -925,6 +953,19 @@ def _user_gitconfig_safe(path: str, zones: Zones | None, blocked_base: str | Non
     return _stat_user_gitconfig_safe(st, path, zones, blocked_base)
 
 
+def _ambient_python_env_unsafe() -> bool:
+    """True when any non-empty `PYTHON*` env var (other than strictly formatted non-executing runtime/image vars)
+    is set."""
+    for k, v in os.environ.items():
+        if not v or not k.startswith("PYTHON"):
+            continue
+        meta_re = _AMBIENT_PYTHON_SAFE_ENV.get(k)
+        if meta_re is not None and meta_re.fullmatch(v) is not None:
+            continue
+        return True
+    return False
+
+
 def _has_cwd_module_shadow(cwd: str | None, top_modules: set[str]) -> bool:
     """True (fail closed) when `cwd` is missing/unreadable or contains a file/dir/extension shadowing any imported
     stdlib module."""
@@ -1061,12 +1102,15 @@ def _python_code_readonly(source: str) -> set[str] | None:
             for comp in node.generators:
                 if comp.is_async or not _valid_bind(comp.target):
                     return None
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in imported_modules:
-            mod = imported_modules[node.value.id]
-            if node in callees:
-                if node.attr not in _PY_RO_MOD_CALLS.get(mod, frozenset()):
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id in imported_modules:
+                mod = imported_modules[node.value.id]
+                if node in callees:
+                    if node.attr not in _PY_RO_MOD_CALLS.get(mod, frozenset()):
+                        return None
+                elif node.attr not in _PY_RO_MOD_CONSTS.get(mod, frozenset()):
                     return None
-            elif node.attr not in _PY_RO_MOD_CONSTS.get(mod, frozenset()):
+            elif node not in callees and node.attr not in _PY_RO_SAFE_DATA_ATTRS:
                 return None
         if isinstance(node, ast.Call):
             if any(isinstance(arg, ast.Starred) for arg in node.args):
@@ -1098,20 +1142,43 @@ def _python_code_readonly(source: str) -> set[str] | None:
                 if fname in _PY_RO_BUILTINS_ALLOW:
                     if fname in ("sorted", "min", "max") and any(kw.arg == "key" for kw in node.keywords):
                         return None
-                elif fname not in imported_callables:
+                elif fname in imported_callables:
+                    if imported_callables[fname] == ("re", "sub"):
+                        repl_expr = node.args[1] if len(node.args) >= 2 else None
+                        for kw in node.keywords:
+                            if kw.arg == "repl":
+                                repl_expr = kw.value
+                        if not (isinstance(repl_expr, ast.Constant) and isinstance(repl_expr.value, (str, bytes))):
+                            return None
+                else:
                     return None
             elif isinstance(node.func, ast.Attribute):
                 val = node.func.value
                 attr = node.func.attr
                 if isinstance(val, ast.Name) and val.id in imported_modules:
-                    if attr not in _PY_RO_MOD_CALLS.get(imported_modules[val.id], frozenset()):
+                    mod = imported_modules[val.id]
+                    if attr not in _PY_RO_MOD_CALLS.get(mod, frozenset()):
                         return None
+                    if mod == "re" and attr == "sub":
+                        repl_expr = node.args[1] if len(node.args) >= 2 else None
+                        for kw in node.keywords:
+                            if kw.arg == "repl":
+                                repl_expr = kw.value
+                        if not (isinstance(repl_expr, ast.Constant) and isinstance(repl_expr.value, (str, bytes))):
+                            return None
                 elif (
                     attr not in _PY_RO_VALUE_METHODS
                     or (imports_pathlib and attr == "replace")
                     or (attr == "sort" and any(kw.arg == "key" for kw in node.keywords))
                 ):
                     return None
+                elif attr == "sub":
+                    repl_expr = node.args[0] if len(node.args) >= 1 else None
+                    for kw in node.keywords:
+                        if kw.arg == "repl":
+                            repl_expr = kw.value
+                    if not (isinstance(repl_expr, ast.Constant) and isinstance(repl_expr.value, (str, bytes))):
+                        return None
             else:
                 return None
     return top_modules
@@ -2025,6 +2092,7 @@ class Checker:
         self.created: set[str] = set()  # targets an earlier command of this line wrote (so they exist by now)
         self.unknown_write = False  # an earlier command wrote somewhere that could not be resolved
         self.moved = False  # the command being checked changed the shell's directory
+        self.cwd_shifted = False  # any earlier cd/pushd/popd or wrapper chdir shifted the working directory
         self.assigns: tuple[Word, ...] = ()
         self.bodies: tuple[str, ...] = ()  # heredoc bodies fed to the command being checked
         self.here: tuple[Word, ...] = ()  # here-string words fed to it
@@ -2289,12 +2357,14 @@ class Checker:
         """Run fn with the working directory a wrapper such as `env -C` sets for the command it runs."""
         if chdir is None:
             return fn()
-        saved = self.cwd
+        saved, saved_moved, saved_shifted = self.cwd, self.moved, self.cwd_shifted
         self.cwd = chdir[0]
+        self.moved = True
+        self.cwd_shifted = True
         try:
             return fn()
         finally:
-            self.cwd = saved
+            self.cwd, self.moved, self.cwd_shifted = saved, saved_moved, saved_shifted
 
     def args_touch_zone(self, args: list[Word]) -> bool:
         """Does any argument name a shared zone, or a path in the working directory when that is inside one?"""
@@ -2332,6 +2402,7 @@ class Checker:
         if name == "popd":
             self.cwd = None
             self.moved = True
+            self.cwd_shifted = True
             return None
         if name in SHELLS:
             return self.shell(args, depth)
@@ -4006,36 +4077,71 @@ class Checker:
     def interpreter(self, args: list[Word], *, is_python: bool = False) -> Finding | None:
         """`python -c`, `perl -e`, `ruby -e`, `node -e`, `php -r`: code the hook cannot read. Fail closed when the cwd
         is in or above a zone, or the program text names one; strictly allowlisted read-only stdlib `python -c` ASTs
-        are allowed outside shared roots and inside agent worktrees when no `PYTHON*`/`LD_*` override or CWD module
-        shadow is present."""
+        with closed boolean flags are allowed outside shared roots and inside agent worktrees when no `PYTHON*`/`LD_*`
+        override, directory change, or CWD module shadow is present."""
         code: list[Word] = []
         isolated = False
         safe_path = False
-        for n, a in enumerate(args):
-            t = a.text
-            if not code and is_python and t.startswith("-") and not t.startswith("--"):
-                if "I" in t[1:]:
-                    isolated = True
-                if "P" in t[1:]:
-                    safe_path = True
-            if t in ("-c", "-e", "-E", "-r", "--eval", "-p", "--print") and n + 1 < len(args):
-                code.append(args[n + 1])
-            elif t.startswith("-c") and len(t) > 2 and not t.startswith("--") and t[1] == "c":
-                code.append(Word(t[2:], None, a.expands, a.quoted))
-            elif re.fullmatch(r"-[a-zA-Z]*[ceEr]", t) and n + 1 < len(args):
-                code.append(args[n + 1])
+        py_flags_ok = is_python
+        if is_python:
+            idx = 0
+            while idx < len(args):
+                a = args[idx]
+                t = a.text
+                if t == "-c":
+                    if idx + 1 >= len(args):
+                        py_flags_ok = False
+                        break
+                    code.append(args[idx + 1])
+                    break
+                if not t.startswith("-") or t.startswith("--") or len(t) < 2:
+                    py_flags_ok = False
+                    break
+                flags = t[1:]
+                if "c" in flags:
+                    c_pos = flags.find("c")
+                    prefix = flags[:c_pos]
+                    if any(ch not in _PY_SAFE_BOOL_FLAGS for ch in prefix):
+                        py_flags_ok = False
+                        break
+                    isolated = isolated or ("I" in prefix)
+                    safe_path = safe_path or ("P" in prefix)
+                    if c_pos + 1 < len(flags):
+                        code.append(Word(flags[c_pos + 1 :], None, a.expands, a.quoted))
+                    elif idx + 1 < len(args):
+                        code.append(args[idx + 1])
+                    else:
+                        py_flags_ok = False
+                    break
+                if any(ch not in _PY_SAFE_BOOL_FLAGS for ch in flags):
+                    py_flags_ok = False
+                    break
+                isolated = isolated or ("I" in flags)
+                safe_path = safe_path or ("P" in flags)
+                idx += 1
+        if not code:
+            for n, a in enumerate(args):
+                t = a.text
+                if t in ("-c", "-e", "-E", "-r", "--eval", "-p", "--print") and n + 1 < len(args):
+                    code.append(args[n + 1])
+                elif t.startswith("-c") and len(t) > 2 and not t.startswith("--") and t[1] == "c":
+                    code.append(Word(t[2:], None, a.expands, a.quoted))
+                elif re.fullmatch(r"-[a-zA-Z]*[ceEr]", t) and n + 1 < len(args):
+                    code.append(args[n + 1])
+            if code:
+                py_flags_ok = False
         if not code:
             reads, operand = self.interpreter_reads_stdin(args)
             if reads:
                 return self.stdin_program(self.depth, program_runs_sh=False)
             return self.hidden_program(operand)
         if (
-            is_python
+            py_flags_ok
             and self.cwd is not None
             and (self.zones.roots(self.cwd) is None or self.agent_folder(self.cwd) is not None)
             and not self.ld_env
-            and not any(os.environ.get(k) for k in ("LD_PRELOAD", "LD_LIBRARY_PATH"))
-            and (isolated or (not self.py_env and not any(os.environ.get(k) for k in _PYTHON_EXEC_ENV_VARS)))
+            and not any(k.startswith("LD_") and v for k, v in os.environ.items())
+            and (isolated or (not self.py_env and not _ambient_python_env_unsafe()))
         ):
             top_modules: set[str] = set()
             all_safe = True
@@ -4048,7 +4154,12 @@ class Checker:
                     all_safe = False
                     break
                 top_modules.update(mods)
-            if all_safe and (isolated or safe_path or not _has_cwd_module_shadow(self.cwd, top_modules)):
+            if all_safe and (
+                isolated
+                or safe_path
+                or not top_modules
+                or (not self.cwd_shifted and not _has_cwd_module_shadow(self.cwd, top_modules))
+            ):
                 return None
         if self.cwd is not None and self.zones.roots(self.cwd) is not None:
             return Finding("an inline program run from a shared dev directory", "")
@@ -4059,6 +4170,7 @@ class Checker:
 
     def follow_cd(self, args: list[Word]) -> None:
         self.moved = True
+        self.cwd_shifted = True
         targets = [a for a in args if not a.text.startswith("-") or a.quoted]
         if len(targets) != 1 or targets[0].expands or targets[0].glob is not None or targets[0].text == "-":
             self.cwd = None
@@ -4270,13 +4382,14 @@ class Checker:
         """Scan text a command runs in its own shell: a directory change inside it never reaches the caller."""
         if depth >= MAX_DEPTH:
             raise Unparseable
-        saved, moved = self.cwd, self.moved
+        saved, moved, shifted = self.cwd, self.moved, self.cwd_shifted
         if unknown_cwd:
             self.cwd = None
+            self.cwd_shifted = True
         try:
             return self.scan(text, depth + 1)
         finally:
-            self.cwd, self.moved = saved, moved
+            self.cwd, self.moved, self.cwd_shifted = saved, moved, shifted
 
     def delete(self, args: list[Word], extra_dynamic: bool) -> Finding | None:
         targets: list[Word] = []
@@ -4395,15 +4508,15 @@ class Checker:
                 elif self.zones.judge(*resolved) == "shared":
                     self.mentions_zone = True
         moved_any = False
-        stack: list[str | None] = []
+        stack: list[tuple[str | None, bool]] = []
         chain: list[Cmd] = []  # the stages of the pipeline so far
         for cmd in commands:
             if cmd.paren == "(":
-                stack.append(self.cwd)
+                stack.append((self.cwd, self.cwd_shifted))
                 continue
             if cmd.paren == ")":
                 if stack:
-                    self.cwd = stack.pop()
+                    self.cwd, self.cwd_shifted = stack.pop()
                 continue
             self.moved = False
             piped = cmd.prev in ("|", "|&")

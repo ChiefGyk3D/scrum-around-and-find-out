@@ -2293,7 +2293,7 @@ def test_1339_ex01_config_writes_and_bypasses_still_refused(command: str) -> Non
 
 def test_1339_ex02_readonly_python_c_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for k in list(os.environ):
-        if k.startswith("PYTHON") or k in ("LD_PRELOAD", "LD_LIBRARY_PATH"):
+        if k.startswith(("PYTHON", "LD_")):
             monkeypatch.delenv(k, raising=False)
     clean_dir = tmp_path / "clean"
     clean_dir.mkdir()
@@ -2307,9 +2307,23 @@ def test_1339_ex02_readonly_python_c_allowed(tmp_path: Path, monkeypatch: pytest
     for command in (
         'python3 -c \'import json; print(len(json.loads("{\\"exempt\\": 1}")))\'',
         'python3 -c \'import re; print(bool(re.search("exempt", "read_only_exempt")))\'',
+        'python3 -c \'import re; print(re.sub("x", "y", "exempt"))\'',
         "python3 -c 'print(\"exempt\")'",
     ):
         assert exemptions.writes_exemptions(call_in(command, str(clean_dir)), HOME) is False, command
+
+    # R2-04: ambient PYTHONWARNINGS and LD_AUDIT fail closed; container PYTHON_VERSION metadata stays allowed
+    monkeypatch.setenv("PYTHON_VERSION", "3.13.18")
+    assert exemptions.writes_exemptions(call_in("python3 -c 'print(\"exempt\")'", str(clean_dir)), HOME) is False
+    monkeypatch.setenv("PYTHON_VERSION", "not-a-version")
+    assert exemptions.writes_exemptions(call_in("python3 -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+    monkeypatch.delenv("PYTHON_VERSION")
+    monkeypatch.setenv("PYTHONWARNINGS", "ignore::evil.Warning")
+    assert exemptions.writes_exemptions(call_in("python3 -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+    monkeypatch.delenv("PYTHONWARNINGS")
+    monkeypatch.setenv("LD_AUDIT", "/tmp/evil.so")
+    assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+    monkeypatch.delenv("LD_AUDIT")
 
     # Shadowed CWD fails closed without -I/-P, passes with -I or -P (R1-04)
     (clean_dir / "json.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
@@ -2346,9 +2360,22 @@ def test_1339_ex02_readonly_python_c_allowed(tmp_path: Path, monkeypatch: pytest
         "python3 -c 'import safo; x = safo.exemptions; x.pin(None, 1)'",
         "python3 -c 'from safo.exemptions import save; save()'",
         "python3 -c 'import safo.modes.exempt; safo.modes.exempt.main()'",
-        # R1-04: PYTHON* and LD_PRELOAD env overrides refused
+        # R1-04 + R2-04: PYTHON* and LD_* env overrides refused
         'PYTHONPATH=/tmp/evil python3 -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
+        'PYTHONWARNINGS=ignore::evil.Warning python3 -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
         'LD_PRELOAD=/tmp/evil.so python3 -I -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
+        'LD_AUDIT=/tmp/evil.so python3 -I -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
+        # R2-01: non-call attribute reference and non-constant re.sub callback refused
+        'python3 -c \'import re; re.sub("x", str.upper, "exempt")\'',
+        'python3 -c \'import re; re.compile("x").sub(str.upper, "exempt")\'',
+        "python3 -c 'x = \"exempt\"; f = x.upper; print(f)'",
+        # R2-02: flag-value smuggling (-W -I, -WI, -XP, -W ignore::...) refused
+        'python3 -W -I -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
+        'python3 -WI -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
+        'python3 -XP -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
+        "python3 -W ignore::evil.Warning -c 'print(\"exempt\")'",
+        # R2-03: cd before unisolated python3 -c refused
+        'cd /tmp && python3 -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
         'python3 -c \'from pathlib import Path; Path("exemptions.yaml").write_text("x")\'',
         "python3 -c 'import os; os.unlink(\"exemptions.state\")'",
         'python3 -c \'getattr(__builtins__, "open")("exemptions.yaml", "w")\'',
@@ -2408,11 +2435,20 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, mo
 @pytest.mark.parametrize(
     "command",
     [
-        # R1-03: PYTHONPATH / LD_PRELOAD and pytest/unittest removed from _SAFE_PYTHON_MODULES
+        # R1-03 + R2-02 + R2-03 + R2-04: env overrides, -W/-X smuggling, cd shadow, and pytest removed
         "PYTHONPATH=/tmp/evil python3 -m pytest safo exempt add",
         'PYTHONPATH=/tmp/evil uv run pytest tests/test_exemptions_1084.py -k "$FILTER"',
         "PYTHONPATH=/tmp/evil find src/safo -name '*.py' -exec python3 -m py_compile {} +",
+        "PYTHONWARNINGS=ignore::evil.Warning find src/safo -name '*.py' -exec python3 -m py_compile {} +",
         "LD_PRELOAD=/tmp/evil.so find src/safo -name '*.py' -exec python3 -I -m py_compile {} +",
+        "LD_AUDIT=/tmp/evil.so find src/safo -name '*.py' -exec python3 -I -m py_compile {} +",
+        "find src/safo -name '*.py' -exec python3 -W -I -m py_compile {} +",
+        "find src/safo -name '*.py' -exec python3 -WI -m py_compile {} +",
+        "find src/safo -name '*.py' -exec python3 -XP -m py_compile {} +",
+        "find src/safo -name '*.py' -exec python3 -W ignore::evil.Warning -m py_compile {} +",
+        "cd /tmp/exempt-work && find src/safo -name '*.py' -exec python3 -m py_compile {} +",
+        "env -C /tmp/exempt-work find src/safo -name '*.py' -exec python3 -m py_compile {} +",
+        "cd /tmp/exempt-work && git diff --name-only | grep safo | xargs python3 -m py_compile",
         'uv run python3 -m pytest tests/test_exemptions_1084.py -k "$FILTER"',
         "find src/safo -name '*.py' -exec python3 -m safo exempt add {} +",
         "find src/safo -name '*.py' -exec python3 {} +",

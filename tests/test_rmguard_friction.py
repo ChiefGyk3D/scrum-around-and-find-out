@@ -1328,10 +1328,57 @@ def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(
         "python3 -c \"import json; print(len(json.load(open('data.json'))))\"",
         "python3 -c \"import json; print(len(json.load(open('data.json', 'rb'))))\"",
         "python3 -c \"from pathlib import Path; print(len(Path('x.txt').read_text().splitlines()))\"",
+        "python3 -c \"from pathlib import Path; print(Path('a.py').stem, Path('a.py').suffix)\"",
+        "python3 -c \"import re; print(re.sub('x', 'y', 'axb'))\"",
         "python3 -c \"import posixpath; print(posixpath.basename('/home/user/.local/share/a'))\"",
     ):
         assert rmguard.check(cmd, ws.home, str(ws.folder)) is None, cmd
         assert rmguard.check(cmd, ws.home, str(ws.outside)) is None, cmd
+
+    # R2-05: ambient PYTHONWARNINGS and LD_AUDIT fail closed; strictly validated container PYTHON* defaults stay allowed
+    monkeypatch.setenv("PYTHON_VERSION", "3.13.18")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is None
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "2")
+    assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE")
+    monkeypatch.setenv("PYTHON_VERSION", "bad-meta")
+    assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None
+    monkeypatch.delenv("PYTHON_VERSION")
+    monkeypatch.setenv("PYTHONWARNINGS", "ignore::evil.Warning")
+    assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None
+    monkeypatch.delenv("PYTHONWARNINGS")
+    monkeypatch.setenv("LD_AUDIT", "/tmp/evil.so")
+    assert rmguard.check("python3 -I -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None
+    monkeypatch.delenv("LD_AUDIT")
+
+    # R2-03: cd or env -C before unisolated python3 -c fails closed without -I/-P, passes with -I
+    subdir = ws.folder / "sub"
+    subdir.mkdir(exist_ok=True)
+    assert (
+        rmguard.check(
+            f"cd {subdir} && python3 -c \"import json; print(len(json.loads('{{}}')))\"", ws.home, str(ws.folder)
+        )
+        is not None
+    )
+    assert (
+        rmguard.check(
+            f"cd {subdir} && python3 -I -c \"import json; print(len(json.loads('{{}}')))\"", ws.home, str(ws.folder)
+        )
+        is None
+    )
+    assert (
+        rmguard.check(
+            f"env -C {subdir} python3 -c \"import json; print(len(json.loads('{{}}')))\"", ws.home, str(ws.folder)
+        )
+        is not None
+    )
+    assert (
+        rmguard.check(
+            f"env -C {subdir} python3 -I -c \"import json; print(len(json.loads('{{}}')))\"", ws.home, str(ws.folder)
+        )
+        is None
+    )
 
     # Shared non-agent dev root stays fail-closed
     assert rmguard.check("python3 -c 'print(1)'", ws.home, str(ws.dev)) is not None
@@ -1353,6 +1400,18 @@ def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(
         "python3 -c \"import sys; print([p for p in sys.path if '.local' in p])\"",
         "python3 -c \"import json; j = json; print(j.loads('{}'))\"",
         "python3 -c \"import json; f = json.loads; print(f('{}'))\"",
+        # R2-01: non-call attribute callback references and non-constant re.sub callbacks blocked
+        'python3 -c \'from pathlib import Path; import re; re.sub("x", Path("/shared/file").unlink, "x")\'',
+        'python3 -c \'from pathlib import Path; import re; re.compile("x").sub(Path("/shared/file").unlink, "x")\'',
+        'python3 -c \'import re; re.sub("x", str.upper, "x")\'',
+        # R2-02: flag-value smuggling (-W -I, -WI, -XP, -W ignore::...) blocked
+        "python3 -W -I -c \"import json; print(json.loads('{}'))\"",
+        "python3 -WI -c \"import json; print(json.loads('{}'))\"",
+        "python3 -XP -c \"import json; print(json.loads('{}'))\"",
+        "python3 -W ignore::evil.Warning -c \"import json; print(json.loads('{}'))\"",
+        # R2-05: PYTHONWARNINGS and LD_AUDIT blocked
+        "PYTHONWARNINGS=ignore::evil.Warning python3 -c \"import json; print(json.loads('{}'))\"",
+        "LD_AUDIT=/tmp/evil.so python3 -I -c \"import json; print(json.loads('{}'))\"",
         "PYTHONPATH=/tmp/evil python3 -c \"import json; print(json.loads('{}'))\"",
         "LD_PRELOAD=/tmp/evil.so python3 -I -c \"import json; print(json.loads('{}'))\"",
         "python3 -c \"open('data.json', 'w').write('x')\"",

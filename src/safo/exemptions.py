@@ -1390,23 +1390,20 @@ def _find_exec_subcommands(args: list[tuple[str, bool]]) -> list[list[tuple[str,
 
 _SAFE_PYTHON_MODULES = frozenset({"py_compile", "json.tool", "compileall"})
 _SAFE_RUNNER_TOOLS = frozenset({"pytest", "ruff", "mypy", "pyright", "flake8", "black", "isort"})
-_PYTHON_VAL_FLAGS = frozenset({"-W", "-X"})
+_PY_SAFE_BOOL_FLAGS = frozenset("IPBEOqSsu")
 _SHELL_SYNTAX_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
-_PYTHON_EXEC_ENV_VARS = frozenset(
-    {
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "PYTHONHOME",
-        "PYTHONUSERBASE",
-        "PYTHONINSPECT",
-        "PYTHONBREAKPOINT",
-        "PYTHONEXECUTABLE",
-        "PYTHONPLATLIBDIR",
-        "PYTHONCASEOK",
-    }
-)
-_PY_ENV_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(sorted(_PYTHON_EXEC_ENV_VARS)) + r")(?![A-Za-z0-9_])")
-_LD_ENV_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])(?:LD_PRELOAD|LD_LIBRARY_PATH)(?![A-Za-z0-9_])")
+_ANY_DIR_CHANGE_WORD = re.compile(r"(?<![\w.-])(?:cd|pushd|popd)(?![\w-])")
+_ENV_CHDIR_FLAG = re.compile(r"(?:^|\s)(?:-C|--chdir(?:=|\s))")
+_PY_ENV_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])PYTHON[A-Za-z0-9_]*(?![A-Za-z0-9_])")
+_LD_ENV_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])LD_[A-Za-z0-9_]*(?![A-Za-z0-9_])")
+# Official container-image build-metadata env vars that CPython's runtime never reads.
+_AMBIENT_PYTHON_SAFE_ENV: dict[str, re.Pattern[str]] = {
+    "PYTHONDONTWRITEBYTECODE": re.compile(r"^[01]$"),
+    "PYTHONUNBUFFERED": re.compile(r"^[01]$"),
+    "PYTHONUTF8": re.compile(r"^[01]$"),
+    "PYTHON_VERSION": re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:[a-z0-9.-]{0,16})?$"),
+    "PYTHON_SHA256": re.compile(r"^[0-9a-f]{64}$"),
+}
 
 
 def _has_cwd_module_shadow(cwd: str | None, top_modules: set[str]) -> bool:
@@ -1430,15 +1427,28 @@ def _has_cwd_module_shadow(cwd: str | None, top_modules: set[str]) -> bool:
     return False
 
 
+def _ambient_python_env_unsafe() -> bool:
+    """True when any non-empty `PYTHON*` env var (other than strictly formatted non-executing runtime/image vars)
+    is set."""
+    for k, v in os.environ.items():
+        if not v or not k.startswith("PYTHON"):
+            continue
+        meta_re = _AMBIENT_PYTHON_SAFE_ENV.get(k)
+        if meta_re is not None and meta_re.fullmatch(v) is not None:
+            continue
+        return True
+    return False
+
+
 def _python_env_unsafe(raw_command: str, *, isolated: bool) -> bool:
-    """True when `LD_PRELOAD`/`LD_LIBRARY_PATH` (always) or any `PYTHON*` env var (unless `-I`) is present in
-    `os.environ` or named in the shell command."""
-    if any(os.environ.get(k) for k in ("LD_PRELOAD", "LD_LIBRARY_PATH")):
+    """True when any `LD_*` env var (always) or any `PYTHON*` env var (unless `-I`) is present in `os.environ` or
+    named in the shell command."""
+    if any(k.startswith("LD_") and v for k, v in os.environ.items()):
         return True
     if _LD_ENV_NAME_RE.search(raw_command) is not None:
         return True
     if not isolated:
-        if any(os.environ.get(k) for k in _PYTHON_EXEC_ENV_VARS):
+        if _ambient_python_env_unsafe():
             return True
         if _PY_ENV_NAME_RE.search(raw_command) is not None:
             return True
@@ -1446,8 +1456,9 @@ def _python_env_unsafe(raw_command: str, *, isolated: bool) -> bool:
 
 
 def _python_safe_module_args(args: list[tuple[str, bool]], *, raw_command: str = "", cwd: str | None = None) -> bool:
-    """True when `python*` invokes one static non-executing stdlib module via `-m <mod>` with no `-c`, no unsafe
-    `PYTHON*`/`LD_*` env overrides, and (unless `-I`/`-P`) no local CWD module shadow."""
+    """True when `python*` invokes one static non-executing stdlib module via `-m <mod>` with only closed boolean
+    startup flags (no `-W`, `-X`, `-c`, or long options), no `PYTHON*`/`LD_*` env overrides, and (unless `-I`/`-P`)
+    no directory change or local CWD module shadow."""
     idx = 0
     isolated = False
     safe_path = False
@@ -1461,33 +1472,35 @@ def _python_safe_module_args(args: list[tuple[str, bool]], *, raw_command: str =
                 mod = args[idx + 1][0]
                 break
             return False
-        if w in _PYTHON_VAL_FLAGS:
-            idx += 2
-            continue
-        if w == "-c" or w == "--" or not w.startswith("-"):
+        if not w.startswith("-") or w.startswith("--") or len(w) < 2:
             return False
-        if w.startswith("-") and not w.startswith("--"):
-            flags = w[1:]
-            if "c" in flags:
+        flags = w[1:]
+        if "m" in flags:
+            m_pos = flags.find("m")
+            prefix = flags[:m_pos]
+            candidate = flags[m_pos + 1 :]
+            if any(ch not in _PY_SAFE_BOOL_FLAGS for ch in prefix) or candidate not in _SAFE_PYTHON_MODULES:
                 return False
-            if "I" in flags:
-                isolated = True
-            if "P" in flags:
-                safe_path = True
-            if "m" in flags:
-                m_pos = flags.find("m")
-                candidate = flags[m_pos + 1 :]
-                if candidate in _SAFE_PYTHON_MODULES:
-                    mod = candidate
-                    break
-                return False
+            isolated = isolated or ("I" in prefix)
+            safe_path = safe_path or ("P" in prefix)
+            mod = candidate
+            break
+        if any(ch not in _PY_SAFE_BOOL_FLAGS for ch in flags):
+            return False
+        isolated = isolated or ("I" in flags)
+        safe_path = safe_path or ("P" in flags)
         idx += 1
     if mod is None:
         return False
     if _python_env_unsafe(raw_command, isolated=isolated):
         return False
-    top_mod = mod.split(".")[0]
-    return isolated or safe_path or not _has_cwd_module_shadow(cwd, {top_mod})
+    if not (isolated or safe_path):
+        if _ANY_DIR_CHANGE_WORD.search(raw_command) is not None or _ENV_CHDIR_FLAG.search(raw_command) is not None:
+            return False
+        top_mod = mod.split(".")[0]
+        if _has_cwd_module_shadow(cwd, {top_mod}):
+            return False
+    return True
 
 
 def _shell_syntax_check_only(args: list[tuple[str, bool]]) -> bool:
@@ -1983,7 +1996,8 @@ _WRITE_VERB = re.compile(
 # An interpreter given code on its command line can build any file name at run time: with "exempt" anywhere in the
 # command it is refused whatever else the command says (a known nuisance for `python3 -c 'import safo.exemptions'`).
 _INTERPRETER_CODE = re.compile(
-    r"(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh)(?:\s+-\S+)*\s+(?:-\w*[ce]\b|--eval|--command)"
+    r"(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh)"
+    r"(?:\s+-(?:[WX](?:[ \t]+\S+|\S*)|[^WX\s]\S*))*\s+(?:-\w*[ce]\b|--eval|--command)"
 )
 _CONCAT = re.compile(r"[\s\"'\\+,(){}\[\]!^`]")
 _FD_REDIRECT = re.compile(r"(?<![0-9])[0-9]*>&[0-9-]+|(?<![0-9&])[0-9&]*>>?\s*/dev/null")
@@ -2184,6 +2198,23 @@ _EXEMPT_PY_MOD_CONSTS: dict[str, frozenset[str]] = {
     "re": frozenset({"ASCII", "DOTALL", "I", "IGNORECASE", "M", "MULTILINE", "S", "VERBOSE"}),
     "string": frozenset({"ascii_letters", "ascii_lowercase", "ascii_uppercase", "digits", "hexdigits"}),
 }
+_EXEMPT_PY_SAFE_DATA_ATTRS = frozenset(
+    {
+        "day",
+        "fragment",
+        "hour",
+        "microsecond",
+        "minute",
+        "month",
+        "netloc",
+        "path",
+        "query",
+        "scheme",
+        "second",
+        "utc",
+        "year",
+    }
+)
 _EXEMPT_PY_VALUE_METHODS = frozenset(
     {
         "append",
@@ -2671,12 +2702,15 @@ def _is_readonly_python_ast_for_exemptions(code: str) -> set[str] | None:
             for comp in node.generators:
                 if comp.is_async or not _valid_bind(comp.target):
                     return None
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in imported_modules:
-            mod = imported_modules[node.value.id]
-            if node in callees:
-                if node.attr not in _EXEMPT_PY_MOD_CALLS.get(mod, frozenset()):
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id in imported_modules:
+                mod = imported_modules[node.value.id]
+                if node in callees:
+                    if node.attr not in _EXEMPT_PY_MOD_CALLS.get(mod, frozenset()):
+                        return None
+                elif node.attr not in _EXEMPT_PY_MOD_CONSTS.get(mod, frozenset()):
                     return None
-            elif node.attr not in _EXEMPT_PY_MOD_CONSTS.get(mod, frozenset()):
+            elif node not in callees and node.attr not in _EXEMPT_PY_SAFE_DATA_ATTRS:
                 return None
         if isinstance(node, ast.Call):
             if any(isinstance(arg, ast.Starred) for arg in node.args):
@@ -2688,18 +2722,41 @@ def _is_readonly_python_ast_for_exemptions(code: str) -> set[str] | None:
                 if fname in _EXEMPT_PY_BUILTINS_ALLOW:
                     if fname in ("sorted", "min", "max") and any(kw.arg == "key" for kw in node.keywords):
                         return None
-                elif fname not in imported_callables:
+                elif fname in imported_callables:
+                    if imported_callables[fname] == ("re", "sub"):
+                        repl_expr = node.args[1] if len(node.args) >= 2 else None
+                        for kw in node.keywords:
+                            if kw.arg == "repl":
+                                repl_expr = kw.value
+                        if not (isinstance(repl_expr, ast.Constant) and isinstance(repl_expr.value, (str, bytes))):
+                            return None
+                else:
                     return None
             elif isinstance(node.func, ast.Attribute):
                 val = node.func.value
                 attr = node.func.attr
                 if isinstance(val, ast.Name) and val.id in imported_modules:
-                    if attr not in _EXEMPT_PY_MOD_CALLS.get(imported_modules[val.id], frozenset()):
+                    mod = imported_modules[val.id]
+                    if attr not in _EXEMPT_PY_MOD_CALLS.get(mod, frozenset()):
                         return None
+                    if mod == "re" and attr == "sub":
+                        repl_expr = node.args[1] if len(node.args) >= 2 else None
+                        for kw in node.keywords:
+                            if kw.arg == "repl":
+                                repl_expr = kw.value
+                        if not (isinstance(repl_expr, ast.Constant) and isinstance(repl_expr.value, (str, bytes))):
+                            return None
                 elif attr not in _EXEMPT_PY_VALUE_METHODS or (
                     attr == "sort" and any(kw.arg == "key" for kw in node.keywords)
                 ):
                     return None
+                elif attr == "sub":
+                    repl_expr = node.args[0] if len(node.args) >= 1 else None
+                    for kw in node.keywords:
+                        if kw.arg == "repl":
+                            repl_expr = kw.value
+                    if not (isinstance(repl_expr, ast.Constant) and isinstance(repl_expr.value, (str, bytes))):
+                        return None
             else:
                 return None
     return top_modules
@@ -2762,20 +2819,30 @@ def _is_readonly_python_exempt_cmd(
                 code_str = args[i + 1][0]
                 i += 2
                 break
-            if aw in _PYTHON_VAL_FLAGS:
-                i += 2
-                continue
-            if aw.startswith("-") and not aw.startswith("--"):
-                flags = aw[1:]
-                if "c" in flags:
+            if not aw.startswith("-") or aw.startswith("--") or len(aw) < 2:
+                return False
+            flags = aw[1:]
+            if "c" in flags:
+                c_pos = flags.find("c")
+                prefix = flags[:c_pos]
+                if any(ch not in _PY_SAFE_BOOL_FLAGS for ch in prefix) or code_str is not None:
                     return False
-                if "I" in flags:
-                    isolated = True
-                if "P" in flags:
-                    safe_path = True
-                i += 1
-                continue
-            return False
+                isolated = isolated or ("I" in prefix)
+                safe_path = safe_path or ("P" in prefix)
+                if c_pos + 1 < len(flags):
+                    code_str = flags[c_pos + 1 :]
+                    i += 1
+                    break
+                if i + 1 >= len(args) or args[i + 1][1]:
+                    return False
+                code_str = args[i + 1][0]
+                i += 2
+                break
+            if any(ch not in _PY_SAFE_BOOL_FLAGS for ch in flags):
+                return False
+            isolated = isolated or ("I" in flags)
+            safe_path = safe_path or ("P" in flags)
+            i += 1
         if code_str is None:
             return False
         if _python_env_unsafe(command, isolated=isolated):
@@ -2783,8 +2850,11 @@ def _is_readonly_python_exempt_cmd(
         top_modules = _is_readonly_python_ast_for_exemptions(code_str)
         if top_modules is None:
             return False
-        if not (isolated or safe_path) and _has_cwd_module_shadow(cwd, top_modules):
-            return False
+        if not (isolated or safe_path) and top_modules:
+            if _ANY_DIR_CHANGE_WORD.search(command) is not None or _ENV_CHDIR_FLAG.search(command) is not None:
+                return False
+            if _has_cwd_module_shadow(cwd, top_modules):
+                return False
         saw_python = True
     return saw_python
 
