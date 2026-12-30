@@ -364,3 +364,12 @@ def test_oversized_assignment_punctuation_and_nfkc_continuation_drained_without_
         assert out_nfkc == "lead [REDACTED:bearer] tail\n"
         assert fullwidth_f not in out_nfkc and "GHIJ" not in out_nfkc
         assert sum_nfkc.total == 1
+
+    # 3. Oversized assignment starting with 'eyJ' must still use assignment charset (draining '!Tail9zQ8').
+    eyj_assign = "token=" + "ey" + "J" + ("Ab9+/xY7" * 140) + "!Tail9zQ8"
+    payload_eyj = f"lead {eyj_assign}\n"
+    for chunk_size in (19, 64, 256):
+        out_eyj, sum_eyj = _stream_in_chunks(payload_eyj, chunk_size, overlap_chars=64)
+        assert out_eyj == "lead token=[REDACTED:assignment]\n"
+        assert "!Tail9zQ8" not in out_eyj and "eyJ" not in out_eyj
+        assert sum_eyj.total == 1

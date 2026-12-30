@@ -121,17 +121,17 @@ def _matches_auth_continuation(ch: str) -> bool:
 
 def _continuation_predicate(matched_text: str, cls: str) -> Callable[[str], bool]:
     """Return an NFKC-aware predicate matching continuation characters for an oversized token hitting MAX_TOKEN_HOLD."""
-    norm, _ = _normalize_with_map(matched_text)
-    lower = norm.lower()
-    if lower.startswith("authorization"):
-        return _matches_auth_continuation
-    if cls == "bearer":
-        charset = _CONT_BASE64 if lower.startswith("basic") else _CONT_OPAQUE
-        return lambda ch: _matches_charset(ch, charset)
-    if cls == "jwt" or norm.startswith("eyJ"):
-        return lambda ch: _matches_charset(ch, _CONT_JWT)
     if cls == "assignment":
         return lambda ch: _matches_charset(ch, _CONT_ASSIGN)
+    if cls == "jwt":
+        return lambda ch: _matches_charset(ch, _CONT_JWT)
+    norm, _ = _normalize_with_map(matched_text)
+    lower = norm.lower()
+    if cls == "bearer":
+        if lower.startswith("authorization"):
+            return _matches_auth_continuation
+        charset = _CONT_BASE64 if lower.startswith("basic") else _CONT_OPAQUE
+        return lambda ch: _matches_charset(ch, charset)
     if cls == "secret":
         if norm.startswith(
             ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_", "dp.", "sk_live_", "sk_test_", "rk_live_", "rk_test_")
