@@ -57,6 +57,7 @@ MAX_RECEIPT_BYTES = 4096
 USED_LOG = "used-nonces"
 USED_LOG_CAP = 1_048_576
 LOCK_NAME = ".repo-add.lock"
+TXN_JOURNAL_NAME = ".repo-add.txn"
 DEFAULT_LOCK_TIMEOUT = 5.0
 DEFAULT_SIGNERS = Path("/etc/safo/model-approval-signers")
 DEFAULT_REVOKED = Path("/etc/safo/model-approval-revoked")
@@ -66,6 +67,9 @@ _FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _NONCE_RE = re.compile(r"[0-9a-f]{32,64}")
 _RECEIPT_FIELDS = frozenset({"version", "purpose", "action_digest", "created", "expires_at", "nonce"})
+_TXN_FIELDS = frozenset(
+    {"version", "agents_path", "board_path", "agents_backup", "board_backup", "agents_sha256", "board_sha256"}
+)
 _MAX_GATE_APP_ID = 2**63 - 1
 
 AGENT_ENV_PREFIXES = ("CLAUDE", "CODEX", "ANTIGRAVITY", "SAFO_WORKER")
@@ -435,11 +439,6 @@ def _stage_temp_0600(dir_fd: int, prefix: str, data: bytes) -> str:
     raise ConfigError("could not allocate temporary staging file")
 
 
-def _atomic_replace_dir_fd(dir_fd: int, temp_name: str, target_name: str) -> None:
-    os.replace(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-    os.fsync(dir_fd)
-
-
 @contextlib.contextmanager
 def _lock_dir_fd(dir_fd: int, lock_name: str = LOCK_NAME, timeout: float = DEFAULT_LOCK_TIMEOUT) -> Iterator[None]:
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -646,19 +645,21 @@ class ApprovalReceiptStore:
         if _NONCE_RE.fullmatch(nonce) is None:
             raise ApprovalError("invalid approval nonce")
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
-        fd = os.open(USED_LOG, flags, 0o600, dir_fd=dir_fd)
+        fd: int | None = os.open(USED_LOG, flags, 0o600, dir_fd=dir_fd)
         try:
             info = _check_regular_file_fd(fd, "approval replay log", require_0600=True)
             if info.st_size + len(nonce) + 1 > USED_LOG_CAP:
                 os.replace(USED_LOG, USED_LOG + ".1", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 os.close(fd)
+                fd = None
                 fd = os.open(USED_LOG, flags | os.O_EXCL, 0o600, dir_fd=dir_fd)
                 _check_regular_file_fd(fd, "approval replay log", require_0600=True)
             _write_all(fd, (nonce + "\n").encode("ascii"))
             os.fsync(fd)
             os.fsync(dir_fd)
         finally:
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
 
     @staticmethod
     def _is_consumed(dir_fd: int, consumed_fd: int, nonce: str) -> bool:
@@ -927,6 +928,7 @@ def format_owner_command(
     config_dir: Path | None = None,
     agents_path: Path | None = None,
     board_path: Path | None = None,
+    approval_state_dir: Path | None = None,
     allow_reclassify: bool = False,
     subcommand: str = "add",
 ) -> str:
@@ -949,11 +951,12 @@ def format_owner_command(
         parts.extend(["--area", area])
     if config_dir is not None:
         parts.extend(["--config-dir", str(config_dir)])
-    else:
-        if agents_path is not None:
-            parts.extend(["--agents", str(agents_path)])
-        if board_path is not None:
-            parts.extend(["--board", str(board_path)])
+    if agents_path is not None:
+        parts.extend(["--agents", str(agents_path)])
+    if board_path is not None:
+        parts.extend(["--board", str(board_path)])
+    if approval_state_dir is not None:
+        parts.extend(["--approval-state-dir", str(approval_state_dir)])
     if allow_reclassify:
         parts.append("--allow-reclassify")
     return " ".join(shlex.quote(part) for part in parts)
@@ -1294,6 +1297,12 @@ def _plan_under_fds(
     board_old_text = board_snap.raw.decode("utf-8")
     agents_new_text = dump_yaml(agents_updated_doc) if agents_changed else agents_old_text
     board_new_text = dump_yaml(board_updated_doc) if board_changed else board_old_text
+    # Render displayed diffs from comment-stripped canonical YAML so unrelated comments in the
+    # original files can never leak to stdout or logs when PyYAML re-serializes.
+    agents_diff_before = dump_yaml(agents_raw_doc)
+    board_diff_before = dump_yaml(board_raw_doc)
+    agents_diff_after = agents_new_text if agents_changed else agents_diff_before
+    board_diff_after = board_new_text if board_changed else board_diff_before
 
     _validate_candidate_documents(
         agents_path=agents_path,
@@ -1333,11 +1342,151 @@ def _plan_under_fds(
         board_new_text=board_new_text,
         agents_changed=agents_changed,
         board_changed=board_changed,
-        agents_diff=_unified_diff(agents_old_text, agents_new_text, str(agents_path)),
-        board_diff=_unified_diff(board_old_text, board_new_text, str(board_path)),
+        agents_diff=_unified_diff(agents_diff_before, agents_diff_after, str(agents_path)),
+        board_diff=_unified_diff(board_diff_before, board_diff_after, str(board_path)),
         previous_data_class=previous_data_class,
         is_downgrade=downgrade,
     )
+
+
+def _has_txn_journal(dir_fd: int) -> bool:
+    try:
+        os.stat(TXN_JOURNAL_NAME, dir_fd=dir_fd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _write_txn_journal(
+    dir_fd: int,
+    *,
+    agents_path: Path,
+    board_path: Path,
+    agents_backup: Path,
+    board_backup: Path,
+    agents_sha256: str,
+    board_sha256: str,
+) -> None:
+    payload = geminisign.canonical(
+        {
+            "agents_backup": str(agents_backup),
+            "agents_path": str(agents_path),
+            "agents_sha256": agents_sha256,
+            "board_backup": str(board_backup),
+            "board_path": str(board_path),
+            "board_sha256": board_sha256,
+            "version": 1,
+        }
+    ).encode("ascii")
+    temp = _stage_temp_0600(dir_fd, "repo-add-txn", payload)
+    try:
+        os.replace(temp, TXN_JOURNAL_NAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp, dir_fd=dir_fd)
+        raise
+    os.fsync(dir_fd)
+
+
+def _clear_txn_journal(dir_fd: int) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(TXN_JOURNAL_NAME, dir_fd=dir_fd)
+    os.fsync(dir_fd)
+
+
+def _read_verified_backup(backup_path: Path, expected_sha256: str, label: str) -> FileSnapshot:
+    bdir_fd = _open_confined_dir(backup_path.parent, require_private=True)
+    try:
+        snap = _read_confined_file(bdir_fd, backup_path.name, f"{label} backup", require_0600=True)
+    finally:
+        os.close(bdir_fd)
+    if not hmac.compare_digest(snap.sha256, expected_sha256):
+        raise ConfigError(f"crash-recovery failed: {label} backup digest does not match journal")
+    return snap
+
+
+def _recover_txn_under_fds(
+    agents_dir_fd: int,
+    board_dir_fd: int,
+    agents_path: Path,
+    board_path: Path,
+) -> bool:
+    """Detect and roll back any incomplete prior dual-file commit recorded in .repo-add.txn."""
+    if not _has_txn_journal(agents_dir_fd):
+        return False
+    snap = _read_confined_file(
+        agents_dir_fd,
+        TXN_JOURNAL_NAME,
+        "crash-recovery journal",
+        limit=MAX_RECEIPT_BYTES,
+        require_0600=True,
+    )
+    try:
+        data = bounded.loads(snap.raw.decode("ascii"), MAX_RECEIPT_BYTES)
+    except (ValueError, UnicodeError):
+        raise ConfigError("crash-recovery journal is corrupt; inspect backups before continuing") from None
+    if type(data) is not dict or set(data) != _TXN_FIELDS or data.get("version") != 1:
+        raise ConfigError("crash-recovery journal has invalid schema; inspect backups before continuing")
+    if data.get("agents_path") != str(agents_path) or data.get("board_path") != str(board_path):
+        raise ConfigError("crash-recovery journal targets different config paths; inspect before continuing")
+    agents_sha = data.get("agents_sha256")
+    board_sha = data.get("board_sha256")
+    agents_bak_raw = data.get("agents_backup")
+    board_bak_raw = data.get("board_backup")
+    if (
+        not isinstance(agents_sha, str)
+        or _HEX64.fullmatch(agents_sha) is None
+        or not isinstance(board_sha, str)
+        or _HEX64.fullmatch(board_sha) is None
+        or not isinstance(agents_bak_raw, str)
+        or not isinstance(board_bak_raw, str)
+    ):
+        raise ConfigError("crash-recovery journal contains invalid fields; inspect backups before continuing")
+
+    agents_bak = Path(agents_bak_raw)
+    board_bak = Path(board_bak_raw)
+    _check_safe_path_object(agents_bak, "agents backup path")
+    _check_safe_path_object(board_bak, "board backup path")
+
+    agents_orig = _read_verified_backup(agents_bak, agents_sha, "agents.yaml")
+    board_orig = _read_verified_backup(board_bak, board_sha, "board.yaml")
+
+    for target_fd, target_name, orig in (
+        (agents_dir_fd, agents_path.name, agents_orig),
+        (board_dir_fd, board_path.name, board_orig),
+    ):
+        needs_restore = True
+        try:
+            current = _read_confined_file(target_fd, target_name, target_name)
+            needs_restore = not hmac.compare_digest(current.sha256, orig.sha256)
+        except ConfigError:
+            needs_restore = True
+        if needs_restore:
+            _rollback_file(target_fd, target_name, orig)
+
+    _clear_txn_journal(agents_dir_fd)
+    return True
+
+
+def recover_pending_transaction(agents_path: Path, board_path: Path) -> bool:
+    """Lock config directories and roll back any incomplete prior commit from verified 0600 backups."""
+    same_dir = agents_path.parent == board_path.parent
+    agents_dir_fd = _open_confined_dir(agents_path.parent, require_private=False)
+    board_dir_fd: int | None = None
+    try:
+        board_dir_fd = agents_dir_fd if same_dir else _open_confined_dir(board_path.parent, require_private=False)
+        with contextlib.ExitStack() as stack:
+            if same_dir:
+                stack.enter_context(_lock_dir_fd(agents_dir_fd))
+            else:
+                ordered = sorted([(str(agents_path.parent), agents_dir_fd), (str(board_path.parent), board_dir_fd)])
+                for _, fd in ordered:
+                    stack.enter_context(_lock_dir_fd(fd))
+            return _recover_txn_under_fds(agents_dir_fd, board_dir_fd, agents_path, board_path)
+    finally:
+        if board_dir_fd is not None and not same_dir:
+            os.close(board_dir_fd)
+        os.close(agents_dir_fd)
 
 
 def plan_repo_add(
@@ -1358,6 +1507,11 @@ def plan_repo_add(
     board_dir_fd: int | None = None
     try:
         board_dir_fd = agents_dir_fd if same_dir else _open_confined_dir(board_path.parent, require_private=False)
+        if _has_txn_journal(agents_dir_fd):
+            raise ConfigError(
+                f"incomplete previous repo-add transaction detected ({TXN_JOURNAL_NAME}); "
+                "recover or re-run safo repo add to automatically roll back from verified backups"
+            )
         return _plan_under_fds(
             agents_dir_fd,
             board_dir_fd,
@@ -1380,11 +1534,12 @@ def plan_repo_add(
 def _rollback_file(dir_fd: int, filename: str, original: FileSnapshot) -> None:
     temp = _stage_temp_0600(dir_fd, f"{filename}.rollback", original.raw)
     try:
-        _atomic_replace_dir_fd(dir_fd, temp, filename)
+        os.replace(temp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temp, dir_fd=dir_fd)
         raise
+    os.fsync(dir_fd)
     restored = _read_confined_file(dir_fd, filename, filename, require_0600=True)
     if restored.sha256 != original.sha256:
         raise ConfigError(f"rollback verification failed for {filename}")
@@ -1409,8 +1564,10 @@ def apply_repo_add(
 ) -> RepoAddResult:
     """Atomically back up, validate, commit, and verify both agents.yaml and board.yaml.
 
-    If either write or post-commit read-back verification fails, both files are automatically rolled
-    back to their exact original bytes.
+    Writes a 0600 crash-recovery journal (.repo-add.txn) before replacing either target so a
+    mid-commit crash (SIGKILL) is automatically rolled back from verified backups on the next run.
+    If either write, directory fsync, or post-commit read-back verification fails, both files are
+    automatically rolled back to their exact original bytes.
     """
     clock = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
     same_dir = agents_path.parent == board_path.parent
@@ -1426,6 +1583,9 @@ def apply_repo_add(
                 ordered = sorted([(str(agents_path.parent), agents_dir_fd), (str(board_path.parent), board_dir_fd)])
                 for _, fd in ordered:
                     stack.enter_context(_lock_dir_fd(fd))
+
+            # Recover any incomplete previous commit from verified backups before planning.
+            _recover_txn_under_fds(agents_dir_fd, board_dir_fd, agents_path, board_path)
 
             plan = _plan_under_fds(
                 agents_dir_fd,
@@ -1481,6 +1641,7 @@ def apply_repo_add(
             board_tmp: str | None = None
             agents_committed = False
             board_committed = False
+            txn_written = False
             try:
                 if plan.agents_changed:
                     agents_tmp = _stage_temp_0600(agents_dir_fd, agents_path.name, plan.agents_new_text.encode("utf-8"))
@@ -1496,16 +1657,31 @@ def apply_repo_add(
                 ):
                     raise ConfigError("config file changed concurrently before atomic replace; nothing was written")
 
+                # Persist 0600 crash-recovery journal before the first os.replace.
+                _write_txn_journal(
+                    agents_dir_fd,
+                    agents_path=agents_path,
+                    board_path=board_path,
+                    agents_backup=agents_backup_path,
+                    board_backup=board_backup_path,
+                    agents_sha256=plan.agents_snapshot.sha256,
+                    board_sha256=plan.board_snapshot.sha256,
+                )
+                txn_written = True
+
                 if agents_tmp is not None:
-                    _atomic_replace_dir_fd(agents_dir_fd, agents_tmp, agents_path.name)
+                    os.replace(agents_tmp, agents_path.name, src_dir_fd=agents_dir_fd, dst_dir_fd=agents_dir_fd)
+                    # Record commit state BEFORE fsync(dir_fd) so a directory fsync failure still rolls back.
                     agents_tmp = None
                     agents_committed = True
+                    os.fsync(agents_dir_fd)
                 if _after_first_write is not None:
                     _after_first_write()
                 if board_tmp is not None:
-                    _atomic_replace_dir_fd(board_dir_fd, board_tmp, board_path.name)
+                    os.replace(board_tmp, board_path.name, src_dir_fd=board_dir_fd, dst_dir_fd=board_dir_fd)
                     board_tmp = None
                     board_committed = True
+                    os.fsync(board_dir_fd)
 
                 # Post-commit read-back verification against SAFO's real loaders.
                 rb_agents_snap = _read_confined_file(agents_dir_fd, agents_path.name, "agents.yaml")
@@ -1531,6 +1707,8 @@ def apply_repo_add(
                     or not any(item.full_name.lower() == repo.lower() for item in rb_board.repositories)
                 ):
                     raise ConfigError("post-commit read-back verification failed")
+                _clear_txn_journal(agents_dir_fd)
+                txn_written = False
             except BaseException as exc:
                 rollback_errors: list[str] = []
                 if agents_committed:
@@ -1549,6 +1727,9 @@ def apply_repo_add(
                     raise ConfigError(
                         f"commit failed ({exc}) and rollback had errors: {'; '.join(rollback_errors)}"
                     ) from None
+                if txn_written:
+                    with contextlib.suppress(OSError):
+                        _clear_txn_journal(agents_dir_fd)
                 if isinstance(exc, ConfigError):
                     raise ConfigError(f"{exc}; rolled back both files cleanly") from None
                 raise ConfigError(f"commit failed ({exc}); rolled back both files cleanly") from None

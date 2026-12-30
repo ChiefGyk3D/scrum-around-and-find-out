@@ -763,11 +763,16 @@ def test_cli_dry_run_and_unapproved_prints_copy_paste_command(tmp_path: Path) ->
     assert board_path.read_bytes() == board_orig
 
 
-def test_cli_interactive_owner_tty_applies_and_requires_downgrade_phrase(
+def test_cli_interactive_owner_tty_requires_hardware_key_and_downgrade_phrase(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cfg, agents_path, _ = _setup_config_dir(tmp_path)
+    cfg, agents_path, board_path = _setup_config_dir(tmp_path)
+    state_dir = tmp_path / "approvals"
+    trust_cfg = _fake_trust(tmp_path)
+    _mock_hardware_verify(monkeypatch)
+    fake_sig = "-----BEGIN SSH SIGNATURE-----\nFAKE-HW-SIG\n-----END SSH SIGNATURE-----\n"
     from safo.modes import approve as approve_mode
+    from safo.modes import repo as repo_mode
 
     class _FakeTTY(io.StringIO):
         def isatty(self) -> bool:
@@ -775,7 +780,43 @@ def test_cli_interactive_owner_tty_applies_and_requires_downgrade_phrase(
 
     monkeypatch.setattr(repo_add, "is_agent_session", lambda _env: False)
     monkeypatch.setattr(approve_mode, "_terminal_available", lambda: True)
+    monkeypatch.setattr(repo_mode, "_trust_cfg", lambda: trust_cfg)
 
+    # X1-1 negative test: detached fake PTY with stripped env and NO enrolled hardware key is REFUSED
+    agents_orig = agents_path.read_bytes()
+    board_orig = board_path.read_bytes()
+    monkeypatch.setattr(approve_mode, "_scan_candidates", lambda *_a, **_kw: ([], []))
+    out_nokey = _FakeTTY()
+    err_nokey = io.StringIO()
+    code_nokey = cli.main(
+        [
+            "repo",
+            "add",
+            "acme/tty-repo",
+            "--data-class",
+            "private",
+            "--stage",
+            "production",
+            "--area",
+            "Core",
+            "--config-dir",
+            str(cfg),
+            "--approval-state-dir",
+            str(state_dir),
+        ],
+        env={"HOME": str(tmp_path)},
+        out=out_nokey,
+        err=err_nokey,
+        stdin=_FakeTTY("y\n"),
+        now=FIXED_NOW,
+    )
+    assert code_nokey == 2
+    assert "no enrolled hardware key" in err_nokey.getvalue()
+    assert agents_path.read_bytes() == agents_orig
+    assert board_path.read_bytes() == board_orig
+
+    # With verified in-band hardware key signature, owner TTY succeeds
+    monkeypatch.setattr(repo_mode, "_sign_with_hardware_key", lambda *_a, **_kw: fake_sig)
     out = _FakeTTY()
     err = io.StringIO()
     code = cli.main(
@@ -791,6 +832,8 @@ def test_cli_interactive_owner_tty_applies_and_requires_downgrade_phrase(
             "Core",
             "--config-dir",
             str(cfg),
+            "--approval-state-dir",
+            str(state_dir),
         ],
         env={"HOME": str(tmp_path)},
         out=out,
@@ -799,6 +842,7 @@ def test_cli_interactive_owner_tty_applies_and_requires_downgrade_phrase(
         now=FIXED_NOW,
     )
     assert code == 0, err.getvalue()
+    assert "auth=hardware-key" in out.getvalue()
     assert "read back and verified" in out.getvalue()
 
     # Interactive downgrade requires explicit "downgrade acme/tty-repo" phrase, not plain "y"
@@ -817,6 +861,8 @@ def test_cli_interactive_owner_tty_applies_and_requires_downgrade_phrase(
             "Core",
             "--config-dir",
             str(cfg),
+            "--approval-state-dir",
+            str(state_dir),
             "--allow-reclassify",
         ],
         env={"HOME": str(tmp_path)},
@@ -844,6 +890,8 @@ def test_cli_interactive_owner_tty_applies_and_requires_downgrade_phrase(
             "Core",
             "--config-dir",
             str(cfg),
+            "--approval-state-dir",
+            str(state_dir),
             "--allow-reclassify",
         ],
         env={"HOME": str(tmp_path)},
@@ -1061,6 +1109,8 @@ def test_cli_repo_approve_mints_token_and_refuses_agent_session(
     json_line = out_mint.getvalue().strip().splitlines()[-1]
     minted = json.loads(json_line)
     token = minted["token"]
+    # D1-1: custom --approval-state-dir must be preserved in printed command
+    assert f"--approval-state-dir {state_dir}" in minted["command"]
 
     out_add = io.StringIO()
     err_add = io.StringIO()
@@ -1091,6 +1141,273 @@ def test_cli_repo_approve_mints_token_and_refuses_agent_session(
     assert code_add == 0, err_add.getvalue()
     assert agentsfile.load_agents(agents_path).repo_setting("acme/approved-repo").data_class == "public"
     assert any(r.full_name == "acme/approved-repo" for r in schema.load_board(board_path).repositories)
+
+
+# -- Round 1 Daybreak + independent regression tests --------------------------
+
+
+def test_fsync_failure_after_first_replace_rolls_back_both_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L1-2: directory fsync error immediately after os.replace(agents.yaml) must roll back agents.yaml."""
+    _, agents_path, board_path = _setup_config_dir(tmp_path)
+    agents_orig = agents_path.read_bytes()
+    board_orig = board_path.read_bytes()
+
+    real_replace = os.replace
+    real_fsync = os.fsync
+    armed = {"fail_next_dir_fsync": False, "fired": False}
+
+    def _spy_replace(src: Any, dst: Any, **kwargs: Any) -> None:
+        real_replace(src, dst, **kwargs)
+        if dst == agents_path.name and not armed["fired"]:
+            armed["fail_next_dir_fsync"] = True
+
+    def _faulty_fsync(fd: int) -> None:
+        if armed["fail_next_dir_fsync"] and stat.S_ISDIR(os.fstat(fd).st_mode):
+            armed["fail_next_dir_fsync"] = False
+            armed["fired"] = True
+            raise OSError("simulated dir fsync failure after agents.yaml replace")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "replace", _spy_replace)
+    monkeypatch.setattr(os, "fsync", _faulty_fsync)
+
+    with pytest.raises(ConfigError, match="rolled back both files cleanly"):
+        repo_add.apply_repo_add(
+            agents_path,
+            board_path,
+            repo="acme/fsync-rollback",
+            data_class="public",
+            stage="development",
+            area="Core",
+            now=FIXED_NOW,
+            authorize=_approval_for,
+        )
+
+    assert armed["fired"] is True
+    assert agents_path.read_bytes() == agents_orig
+    assert board_path.read_bytes() == board_orig
+
+
+def test_crash_recovery_journal_rolls_back_simulated_mid_commit_crash(tmp_path: Path) -> None:
+    """L1-1: simulated SIGKILL between agents.yaml and board.yaml replace recovers cleanly from .repo-add.txn."""
+    import hashlib
+
+    cfg, agents_path, board_path = _setup_config_dir(tmp_path)
+    agents_orig = agents_path.read_bytes()
+    board_orig = board_path.read_bytes()
+
+    # Create verified 0600 backups and .repo-add.txn, then mutate only agents.yaml (simulating SIGKILL mid-commit)
+    bdir = cfg / "backups"
+    bdir.mkdir(mode=0o700)
+    bdir.chmod(0o700)
+    a_bak = bdir / "agents.yaml.crash.bak"
+    b_bak = bdir / "board.yaml.crash.bak"
+    a_bak.write_bytes(agents_orig)
+    b_bak.write_bytes(board_orig)
+    a_bak.chmod(0o600)
+    b_bak.chmod(0o600)
+
+    txn = cfg / repo_add.TXN_JOURNAL_NAME
+    txn.write_text(
+        geminisign.canonical(
+            {
+                "agents_backup": str(a_bak),
+                "agents_path": str(agents_path),
+                "agents_sha256": hashlib.sha256(agents_orig).hexdigest(),
+                "board_backup": str(b_bak),
+                "board_path": str(board_path),
+                "board_sha256": hashlib.sha256(board_orig).hexdigest(),
+                "version": 1,
+            }
+        ),
+        encoding="ascii",
+    )
+    txn.chmod(0o600)
+
+    # Simulate partial commit on disk
+    agents_path.write_bytes(agents_orig + b"\n# partial-crash-mutation\n")
+    agents_path.chmod(0o600)
+
+    # Read-only planning must fail closed while journal is present
+    with pytest.raises(ConfigError, match="incomplete previous repo-add transaction"):
+        repo_add.plan_repo_add(
+            agents_path, board_path, repo="acme/after-crash", data_class="public", stage="development"
+        )
+
+    # Recovery rolls back agents.yaml from verified 0600 backup and clears .repo-add.txn
+    recovered = repo_add.recover_pending_transaction(agents_path, board_path)
+    assert recovered is True
+    assert not txn.exists()
+    assert agents_path.read_bytes() == agents_orig
+    assert board_path.read_bytes() == board_orig
+
+    # Subsequent apply_repo_add also automatically recovers if a crash journal is present
+    txn.write_text(
+        geminisign.canonical(
+            {
+                "agents_backup": str(a_bak),
+                "agents_path": str(agents_path),
+                "agents_sha256": hashlib.sha256(agents_orig).hexdigest(),
+                "board_backup": str(b_bak),
+                "board_path": str(board_path),
+                "board_sha256": hashlib.sha256(board_orig).hexdigest(),
+                "version": 1,
+            }
+        ),
+        encoding="ascii",
+    )
+    txn.chmod(0o600)
+    agents_path.write_bytes(agents_orig + b"\n# partial-crash-mutation-2\n")
+    agents_path.chmod(0o600)
+
+    res = repo_add.apply_repo_add(
+        agents_path,
+        board_path,
+        repo="acme/after-crash",
+        data_class="public",
+        stage="development",
+        area="Core",
+        now=FIXED_NOW,
+        authorize=_approval_for,
+    )
+    assert res.changed is True
+    assert not txn.exists()
+    assert b"partial-crash-mutation-2" not in agents_path.read_bytes()
+    assert agentsfile.load_agents(agents_path).repo_setting("acme/after-crash").listed is True
+
+
+def test_yaml_comments_never_leak_in_diff_output(tmp_path: Path) -> None:
+    """E1-1: unrelated comments in agents.yaml/board.yaml must never appear in dry-run or apply diffs."""
+    cfg, agents_path, board_path = _setup_config_dir(tmp_path)
+    sentinel_a = "SENSITIVE-AGENTS-COMMENT-MARKER-991"
+    sentinel_b = "SENSITIVE-BOARD-COMMENT-MARKER-992"
+    agents_path.write_text(f"# {sentinel_a}\n" + agents_path.read_text(encoding="utf-8"), encoding="utf-8")
+    agents_path.chmod(0o600)
+    board_path.write_text(f"# {sentinel_b}\n" + board_path.read_text(encoding="utf-8"), encoding="utf-8")
+    board_path.chmod(0o600)
+
+    plan = repo_add.plan_repo_add(
+        agents_path,
+        board_path,
+        repo="acme/comment-safe",
+        data_class="public",
+        stage="development",
+        area="Core",
+    )
+    assert sentinel_a not in plan.combined_diff
+    assert sentinel_b not in plan.combined_diff
+
+    out = io.StringIO()
+    err = io.StringIO()
+    code = cli.main(
+        [
+            "repo",
+            "add",
+            "acme/comment-safe",
+            "--data-class",
+            "public",
+            "--stage",
+            "development",
+            "--area",
+            "Core",
+            "--config-dir",
+            str(cfg),
+            "--dry-run",
+        ],
+        env={"HOME": str(tmp_path)},
+        out=out,
+        err=err,
+        now=FIXED_NOW,
+    )
+    assert code == 0, err.getvalue()
+    assert sentinel_a not in out.getvalue()
+    assert sentinel_b not in out.getvalue()
+
+
+def test_format_owner_command_preserves_explicit_agents_board_with_config_dir(tmp_path: Path) -> None:
+    """S1-1: passing both --config-dir and explicit --agents/--board preserves all overrides in printed command."""
+    cfg, _, board_path = _setup_config_dir(tmp_path)
+    other_dir = tmp_path / "other"
+    other_dir.mkdir(mode=0o700)
+    other_dir.chmod(0o700)
+    other_agents = write_agents(other_dir / "agents.yaml")
+    state_dir = tmp_path / "custom-state"
+
+    out = io.StringIO()
+    err = io.StringIO()
+    code = cli.main(
+        [
+            "repo",
+            "add",
+            "acme/override-test",
+            "--data-class",
+            "public",
+            "--stage",
+            "development",
+            "--area",
+            "Core",
+            "--config-dir",
+            str(cfg),
+            "--agents",
+            str(other_agents),
+            "--board",
+            str(board_path),
+            "--approval-state-dir",
+            str(state_dir),
+            "--non-interactive",
+        ],
+        env={"HOME": str(tmp_path)},
+        out=out,
+        err=err,
+        now=FIXED_NOW,
+    )
+    assert code == 2
+    msg = err.getvalue()
+    assert f"--config-dir {cfg}" in msg
+    assert f"--agents {other_agents}" in msg
+    assert f"--board {board_path}" in msg
+    assert f"--approval-state-dir {state_dir}" in msg
+
+
+def test_append_used_nonce_rotation_failure_never_double_closes_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """IND-01: if os.open fails during used-nonces rotation, the already-closed fd must not be closed again."""
+    state_dir = tmp_path / "rotate-state"
+    state_dir.mkdir(mode=0o700)
+    state_dir.chmod(0o700)
+    nonce1 = "a" * 48
+    nonce2 = "b" * 48
+    (state_dir / repo_add.USED_LOG).write_text(nonce1 + "\n", encoding="ascii")
+    (state_dir / repo_add.USED_LOG).chmod(0o600)
+
+    monkeypatch.setattr(repo_add, "USED_LOG_CAP", 60)
+    real_open = os.open
+    real_close = os.close
+    closed_fds: list[int] = []
+
+    def _spy_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if path == repo_add.USED_LOG and (flags & os.O_EXCL):
+            raise OSError("simulated open failure after rotation")
+        return real_open(path, flags, *args, **kwargs)
+
+    def _spy_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", _spy_open)
+    monkeypatch.setattr(os, "close", _spy_close)
+
+    dir_fd = real_open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        with pytest.raises(OSError, match="simulated open failure after rotation"):
+            repo_add.ApprovalReceiptStore._append_used_nonce(dir_fd, nonce2)
+    finally:
+        real_close(dir_fd)
+
+    assert len(closed_fds) == len(set(closed_fds)), f"double-closed fd detected: {closed_fds}"
 
 
 def test_repo_add_files_contain_no_em_dashes_or_personal_literals() -> None:

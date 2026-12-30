@@ -6,8 +6,8 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import json
 import os
-import secrets
 import sys
 from pathlib import Path
 from typing import Any
@@ -86,6 +86,14 @@ def _add_repo_params(parser: argparse.ArgumentParser) -> None:
             f"default: {repo_add.DEFAULT_APPROVAL_TTL_SECONDS})"
         ),
     )
+    parser.add_argument(
+        "--key",
+        default=None,
+        help="signing hardware key file (default: scan enrolled keys)",
+    )
+    gui = parser.add_mutually_exclusive_group()
+    gui.add_argument("--gui", action="store_true", help="force the askpass dialog")
+    gui.add_argument("--no-gui", action="store_true", help="require terminal signing prompts")
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -141,14 +149,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     _add_repo_params(approve_p)
     approve_p.add_argument(
-        "--key",
-        default=None,
-        help="signing hardware key file (default: scan enrolled keys)",
-    )
-    gui = approve_p.add_mutually_exclusive_group()
-    gui.add_argument("--gui", action="store_true", help="force the askpass dialog")
-    gui.add_argument("--no-gui", action="store_true", help="require terminal signing prompts")
-    approve_p.add_argument(
         "--json",
         action="store_true",
         help="emit machine-readable JSON receipt metadata",
@@ -165,41 +165,6 @@ def _interactive_stream(ctx: LocalContext) -> Any | None:
     except (AttributeError, OSError, ValueError):
         return None
     return None
-
-
-def _confirm_interactive(ctx: LocalContext, plan: repo_add.RepoAddPlan, stream: Any) -> repo_add.VerifiedApproval:
-    ctx.say("Proposed atomic repository registration:")
-    ctx.say(f"  repo:       {plan.action.repo}")
-    ctx.say(f"  data_class: {plan.action.data_class}")
-    ctx.say(f"  stage:      {plan.action.stage}")
-    ctx.say(f"  gate:       {plan.action.gate}")
-    if plan.action.gate_app_id is not None:
-        ctx.say(f"  gate_app:   {plan.action.gate_app_id}")
-    if plan.action.area is not None:
-        ctx.say(f"  area:       {plan.action.area}")
-    ctx.say(f"  digest:     {plan.action.digest()[:16]}")
-    if plan.is_downgrade:
-        ctx.say(f"WARNING: data_class downgrade requested ({plan.previous_data_class} -> {plan.action.data_class})")
-    if plan.combined_diff:
-        for line in plan.combined_diff.splitlines():
-            ctx.say(line)
-    if plan.is_downgrade:
-        expected = f"downgrade {plan.action.repo}"
-        ctx.say(f"Type '{expected}' to confirm reclassification and apply both files:")
-        answer = stream.readline().strip()
-        if answer != expected:
-            raise repo_add.ApprovalError("reclassification declined; nothing was written")
-    else:
-        ctx.say("Type y to apply both files atomically:")
-        answer = stream.readline().strip().lower()
-        if answer != "y":
-            raise repo_add.ApprovalError("registration declined; nothing was written")
-    return repo_add.VerifiedApproval(
-        method="interactive-tty",
-        nonce=secrets.token_hex(16),
-        signer="owner-tty",
-        action_digest=plan.action.digest(),
-    )
 
 
 def _sign_with_hardware_key(
@@ -256,6 +221,49 @@ def _sign_with_hardware_key(
         raise ConfigError(f"not signed; nothing was written: {str(failure).split(';')[0]}") from None
 
 
+def _authorize_inband_hardware_key(
+    ctx: LocalContext,
+    args: argparse.Namespace,
+    plan: repo_add.RepoAddPlan,
+    stream: Any,
+    state_dir: Path,
+    trust_cfg: geminisign.Trust,
+) -> repo_add.VerifiedApproval:
+    """Confirm at owner TTY AND verify a fresh enrolled hardware security key touch (no bare PTY bypass)."""
+    ttl = repo_add.validate_ttl(args.approval_ttl)
+    ctx.say("Proposed atomic repository registration (hardware security key touch required):")
+    ctx.say(f"  repo:       {plan.action.repo}")
+    ctx.say(f"  data_class: {plan.action.data_class}")
+    ctx.say(f"  stage:      {plan.action.stage}")
+    ctx.say(f"  gate:       {plan.action.gate}")
+    if plan.action.gate_app_id is not None:
+        ctx.say(f"  gate_app:   {plan.action.gate_app_id}")
+    if plan.action.area is not None:
+        ctx.say(f"  area:       {plan.action.area}")
+    ctx.say(f"  digest:     {plan.action.digest()[:16]}")
+    if plan.is_downgrade:
+        ctx.say(f"WARNING: data_class downgrade requested ({plan.previous_data_class} -> {plan.action.data_class})")
+    if plan.combined_diff:
+        for line in plan.combined_diff.splitlines():
+            ctx.say(line)
+    if plan.is_downgrade:
+        expected = f"downgrade {plan.action.repo}"
+        ctx.say(f"Type '{expected}' to sign with your enrolled hardware security key:")
+        if stream.readline().strip() != expected:
+            raise repo_add.ApprovalError("reclassification declined; nothing was written")
+    else:
+        ctx.say("Type y to sign with your enrolled hardware security key:")
+        if stream.readline().strip().lower() != "y":
+            raise repo_add.ApprovalError("registration declined; nothing was written")
+
+    token, payload = repo_add.build_receipt_payload(plan.action, now=ctx.now, ttl_seconds=ttl)
+    label = f"{plan.action.repo} {plan.action.data_class}/{plan.action.stage}"
+    signature = _sign_with_hardware_key(ctx, args, payload, label, ttl, trust_cfg)
+    store = repo_add.ApprovalReceiptStore(state_dir)
+    store.put_signed_receipt(payload, signature, trust_cfg=trust_cfg, now=ctx.now)
+    return store.verify_and_consume_token(token, plan.action, trust_cfg=trust_cfg, now=ctx.now)
+
+
 def _state_dir(ctx: LocalContext, args: argparse.Namespace) -> Path:
     if args.approval_state_dir:
         raw = str(args.approval_state_dir)
@@ -274,6 +282,29 @@ def _board_arg(args: argparse.Namespace) -> str:
 
 def _trust_cfg() -> geminisign.Trust:
     return geminisign.Trust(repo_add.DEFAULT_SIGNERS, repo_add.DEFAULT_REVOKED, uid=0)
+
+
+def _owner_command_for_args(
+    args: argparse.Namespace,
+    *,
+    agents_path: Path,
+    board_path: Path,
+    state_dir: Path,
+) -> str:
+    config_dir_arg = Path(args.config_dir).expanduser() if args.config_dir else None
+    return repo_add.format_owner_command(
+        repo=args.repo,
+        data_class=args.data_class,
+        stage=args.stage,
+        gate=args.gate,
+        gate_app_id=args.gate_app_id,
+        area=args.area,
+        config_dir=config_dir_arg,
+        agents_path=agents_path if args.agents else None,
+        board_path=board_path if _board_arg(args) else None,
+        approval_state_dir=state_dir if args.approval_state_dir else None,
+        allow_reclassify=bool(args.allow_reclassify),
+    )
 
 
 def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
@@ -316,22 +347,14 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
         )
         return EXIT_OK
 
-    config_dir_arg = Path(args.config_dir).expanduser() if args.config_dir else None
-    copy_paste = repo_add.format_owner_command(
-        repo=args.repo,
-        data_class=args.data_class,
-        stage=args.stage,
-        gate=args.gate,
-        gate_app_id=args.gate_app_id,
-        area=args.area,
-        config_dir=config_dir_arg,
-        agents_path=agents_path if config_dir_arg is None and args.agents else None,
-        board_path=board_path if config_dir_arg is None and _board_arg(args) else None,
-        allow_reclassify=bool(args.allow_reclassify),
-    )
-
     state_dir = _state_dir(ctx, args)
     trust_cfg = _trust_cfg()
+    copy_paste = _owner_command_for_args(
+        args,
+        agents_path=agents_path,
+        board_path=board_path,
+        state_dir=state_dir,
+    )
 
     def _authorize(plan: repo_add.RepoAddPlan) -> repo_add.VerifiedApproval:
         if args.approval_token:
@@ -355,9 +378,10 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
         if not args.non_interactive:
             stream = _interactive_stream(ctx)
             if stream is not None:
-                return _confirm_interactive(ctx, plan, stream)
+                return _authorize_inband_hardware_key(ctx, args, plan, stream, state_dir, trust_cfg)
         raise repo_add.ApprovalError(
-            f"owner authorization required (run at your terminal or pass --approval-token / --use-broker): {copy_paste}"
+            f"owner authorization required (run at your terminal with an enrolled hardware key, "
+            f"or pass --approval-token / --use-broker): {copy_paste}"
         )
 
     result = repo_add.apply_repo_add(
@@ -445,25 +469,17 @@ def _run_approve(ctx: LocalContext, args: argparse.Namespace) -> int:
     trust_cfg = _trust_cfg()
     label = f"{plan.action.repo} {plan.action.data_class}/{plan.action.stage}"
     signature = _sign_with_hardware_key(ctx, args, payload, label, ttl, trust_cfg)
-    store = repo_add.ApprovalReceiptStore(_state_dir(ctx, args))
+    state_dir = _state_dir(ctx, args)
+    store = repo_add.ApprovalReceiptStore(state_dir)
     record = store.put_signed_receipt(payload, signature, trust_cfg=trust_cfg, now=ctx.now)
 
-    config_dir_arg = Path(args.config_dir).expanduser() if args.config_dir else None
-    base_cmd = repo_add.format_owner_command(
-        repo=plan.action.repo,
-        data_class=plan.action.data_class,
-        stage=plan.action.stage,
-        gate=plan.action.gate,
-        gate_app_id=plan.action.gate_app_id,
-        area=plan.action.area,
-        config_dir=config_dir_arg,
-        agents_path=agents_path if config_dir_arg is None and args.agents else None,
-        board_path=board_path if config_dir_arg is None and _board_arg(args) else None,
-        allow_reclassify=plan.action.allow_reclassify,
+    base_cmd = _owner_command_for_args(
+        args,
+        agents_path=agents_path,
+        board_path=board_path,
+        state_dir=state_dir,
     )
     if args.json:
-        import json
-
         ctx.say(
             json.dumps(
                 {
