@@ -1407,6 +1407,27 @@ def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(
     empty_bin.chmod(0o755)
     monkeypatch.setenv("PATH", str(empty_bin))
     assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    # R6-2 + R6-4: sticky world-writable PATH dir (/dev/shm) and symlink->symlink/../bin bypass both fail closed
+    if os.path.isdir("/dev/shm"):
+        monkeypatch.setenv("PATH", "/dev/shm:/usr/local/bin:/usr/bin:/bin")
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    sym_root = ws.outside / "sym_root"
+    sym_root.mkdir()
+    sym_root.chmod(0o755)
+    evil_target = ws.outside / "evil_gw"
+    evil_sub = evil_target / "sub"
+    evil_sub.mkdir(parents=True)
+    evil_bin = evil_target / "bin"
+    evil_bin.mkdir()
+    evil_py = evil_bin / "python3"
+    evil_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    evil_py.chmod(0o755)
+    evil_target.chmod(0o775)
+    (sym_root / "safe_link").symlink_to(evil_sub)
+    (sym_root / "path_entry").symlink_to("safe_link/../bin")
+    monkeypatch.setenv("PATH", f"{sym_root / 'path_entry'}:/usr/local/bin:/usr/bin:/bin")
+    assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    evil_target.chmod(0o755)
     monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
     (ws.folder / "re.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
     assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None

@@ -25,12 +25,14 @@ import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import re
 import secrets
 import shlex
 import stat
 import sys
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -1409,13 +1411,12 @@ _AMBIENT_PYTHON_SAFE_ENV: dict[str, re.Pattern[str]] = {
 }
 
 
-def _dir_mode_trusted(st: os.stat_result, allowed_uids: frozenset[int]) -> bool:
-    """True when a directory is owned by root or effective UID and not group/world-writable (root sticky allowed)."""
-    if st.st_uid not in allowed_uids:
-        return False
-    if st.st_mode & 0o022:
-        return st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)
-    return True
+def _path_untrusted(path: str, cwd_real: str | None) -> bool:
+    return (
+        path in _UNTRUSTED_PATH_TMP_ROOTS
+        or path.startswith(_UNTRUSTED_PATH_TMP_PREFIXES)
+        or (cwd_real is not None and (path == cwd_real or path.startswith(cwd_real.rstrip("/") + "/")))
+    )
 
 
 def _verify_trusted_node(
@@ -1425,72 +1426,73 @@ def _verify_trusted_node(
     allowed_uids: frozenset[int],
     cwd_real: str | None = None,
     allow_missing_dir: bool = False,
-    _hops: int = 8,
+    max_hops: int = 8,
 ) -> tuple[str, bool] | None:
-    """Walk every component from `/` down to `path` via `lstat`, following trusted symlinks up to `_hops`.
-    Rejects `/tmp`/`/var/tmp`, `cwd_real`, untrusted owners, and group/world-writable dirs/binaries (`0o022`)."""
-    if _hops < 0 or not path or "\x00" in path or not path.startswith("/") or path.startswith("//"):
+    """Iteratively walk every component from `/` down to `path` via `lstat`, matching kernel symlink resolution
+    without `normpath`. Rejects `/tmp`/`/var/tmp`, `cwd_real`, untrusted owners, and any group/world-writable
+    directory or binary (`0o022`, including sticky `01777` directories)."""
+    if not path or "\x00" in path or not path.startswith("/") or path.startswith("//"):
         return None
     trimmed = path[:-1] if len(path) > 1 and path.endswith("/") else path
-    parts = [] if trimmed == "/" else trimmed[1:].split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        return None
-    if (
-        trimmed in _UNTRUSTED_PATH_TMP_ROOTS
-        or trimmed.startswith(_UNTRUSTED_PATH_TMP_PREFIXES)
-        or (cwd_real is not None and (trimmed == cwd_real or trimmed.startswith(cwd_real.rstrip("/") + "/")))
-    ):
+    initial_parts = [] if trimmed == "/" else trimmed[1:].split("/")
+    if any(part in ("", ".", "..") for part in initial_parts) or _path_untrusted(trimmed, cwd_real):
         return None
     try:
         root_st = os.lstat("/")
     except OSError:
         return None
-    if not stat.S_ISDIR(root_st.st_mode) or not _dir_mode_trusted(root_st, allowed_uids):
+    if not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid not in allowed_uids or (root_st.st_mode & 0o022):
         return None
     cur = "/"
-    for idx, part in enumerate(parts):
+    pending: deque[str] = deque(initial_parts)
+    hops = max_hops
+    steps = 0
+    while pending:
+        steps += 1
+        if steps > 256:
+            return None
+        part = pending.popleft()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = posixpath.dirname(cur)
+            if _path_untrusted(cur, cwd_real):
+                return None
+            continue
         nxt = "/" + part if cur == "/" else f"{cur}/{part}"
-        if (
-            nxt in _UNTRUSTED_PATH_TMP_ROOTS
-            or nxt.startswith(_UNTRUSTED_PATH_TMP_PREFIXES)
-            or (cwd_real is not None and (nxt == cwd_real or nxt.startswith(cwd_real.rstrip("/") + "/")))
-        ):
+        if _path_untrusted(nxt, cwd_real):
             return None
         try:
             st = os.lstat(nxt)
         except FileNotFoundError:
-            return (trimmed, False) if (expect_dir and allow_missing_dir) else None
+            if not (expect_dir and allow_missing_dir) or any(rem in ("", ".", "..") for rem in pending):
+                return None
+            missing = nxt if not pending else posixpath.join(nxt, *pending)
+            return None if _path_untrusted(missing, cwd_real) else (missing, False)
         except OSError:
             return None
         if st.st_uid not in allowed_uids:
             return None
-        is_last = idx == len(parts) - 1
         if stat.S_ISLNK(st.st_mode):
-            if _hops <= 0:
+            if hops <= 0:
                 return None
+            hops -= 1
             try:
                 target = os.readlink(nxt)
             except OSError:
                 return None
             if not target or "\x00" in target:
                 return None
-            joined = os.path.normpath(target if target.startswith("/") else os.path.join(cur, target))
-            remaining = parts[idx + 1 :]
-            if remaining:
-                joined = os.path.join(joined, *remaining)
-            return _verify_trusted_node(
-                joined,
-                expect_dir=expect_dir,
-                allowed_uids=allowed_uids,
-                cwd_real=cwd_real,
-                allow_missing_dir=allow_missing_dir,
-                _hops=_hops - 1,
-            )
-        if is_last and not expect_dir:
+            if target.startswith("/"):
+                cur = "/"
+            for tp in reversed([p for p in target.split("/") if p]):
+                pending.appendleft(tp)
+            continue
+        if not pending and not expect_dir:
             if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022) or not (st.st_mode & 0o111):
                 return None
             return nxt, True
-        if not stat.S_ISDIR(st.st_mode) or not _dir_mode_trusted(st, allowed_uids):
+        if not stat.S_ISDIR(st.st_mode) or (st.st_mode & 0o022):
             return None
         cur = nxt
     return (cur, True) if expect_dir else None

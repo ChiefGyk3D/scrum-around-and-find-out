@@ -2439,6 +2439,27 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, mo
     empty_bin.chmod(0o755)
     monkeypatch.setenv("PATH", str(empty_bin))
     assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+    # R6-1 + R6-3: sticky world-writable PATH dir (/dev/shm) and symlink->symlink/../bin bypass both fail closed
+    if os.path.isdir("/dev/shm"):
+        monkeypatch.setenv("PATH", "/dev/shm:/usr/local/bin:/usr/bin:/bin")
+        assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+    sym_root = tmp_path / "sym_root"
+    sym_root.mkdir()
+    sym_root.chmod(0o755)
+    evil_target = tmp_path / "evil_gw"
+    evil_sub = evil_target / "sub"
+    evil_sub.mkdir(parents=True)
+    evil_bin = evil_target / "bin"
+    evil_bin.mkdir()
+    evil_py = evil_bin / "python3"
+    evil_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    evil_py.chmod(0o755)
+    evil_target.chmod(0o775)
+    (sym_root / "safe_link").symlink_to(evil_sub)
+    (sym_root / "path_entry").symlink_to("safe_link/../bin")
+    monkeypatch.setenv("PATH", f"{sym_root / 'path_entry'}:/usr/local/bin:/usr/bin:/bin")
+    assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
+    evil_target.chmod(0o755)
     monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
 
     # Transitive stdlib CWD shadow (re.py) blocks python3 -c 'import json' and py_compile without -I/-P
