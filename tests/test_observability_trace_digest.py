@@ -666,7 +666,7 @@ def test_trace_inherits_issue_for_linked_children_and_handles_deep_chain(tmp_pat
     _write_jsonl(safo_deep / "codex-runs.jsonl", chain_rows)
     bundle_deep = trace.load_ledgers(safo_deep)
     deep_payload = trace.build_trace(bundle_deep, now=NOW, limit=1500)
-    rendered_json = trace.format_json_payload("trace", deep_payload, generated_at=NOW)
+    rendered_json = trace.format_json_payload("trace", deep_payload, now=NOW)
     parsed_deep = json.loads(rendered_json)
     assert parsed_deep["summary"]["total_runs"] == 1200
     assert parsed_deep["summary"]["depth_capped"] is True
