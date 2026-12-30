@@ -474,19 +474,22 @@ def _write_readonly_file(dir_fd: int, filename: str, data: bytes, file_mode: int
         raise
 
 
-def _walk_json_strings(node: Any) -> Iterable[str]:
+def _walk_json_strings(node: Any, key_context: tuple[str, ...] = ()) -> Iterable[str]:
     if isinstance(node, str):
         yield node
+        for k in key_context:
+            yield f"{k}={node}"
     elif isinstance(node, dict):
         for k, v in node.items():
+            next_ctx = key_context
             if isinstance(k, str):
                 yield k
-                if isinstance(v, str):
-                    yield f"{k}={v}"
-            yield from _walk_json_strings(v)
+                if k not in key_context:
+                    next_ctx = (*key_context, k)
+            yield from _walk_json_strings(v, next_ctx)
     elif isinstance(node, list):
         for item in node:
-            yield from _walk_json_strings(item)
+            yield from _walk_json_strings(item, key_context)
 
 
 def _load_issues_cache(

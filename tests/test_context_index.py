@@ -492,6 +492,8 @@ def test_issues_json_key_value_secret_pair_skipped_by_dlp(tmp_path: Path) -> Non
                 {"number": 1, "title": "Clean issue", "state": "open"},
                 {"number": 2, "password": secret_val},
                 {"number": 3, "meta": {"api_key": secret_val}},
+                {"number": 4, "password": {"value": secret_val}},
+                {"number": 5, "token": [secret_val]},
             ]
         ),
         encoding="utf-8",
@@ -505,3 +507,5 @@ def test_issues_json_key_value_secret_pair_skipped_by_dlp(tmp_path: Path) -> Non
     skipped_paths = {item["path"]: item["classes"] for item in manifest["skipped_dlp"]}
     assert "assignment" in skipped_paths["issues_cache[1]"]
     assert "assignment" in skipped_paths["issues_cache[2]"]
+    assert "assignment" in skipped_paths["issues_cache[3]"]
+    assert "assignment" in skipped_paths["issues_cache[4]"]
