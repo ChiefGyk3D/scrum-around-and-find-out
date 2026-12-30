@@ -1046,3 +1046,22 @@ def test_copilot_symlinked_state_dir_is_corrupt_and_reset_shares_trip_lock(
     db_folder2 = denialbreaker.state_folder(env2)
     assert db_folder2 is not None
     assert denialbreaker.check(db_folder2, "sess-guard-latch", denialbreaker.Config(mode="enforce"), now=1000.0).refuse
+
+
+def test_enforce_fails_closed_for_new_session_at_max_tripped_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "db-cap"
+    monkeypatch.setattr(denialbreaker, "MAX_TRIPPED", 2)
+    enforce = denialbreaker.Config(mode="enforce")
+    report = denialbreaker.Config(mode="report")
+    assert denialbreaker.trip_fail_closed(folder, "t1") is True
+    assert denialbreaker.trip_fail_closed(folder, "t2") is True
+
+    # New session at MAX_TRIPPED capacity refuses fail-closed in enforce mode with state-capacity,
+    # while report mode stays non-blocking and existing sessions remain readable.
+    v_enforce = denialbreaker.check(folder, "t3-new", enforce, now=1000.0)
+    assert v_enforce.tripped is True and v_enforce.refuse is True and v_enforce.diagnostic == "state-capacity"
+    v_report = denialbreaker.check(folder, "t3-new", report, now=1000.0)
+    assert v_report.tripped is False and v_report.refuse is False
+    assert denialbreaker.check(folder, "t1", enforce, now=1000.0).refuse is True

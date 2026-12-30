@@ -418,7 +418,10 @@ def check(folder: Path, session: str, cfg: Config, now: float) -> Verdict:
                 return Verdict(False, False, diagnostic="state-unavailable")
             if cfg.mode == "enforce":
                 with file_lock(folder / ".lock", timeout=LOCK_SECONDS):
-                    state = _load(_path(folder, session))
+                    path = _path(folder, session)
+                    if not path.exists() and not path.is_symlink() and _tripped_count(folder) >= MAX_TRIPPED:
+                        return Verdict(True, True, TRIP_MESSAGE, "state-capacity")
+                    state = _load(path)
             else:
                 state = _load(_path(folder, session))
         else:
