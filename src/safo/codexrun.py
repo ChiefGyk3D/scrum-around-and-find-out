@@ -2794,6 +2794,41 @@ def require_dispatch_ok(prompt: Prompt, cls: str, home: str, *, data_class: str 
         raise CodexRunError("the dispatch check refused this brief: " + "; ".join(result.reasons) + "; nothing was run")
 
 
+_REVIEW_GATE_CONTRACT_MARKER = "SAFO REVIEW GATE OUTPUT CONTRACT"
+
+
+def review_gate_contract(reviewed_commit: str) -> str:
+    """Return the strict machine-parseable Daybreak output contract bound to `reviewed_commit`."""
+    if not re.fullmatch(r"[0-9a-f]{40}", reviewed_commit):
+        raise CodexRunError("--reviewed-commit requires 40 lowercase hexadecimal digits")
+    return (
+        "\n\n---\n"
+        f"{_REVIEW_GATE_CONTRACT_MARKER} (MANDATORY):\n"
+        "Emit ONLY the machine-parseable report below. Do NOT include preamble text, "
+        "trailing commentary, Markdown code fences, or a prose 'Verdict: CLEAR' summary block.\n"
+        f"Line 1: Reviewed-Commit: {reviewed_commit}\n"
+        "Line 2 (when frameworks apply): FRAMEWORKS_COVERED: <comma-separated framework names>\n"
+        "Next: one Markdown findings table with a Severity column (Critical, High, Medium, Low), "
+        "a separator row, and either finding rows or one empty sentinel row ('None' or '| No findings. | ... |').\n"
+        "Final 3 lines:\n"
+        "COVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1\n"
+        "NOT COVERED: none\n"
+        "Stop rule: S1\n"
+        "(Use Stop rule: S2 only when zero Critical/High remain and any open Medium/Low are in the table.)\n"
+    )
+
+
+def append_review_gate_contract(prompt: Prompt, reviewed_commit: str) -> Prompt:
+    """Append the mandatory Daybreak structured-output contract when `--reviewed-commit` is set."""
+    contract = review_gate_contract(reviewed_commit).encode("utf-8")
+    if prompt.data.endswith(contract):
+        return prompt
+    combined = prompt.data + contract
+    if len(combined) > MAX_PROMPT_BYTES:
+        raise CodexRunError(_TOO_LARGE)
+    return Prompt(combined, hashlib.sha256(combined).hexdigest())
+
+
 def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) -> int:
     cls: str = args.cls
     spec = SPECS[cls]
@@ -2822,6 +2857,8 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             raise CodexRunError("--attach requires read confinement with --class security; nothing was run")
         prompt = attach_sources(prompt, args.attach, home)
         scan_prompt(prompt, home)
+    if cls == "security" and args.reviewed_commit is not None:
+        prompt = append_review_gate_contract(prompt, args.reviewed_commit)
     if confined and not confinement_works(cfg):
         raise CodexRunError(
             f"the {cls} class must run in a read-confined namespace and bubblewrap cannot make one here; "
