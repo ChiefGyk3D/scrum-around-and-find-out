@@ -32,7 +32,7 @@ import re
 import secrets
 import stat
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
@@ -61,14 +61,14 @@ _GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
 
 _B = r"(?<![A-Za-z0-9])"
 _EXTRA_SECRET_SHAPES: tuple[re.Pattern[str], ...] = (
-    re.compile(rf"{_B}(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{{20,200}}"),
-    re.compile(rf"{_B}github_pat_[A-Za-z0-9_]{{20,200}}"),
-    re.compile(rf"{_B}glpat-[A-Za-z0-9_-]{{16,200}}"),
-    re.compile(rf"{_B}npm_[A-Za-z0-9]{{30,200}}"),
-    re.compile(rf"{_B}[sr]k_(?:live|test)_[A-Za-z0-9]{{16,200}}"),
-    re.compile(rf"{_B}sk-[A-Za-z0-9_-]{{20,200}}"),
-    re.compile(rf"{_B}xox[abprs]-[A-Za-z0-9-]{{10,200}}"),
-    re.compile(rf"{_B}dp\.(?:pt|st|sa|ct)\.[A-Za-z0-9]{{20,200}}"),
+    re.compile(rf"{_B}(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{{20,}}"),
+    re.compile(rf"{_B}github_pat_[A-Za-z0-9_]{{20,}}"),
+    re.compile(rf"{_B}glpat-[A-Za-z0-9_-]{{16,}}"),
+    re.compile(rf"{_B}npm_[A-Za-z0-9]{{30,}}"),
+    re.compile(rf"{_B}[sr]k_(?:live|test)_[A-Za-z0-9]{{16,}}"),
+    re.compile(rf"{_B}sk-[A-Za-z0-9_-]{{20,}}"),
+    re.compile(rf"{_B}xox[abprs]-[A-Za-z0-9-]{{10,}}"),
+    re.compile(rf"{_B}dp\.(?:pt|st|sa|ct)\.[A-Za-z0-9]{{20,}}"),
     re.compile(rf"{_B}(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[A-Z0-9]{{16}}(?![A-Z0-9])"),
 )
 _PEM_BEGIN = re.compile(
@@ -79,19 +79,56 @@ _PEM_END = re.compile(
     r"(?<!-)-{3,10}[ \t]{0,5}END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?[ \t]{0,5}-{3,10}",
     re.IGNORECASE,
 )
-_JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,200}\.eyJ[A-Za-z0-9_-]{8,200}\.[A-Za-z0-9_-]{4,200}")
+_JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}")
 _AUTH_HEADER = re.compile(
-    r"(?i)\bauthorization[ \t]{0,3}[:=][ \t]{0,3}(?:bearer|basic|token|digest)[ \t]{1,3}[^\s'\"`]{6,200}"
+    r"(?i)\bauthorization[ \t]{0,3}[:=][ \t]{0,3}(?:bearer|basic|token|digest)[ \t]{1,3}[^\s'\"`]{6,}"
 )
-_BEARER = re.compile(r"(?i)\bbearer[ \t]{1,3}(?=[A-Za-z0-9._~+/=-]{0,200}\d)[A-Za-z0-9._~+/=-]{16,200}")
-_BASIC = re.compile(r"(?i)\bbasic[ \t]{1,3}(?=[A-Za-z0-9+/]{0,200}\d)[A-Za-z0-9+/]{12,200}={0,2}")
+_BEARER = re.compile(r"(?i)\bbearer[ \t]{1,3}[A-Za-z0-9._~+/=-]{16,}")
+_BASIC = re.compile(r"(?i)\bbasic[ \t]{1,3}[A-Za-z0-9+/]{12,}={0,2}(?![A-Za-z0-9+/=])")
 _URL_CRED = re.compile(
     r"(?i)\b(?:https?|ftp|ssh|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?)://([^\s/@:]{1,64}:[^\s/@]{4,128})@"
 )
 _ASSIGN = re.compile(
     r"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential)[\w-]{0,20}"
-    r"[ \t]{0,3}[:=][ \t]{0,3}['\"`]?([A-Za-z0-9+/_.=~!@#$%^&*-]{12,200})"
+    r"[ \t]{0,3}[:=][ \t]{0,3}['\"`]?([A-Za-z0-9+/_.=~!@#$%^&*-]{12,})"
 )
+
+_CONT_ALNUM: frozenset[str] = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+_CONT_ALNUM_UNDER: frozenset[str] = _CONT_ALNUM | frozenset("_")
+_CONT_ALNUM_DASH: frozenset[str] = _CONT_ALNUM | frozenset("-")
+_CONT_ALNUM_UNDER_DASH: frozenset[str] = _CONT_ALNUM | frozenset("_-")
+_CONT_BASE64: frozenset[str] = _CONT_ALNUM | frozenset("+/=")
+_CONT_JWT: frozenset[str] = _CONT_ALNUM | frozenset("_.-")
+_CONT_OPAQUE: frozenset[str] = _CONT_ALNUM | frozenset("._~+/=-")
+_CONT_ASSIGN: frozenset[str] = _CONT_ALNUM | frozenset("+/_.=~!@#$%^&*-")
+
+
+def _continuation_predicate(matched_text: str, cls: str) -> Callable[[str], bool]:
+    """Return a predicate matching continuation characters for an oversized token hitting MAX_TOKEN_HOLD."""
+    if cls != "secret":
+        return lambda ch: ch in _CONT_OPAQUE or _is_invisible(ch)
+    norm, _ = _normalize_with_map(matched_text)
+    lower = norm.lower()
+    if lower.startswith("authorization"):
+        return lambda ch: (not ch.isspace() and ch not in "'\"`") or _is_invisible(ch)
+    if lower.startswith("basic"):
+        return lambda ch: ch in _CONT_BASE64 or _is_invisible(ch)
+    if lower.startswith("bearer"):
+        return lambda ch: ch in _CONT_OPAQUE or _is_invisible(ch)
+    if norm.startswith(
+        ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_", "dp.", "sk_live_", "sk_test_", "rk_live_", "rk_test_")
+    ):
+        return lambda ch: ch in _CONT_ALNUM or _is_invisible(ch)
+    if norm.startswith("github_pat_"):
+        return lambda ch: ch in _CONT_ALNUM_UNDER or _is_invisible(ch)
+    if norm.startswith(("glpat-", "sk-")):
+        return lambda ch: ch in _CONT_ALNUM_UNDER_DASH or _is_invisible(ch)
+    if norm.startswith(("xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-")):
+        return lambda ch: ch in _CONT_ALNUM_DASH or _is_invisible(ch)
+    if norm.startswith("eyJ"):
+        return lambda ch: ch in _CONT_JWT or _is_invisible(ch)
+    return lambda ch: ch in _CONT_ASSIGN or _is_invisible(ch)
+
 
 # Partial open-anchor patterns at the tail of a streaming buffer: if any matches the end of the normalized
 # lookback window, we pull the emit cut before its start so multi-anchor secrets longer than `overlap_chars`
@@ -520,6 +557,7 @@ class StreamRedactor:
     _allow_upper: frozenset[str] = field(init=False, repr=False)
     _buf: str = field(init=False, default="", repr=False)
     _in_pem: bool = field(init=False, default=False, repr=False)
+    _draining_token_pred: Callable[[str], bool] | None = field(init=False, default=None, repr=False)
     _prev_invisible: bool = field(init=False, default=False, repr=False)
     _counts: dict[str, int] = field(init=False, default_factory=dict, repr=False)
     _chars_in: int = field(init=False, default=0, repr=False)
@@ -632,6 +670,21 @@ class StreamRedactor:
     def _drain_pem_and_emit(self, *, final: bool) -> str:
         out_parts: list[str] = []
         while True:
+            if self._draining_token_pred is not None:
+                pred = self._draining_token_pred
+                idx = 0
+                buf_len = len(self._buf)
+                while idx < buf_len and pred(self._buf[idx]):
+                    idx += 1
+                if idx == buf_len:
+                    self._buf = ""
+                    if final:
+                        self._draining_token_pred = None
+                    break
+                self._buf = self._buf[idx:]
+                self._draining_token_pred = None
+                continue
+
             if self._in_pem:
                 end_span = self._search_pem(_PEM_END)
                 if end_span is not None:
@@ -677,14 +730,21 @@ class StreamRedactor:
 
             spans = self._detect_spans(self._buf)
             emit_spans: list[_Span] = []
+            enter_drain: Callable[[str], bool] | None = None
             for sp in spans:
                 if sp.end <= cut:
                     emit_spans.append(sp)
                 elif sp.start < cut:
-                    if sp.end < len(self._buf) or (len(self._buf) - sp.start) >= MAX_TOKEN_HOLD:
-                        # Match already ended before buffer tail (or hit hard hold cap): redact and advance cut.
+                    if sp.end < len(self._buf):
+                        # Match already ended cleanly before the buffer tail: redact and advance cut.
                         emit_spans.append(sp)
                         cut = max(cut, sp.end)
+                    elif (len(self._buf) - sp.start) >= MAX_TOKEN_HOLD:
+                        # Match reached buffer tail at the hold cap: emit one placeholder and drain any
+                        # contiguous continuation characters in subsequent chunks so zero suffix leaks.
+                        emit_spans.append(sp)
+                        cut = len(self._buf)
+                        enter_drain = _continuation_predicate(self._buf[sp.start : sp.end], sp.cls)
                     else:
                         # Match reaches the very end of the buffer and may continue in the next chunk: hold it.
                         cut = sp.start
@@ -695,6 +755,8 @@ class StreamRedactor:
             prefix = self._buf[:cut]
             out_parts.append(self._apply_spans(prefix, emit_spans))
             self._buf = self._buf[cut:]
+            if enter_drain is not None:
+                self._draining_token_pred = enter_drain
             break
 
         emitted = "".join(out_parts)

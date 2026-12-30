@@ -571,6 +571,10 @@ def build_bundle(
     clean_class = _validate_data_class(data_class)
     if world_readable and clean_class != "public":
         raise ConfigError("--world-readable (0444) is only permitted for data_class=public bundles")
+    if world_readable and issues_json is not None:
+        raise ConfigError(
+            "--issues-json is not permitted with --world-readable (0444); omit --world-readable to keep mode 0400"
+        )
     if world_readable and (path_policy is None or not path_policy.configured) and not include_paths:
         raise ConfigError("--world-readable (0444) requires either a configured PathPolicy or explicit --include paths")
     if type(max_files) is not int or not (1 <= max_files <= HARD_MAX_FILES):
@@ -595,7 +599,7 @@ def build_bundle(
         candidates = _walk_repo_files(repo_real, max_files=max_files)
 
     file_mode = 0o444 if world_readable else 0o400
-    dir_mode = 0o755 if world_readable else 0o700
+    dir_mode = 0o755 if world_readable else stat.S_IRWXU
 
     # Prepare bundle directory cleanly (refuse overwriting an already populated bundle dir to preserve immutability).
     bundle_fd, created_leaf = _open_trusted_dir(
@@ -613,6 +617,8 @@ def build_bundle(
         if existing_entries:
             raise ContextIndexError("bundle output directory must be empty (create a fresh directory per swarm)")
         verified_empty = True
+        if stat.S_IMODE(os.fstat(bundle_fd).st_mode) != dir_mode:
+            os.fchmod(bundle_fd, dir_mode)
         os.mkdir("blobs", dir_mode, dir_fd=bundle_fd)
         created_blobs_dir = True
         blobs_fd = os.open("blobs", _DIR_FLAGS, dir_fd=bundle_fd)
@@ -925,14 +931,22 @@ def _read_verified_manifest(bundle_fd: int) -> dict[str, Any]:
             raise BundleIntegrityError("manifest skipped_other entry is invalid")
     if not isinstance(data["issues_cache"], list):
         raise BundleIntegrityError("manifest issues_cache must be a list")
+    if data["world_readable"] and data["issues_cache"]:
+        raise BundleIntegrityError("world-readable bundle must not contain issues_cache")
     return data
 
 
 def _verify_all_blobs(bundle_fd: int, manifest: Mapping[str, Any]) -> None:
     world_readable = bool(manifest["world_readable"])
+    expected_dir_mode = 0o755 if world_readable else 0o700
     root_info = os.fstat(bundle_fd)
-    if not world_readable and (stat.S_IMODE(root_info.st_mode) & 0o077):
-        raise BundleIntegrityError("private bundle root directory must not expose group or other permissions")
+    if root_info.st_uid != os.geteuid():
+        raise BundleIntegrityError("bundle root directory is not owned by this user")
+    root_mode = stat.S_IMODE(root_info.st_mode)
+    if root_mode != expected_dir_mode:
+        raise BundleIntegrityError(
+            f"bundle root directory has mode 0{root_mode:03o} (expected 0{expected_dir_mode:03o})"
+        )
     top_entries = set(os.listdir(bundle_fd))
     if top_entries != {"manifest.json", "blobs"}:
         raise BundleIntegrityError("unexpected extra or missing entries in bundle root")
@@ -945,10 +959,13 @@ def _verify_all_blobs(bundle_fd: int, manifest: Mapping[str, Any]) -> None:
 
     try:
         b_info = os.fstat(blobs_fd)
-        if b_info.st_uid != os.geteuid() or (b_info.st_mode & _GROUP_OR_OTHER_WRITE):
-            raise BundleIntegrityError("blobs directory failed ownership or write-permission checks")
-        if not world_readable and (stat.S_IMODE(b_info.st_mode) & 0o077):
-            raise BundleIntegrityError("private bundle blobs directory must not expose group or other permissions")
+        if b_info.st_uid != os.geteuid():
+            raise BundleIntegrityError("blobs directory is not owned by this user")
+        blobs_mode = stat.S_IMODE(b_info.st_mode)
+        if blobs_mode != expected_dir_mode:
+            raise BundleIntegrityError(
+                f"blobs directory has mode 0{blobs_mode:03o} (expected 0{expected_dir_mode:03o})"
+            )
 
         expected_digests: dict[str, int] = {}
         for entry in manifest["files"]:

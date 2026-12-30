@@ -100,8 +100,9 @@ safo context-index show   --bundle DIR (--path RELPATH | --symbol QUERY | --mani
   are scanned via `src/safo/stdout_dlp.py`; any match is skipped cleanly and logged in `skipped_dlp` by class only
   (with secret-bearing filenames replaced by hashed labels so raw secrets never enter `manifest.json`).
 - Blobs (`blobs/<sha256>`) and `manifest.json` (with embedded `manifest_sha256`) are written atomically as read-only
-  `0400` files inside an exact `0700` bundle directory (`0444` is allowed only with `--world-readable` on
-  `--data-class public` when scoped by `--include` or a configured path policy). Partial builds clean up on error.
+  `0400` files inside an exact `0700` bundle directory (`0444` inside exact `0755` directories is allowed only with
+  `--world-readable` on `--data-class public` when scoped by `--include` or a configured path policy, and refuses
+  `--issues-json`). Partial builds clean up on error.
 - `verify` and `show` both validate the full bundle (manifest SHA-256, read-only modes, and all blobs) and fail closed
   (exit 1) on tampered bytes, mismatched SHA-256 digests, writable permissions, symlinks, hardlinks, missing blobs, or
   unexpected extra files.

@@ -561,3 +561,46 @@ def test_dual_cascade_rollback_failure_surfaces_explicit_budget_error(
             now=12_005.0,
         )
     monkeypatch.setattr(os, "replace", real_replace)
+
+
+def test_reset_count_cap_refuses_overwrite_and_reset_without_corrupting_state(tmp_path: Path) -> None:
+    sdir = _state_dir(tmp_path)
+    limits = budgets.BudgetLimits(max_tokens=100)
+    budgets.init_budget(sdir, scope="task", budget_id="cap-1", limits=limits, now=13_000.0)
+
+    # Seed a valid signed state right at MAX_RESET_COUNT (10_000).
+    state_file = sdir / budgets._state_filename("task", "cap-1")
+    raw_state = json.loads(state_file.read_text(encoding="utf-8"))
+    raw_state["reset_count"] = budgets.MAX_RESET_COUNT
+    raw_state["state_sha256"] = budgets._state_digest(raw_state)
+    state_file.write_text(budgets._canonical_json(raw_state) + "\n", encoding="utf-8")
+    state_file.chmod(0o600)
+
+    checked = budgets.check_budget(sdir, scope="task", budget_id="cap-1", now=13_001.0)
+    assert checked.reset_count == budgets.MAX_RESET_COUNT
+
+    # Overwrite at cap must fail cleanly with BudgetError and leave state intact.
+    with pytest.raises(budgets.BudgetError, match="reset_count cap"):
+        budgets.init_budget(
+            sdir,
+            scope="task",
+            budget_id="cap-1",
+            limits=limits,
+            overwrite=True,
+            reason="exceeding cap via overwrite",
+            now=13_002.0,
+        )
+
+    # Reset at cap must also fail cleanly with BudgetError and leave state intact.
+    with pytest.raises(budgets.BudgetError, match="reset_count cap"):
+        budgets.reset_budget(
+            sdir,
+            scope="task",
+            budget_id="cap-1",
+            reason="exceeding cap via reset",
+            now=13_003.0,
+        )
+
+    # Subsequent check still passes (no corrupt 10_001 state was written).
+    still_ok = budgets.check_budget(sdir, scope="task", budget_id="cap-1", now=13_004.0)
+    assert still_ok.reset_count == budgets.MAX_RESET_COUNT

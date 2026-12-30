@@ -55,6 +55,7 @@ MAX_SOFT_WARN_PCT = 99
 LOCK_TIMEOUT_SECONDS = 2.0
 MAX_STATE_BYTES = 16_384
 MAX_REASON_CHARS = 200
+MAX_RESET_COUNT = 10_000
 
 EXIT_OK = 0
 EXIT_TRIPPED = 1
@@ -436,7 +437,7 @@ def _validate_state_payload(data: Any, *, expected_scope: str, expected_id: str)
     reasons = data["trip_reasons"]
     if not isinstance(reasons, list) or len(reasons) > 32 or any(type(r) is not str for r in reasons):
         raise BudgetTamperError("budget state trip_reasons is invalid")
-    if type(data["reset_count"]) is not int or not (0 <= data["reset_count"] <= 10_000):
+    if type(data["reset_count"]) is not int or not (0 <= data["reset_count"] <= MAX_RESET_COUNT):
         raise BudgetTamperError("budget state reset_count is invalid")
     if type(data["last_reset_reason"]) is not str or len(data["last_reset_reason"]) > MAX_REASON_CHARS:
         raise BudgetTamperError("budget state last_reset_reason is invalid")
@@ -605,7 +606,10 @@ def init_budget(
                     f"cannot overwrite tripped budget {clean_scope}:{clean_id}; use reset --reason explicitly"
                 )
             clean_reason = validate_reason(reason)
-            prior_reset_count = int(existing_state["reset_count"]) + 1
+            current_resets = int(existing_state["reset_count"])
+            if current_resets >= MAX_RESET_COUNT:
+                raise BudgetError(f"reset_count cap ({MAX_RESET_COUNT}) reached for {clean_scope}:{clean_id}")
+            prior_reset_count = current_resets + 1
             prior_reason = clean_reason
         state: dict[str, Any] = {
             "v": SCHEMA_VERSION,
@@ -777,12 +781,15 @@ def reset_budget(
     filename = _state_filename(clean_scope, clean_id)
     with _locked_state_dir(state_dir, create=False) as dir_fd:
         state = _read_state_fd(dir_fd, filename, clean_scope, clean_id)
+        current_resets = int(state["reset_count"])
+        if current_resets >= MAX_RESET_COUNT:
+            raise BudgetError(f"reset_count cap ({MAX_RESET_COUNT}) reached for {clean_scope}:{clean_id}")
         state["created_at"] = ts
         state["updated_at"] = ts
         state["used"] = {k: 0 for k in USAGE_KEYS}
         state["tripped"] = False
         state["trip_reasons"] = []
-        state["reset_count"] = int(state["reset_count"]) + 1
+        state["reset_count"] = current_resets + 1
         state["last_reset_reason"] = clean_reason
         _write_state_fd(dir_fd, filename, state)
         verdict, _, _ = _evaluate_state(state, now=ts)

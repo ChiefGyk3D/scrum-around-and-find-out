@@ -412,3 +412,71 @@ def test_manifest_fsync_failure_cleans_up_manifest_and_allows_retry(
     assert not out_dir.exists()
     rep = context_index.build_bundle(repo, out_dir, swarm_id="sw-fsync")
     assert rep.file_count == 2
+
+
+def test_world_readable_refuses_issues_json_and_verifies_exact_root_and_blobs_modes(tmp_path: Path) -> None:
+    repo = _make_sample_repo(tmp_path)
+    issues = tmp_path / "issues.json"
+    issues.write_text(json.dumps([{"number": 42, "title": "Private note", "state": "open"}]), encoding="utf-8")
+
+    # 1. --issues-json is refused on --world-readable (0444) public bundles
+    with pytest.raises(ConfigError, match="--issues-json"):
+        context_index.build_bundle(
+            repo,
+            tmp_path / "b_pub_issues",
+            swarm_id="sw-pub-iss",
+            data_class="public",
+            include_paths=["src/app.py"],
+            issues_json=issues,
+            world_readable=True,
+        )
+
+    # 2. Public world-readable bundle must verify exact 0755 on root and blobs dirs
+    pub_bundle = tmp_path / "b_pub_modes"
+    context_index.build_bundle(
+        repo,
+        pub_bundle,
+        swarm_id="sw-pub-modes",
+        data_class="public",
+        include_paths=["src/app.py"],
+        world_readable=True,
+    )
+    assert context_index.verify_bundle(pub_bundle).verified is True
+
+    for bad_mode in (0o777, 0o750, 0o700):
+        pub_bundle.chmod(bad_mode)
+        bad_rep = context_index.verify_bundle(pub_bundle)
+        assert bad_rep.verified is False
+        with pytest.raises(context_index.BundleIntegrityError):
+            context_index.read_bundle_file(pub_bundle, "src/app.py")
+    pub_bundle.chmod(0o755)
+    assert context_index.verify_bundle(pub_bundle).verified is True
+
+    blobs_dir = pub_bundle / "blobs"
+    for bad_mode in (0o777, 0o750, 0o700):
+        blobs_dir.chmod(bad_mode)
+        assert context_index.verify_bundle(pub_bundle).verified is False
+    blobs_dir.chmod(0o755)
+    assert context_index.verify_bundle(pub_bundle).verified is True
+
+    # 3. Tampered signed manifest with world_readable=True and non-empty issues_cache fails closed
+    manifest_path = pub_bundle / "manifest.json"
+    m_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    m_data["issues_cache"] = [{"number": 42, "title": "Leaked"}]
+    m_data["manifest_sha256"] = context_index._manifest_digest(m_data)
+    manifest_path.chmod(0o600)
+    manifest_path.write_text(context_index._canonical_json(m_data) + "\n", encoding="utf-8")
+    manifest_path.chmod(0o444)
+    tampered_rep = context_index.verify_bundle(pub_bundle)
+    assert tampered_rep.verified is False
+    assert "issues_cache" in tampered_rep.error
+
+    # 4. Private bundle root directory widened to 0755 fails closed (must be exact 0700)
+    priv_bundle = tmp_path / "b_priv_modes"
+    context_index.build_bundle(repo, priv_bundle, swarm_id="sw-priv-modes", data_class="private")
+    assert context_index.verify_bundle(priv_bundle).verified is True
+    priv_bundle.chmod(0o755)
+    priv_rep = context_index.verify_bundle(priv_bundle)
+    assert priv_rep.verified is False
+    assert "0700" in priv_rep.error
+    priv_bundle.chmod(0o700)
