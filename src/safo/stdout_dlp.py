@@ -278,6 +278,11 @@ class _Span:
     start: int
     end: int
     cls: str
+    hold_start: int = -1
+
+    @property
+    def anchor_start(self) -> int:
+        return self.start if self.hold_start < 0 else min(self.start, self.hold_start)
 
 
 def placeholder_for(cls: str) -> str:
@@ -493,11 +498,11 @@ def _find_spans_in_view(
         for m in pattern.finditer(view):
             spans.append(_Span(m.start(), m.end(), "bearer"))
     for m in _URL_CRED.finditer(view):
-        spans.append(_Span(m.start(1), m.end(1), "url-credential"))
+        spans.append(_Span(m.start(1), m.end(1), "url-credential", hold_start=m.start()))
     for m in _ASSIGN.finditer(view):
         val = m.group(1)
         if _looks_secret_value(val):
-            spans.append(_Span(m.start(1), m.end(1), "assignment"))
+            spans.append(_Span(m.start(1), m.end(1), "assignment", hold_start=m.start()))
 
     # 2. Operator-configured private deny terms (always redacted when configured)
     for pattern in deny_patterns:
@@ -529,7 +534,7 @@ def _find_spans_in_view(
     for m in _CALLSIGN_CTX.finditer(view):
         token = m.group(1)
         if token.upper() not in allow_upper and not _inside_uuid(m.start(1), m.end(1)):
-            spans.append(_Span(m.start(1), m.end(1), "callsign"))
+            spans.append(_Span(m.start(1), m.end(1), "callsign", hold_start=m.start()))
     for m in _CALLSIGN_STRICT.finditer(view):
         token = m.group(0)
         if token.upper() not in allow_upper and not _inside_uuid(m.start(), m.end()):
@@ -537,7 +542,7 @@ def _find_spans_in_view(
     for m in _GRID_CTX.finditer(view):
         token = m.group(1)
         if token not in allow_exact and token.upper() not in allow_upper and not _inside_uuid(m.start(1), m.end(1)):
-            spans.append(_Span(m.start(1), m.end(1), "grid-square"))
+            spans.append(_Span(m.start(1), m.end(1), "grid-square", hold_start=m.start()))
     for m in _GRID6.finditer(view):
         token = m.group(0)
         if token not in allow_exact and token.upper() not in allow_upper and not _inside_uuid(m.start(), m.end()):
@@ -556,7 +561,12 @@ def _merge_spans(spans: list[_Span]) -> list[_Span]:
         prev = merged[-1]
         if span.start < prev.end:
             best_cls = prev.cls if _CLASS_PRIORITY.get(prev.cls, 99) <= _CLASS_PRIORITY.get(span.cls, 99) else span.cls
-            merged[-1] = _Span(prev.start, max(prev.end, span.end), best_cls)
+            merged[-1] = _Span(
+                prev.start,
+                max(prev.end, span.end),
+                best_cls,
+                hold_start=min(prev.anchor_start, span.anchor_start),
+            )
         else:
             merged.append(span)
     return merged
@@ -637,7 +647,8 @@ class StreamRedactor:
                 if 0 <= sp.start < len(idx_map) and 0 < sp.end <= len(idx_map):
                     raw_start = idx_map[sp.start]
                     raw_end = idx_map[sp.end - 1] + 1
-                    raw_spans.append(_Span(raw_start, raw_end, sp.cls))
+                    raw_hold = idx_map[sp.anchor_start] if 0 <= sp.anchor_start < len(idx_map) else raw_start
+                    raw_spans.append(_Span(raw_start, raw_end, sp.cls, hold_start=raw_hold))
         return _merge_spans(raw_spans)
 
     def _apply_spans(self, text: str, spans: Sequence[_Span]) -> str:
@@ -753,7 +764,7 @@ class StreamRedactor:
             for sp in spans:
                 if sp.end <= cut:
                     emit_spans.append(sp)
-                elif sp.start < cut:
+                elif sp.anchor_start < cut:
                     if sp.end < len(self._buf):
                         # Match already ended cleanly before the buffer tail: redact and advance cut.
                         emit_spans.append(sp)
@@ -765,8 +776,9 @@ class StreamRedactor:
                         cut = len(self._buf)
                         enter_drain = _continuation_predicate(self._buf[sp.start : sp.end], sp.cls)
                     else:
-                        # Match reaches the very end of the buffer and may continue in the next chunk: hold it.
-                        cut = sp.start
+                        # Hold from the full match anchor (e.g. "token=") so context-anchored detectors
+                        # keep their prefix in `_buf` while the secret value grows across chunks.
+                        cut = sp.anchor_start
                     break
 
             if cut <= 0:
