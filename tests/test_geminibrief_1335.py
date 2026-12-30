@@ -149,6 +149,9 @@ BASH_CONDITIONAL_ALLOWED = [
     # Round 2 Daybreak finding (#331): single-quoted literal `'$($A $B $C)'` is not expanded by bash
     "A=foo\nB=bar\nC=baz\necho '$($A $B $C)'\nReview safo docs.\n",
     "A=foo\nB=bar\nC=baz\n+x='$($A $B $C)'\nReview safo docs.\n",
+    # Round 3 simplify pass (#340): benign command substitution inside double quotes stays allowed
+    'A=foo\necho "$(echo hello)"\nReview safo docs.\n',
+    "A=foo\necho \"$(echo '$($A)')\"\nReview safo docs.\n",
 ]
 
 
@@ -256,6 +259,12 @@ ADVERSARIAL_DENIED = [
     "A=safo\nB=gemini\nC=ask\necho 'a'\"$($A $B $C)\"\n" + PUBLIC,
     'A=safo\nB=gemini\nC=ask\n+x="$($A $B $C)"\n' + PUBLIC,
     'A=safo\nB=gemini\nC=ask\necho "$("$A" "$B" "$C")"\n' + PUBLIC,
+    # Round 3 Daybreak finding (#340): quote-spliced, wrapper-prefixed, case-pattern, and nested $(...) stay blocked
+    "A=safo\nB=gemini\nC=ask\necho \"$( ''$A $B $C --model m --prompt-file p.md)\"\n" + PUBLIC,
+    'A=safo\nB=gemini\nC=ask\necho "$( env $A $B $C)"\n' + PUBLIC,
+    'A=safo\nB=gemini\nC=ask\necho "$( a$A $B $C)"\n' + PUBLIC,
+    'A=safo\nB=gemini\nC=ask\necho "$(case x in a) $A $B $C ;; esac)"\n' + PUBLIC,
+    'A=safo\nB=gemini\nC=ask\necho "$(echo "$( \'\'$A $B $C)")"\n' + PUBLIC,
 ]
 
 

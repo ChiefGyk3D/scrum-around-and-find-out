@@ -1553,10 +1553,55 @@ def _cond_end(tokens: list[Tok], open_idx: int, scan_text: str, *, diff_prefixed
     return close_idx
 
 
-def _quoted_cmdsub_expands(raw: str) -> bool:
-    """True when the raw token contains an active (not single-quoted, not backslash-escaped) `$(...)` whose command
-    word is built by an expansion (`$($A ...)` or `$("$A" ...)`). Pure single-quoted literals (`'$($A)'`) return
-    False while double-quoted or mixed tokens (`'a'"$($A)"`) stay checked."""
+_MAX_CMDSUB_DEPTH = 4
+
+
+def _extract_cmdsub_end(raw: str, open_idx: int) -> int | None:
+    """Return the index of the `)` closing `$(` at `open_idx` using bash's fresh quoting context inside `$(...)`,
+    or None (fail closed) if unbalanced."""
+    n = len(raw)
+    i = open_idx + 2
+    depth = 1
+    quote = ""
+    while i < n:
+        ch = raw[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n and raw[i + 1] in '$`"\\':
+                i += 2
+                continue
+            if ch == '"':
+                quote = ""
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch in "'\"":
+            quote = ch
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _quoted_cmdsub_expands(raw: str, depth: int = 0) -> bool:
+    """True when the raw token contains an active (not single-quoted, not backslash-escaped) `$(...)` whose inner
+    command has a command-position expansion. Delegates each balanced `$(...)` body to `_expansion_at_command` with
+    bounded recursion depth; fails closed on unbalanced quotes/parens, `case` patterns with trailing `)`, or depth
+    overflow."""
+    if depth >= _MAX_CMDSUB_DEPTH:
+        return True
     n = len(raw)
     i = 0
     in_dq = False
@@ -1585,14 +1630,21 @@ def _quoted_cmdsub_expands(raw: str) -> bool:
                 i += 2
                 continue
         if raw[i : i + 2] == "$(" and raw[i : i + 3] != "$((":
-            inner = raw[i + 2 :].lstrip().lstrip('"')
-            if inner and (_DOLLAR.match(inner) or (inner.startswith("{") and _brace_list(inner.split(None, 1)[0]))):
+            close_idx = _extract_cmdsub_end(raw, i)
+            if close_idx is None:
                 return True
+            inner = raw[i + 2 : close_idx]
+            if re.search(r"(?<![\w-])case(?![\w-])", inner) and ")" in raw[close_idx + 1 :]:
+                return True
+            if _expansion_at_command(inner, depth + 1):
+                return True
+            i = close_idx + 1
+            continue
         i += 1
     return False
 
 
-def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bool) -> bool:
+def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bool, depth: int = 0) -> bool:
     at_start = True
     can_cond = True
     wrapper = ""
@@ -1615,7 +1667,7 @@ def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bo
             operand = False
             i += 1
             continue
-        if t.quoted and "$(" in t.value and _quoted_cmdsub_expands(scan_text[t.start : t.end]):
+        if t.quoted and "$(" in t.value and _quoted_cmdsub_expands(scan_text[t.start : t.end], depth):
             return True
         if at_start and operand:
             operand = False
@@ -1659,10 +1711,12 @@ def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bo
     return False
 
 
-def _expansion_at_command(text: str) -> bool:
+def _expansion_at_command(text: str, depth: int = 0) -> bool:
     """True when a command word (the first word of a command, after an operator, or after env/command/exec...) holds a
     shell expansion, an ANSI-C word or a command substitution, so what runs is not what is written. A line the lexer
     cannot read that holds one is unreadable, so True as well. A shell comment is not code."""
+    if depth >= _MAX_CMDSUB_DEPTH:
+        return True
     text = _strip_comment(text)
     scan_text = text
     tokens = _lex(text)
@@ -1678,7 +1732,7 @@ def _expansion_at_command(text: str) -> bool:
         scan_text = repaired
     if _backtick_command(text):
         return True
-    if len(scan_text) >= 2 and scan_text[0] in "+-" and scan_text[1] != scan_text[0]:
+    if depth == 0 and len(scan_text) >= 2 and scan_text[0] in "+-" and scan_text[1] != scan_text[0]:
         rest = scan_text[1:]
         rest_tokens = _lex(rest)
         if rest_tokens is not None:
@@ -1689,7 +1743,7 @@ def _expansion_at_command(text: str) -> bool:
                 and not (
                     rest_tokens[0].quoted
                     and "$(" in rest_tokens[0].value
-                    and _quoted_cmdsub_expands(rest[rest_tokens[0].start : rest_tokens[0].end])
+                    and _quoted_cmdsub_expands(rest[rest_tokens[0].start : rest_tokens[0].end], depth)
                 )
             ):
                 return False
@@ -1710,8 +1764,8 @@ def _expansion_at_command(text: str) -> bool:
                 and rest_tokens[k].value == "[["
                 and _cond_end(rest_tokens, k, rest, diff_prefixed=True) is not None
             ):
-                return _scan_command_tokens(rest_tokens, rest, diff_prefixed=True)
-    return _scan_command_tokens(tokens, scan_text, diff_prefixed=False)
+                return _scan_command_tokens(rest_tokens, rest, diff_prefixed=True, depth=depth)
+    return _scan_command_tokens(tokens, scan_text, diff_prefixed=False, depth=depth)
 
 
 _GEMINI_OPTION = re.compile(r"--paid|--approval|--cap(?![\w-])|--max-usd|--job(?![\w-])")

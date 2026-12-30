@@ -1364,6 +1364,20 @@
    "expect": "deny",
    "why": "mixed single+double quoted command substitution stays blocked (#1335, R2)",
    "text": "A=safo\nB=gemini\nC=ask\necho 'a'\"$($A $B $C)\"\n{PUBLIC}"
+  },
+  {
+   "id": "b-deny-1335-spliced-cmdsub-inside-dquotes",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "quote-spliced command substitution inside double quotes stays blocked (#1335, R3)",
+   "text": "A=safo\nB=gemini\nC=ask\necho \"$( ''$A $B $C --model m --prompt-file p.md)\"\n{PUBLIC}"
+  },
+  {
+   "id": "b-deny-1335-env-wrapper-cmdsub-inside-dquotes",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "wrapper-prefixed command substitution inside double quotes stays blocked (#1335, R3)",
+   "text": "A=safo\nB=gemini\nC=ask\necho \"$( env $A $B $C)\"\n{PUBLIC}"
   }
  ]
 }
