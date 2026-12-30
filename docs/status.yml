@@ -147,5 +147,7 @@ rows:
   state: 'Built for #1304; unreleased (after v0.2.0)'
 - piece: '`tools` and `registry` (unified tool-version pins, out-of-band 7-day post-cooldown release cache `safo tools check`, strictly offline advisory `safo tools advisory`, post-upgrade CLI flag contract verifier `safo tools verify`, and 0600 manifest SHA-256 verifier `safo registry verify`; see [`docs/tools.md`](docs/tools.md))'
   state: 'Built for #1311; unreleased (after v0.2.0)'
+- piece: '`trace`, `query`, `digest`, windowed `hooks status`, and `safo-eval diff` (local-first hierarchical trace trees, read-only ephemeral SQLite queries over JSONL ledgers, deterministic Tier-0 anomaly and rule-attribution digests, immutable benchmark snapshots and side-by-side diffs, and uniform `--json`; see [`docs/observability.md`](docs/observability.md))'
+  state: 'Built for #1307; unreleased (after v0.2.0)'
 - piece: 'Approval broker design for complete-brief gated model approval'
   state: 'Proposed for #993; not implemented'

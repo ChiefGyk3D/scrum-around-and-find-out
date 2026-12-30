@@ -14,7 +14,11 @@ safo-eval report --runs ./eval-out/runs.jsonl --out ./eval-out --rescore   # re-
 safo-eval calibrate --runs ./eval-out/runs.jsonl --n 35 --out ./eval-out/cal            # sample to judge by hand
 safo-eval calibrate --ingest ./eval-out/cal/calibration.json --out ./eval-out/cal         # store the verdicts
 safo-eval report --runs ./eval-out/runs.jsonl --out ./eval-out --calibration ./eval-out/cal/calibration-agreement.json
+safo-eval snapshot --runs ./eval-out/runs.jsonl --out ./eval-out/snap.json --model gemma4:12b --context-length 131072
+safo-eval diff ./eval-out/base.json ./eval-out/cand.json --json   # side-by-side deltas, regressions, improvements
 ```
+
+See [Observability](observability.md) for the immutable `safo-eval-snapshot-1` integrity digest and uniform `--json` diff schema.
 
 `--out` is a directory. It gets `runs.jsonl` (one record per call, with the output and the score), `report.md` (the
 per-task, per-model table and the ROUTING TABLE) and, with `--calibrate N`, `calibration.md`.

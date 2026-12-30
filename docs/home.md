@@ -15,6 +15,7 @@ maintainer, with the lessons that shaped it.
 - [Personas](personas.md): the four roles (implementer, reviewer, adversarial reviewer, transcriber) and six packs defined in the Department of Internal Arguments, how SAFO relates to them, and how to install and update them.
 - [Agent profiles](profiles.md): how to brief each agent, with every claim tied to a pointer at a measurement (the loader, the evidence check and the rendering into `examples/harness/` are built).
 - [Usage, routing and outcomes](usage.md): measure what each agent has left, get a recommendation, and keep a log of how it went.
+- [Observability](observability.md): local-first `safo trace`, read-only SQLite `safo query`, windowed `safo hooks status`, deterministic `safo digest --anomalies`, evaluation snapshot diffs, and the uniform `--json` contract.
 - [Spend report](spend-report.md): `safo spend`, the weekly weighted token-spend report and stored baseline every token-savings change is measured by.
 - [Audit chain](audit-chain.md) shows how to record events, verify a checkpoint and export verified records.
 - [Port ledger](port-ledger.md): one row per SAFO item with its port decision for the portable edition: ported, port as configurable, deferred (with its blocking issue), proposed, or not ported and why.

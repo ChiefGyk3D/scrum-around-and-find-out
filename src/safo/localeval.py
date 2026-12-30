@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 
-from safo import bounded, output
+from safo import bounded, eval_diff, output
 from safo.modelout import Field, ModelOutputRejected, Schema, parse_json_reply
 from safo.ollama import PromptTooLargeError, build_guarded_prompt, configured_loaded_context
 
@@ -1261,6 +1261,25 @@ def entry(argv: Sequence[str] | None = None) -> int:
         "--replace", action="store_true", help="with --ingest: allow a different verdict for an id already judged"
     )
     c.add_argument("--out", required=True, type=Path, help="output directory")
+    df = sub.add_parser("diff", help="compare two immutable safo-eval snapshots or runs JSONL files side-by-side")
+    df.add_argument("baseline", type=Path, help="baseline snapshot JSON or runs.jsonl file")
+    df.add_argument("candidate", type=Path, help="candidate snapshot JSON or runs.jsonl file")
+    df.add_argument("--model-a", default="", help="select one model from a multi-model baseline file")
+    df.add_argument("--model-b", default="", help="select one model from a multi-model candidate file")
+    df.add_argument("--fail-on-regression", action="store_true", help="exit 1 when any passing case regresses")
+    df.add_argument("--out", type=Path, default=None, help="optional 0600 file path to write the diff report")
+    df.add_argument("--overwrite", action="store_true", help="allow overwriting an existing --out file")
+    df.add_argument("--json", dest="as_json", action="store_true", help="emit one uniform ASCII JSON object line")
+    sn = sub.add_parser("snapshot", help="seal a runs.jsonl file into an immutable 0600 safo-eval-snapshot-1 JSON")
+    sn.add_argument("--runs", required=True, type=Path, help="runs.jsonl input path")
+    sn.add_argument("--out", required=True, type=Path, help="output snapshot JSON path")
+    sn.add_argument("--model", default="", help="select one model when runs.jsonl contains multiple models")
+    sn.add_argument("--quant", default="", help="quantization tag (e.g. Q4_K_M, Q8_0)")
+    sn.add_argument("--context-length", type=int, default=None, help="loaded context window size in tokens")
+    sn.add_argument("--prompt-sha256", default="", help="optional prompt template SHA-256")
+    sn.add_argument("--label", default="", help="short human label for the snapshot")
+    sn.add_argument("--overwrite", action="store_true", help="allow overwriting an existing snapshot file")
+    sn.add_argument("--json", dest="as_json", action="store_true", help="emit one uniform ASCII JSON object line")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "run":
@@ -1292,6 +1311,54 @@ def entry(argv: Sequence[str] | None = None) -> int:
                 _write_private(args.out / "report-rescored.md", render_report(runs, cals, note))
             else:
                 _write_private(args.out / "report.md", render_report(runs, cals, note))
+        elif args.cmd == "diff":
+            snap_a = eval_diff.load_snapshot(args.baseline, model_filter=args.model_a)
+            snap_b = eval_diff.load_snapshot(args.candidate, model_filter=args.model_b)
+            diff_data = eval_diff.diff_snapshots(snap_a, snap_b)
+            regressed = diff_data["counts"]["regressions"] > 0
+            exit_code = 1 if (args.fail_on_regression and regressed) else 0
+            if args.as_json:
+                rendered = eval_diff.format_diff_json(diff_data, ok=exit_code == 0)
+                if args.out is not None:
+                    eval_diff.write_text_private(args.out, rendered + "\n", overwrite=bool(args.overwrite))
+                output.write(sys.stdout, rendered)
+            else:
+                lines = eval_diff.render_diff_text(diff_data)
+                if args.out is not None:
+                    eval_diff.write_text_private(args.out, "\n".join(lines) + "\n", overwrite=bool(args.overwrite))
+                for line in lines:
+                    output.write(sys.stdout, line)
+            return exit_code
+        elif args.cmd == "snapshot":
+            doc = eval_diff.build_snapshot_doc(
+                args.runs,
+                model=args.model,
+                quantization=args.quant,
+                context_length=args.context_length,
+                prompt_sha256=args.prompt_sha256,
+                label=args.label,
+            )
+            eval_diff.write_snapshot(args.out, doc, overwrite=bool(args.overwrite))
+            if args.as_json:
+                from safo import trace as obs_trace
+
+                output.write(
+                    sys.stdout,
+                    obs_trace.format_json_payload(
+                        "safo-eval snapshot",
+                        {
+                            "path": str(args.out),
+                            "snapshot_sha256": doc["snapshot_sha256"],
+                            "metadata": doc["metadata"],
+                            "summary": doc["summary"],
+                        },
+                        ok=True,
+                    ),
+                )
+            else:
+                model_name = doc["metadata"]["model"]
+                sha_short = doc["snapshot_sha256"][:16]
+                output.write(sys.stdout, f"wrote snapshot {args.out} (model={model_name} sha256={sha_short})")
         elif args.ingest:
             if args.runs is None:
                 raise EvalError("calibrate --ingest needs --runs: the verdicts are checked against the sampled runs")
@@ -1318,7 +1385,7 @@ def entry(argv: Sequence[str] | None = None) -> int:
             doc = calibration_file(runs, args.n, args.seed, runs_sha)
             _private_dir(args.out)
             _write_private(args.out / "calibration.json", json.dumps(doc, indent=1) + "\n")
-    except EvalError as exc:
+    except (EvalError, eval_diff.EvalDiffError) as exc:
         output.write(sys.stderr, f"safo-eval: {exc}")
         return 2
     return 0

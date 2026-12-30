@@ -1162,6 +1162,7 @@ TOP_LEVEL_COMMANDS = (
     "audit",
     "bootstrap",
     "card",
+    "digest",
     "dispatch-check",
     "doctor",
     "exempt",
@@ -1178,6 +1179,7 @@ TOP_LEVEL_COMMANDS = (
     "outcome",
     "profiles",
     "protection",
+    "query",
     "ratebudget",
     "ready",
     "reconcile",
@@ -1190,6 +1192,7 @@ TOP_LEVEL_COMMANDS = (
     "status",
     "sync",
     "tools",
+    "trace",
     "usage",
     "validate",
     "write-surface",
@@ -2713,8 +2716,62 @@ def _hook_status(ctx: LocalContext, args: argparse.Namespace) -> None:
 
 
 def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
-    for line in guard_lines(ctx.env):
-        ctx.say(line)
+    since = getattr(args, "since", "")
+    repo = getattr(args, "repo", "")
+    rule = getattr(args, "rule", "")
+    as_json = bool(getattr(args, "as_json", False))
+    client = getattr(args, "client", "auto")
+    windowed = bool(since or repo or rule or as_json or client == "codex")
+
+    if windowed:
+        from safo import trace
+
+        window_summary = trace.summarize_hooks_window(
+            ctx.env,
+            now=ctx.now,
+            since=since,
+            client=client,
+            repo=repo,
+            rule=rule,
+        )
+        if as_json:
+            approval_info: dict[str, Any]
+            try:
+                doc = load_agents_for(ctx, args)
+                count = dispatch_hooks.enrolled_key_count()
+                floor, _ = dispatch_hooks.approval_policy()
+                method = dispatch_hooks.effective_method(doc.hooks, count)
+                downgrade = floor == "key" and method == "token"
+                if downgrade:
+                    method = "key"
+                approval_info = {
+                    "method": method,
+                    "floor": floor,
+                    "keys": count,
+                    "downgrade": downgrade,
+                }
+            except (OSError, ValueError, ConfigError):
+                approval_info = {"method": "unknown", "floor": "unknown", "keys": None, "downgrade": False}
+            backends = list(configured_runner_backends(ctx.env))
+            r_state, r_details = probe_runner_detail(ctx.env)
+            last_job = latest_runner_job(ctx.env)
+            payload: dict[str, Any] = {
+                **window_summary,
+                "approval": approval_info,
+                "runner": {
+                    "backends": backends,
+                    "probe": r_state,
+                    "details": list(r_details),
+                    "last_job": last_job or None,
+                },
+            }
+            ctx.say(trace.format_json_payload("safo hooks status", payload, now=ctx.now, ok=True))
+            return EXIT_OK
+        for line in trace.render_hooks_window_lines(window_summary):
+            ctx.say(line)
+    else:
+        for line in guard_lines(ctx.env):
+            ctx.say(line)
     try:
         doc = load_agents_for(ctx, args)
         count = dispatch_hooks.enrolled_key_count()
@@ -2729,7 +2786,10 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
         )
     except (OSError, ValueError, ConfigError):
         ctx.say("  approval: method=unknown floor=unknown keys=unknown downgrade=no")
-    _hook_status(ctx, args)
+    if client == "codex":
+        ctx.say("  client: codex")
+    else:
+        _hook_status(ctx, args)
     backends = configured_runner_backends(ctx.env)
     ctx.say(f"  runner backends: {', '.join(backends) if backends else 'none'}")
     r_state, r_details = probe_runner_detail(ctx.env)
@@ -2819,9 +2879,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     mode.add_argument("value", choices=MODES)
     status = sub.add_parser("status", help="the guard mode, the installed hook form and retained counts")
     add_agents_arguments(status)
-    status.add_argument("--client", choices=("auto", "claude", "antigravity"), default="auto")
+    status.add_argument("--client", choices=("auto", "claude", "antigravity", "codex"), default="auto")
     status.add_argument("--settings", default="", help="inspect a specific settings.json or hooks.json")
     status.add_argument("--session", default="", help="session identity for the matching probe state")
+    status.add_argument("--since", default="", help="window filter (e.g. 24h, 7d, 2w, or ISO-8601 timestamp)")
+    status.add_argument("--repo", default="", help="filter guard log rows by repository (owner/name)")
+    status.add_argument("--rule", default="", help="filter guard log rows flagging this rule name")
+    status.add_argument("--json", dest="as_json", action="store_true", help="emit one uniform ASCII JSON object line")
     key_gate = sub.add_parser("key-gate-active", help="check whether the key dispatch gate is active")
     add_agents_arguments(key_gate)
     key_gate.add_argument("--settings", default="", help="the settings file to inspect")

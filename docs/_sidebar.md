@@ -30,6 +30,7 @@
 
 - [Routing](routing.md)
 - [Usage and outcomes](usage.md)
+- [Observability](observability.md)
 - [Personas](personas.md)
 - [Agent profiles](profiles.md)
 - [Spend report](spend-report.md)
