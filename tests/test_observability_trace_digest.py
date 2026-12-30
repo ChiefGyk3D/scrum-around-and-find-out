@@ -649,12 +649,14 @@ def test_trace_inherits_issue_for_linked_children_and_handles_deep_chain(tmp_pat
     assert payload["summary"]["total_runs"] == 2
     assert payload["summary"]["guard_denies"] == 1
 
-    # Deep acyclic chain (> default Python recursion limit 1000) never raises RecursionError
+    # Deep acyclic chain (> default Python recursion limit 1000) caps nesting depth cleanly
+    # so both render_trace_text AND format_json_payload + json.loads succeed with zero dropped runs.
     safo_deep, env_deep = _base_env(tmp_path / "deep")
     chain_rows = [
         {
             "run": f"n{i}",
             "parent_run_id": f"n{i - 1}" if i > 0 else "",
+            "issue": "ChiefGyk3D/scrum-around-and-find-out#1307" if i == 0 else "",
             "status": "finished",
             "ts": "2026-12-29T17:00:00Z",
             "class": "review",
@@ -662,6 +664,34 @@ def test_trace_inherits_issue_for_linked_children_and_handles_deep_chain(tmp_pat
         for i in range(1200)
     ]
     _write_jsonl(safo_deep / "codex-runs.jsonl", chain_rows)
+    bundle_deep = trace.load_ledgers(safo_deep)
+    deep_payload = trace.build_trace(bundle_deep, now=NOW, limit=1500)
+    rendered_json = trace.format_json_payload("trace", deep_payload, generated_at=NOW)
+    parsed_deep = json.loads(rendered_json)
+    assert parsed_deep["summary"]["total_runs"] == 1200
+    assert parsed_deep["summary"]["depth_capped"] is True
+    assert len(parsed_deep["roots"]) == 1
+    assert parsed_deep["roots"][0]["kind"] == "issue"
+    assert len(parsed_deep["roots"][0]["children"]) > 1
+
+    # Walk parsed JSON iteratively to confirm all 1200 runs are preserved and depth stays bounded
+    seen_runs = 0
+    max_seen_depth = 0
+    stack: list[tuple[dict[str, object], int]] = [(r, 0) for r in parsed_deep["roots"]]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_seen_depth:
+            max_seen_depth = depth
+        if cur.get("kind") == "run":
+            seen_runs += 1
+        children = cur.get("children")
+        if isinstance(children, list):
+            for child in children:
+                if isinstance(child, dict):
+                    stack.append((child, depth + 1))
+    assert seen_runs == 1200
+    assert max_seen_depth <= trace.MAX_TRACE_DEPTH + 1
+
     code_d, out_d, err_d = _run_safo(["trace", "--limit", "1500", "--json"], env=env_deep)
     assert code_d == 0, err_d
     assert json.loads(out_d)["summary"]["total_runs"] == 1200

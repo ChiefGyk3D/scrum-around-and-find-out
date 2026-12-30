@@ -35,6 +35,7 @@ MAX_CONTEXTROT_BYTES = 4096
 MAX_WINDOW_DAYS = 3660
 MAX_TRACE_LIMIT = 5000
 DEFAULT_TRACE_LIMIT = 200
+MAX_TRACE_DEPTH = 64
 
 AVAILABILITY_STATES = ("disabled", "unconfigured", "ready", "busy", "unavailable", "unknown")
 AvailabilityState = Literal["disabled", "unconfigured", "ready", "busy", "unavailable", "unknown"]
@@ -847,6 +848,34 @@ def _creates_cycle(child_id: str, parent_id: str, parent_of: Mapping[str, str]) 
     return False
 
 
+def _cap_forest_depth(roots: list[TraceNode], *, max_depth: int = MAX_TRACE_DEPTH) -> tuple[list[TraceNode], bool]:
+    """Split overly deep subtrees into sibling roots so JSON encode/decode never hits RecursionError.
+
+    Zero nodes are dropped: any child beyond `max_depth` is detached from its parent's `children`
+    list (preserving its `parent_run_id` metadata) and promoted to a sibling root that is likewise
+    depth-capped.
+    """
+    capped_roots: list[TraceNode] = list(roots)
+    depth_capped = False
+    idx = 0
+    while idx < len(capped_roots):
+        root = capped_roots[idx]
+        idx += 1
+        stack: list[tuple[TraceNode, int]] = [(root, 0)]
+        while stack:
+            current, depth = stack.pop()
+            if not current.children:
+                continue
+            if depth >= max_depth:
+                depth_capped = True
+                capped_roots.extend(current.children)
+                current.children = []
+            else:
+                for child in reversed(current.children):
+                    stack.append((child, depth + 1))
+    return capped_roots, depth_capped
+
+
 def build_trace(
     bundle: LedgerBundle,
     *,
@@ -887,13 +916,26 @@ def build_trace(
         if node.kind == "run" and node.run_id and node.run_id not in runs_all:
             runs_all[node.run_id] = node
 
+    anchor_cache: dict[str, tuple[str, str]] = {}
+
     def _effective_anchor(node: TraceNode) -> tuple[str, str]:
+        if node.kind == "run" and node.run_id and node.run_id in anchor_cache:
+            return anchor_cache[node.run_id]
         eff_issue = node.issue
         eff_session = node.session_id
         seen_runs: set[str] = {node.run_id} if node.kind == "run" and node.run_id else set()
         cursor_id = node.parent_run_id if node.kind == "run" else (node.run_id or node.parent_run_id)
+        hit_cycle = False
         while cursor_id and (not eff_issue or not eff_session):
+            if cursor_id in anchor_cache:
+                cached_issue, cached_session = anchor_cache[cursor_id]
+                if not eff_issue and cached_issue:
+                    eff_issue = cached_issue
+                if not eff_session and cached_session:
+                    eff_session = cached_session
+                break
             if cursor_id in seen_runs:
+                hit_cycle = True
                 break
             seen_runs.add(cursor_id)
             parent = runs_all.get(cursor_id)
@@ -904,15 +946,20 @@ def build_trace(
             if not eff_session and parent.session_id:
                 eff_session = parent.session_id
             cursor_id = parent.parent_run_id
-        return eff_issue, eff_session
+        result = (eff_issue, eff_session)
+        if node.kind == "run" and node.run_id and not hit_cycle:
+            anchor_cache[node.run_id] = result
+        return result
 
     filtered: list[TraceNode] = []
+    effective_anchors: dict[str, tuple[str, str]] = {}
     for node in windowed:
         eff_issue, eff_session = _effective_anchor(node)
         if clean_issue and not issue_matches(eff_issue, clean_issue):
             continue
         if clean_session and eff_session != clean_session:
             continue
+        effective_anchors[node.node_id] = (eff_issue, eff_session)
         filtered.append(node)
 
     truncated = len(filtered) > limit
@@ -945,16 +992,21 @@ def build_trace(
         if not attached:
             unattached.append(node)
 
-    # Group unattached top-level nodes into synthetic issue/session roots when they share one
+    unattached, depth_capped = _cap_forest_depth(unattached, max_depth=MAX_TRACE_DEPTH)
+
+    # Group unattached top-level (and depth-capped overflow) nodes into synthetic issue/session roots
     roots: list[TraceNode] = []
     issue_groups: dict[str, list[TraceNode]] = defaultdict(list)
     session_groups: dict[str, list[TraceNode]] = defaultdict(list)
     orphan_nodes: list[TraceNode] = []
     for node in unattached:
-        if node.issue:
-            issue_groups[node.issue].append(node)
-        elif node.session_id:
-            session_groups[node.session_id].append(node)
+        eff_issue, eff_session = effective_anchors.get(node.node_id, (node.issue, node.session_id))
+        group_issue = node.issue or eff_issue
+        group_session = node.session_id or eff_session
+        if group_issue:
+            issue_groups[group_issue].append(node)
+        elif group_session:
+            session_groups[group_session].append(node)
         else:
             orphan_nodes.append(node)
 
@@ -1035,6 +1087,7 @@ def build_trace(
             "total_tokens": total_tokens,
             "rules_flagged": dict(sorted(rules_counter.items())),
             "truncated": truncated,
+            "depth_capped": depth_capped,
         },
         "sources": bundle.summary_by_source(),
         "roots": [root.to_dict() for root in roots],
