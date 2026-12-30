@@ -352,7 +352,10 @@ def trip_fail_closed(folder: Path, session: str) -> bool:
                 if existing is not None:
                     if not stat.S_ISREG(existing.st_mode):
                         return True  # non-regular/symlink at .trip already fails closed as state-corrupt
-                    return existing.st_uid == os.geteuid() and existing.st_nlink == 1 and not (existing.st_mode & 0o022)
+                    if existing.st_uid != os.geteuid() or existing.st_nlink != 1 or existing.st_mode & 0o022:
+                        return False
+                    os.fsync(dfd)
+                    return True
                 if _tripped_count(folder) >= MAX_TRIPPED:
                     return False  # preserve MAX_TRIPPED disk cap
                 try:

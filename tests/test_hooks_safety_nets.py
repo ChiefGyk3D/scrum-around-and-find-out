@@ -976,3 +976,20 @@ def test_r5_trip_fail_closed_serializes_cap_and_fsyncs_dir(tmp_path: Path, monke
         t.join(timeout=5.0)
     assert len(list(folder.glob("*.trip"))) == 2
     assert results.count(True) == 1 and results.count(False) == 3
+
+    # R6-01: if os.fsync(dfd) failed on the first call, a retry still fsyncs dfd on the existing regular file.
+    folder2 = tmp_path / "db-r6"
+    dir_fsync_calls = 0
+
+    def flaky_dir_fsync(fd: int) -> None:
+        nonlocal dir_fsync_calls
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            dir_fsync_calls += 1
+            if dir_fsync_calls == 1:
+                raise OSError("transient dir fsync error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", flaky_dir_fsync)
+    assert denialbreaker.trip_fail_closed(folder2, "sess-retry-fsync") is False
+    assert denialbreaker.trip_fail_closed(folder2, "sess-retry-fsync") is True
+    assert dir_fsync_calls == 2
