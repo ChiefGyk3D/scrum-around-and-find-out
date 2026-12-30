@@ -1,0 +1,865 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Semantic diff packing and cross-round finding deduplication (#1306, Gaps 41-42).
+
+Tier-0 deterministic offline module:
+- Semantic diff packing: parses unified diffs, classifies files by security risk using
+  `safo.frameworks.required_frameworks`, orders security-critical paths first, compresses
+  lockfiles and generated artifacts to one-line metadata summaries, groups hunks by file and
+  symbol, and enforces an exact token budget (failing closed if `strict_security_budget=True`
+  and any critical/high security hunk cannot fit).
+- Cross-round finding deduplication: computes deterministic canonical SHA-256 fingerprints over
+  `(normalized_path, symbol_or_line_bucket, severity, rule_class)` across review rounds and
+  tools, tracking `new`, `repeat`, `fixed`, `reopened`, and `s3_repeat` lifecycle states in a
+  SHA-256 sealed 0600 store.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import sys
+import unicodedata
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from safo import bounded, eval_diff, frameworks, output
+from safo.errors import ConfigError
+from safo.trace import _clean_str, format_json_payload, open_safe_regular
+
+DIFF_PACK_FORMAT = "safo-diff-pack-1"
+FINDING_STORE_FORMAT = "safo-finding-store-1"
+
+MAX_DIFF_BYTES = 4 * 1024 * 1024
+MAX_DIFF_FILES = 500
+MAX_DIFF_HUNKS = 4_000
+MAX_FINDINGS = 5_000
+MAX_STORE_BYTES = 8 * 1024 * 1024
+DEFAULT_TOKEN_BUDGET = 24_000
+MIN_TOKEN_BUDGET = 128
+MAX_TOKEN_BUDGET = 500_000
+S3_REPEAT_ROUNDS = 3
+
+VALID_SEVERITIES: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
+VALID_FINDING_STATUSES: tuple[str, ...] = ("open", "fixed", "closed", "resolved")
+
+_DIFF_GIT_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$")
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_SYMBOL_TOKEN_RE = re.compile(
+    r"(?:(?:async\s+)?def|class|fn|func|function|struct|enum|interface|type)\s+([A-Za-z_][A-Za-z0-9_.:-]{0,96})"
+)
+
+_LOCKFILE_BASENAMES = frozenset(
+    {
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "cargo.lock",
+        "poetry.lock",
+        "uv.lock",
+        "pipfile.lock",
+        "composer.lock",
+        "gemfile.lock",
+        "go.sum",
+        "flake.lock",
+    }
+)
+_GENERATED_SUFFIXES = (
+    ".min.js",
+    ".min.css",
+    ".map",
+    ".pb.go",
+    ".pb.py",
+    "_pb2.py",
+    ".generated.ts",
+    ".generated.py",
+    ".snap",
+    ".svg",
+)
+_REQUIREMENTS_LOCK_RE = re.compile(r"^requirements(?:-[a-z0-9._-]+)?\.txt$", re.IGNORECASE)
+
+_FINDING_KEYS = frozenset(
+    {
+        "path",
+        "symbol",
+        "line_start",
+        "line_end",
+        "severity",
+        "rule_class",
+        "message",
+        "round",
+        "tool",
+        "status",
+    }
+)
+
+
+class DiffPackError(ConfigError):
+    """Invalid, untrusted, oversized, or truncated diff-pack / finding-store input (exit 2)."""
+
+
+@dataclass(frozen=True)
+class DiffHunk:
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    symbol: str
+    header: str
+    lines: tuple[str, ...]
+    added: int
+    removed: int
+
+    def text(self) -> str:
+        return "\n".join((self.header, *self.lines))
+
+
+@dataclass(frozen=True)
+class DiffFile:
+    path: str
+    risk_tier: int  # 0=critical, 1=high, 2=standard, 3=tests/docs, 4=lockfile/generated
+    risk_label: str
+    frameworks_required: tuple[str, ...]
+    compressed: bool
+    added: int
+    removed: int
+    content_sha256: str
+    hunks: tuple[DiffHunk, ...]
+    symbols: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ReviewFinding:
+    path: str
+    symbol: str
+    line_start: int
+    line_end: int
+    severity: str
+    rule_class: str
+    message: str
+    round_num: int = 1
+    tool: str = "reviewer"
+    status: str = "open"
+
+
+def estimate_tokens(text: str) -> int:
+    """Deterministic conservative token count (max of whitespace words and ceil(utf8_bytes / 4))."""
+    if not text:
+        return 0
+    byte_est = math.ceil(len(text.encode("utf-8", "replace")) / 4)
+    word_est = len(text.split())
+    return max(1, byte_est, word_est)
+
+
+def _normalize_repo_path(raw: str, label: str = "path") -> str:
+    if not isinstance(raw, str):
+        raise DiffPackError(f"{label} must be a string")
+    text = raw.strip()
+    while text.startswith("./"):
+        text = text[2:]
+    if (
+        not text
+        or len(text) > 512
+        or _CTRL_RE.search(text)
+        or any(unicodedata.category(ch) == "Cf" for ch in text)
+        or "\\" in text
+        or text.startswith(("/", "~"))
+        or _WINDOWS_DRIVE_RE.match(text)
+    ):
+        raise DiffPackError(f"{label} must be a safe repo-relative POSIX path")
+    nfkc = unicodedata.normalize("NFKC", text)
+    if nfkc != text:
+        raise DiffPackError(f"{label} must be NFKC-normalized")
+    parts = [p for p in text.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise DiffPackError(f"{label} must not contain '.' or '..' segments")
+    return "/".join(parts)
+
+
+def is_lockfile_or_generated(path: str) -> bool:
+    """True when `path` is a lockfile or generated artifact safe to compress to a metadata summary."""
+    low = path.lower()
+    base = low.rsplit("/", 1)[-1]
+    if base in _LOCKFILE_BASENAMES or _REQUIREMENTS_LOCK_RE.fullmatch(base):
+        return True
+    if any(low.endswith(suf) for suf in _GENERATED_SUFFIXES):
+        return True
+    return "/generated/" in f"/{low}/" or "/dist/" in f"/{low}/"
+
+
+def classify_diff_path(path: str) -> tuple[int, str, tuple[str, ...]]:
+    """Classify a repo-relative path using `safo.frameworks.required_frameworks`.
+
+    Returns `(risk_tier, risk_label, required_frameworks)` where lower `risk_tier` is higher risk.
+    """
+    norm = _normalize_repo_path(path)
+    if is_lockfile_or_generated(norm):
+        return 4, "generated-or-lockfile", ("CIA",)
+    try:
+        req = frameworks.required_frameworks([norm])
+    except frameworks.FrameworkError:
+        req = ("CIA",)
+    req_set = set(req)
+    low = norm.lower()
+    if low.startswith(("tests/", "docs/")) or low.endswith((".md", ".txt")):
+        return 3, "tests-or-docs", req
+    if "STRIDE" in req_set or "OWASP_CICD" in req_set:
+        return 0, "security-critical", req
+    if req_set & {"MITRE_ATTACK", "MITRE_ATLAS", "OWASP_LLM", "OWASP_WEB_API"}:
+        return 1, "security-elevated", req
+    return 2, "standard-code", req
+
+
+def _extract_symbol(hunk_tail: str, lines: Sequence[str]) -> str:
+    tail = hunk_tail.strip()
+    match = _SYMBOL_TOKEN_RE.search(tail)
+    if match:
+        return _clean_str(match.group(1), 96)
+    if tail:
+        return _clean_str(tail, 96)
+    for ln in lines[:12]:
+        if ln.startswith(("+", " ")):
+            m = _SYMBOL_TOKEN_RE.search(ln[1:].strip())
+            if m:
+                return _clean_str(m.group(1), 96)
+    return "<module>"
+
+
+def parse_unified_diff(diff_text: str) -> list[DiffFile]:
+    """Parse bounded unified git diff text into structured, classified `DiffFile` objects."""
+    if not isinstance(diff_text, str):
+        raise DiffPackError("diff input must be a string")
+    if "\x00" in diff_text:
+        raise DiffPackError("diff input must not contain NUL bytes")
+    raw_bytes = diff_text.encode("utf-8", "strict")
+    if len(raw_bytes) > MAX_DIFF_BYTES:
+        raise DiffPackError(f"diff exceeds maximum byte cap ({MAX_DIFF_BYTES})")
+    if not diff_text.strip():
+        raise DiffPackError("diff input is empty")
+
+    files_raw: list[tuple[str, list[str]]] = []
+    cur_path: str | None = None
+    cur_lines: list[str] = []
+
+    for line in diff_text.splitlines():
+        m = _DIFF_GIT_RE.match(line)
+        if m:
+            if cur_path is not None:
+                files_raw.append((cur_path, cur_lines))
+            cur_path = _normalize_repo_path(m.group(2), "diff path")
+            cur_lines = []
+            if len(files_raw) >= MAX_DIFF_FILES:
+                raise DiffPackError(f"diff exceeds maximum file count ({MAX_DIFF_FILES})")
+        elif cur_path is not None:
+            cur_lines.append(line)
+    if cur_path is not None:
+        files_raw.append((cur_path, cur_lines))
+    if not files_raw:
+        raise DiffPackError("no 'diff --git' file sections found in diff input")
+
+    total_hunks = 0
+    parsed_files: list[DiffFile] = []
+    for path, body_lines in files_raw:
+        tier, label, req = classify_diff_path(path)
+        compressed = tier == 4
+        hunks: list[DiffHunk] = []
+        added_total = 0
+        removed_total = 0
+
+        cur_header = ""
+        cur_meta: tuple[int, int, int, int, str] | None = None
+        hunk_lines: list[str] = []
+
+        def _build_hunk(meta: tuple[int, int, int, int, str], header_line: str, lines_buf: list[str]) -> DiffHunk:
+            o_start, o_cnt, n_start, n_cnt, tail = meta
+            add_c = sum(1 for ln in lines_buf if ln.startswith("+") and not ln.startswith("+++"))
+            rem_c = sum(1 for ln in lines_buf if ln.startswith("-") and not ln.startswith("---"))
+            sym = _extract_symbol(tail, lines_buf)
+            return DiffHunk(
+                old_start=o_start,
+                old_count=o_cnt,
+                new_start=n_start,
+                new_count=n_cnt,
+                symbol=sym,
+                header=header_line,
+                lines=tuple(lines_buf),
+                added=add_c,
+                removed=rem_c,
+            )
+
+        for ln in body_lines:
+            hm = _HUNK_HEADER_RE.match(ln)
+            if hm:
+                if cur_meta is not None:
+                    total_hunks += 1
+                    if total_hunks > MAX_DIFF_HUNKS:
+                        raise DiffPackError(f"diff exceeds maximum hunk count ({MAX_DIFF_HUNKS})")
+                    hunks.append(_build_hunk(cur_meta, cur_header, hunk_lines))
+                cur_header = ln
+                cur_meta = (
+                    int(hm.group(1)),
+                    int(hm.group(2) or "1"),
+                    int(hm.group(3)),
+                    int(hm.group(4) or "1"),
+                    hm.group(5) or "",
+                )
+                hunk_lines = []
+            elif cur_meta is not None:
+                hunk_lines.append(ln)
+                if ln.startswith("+") and not ln.startswith("+++"):
+                    added_total += 1
+                elif ln.startswith("-") and not ln.startswith("---"):
+                    removed_total += 1
+        if cur_meta is not None:
+            total_hunks += 1
+            if total_hunks > MAX_DIFF_HUNKS:
+                raise DiffPackError(f"diff exceeds maximum hunk count ({MAX_DIFF_HUNKS})")
+            hunks.append(_build_hunk(cur_meta, cur_header, hunk_lines))
+
+        sha = hashlib.sha256("\n".join(body_lines).encode("utf-8")).hexdigest()
+        symbols = tuple(dict.fromkeys(h.symbol for h in hunks))
+        parsed_files.append(
+            DiffFile(
+                path=path,
+                risk_tier=tier,
+                risk_label=label,
+                frameworks_required=req,
+                compressed=compressed,
+                added=added_total,
+                removed=removed_total,
+                content_sha256=sha,
+                hunks=tuple(() if compressed else hunks),
+                symbols=symbols,
+            )
+        )
+
+    # Order strictly by risk tier ascending (critical first), then path ascending for determinism.
+    parsed_files.sort(key=lambda item: (item.risk_tier, item.path))
+    return parsed_files
+
+
+def pack_diff(
+    diff_text: str,
+    *,
+    token_budget: int = DEFAULT_TOKEN_BUDGET,
+    strict_security_budget: bool = True,
+) -> dict[str, Any]:
+    """Pack a unified diff semantically under an exact token budget, security-critical hunks first."""
+    if type(token_budget) is not int or not MIN_TOKEN_BUDGET <= token_budget <= MAX_TOKEN_BUDGET:
+        raise DiffPackError(f"token_budget must be an integer in [{MIN_TOKEN_BUDGET}, {MAX_TOKEN_BUDGET}]")
+
+    files = parse_unified_diff(diff_text)
+    used_tokens = 0
+    security_truncated = False
+    truncated_files: list[str] = []
+    packed_files: list[dict[str, Any]] = []
+    rendered_parts: list[str] = []
+
+    for df in files:
+        if df.compressed:
+            summary_line = (
+                f"### [COMPRESSED:{df.risk_label}] {df.path} "
+                f"(+{df.added}/-{df.removed} lines, sha256={df.content_sha256[:16]})"
+            )
+            cost = estimate_tokens(summary_line)
+            included = used_tokens + cost <= token_budget
+            if included:
+                used_tokens += cost
+                rendered_parts.append(summary_line)
+            else:
+                truncated_files.append(df.path)
+            packed_files.append(
+                {
+                    "path": df.path,
+                    "risk_tier": df.risk_tier,
+                    "risk_label": df.risk_label,
+                    "frameworks": list(df.frameworks_required),
+                    "compressed": True,
+                    "included": included,
+                    "truncated": not included,
+                    "added": df.added,
+                    "removed": df.removed,
+                    "tokens": cost if included else 0,
+                    "symbols": list(df.symbols),
+                    "summary": summary_line,
+                }
+            )
+            continue
+
+        file_header = (
+            f"### [{df.risk_label.upper()}] {df.path} "
+            f"(+{df.added}/-{df.removed}, frameworks={','.join(df.frameworks_required)})"
+        )
+        header_cost = estimate_tokens(file_header)
+        if used_tokens + header_cost > token_budget:
+            if df.risk_tier <= 1:
+                security_truncated = True
+            truncated_files.append(df.path)
+            packed_files.append(
+                {
+                    "path": df.path,
+                    "risk_tier": df.risk_tier,
+                    "risk_label": df.risk_label,
+                    "frameworks": list(df.frameworks_required),
+                    "compressed": False,
+                    "included": False,
+                    "truncated": True,
+                    "added": df.added,
+                    "removed": df.removed,
+                    "tokens": 0,
+                    "symbols": list(df.symbols),
+                    "hunks_included": 0,
+                    "hunks_total": len(df.hunks),
+                }
+            )
+            continue
+
+        used_tokens += header_cost
+        file_tokens = header_cost
+        kept_hunks: list[dict[str, Any]] = []
+        file_lines = [file_header]
+        file_truncated = False
+
+        for hunk in df.hunks:
+            htext = hunk.text()
+            hcost = estimate_tokens(htext)
+            if used_tokens + hcost > token_budget:
+                file_truncated = True
+                if df.risk_tier <= 1:
+                    security_truncated = True
+                break
+            used_tokens += hcost
+            file_tokens += hcost
+            file_lines.append(htext)
+            kept_hunks.append(
+                {
+                    "symbol": hunk.symbol,
+                    "old_start": hunk.old_start,
+                    "new_start": hunk.new_start,
+                    "added": hunk.added,
+                    "removed": hunk.removed,
+                    "tokens": hcost,
+                }
+            )
+
+        if file_truncated:
+            truncated_files.append(df.path)
+        rendered_parts.append("\n".join(file_lines))
+        packed_files.append(
+            {
+                "path": df.path,
+                "risk_tier": df.risk_tier,
+                "risk_label": df.risk_label,
+                "frameworks": list(df.frameworks_required),
+                "compressed": False,
+                "included": True,
+                "truncated": file_truncated,
+                "added": df.added,
+                "removed": df.removed,
+                "tokens": file_tokens,
+                "symbols": list(df.symbols),
+                "hunks_included": len(kept_hunks),
+                "hunks_total": len(df.hunks),
+                "hunks": kept_hunks,
+            }
+        )
+
+    if strict_security_budget and security_truncated:
+        raise DiffPackError(
+            f"security-critical diff hunk truncated under token_budget={token_budget}; increase budget or split PR"
+        )
+
+    rendered = "\n\n".join(rendered_parts)
+    pack_doc: dict[str, Any] = {
+        "format": DIFF_PACK_FORMAT,
+        "token_budget": token_budget,
+        "used_tokens": used_tokens,
+        "within_budget": used_tokens <= token_budget,
+        "security_truncated": security_truncated,
+        "truncated_files": truncated_files,
+        "file_count": len(packed_files),
+        "compressed_count": sum(1 for f in packed_files if f["compressed"]),
+        "files": packed_files,
+        "rendered": rendered,
+    }
+    raw_digest = json.dumps(pack_doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode(
+        "utf-8"
+    )
+    pack_doc["pack_sha256"] = hashlib.sha256(raw_digest).hexdigest()
+    return pack_doc
+
+
+# -- Gap 42: Canonical finding fingerprinting & cross-round deduplication -------------------------------------
+
+
+def parse_finding(doc: Any) -> ReviewFinding:
+    """Strictly parse one finding record (unknown keys rejected)."""
+    if not isinstance(doc, Mapping):
+        raise DiffPackError("finding record must be a JSON object")
+    unknown = set(doc) - _FINDING_KEYS
+    if unknown:
+        raise DiffPackError(f"finding contains unknown fields: {', '.join(sorted(map(str, unknown))[:8])}")
+    raw_path = doc.get("path")
+    if not isinstance(raw_path, str):
+        raise DiffPackError("finding.path must be a string")
+    path = _normalize_repo_path(raw_path, "finding.path")
+    raw_sym = doc.get("symbol", "")
+    if not isinstance(raw_sym, str):
+        raise DiffPackError("finding.symbol must be a string")
+    symbol = _clean_str(raw_sym, 128)
+    line_start = doc.get("line_start", 0)
+    line_end = doc.get("line_end", line_start)
+    if type(line_start) is not int or line_start < 0 or line_start > 10_000_000:
+        raise DiffPackError("finding.line_start must be a bounded non-negative integer")
+    if type(line_end) is not int or line_end < line_start or line_end > 10_000_000:
+        raise DiffPackError("finding.line_end must be >= line_start")
+    raw_sev = doc.get("severity")
+    if not isinstance(raw_sev, str):
+        raise DiffPackError("finding.severity must be a string")
+    severity = raw_sev.strip().lower()
+    if severity not in VALID_SEVERITIES:
+        raise DiffPackError(f"finding.severity must be one of {VALID_SEVERITIES}")
+    raw_rc = doc.get("rule_class")
+    if not isinstance(raw_rc, str):
+        raise DiffPackError("finding.rule_class must be a string")
+    rule_class = _clean_str(raw_rc, 64).upper()
+    if not rule_class:
+        raise DiffPackError("finding.rule_class must be non-empty")
+    raw_msg = doc.get("message", "")
+    if not isinstance(raw_msg, str):
+        raise DiffPackError("finding.message must be a string")
+    message = _clean_str(raw_msg, 1000)
+    round_num = doc.get("round", 1)
+    if type(round_num) is not int or not 1 <= round_num <= 100:
+        raise DiffPackError("finding.round must be an integer in [1, 100]")
+    raw_tool = doc.get("tool", "reviewer")
+    if not isinstance(raw_tool, str):
+        raise DiffPackError("finding.tool must be a string")
+    tool = _clean_str(raw_tool, 64) or "reviewer"
+    raw_status = doc.get("status", "open")
+    if not isinstance(raw_status, str):
+        raise DiffPackError("finding.status must be a string")
+    status = raw_status.strip().lower()
+    if status not in VALID_FINDING_STATUSES:
+        raise DiffPackError(f"finding.status must be one of {VALID_FINDING_STATUSES}")
+    return ReviewFinding(
+        path=path,
+        symbol=symbol,
+        line_start=line_start,
+        line_end=line_end,
+        severity=severity,
+        rule_class=rule_class,
+        message=message,
+        round_num=round_num,
+        tool=tool,
+        status=status,
+    )
+
+
+def finding_fingerprint(finding: ReviewFinding) -> str:
+    """Deterministic SHA-256 fingerprint over `(path, symbol_or_line_bucket, severity, rule_class)`."""
+    norm_path = _normalize_repo_path(finding.path, "finding.path")
+    norm_sym = finding.symbol.strip().lower()
+    if norm_sym and norm_sym != "<module>":
+        locator = f"sym:{norm_sym}"
+    else:
+        bucket = (finding.line_start // 5) * 5
+        locator = f"line:{bucket}"
+    canonical = json.dumps(
+        [norm_path, locator, finding.severity.lower(), finding.rule_class.strip().upper()],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _store_digest(doc: Mapping[str, Any]) -> str:
+    body = {k: v for k, v in doc.items() if k != "store_sha256"}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def deduplicate_findings(
+    findings: Sequence[ReviewFinding],
+    *,
+    prior_store: Mapping[str, Any] | None = None,
+    current_round: int = 1,
+) -> dict[str, Any]:
+    """Deduplicate findings across rounds/tools and track new/repeat/fixed/reopened/s3_repeat states."""
+    if type(current_round) is not int or not 1 <= current_round <= 100:
+        raise DiffPackError("current_round must be an integer in [1, 100]")
+    if len(findings) > MAX_FINDINGS:
+        raise DiffPackError(f"finding count exceeds cap ({MAX_FINDINGS})")
+
+    records: dict[str, dict[str, Any]] = {}
+    if prior_store is not None:
+        if prior_store.get("format") != FINDING_STORE_FORMAT:
+            raise DiffPackError(f"prior_store must declare format {FINDING_STORE_FORMAT!r}")
+        expected_sha = prior_store.get("store_sha256")
+        if (
+            not isinstance(expected_sha, str)
+            or not _SHA256_RE.fullmatch(expected_sha)
+            or not hmac.compare_digest(expected_sha, _store_digest(prior_store))
+        ):
+            raise DiffPackError("prior_store SHA-256 integrity check failed")
+        raw_entries = prior_store.get("entries")
+        if not isinstance(raw_entries, Mapping) or len(raw_entries) > MAX_FINDINGS:
+            raise DiffPackError("prior_store missing bounded 'entries' mapping")
+        for fp, entry in raw_entries.items():
+            if not isinstance(fp, str) or not _SHA256_RE.fullmatch(fp) or not isinstance(entry, Mapping):
+                raise DiffPackError("prior_store contains malformed entry")
+            if (
+                not isinstance(entry.get("rounds_seen"), list)
+                or not all(type(x) is int for x in entry["rounds_seen"])
+                or not isinstance(entry.get("tools"), list)
+                or not all(isinstance(x, str) for x in entry["tools"])
+                or any(type(entry.get(k)) is not int for k in ("line_start", "line_end", "first_round", "last_round"))
+            ):
+                raise DiffPackError("prior_store contains malformed entry field types")
+            records[fp] = {
+                "fingerprint": fp,
+                "path": str(entry["path"]),
+                "symbol": str(entry["symbol"]),
+                "line_start": int(entry["line_start"]),
+                "line_end": int(entry["line_end"]),
+                "severity": str(entry["severity"]),
+                "rule_class": str(entry["rule_class"]),
+                "message": str(entry["message"]),
+                "first_round": int(entry["first_round"]),
+                "last_round": int(entry["last_round"]),
+                "rounds_seen": list(entry["rounds_seen"]),
+                "tools": list(entry["tools"]),
+                "state": str(entry["state"]),
+            }
+
+    seen_open_this_round: set[str] = set()
+    seen_closed_this_round: set[str] = set()
+    collapsed_duplicates = 0
+
+    for item in findings:
+        fp = finding_fingerprint(item)
+        is_closed = item.status in ("fixed", "closed", "resolved")
+        if is_closed:
+            seen_closed_this_round.add(fp)
+            if fp in records:
+                rec = records[fp]
+                rec["last_round"] = max(int(rec["last_round"]), current_round)
+                if item.tool not in rec["tools"]:
+                    rec["tools"] = sorted({*rec["tools"], item.tool})
+                rec["state"] = "fixed"
+            continue
+
+        if fp in seen_open_this_round:
+            collapsed_duplicates += 1
+            rec = records[fp]
+            if item.tool not in rec["tools"]:
+                rec["tools"] = sorted({*rec["tools"], item.tool})
+            continue
+
+        seen_open_this_round.add(fp)
+        if fp not in records:
+            records[fp] = {
+                "fingerprint": fp,
+                "path": item.path,
+                "symbol": item.symbol,
+                "line_start": item.line_start,
+                "line_end": item.line_end,
+                "severity": item.severity,
+                "rule_class": item.rule_class,
+                "message": item.message,
+                "first_round": current_round,
+                "last_round": current_round,
+                "rounds_seen": [current_round],
+                "tools": [item.tool],
+                "state": "new",
+            }
+        else:
+            rec = records[fp]
+            prev_state = rec["state"]
+            rounds_seen = sorted({*rec["rounds_seen"], current_round})
+            rec["rounds_seen"] = rounds_seen
+            rec["last_round"] = max(int(rec["last_round"]), current_round)
+            rec["tools"] = sorted({*rec["tools"], item.tool})
+            rec["message"] = item.message or rec["message"]
+            if prev_state == "fixed":
+                rec["state"] = "reopened"
+            elif len(rounds_seen) >= S3_REPEAT_ROUNDS:
+                rec["state"] = "s3_repeat"
+            else:
+                rec["state"] = "repeat"
+
+    # Findings that were open in an earlier round and did not reappear in this round are now fixed.
+    if prior_store is not None:
+        for fp, rec in records.items():
+            if (
+                fp not in seen_open_this_round
+                and fp not in seen_closed_this_round
+                and rec["state"] in ("new", "repeat", "reopened", "s3_repeat")
+                and int(rec["last_round"]) < current_round
+            ):
+                rec["state"] = "fixed"
+
+    ordered = dict(sorted(records.items()))
+    counts = {
+        "unique_total": len(ordered),
+        "input_total": len(findings),
+        "collapsed_duplicates": collapsed_duplicates,
+        "new": sum(1 for r in ordered.values() if r["state"] == "new"),
+        "repeat": sum(1 for r in ordered.values() if r["state"] == "repeat"),
+        "reopened": sum(1 for r in ordered.values() if r["state"] == "reopened"),
+        "s3_repeat": sum(1 for r in ordered.values() if r["state"] == "s3_repeat"),
+        "fixed": sum(1 for r in ordered.values() if r["state"] == "fixed"),
+    }
+    store: dict[str, Any] = {
+        "format": FINDING_STORE_FORMAT,
+        "current_round": current_round,
+        "counts": counts,
+        "entries": ordered,
+    }
+    store["store_sha256"] = _store_digest(store)
+    return store
+
+
+def load_finding_store(path: Path) -> dict[str, Any]:
+    """Load and SHA-256 verify a persisted finding-dedup store via O_NOFOLLOW."""
+    abs_path = path if path.is_absolute() else Path(os.path.abspath(path))
+    if ".." in path.parts:
+        raise DiffPackError("finding store path must not contain parent traversal")
+    try:
+        raw = open_safe_regular(abs_path, max_bytes=MAX_STORE_BYTES, allow_missing=False)
+    except ConfigError as exc:
+        raise DiffPackError(str(exc)) from None
+    if raw is None:
+        raise DiffPackError("finding store not found")
+    try:
+        doc = bounded.loads(raw, MAX_STORE_BYTES)
+    except (ValueError, UnicodeError) as exc:
+        raise DiffPackError(f"invalid finding store JSON: {exc}") from None
+    if not isinstance(doc, Mapping) or doc.get("format") != FINDING_STORE_FORMAT:
+        raise DiffPackError(f"finding store must declare format {FINDING_STORE_FORMAT!r}")
+    expected = doc.get("store_sha256")
+    if (
+        not isinstance(expected, str)
+        or not _SHA256_RE.fullmatch(expected)
+        or not hmac.compare_digest(expected, _store_digest(doc))
+    ):
+        raise DiffPackError("finding store SHA-256 integrity check failed")
+    return dict(doc)
+
+
+def save_finding_store(path: Path, store: Mapping[str, Any], *, overwrite: bool = True) -> None:
+    """Atomically save a SHA-256 sealed finding store (mode 0600, O_NOFOLLOW)."""
+    if store.get("format") != FINDING_STORE_FORMAT:
+        raise DiffPackError(f"finding store must declare format {FINDING_STORE_FORMAT!r}")
+    expected = store.get("store_sha256")
+    if (
+        not isinstance(expected, str)
+        or not _SHA256_RE.fullmatch(expected)
+        or not hmac.compare_digest(expected, _store_digest(store))
+    ):
+        raise DiffPackError("refusing to save finding store with invalid digest")
+    payload = json.dumps(store, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+    try:
+        eval_diff.write_text_private(path, payload, overwrite=overwrite)
+    except eval_diff.EvalDiffError as exc:
+        raise DiffPackError(str(exc)) from None
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m safo.diff_pack",
+        description="Semantic diff packing and cross-round finding deduplication.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    pk = sub.add_parser("pack", help="pack a unified diff ordered by security risk within a token budget")
+    pk.add_argument("--diff-file", required=True, type=Path, help="unified git diff file path")
+    pk.add_argument("--budget", type=int, default=DEFAULT_TOKEN_BUDGET)
+    pk.add_argument("--allow-security-truncation", action="store_true")
+    pk.add_argument("--out", type=Path, default=None)
+    pk.add_argument("--overwrite", action="store_true")
+    pk.add_argument("--json", dest="as_json", action="store_true")
+
+    dd = sub.add_parser("dedup", help="deduplicate review findings across rounds and tools")
+    dd.add_argument("--findings", required=True, type=Path, help="JSON list of findings")
+    dd.add_argument("--store", type=Path, default=None, help="optional prior/persisted finding store path")
+    dd.add_argument("--round", dest="round_num", type=int, default=1)
+    dd.add_argument("--json", dest="as_json", action="store_true")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "pack":
+            if ".." in args.diff_file.parts:
+                raise DiffPackError("diff_file path must not contain parent traversal")
+            diff_path = args.diff_file if args.diff_file.is_absolute() else Path(os.path.abspath(args.diff_file))
+            raw = open_safe_regular(diff_path, max_bytes=MAX_DIFF_BYTES, allow_missing=False)
+            if raw is None:
+                raise DiffPackError("diff file not found")
+            result = pack_diff(
+                raw.decode("utf-8"),
+                token_budget=args.budget,
+                strict_security_budget=not bool(args.allow_security_truncation),
+            )
+            if args.out is not None:
+                payload = json.dumps(result, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+                eval_diff.write_text_private(args.out, payload, overwrite=bool(args.overwrite))
+            if args.as_json:
+                output.write(sys.stdout, format_json_payload("safo diff-pack", result, ok=True))
+            else:
+                output.write(
+                    sys.stdout,
+                    f"diff-pack: files={result['file_count']} compressed={result['compressed_count']} "
+                    f"tokens={result['used_tokens']}/{result['token_budget']} "
+                    f"security_truncated={result['security_truncated']}",
+                )
+            return 0
+
+        if args.cmd == "dedup":
+            if ".." in args.findings.parts:
+                raise DiffPackError("findings path must not contain parent traversal")
+            f_path = args.findings if args.findings.is_absolute() else Path(os.path.abspath(args.findings))
+            raw = open_safe_regular(f_path, max_bytes=MAX_STORE_BYTES, allow_missing=False)
+            if raw is None:
+                raise DiffPackError("findings file not found")
+            loaded = bounded.loads(raw, MAX_STORE_BYTES)
+            if not isinstance(loaded, list):
+                raise DiffPackError("findings file must contain a JSON array")
+            parsed = [parse_finding(item) for item in loaded]
+            prior = None
+            if args.store is not None:
+                if ".." in args.store.parts:
+                    raise DiffPackError("store path must not contain parent traversal")
+                store_path = args.store if args.store.is_absolute() else Path(os.path.abspath(args.store))
+                if store_path.exists() or store_path.is_symlink():
+                    prior = load_finding_store(store_path)
+            store = deduplicate_findings(parsed, prior_store=prior, current_round=args.round_num)
+            if args.store is not None:
+                save_finding_store(args.store, store, overwrite=True)
+            if args.as_json:
+                output.write(sys.stdout, format_json_payload("safo diff-pack dedup", store, ok=True))
+            else:
+                c = store["counts"]
+                output.write(
+                    sys.stdout,
+                    f"findings round {args.round_num}: unique={c['unique_total']} new={c['new']} "
+                    f"repeat={c['repeat']} s3_repeat={c['s3_repeat']} fixed={c['fixed']} "
+                    f"collapsed={c['collapsed_duplicates']}",
+                )
+            return 0
+    except (DiffPackError, eval_diff.EvalDiffError, ConfigError, UnicodeError, ValueError) as exc:
+        output.write(sys.stderr, f"safo-diff-pack: {exc}")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
