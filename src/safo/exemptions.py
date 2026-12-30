@@ -1441,17 +1441,46 @@ def _ambient_python_env_unsafe() -> bool:
 
 
 def _python_env_unsafe(raw_command: str, *, isolated: bool) -> bool:
-    """True when any `LD_*` env var (always) or any `PYTHON*` env var (unless `-I`) is present in `os.environ` or
-    named in the shell command."""
+    """True when any `LD_*` env var (always), any `PYTHON*` env var (unless `-I`), or an `env` wrapper (unless `-I`)
+    is present in `os.environ`, raw/dequoted command text, or parsed unquoted shell tokens."""
     if any(k.startswith("LD_") and v for k, v in os.environ.items()):
         return True
-    if _LD_ENV_NAME_RE.search(raw_command) is not None:
+    loose = _loose_command(raw_command)
+    if _LD_ENV_NAME_RE.search(raw_command) is not None or _LD_ENV_NAME_RE.search(loose) is not None:
         return True
     if not isolated:
         if _ambient_python_env_unsafe():
             return True
-        if _PY_ENV_NAME_RE.search(raw_command) is not None:
+        if _PY_ENV_NAME_RE.search(raw_command) is not None or _PY_ENV_NAME_RE.search(loose) is not None:
             return True
+    commands = _split_shell_commands(raw_command)
+    if commands is None:
+        return True
+    for stmt in commands:
+        for word, _ in stmt:
+            if _LD_ENV_NAME_RE.search(word) is not None:
+                return True
+            if not isolated and (_PY_ENV_NAME_RE.search(word) is not None or os.path.basename(word) == "env"):
+                return True
+    return False
+
+
+def _command_has_dir_change(raw_command: str) -> bool:
+    """True (fail closed) when raw/dequoted command text or parsed unquoted shell tokens contain a directory change
+    (`cd`/`pushd`/`popd`), `env`, or `-C`/`--chdir` flag (including quote-spliced spellings like `env -''C`)."""
+    loose = _loose_command(raw_command)
+    for text in (raw_command, loose):
+        if _ANY_DIR_CHANGE_WORD.search(text) is not None or _ENV_CHDIR_FLAG.search(text) is not None:
+            return True
+    commands = _split_shell_commands(raw_command)
+    if commands is None:
+        return True
+    for stmt in commands:
+        for word, _ in stmt:
+            if os.path.basename(word) in ("cd", "pushd", "popd", "env"):
+                return True
+            if word in ("-C", "--chdir") or word.startswith(("-C", "--chdir=")):
+                return True
     return False
 
 
@@ -1495,7 +1524,7 @@ def _python_safe_module_args(args: list[tuple[str, bool]], *, raw_command: str =
     if _python_env_unsafe(raw_command, isolated=isolated):
         return False
     if not (isolated or safe_path):
-        if _ANY_DIR_CHANGE_WORD.search(raw_command) is not None or _ENV_CHDIR_FLAG.search(raw_command) is not None:
+        if _command_has_dir_change(raw_command):
             return False
         top_mod = mod.split(".")[0]
         if _has_cwd_module_shadow(cwd, {top_mod}):
@@ -2851,7 +2880,7 @@ def _is_readonly_python_exempt_cmd(
         if top_modules is None:
             return False
         if not (isolated or safe_path) and top_modules:
-            if _ANY_DIR_CHANGE_WORD.search(command) is not None or _ENV_CHDIR_FLAG.search(command) is not None:
+            if _command_has_dir_change(command):
                 return False
             if _has_cwd_module_shadow(cwd, top_modules):
                 return False
