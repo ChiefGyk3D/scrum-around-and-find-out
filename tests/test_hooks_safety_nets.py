@@ -936,3 +936,43 @@ def test_r4_trip_latch_survives_concurrent_json_write_and_honest_enospc_fail_clo
     parsed_enospc = json.loads(out_enospc.getvalue())
     assert parsed_enospc["decision"] == "deny"
     assert "state-unavailable" in parsed_enospc["reason"]
+
+
+def test_r5_trip_fail_closed_serializes_cap_and_fsyncs_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import stat
+    import threading
+
+    folder = tmp_path / "db-r5"
+    fsynced_is_dir: list[bool] = []
+    real_fsync = os.fsync
+
+    def spy_fsync(fd: int) -> None:
+        fsynced_is_dir.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    assert denialbreaker.trip_fail_closed(folder, "sess-fsync") is True
+    # R5-02: both the created .trip file fd (False) and containing directory fd (True) are fsynced.
+    assert fsynced_is_dir == [False, True]
+    assert (folder / ".trip.lock").exists()
+
+    # R5-01: concurrent trip_fail_closed calls at MAX_TRIPPED - 1 never exceed MAX_TRIPPED.
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    monkeypatch.setattr(denialbreaker, "MAX_TRIPPED", 2)
+    barrier = threading.Barrier(4)
+    results: list[bool] = []
+    lock = threading.Lock()
+
+    def worker(idx: int) -> None:
+        barrier.wait(timeout=2.0)
+        ok = denialbreaker.trip_fail_closed(folder, f"sess-race-{idx}")
+        with lock:
+            results.append(ok)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert len(list(folder.glob("*.trip"))) == 2
+    assert results.count(True) == 1 and results.count(False) == 3

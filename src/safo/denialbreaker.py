@@ -338,42 +338,45 @@ def trip_fail_closed(folder: Path, session: str) -> bool:
         ensure_dir(folder)
         if not trusted_dir(folder):
             return False
-        dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            dinfo = os.fstat(dfd)
-            if dinfo.st_uid != os.geteuid() or dinfo.st_mode & 0o022:
-                return False
+        # Dedicated .trip.lock serializes MAX_TRIPPED checks and .trip creation without contending with .lock.
+        with file_lock(folder / ".trip.lock", timeout=0.15):
+            dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
             try:
-                existing = os.lstat(name, dir_fd=dfd)
-            except FileNotFoundError:
-                existing = None
-            if existing is not None:
-                if not stat.S_ISREG(existing.st_mode):
-                    return True  # non-regular/symlink at .trip already fails closed as state-corrupt
-                return existing.st_uid == os.geteuid() and existing.st_nlink == 1 and not (existing.st_mode & 0o022)
-            if _tripped_count(folder) >= MAX_TRIPPED:
-                return False  # preserve MAX_TRIPPED disk cap
-            try:
-                fd = os.open(name, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
-            except OSError as exc:
-                # ELOOP: symlink raced in -> check() fails closed as corrupt.
-                return getattr(exc, "errno", None) == 40
-            try:
-                info = os.fstat(fd)
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.geteuid()
-                    or info.st_nlink != 1
-                    or info.st_mode & 0o022
-                ):
+                dinfo = os.fstat(dfd)
+                if dinfo.st_uid != os.geteuid() or dinfo.st_mode & 0o022:
                     return False
-                os.fsync(fd)
+                try:
+                    existing = os.lstat(name, dir_fd=dfd)
+                except FileNotFoundError:
+                    existing = None
+                if existing is not None:
+                    if not stat.S_ISREG(existing.st_mode):
+                        return True  # non-regular/symlink at .trip already fails closed as state-corrupt
+                    return existing.st_uid == os.geteuid() and existing.st_nlink == 1 and not (existing.st_mode & 0o022)
+                if _tripped_count(folder) >= MAX_TRIPPED:
+                    return False  # preserve MAX_TRIPPED disk cap
+                try:
+                    fd = os.open(name, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+                except OSError as exc:
+                    # ELOOP: symlink raced in -> check() fails closed as corrupt.
+                    return getattr(exc, "errno", None) == 40
+                try:
+                    info = os.fstat(fd)
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != os.geteuid()
+                        or info.st_nlink != 1
+                        or info.st_mode & 0o022
+                    ):
+                        return False
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.fsync(dfd)
+                return True
             finally:
-                os.close(fd)
-            return True
-        finally:
-            os.close(dfd)
-    except (OSError, ValueError, PermissionError):
+                os.close(dfd)
+    except (OSError, TimeoutError, ValueError, PermissionError):
         return False
 
 
