@@ -2424,3 +2424,38 @@ exit 0
     assert "packaging metadata in worktree changed during the run" in err_pf
     assert not preflight_marker.exists()
     assert not ran_marker.exists()
+
+    # Also verify mid-flight edits to setup.py (without changing filename presence) fail closed (PR #1346 review).
+    (inside / "pyproject.toml").unlink()
+    (inside / "setup.py").write_text("from setuptools import setup\nsetup(name='v1')\n", encoding="utf-8")
+    mutator_setup = tmp_path / "mutating-setup-ra-remote"
+    mutator_setup.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--probe" ]; then
+    echo "backend=laptop state=ready"
+    exit 0
+  fi
+  if [ "$a" = "--plan" ]; then
+    echo "PLAN ok"
+    printf "from setuptools import setup\\nsetup(name='v2')\\n" > "{inside}/setup.py"
+    exit 0
+  fi
+done
+touch "{ran_marker}"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    mutator_setup.chmod(0o700)
+    cfg_setup = write_config(
+        home,
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        f"  limits: {{no_deps: false}}\n  ra_remote:\n    command: {mutator_setup}\n",
+    )
+    code_setup, _, err_setup = suite(
+        capsys, "--with-uncommitted", "--no-preflight", str(inside), "--", "pytest", config=cfg_setup
+    )
+    assert code_setup == heavy.EXIT_REFUSED
+    assert "packaging metadata in worktree changed during the run" in err_setup
+    assert not ran_marker.exists()

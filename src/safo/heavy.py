@@ -173,7 +173,7 @@ class CheckoutPyproject:
     has_build_system: bool
     has_setup_file: bool
     required_tools: tuple[str, ...] = ()
-    setup_files: tuple[str, ...] = ()
+    setup_files: tuple[tuple[str, str], ...] = ()
     pyproject_sha256: str = ""
 
 
@@ -923,18 +923,27 @@ def _inspect_checkout_pyproject(checkout: Path) -> CheckoutPyproject:
     except OSError:
         refuse("checkout directory could not be opened safely for packaging inspection")
     raw: bytes | None = None
-    found_setup: list[str] = []
+    found_setup: list[tuple[str, str]] = []
     try:
         for setup_name in ("setup.py", "setup.cfg"):
             try:
-                st = os.stat(setup_name, dir_fd=dir_fd, follow_symlinks=False)
+                setup_fd = os.open(setup_name, file_flags, dir_fd=dir_fd)
             except FileNotFoundError:
                 continue
             except OSError:
-                refuse(f"{setup_name} in checkout cannot be inspected safely")
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                refuse(f"{setup_name} in checkout is a symlink or not a regular file")
-            found_setup.append(setup_name)
+                refuse(f"{setup_name} in checkout is a symlink or cannot be opened safely")
+            try:
+                st = os.fstat(setup_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    refuse(f"{setup_name} in checkout is a symlink or not a regular file")
+                if st.st_size > MAX_PYPROJECT_BYTES:
+                    refuse(f"{setup_name} in checkout exceeds maximum size ({MAX_PYPROJECT_BYTES} bytes)")
+                raw_setup = _read_bounded_fd(setup_fd, MAX_PYPROJECT_BYTES)
+            finally:
+                os.close(setup_fd)
+            if len(raw_setup) > MAX_PYPROJECT_BYTES:
+                refuse(f"{setup_name} in checkout exceeds maximum size ({MAX_PYPROJECT_BYTES} bytes)")
+            found_setup.append((setup_name, hashlib.sha256(raw_setup).hexdigest()))
         setup_files = tuple(found_setup)
         has_setup_file = bool(setup_files)
         try:
