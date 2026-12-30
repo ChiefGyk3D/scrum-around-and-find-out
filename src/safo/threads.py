@@ -753,8 +753,6 @@ def apply_cmd(gh: Gh, repo: str, number: int, path: Path, out: TextIO) -> int:
         if item.action == "skip":
             output.write(out, f"skip {item.comment_id} [{item.severity}]")
             continue
-        if item.severity == "low" and item.resolution != "fix":
-            output.write(out, f"noted {item.comment_id} [low/{item.resolution}]")
         code, _out = gh.call(
             "api",
             "-X",
@@ -789,6 +787,8 @@ def apply_cmd(gh: Gh, repo: str, number: int, path: Path, out: TextIO) -> int:
             if not resolved:
                 raise ThreadsError(EXIT_WRITE, f"reply to {item.comment_id} posted, but the thread was not resolved")
             output.write(out, f"resolved {item.comment_id}")
+        if item.severity == "low" and item.resolution != "fix":
+            output.write(out, f"noted {item.comment_id} [low/{item.resolution}]")
         done += 1
     return EXIT_OK
 

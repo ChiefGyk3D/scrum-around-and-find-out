@@ -777,13 +777,14 @@ def test_file_must_be_a_regular_file_and_exist(rig: Rig) -> None:
 
 def test_failed_reply_stops_exit_5_never_retries_and_never_resolves(rig: Rig) -> None:
     rig.state["reply"] = [{"rc": 1}]
-    code, _out, err, calls = rig.apply(
+    code, out, err, calls = rig.apply(
         [
-            disp(1, action="reply_resolve", body="a"),
+            disp(1, severity="low", action="reply_resolve", resolution="note", rationale=GOOD_RATIONALE, body="a"),
             disp(2, action="reply", body="b"),
         ]
     )
     assert code == threads.EXIT_WRITE and "not retried" in err
+    assert "noted 1" not in out
     assert len(writes(calls)) == 1  # one POST, no mutation, no second item
 
 
@@ -796,8 +797,11 @@ def test_resolve_failure_is_exit_5_and_says_the_reply_posted(rig: Rig) -> None:
     ):
         rig.state["calls"] = []
         rig.state["resolve"] = [bad]
-        code, out, err, _calls = rig.apply([disp(1, action="reply_resolve", body="a")])
+        code, out, err, _calls = rig.apply(
+            [disp(1, severity="low", action="reply_resolve", resolution="note", rationale=GOOD_RATIONALE, body="a")]
+        )
         assert code == threads.EXIT_WRITE and "posted, but the thread was not resolved" in err and "replied 1" in out
+        assert "noted 1" not in out
 
 
 def test_gh_missing_is_exit_4(rig: Rig) -> None:
