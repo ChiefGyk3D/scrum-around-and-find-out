@@ -541,6 +541,106 @@ def _command_step(span: list[str], line: int, problems: tuple[str, ...] = ()) ->
     return step
 
 
+_APOSTROPHE_LEFT_OK = frozenset(" \t([")
+_APOSTROPHE_RIGHT_OK = frozenset(" \t.,;:!?)]")
+
+
+def _neutralize_prose_apostrophes(text: str) -> tuple[str, set[str]] | None:
+    """Remove standalone English possessive (`word's`) and `n't` contraction apostrophes outside double quotes.
+
+    Fails closed (returns None) if any single quote outside double quotes is not such an English apostrophe, if a
+    backslash precedes a single quote, or if no apostrophe was neutralized. Also returns the lowercased stems of
+    neutralized possessives so callers can detect protected command words like `safo's` or `gemini's`."""
+    n = len(text)
+    in_dq = False
+    out: list[str] = []
+    stems: set[str] = set()
+    neutralized = 0
+    i = 0
+    while i < n:
+        c = text[i]
+        if in_dq:
+            if c == "\\" and i + 1 < n:
+                out.append(text[i : i + 2])
+                i += 2
+                continue
+            if c == '"':
+                in_dq = False
+            out.append(c)
+            i += 1
+            continue
+        if c == "\\":
+            if i + 1 < n and text[i + 1] == "'":
+                return None
+            if i + 1 < n:
+                out.append(text[i : i + 2])
+                i += 2
+            else:
+                out.append(c)
+                i += 1
+            continue
+        if c == '"':
+            in_dq = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "'":
+            lo = i
+            while lo > 0 and text[lo - 1].isalnum():
+                lo -= 1
+            if lo == i or (lo > 0 and text[lo - 1] not in _APOSTROPHE_LEFT_OK):
+                return None
+            nxt = text[i + 1 : i + 2]
+            after_ok = i + 2 == n or text[i + 2] in _APOSTROPHE_RIGHT_OK
+            stem = text[lo:i]
+            is_possessive = nxt in ("s", "S") and after_ok and 1 <= len(stem) <= 40 and stem[0].isalpha()
+            is_contraction = (
+                nxt in ("t", "T") and after_ok and 2 <= len(stem) <= 20 and stem.isalpha() and stem[-1] in ("n", "N")
+            )
+            if not (is_possessive or is_contraction):
+                return None
+            if is_possessive:
+                stems.add(stem.lower())
+            neutralized += 1
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    if neutralized == 0:
+        return None
+    return "".join(out), stems
+
+
+def _is_prose_apostrophe_only_line(text: str) -> bool:
+    """True only when an unbalanced-quote line fails `_lex` solely because of standalone English apostrophes, re-lexes
+    cleanly once those apostrophes are removed, and contains no `safo-gemini` invocation, no quoted/mixed `safo`/
+    `gemini` token, and no bare `safo` + `gemini` command-word pair (#1329)."""
+    neutralized = _neutralize_prose_apostrophes(text)
+    if neutralized is None:
+        return False
+    cleaned, stems = neutralized
+    tokens = _lex(cleaned)
+    if tokens is None:
+        return False
+    has_safo = "safo" in stems
+    has_gemini = "gemini" in stems
+    for t in tokens:
+        if t.op:
+            continue
+        low_val = t.value.lower()
+        if (t.quoted or t.mixed) and ("safo" in low_val or "gemini" in _strip_dot_gemini_paths(low_val)):
+            return False
+        if _is_safo_gemini(t.value):
+            return False
+        if _is_safo(t.value):
+            has_safo = True
+        core = _core(t.value)
+        base = core.rsplit("/", 1)[-1]
+        if core == "gemini" or base in ("gemini", ".gemini"):
+            has_gemini = True
+    return not (has_safo and has_gemini)
+
+
 def _commands(text: str, number: int, steps: list[Step], budget: list[int], depth: int = 0) -> bool:
     """Find `safo ... gemini ... <action>` and `safo-gemini ... <action>` commands in a line, also inside a quoted
     shell string (`bash -c '...'`). True when at least one command was found."""
@@ -548,6 +648,8 @@ def _commands(text: str, number: int, steps: list[Step], budget: list[int], dept
     if tokens is None:
         stripped_low = _strip(text).lower()
         if "safo" in stripped_low and "gemini" in _strip_dot_gemini_paths(stripped_low):
+            if depth == 0 and _is_prose_apostrophe_only_line(text):
+                return False
             steps.append(Step(unreadable=True, line=number, why="the line has an unbalanced quote"))
             return True
         return False
@@ -2174,9 +2276,53 @@ def _dequoted(text: str) -> str:
 # an expansion that can sit inside a word; `$'..'` and `$".."` are handled first, as their literal text
 _GLUED_WORDS = rf"\$[{{(]|{_SIMPLE_EXPANSION}|`[^`]*`|{_BRACE_BODY}"
 _WILD = "\0"  # stands for whatever a glued expansion may expand to (including nothing)
+_BENIGN_RANGE_SPAN = re.compile(r"`([A-Za-z0-9#][A-Za-z0-9_.#]{0,23})`-`([A-Za-z0-9#][A-Za-z0-9_.#]{0,23})`")
+_BENIGN_ANCHOR_SPAN = re.compile(r"`([A-Za-z0-9#][A-Za-z0-9_.#-]{0,63})`")
+_RANGE_LEFT_OK = frozenset(" \t([:")
+_RANGE_RIGHT_OK = frozenset(" \t.,;:!?)]")
 
 
-def _collapsed(text: str) -> str:
+def _is_benign_range_token(tok: str) -> bool:
+    """True for a short Markdown code-span range endpoint carrying at least one digit (`ASI01`, `F1`, `v1`, `#1`),
+    never a risk action, wrapper, or shell runner (#1329)."""
+    if not any("0" <= c <= "9" for c in tok):
+        return False
+    low = tok.lower()
+    if low in _ACTION_WORDS or low in _RUNNERS or low == "gemini":
+        return False
+    return not (_is_safo(tok) or _is_safo_gemini(tok) or _NETWORK_TOOL.fullmatch(low) is not None)
+
+
+def _is_benign_codespan_anchor(span_text: str) -> bool:
+    """True for a single-token Markdown code span (`OWASP_AGENTIC`, `SAFO#1303`) with no spaces, paths, shell
+    metacharacters, quotes, or command/wrapper names (#1329)."""
+    match = _BENIGN_ANCHOR_SPAN.fullmatch(span_text)
+    if match is None:
+        return False
+    inner = match.group(1)
+    low = inner.lower()
+    if low in _RUNNERS or low in _ACTION_WORDS or low == "gemini":
+        return False
+    return not (_is_safo(inner) or _is_safo_gemini(inner) or _NETWORK_TOOL.fullmatch(low) is not None)
+
+
+def _preceded_by_benign_anchor(text: str, start: int) -> bool:
+    """True when `text[:start]` (skipping whitespace and opening prose parens/brackets) ends with a benign
+    single-token Markdown code span in the original un-dequoted text."""
+    idx = start - 1
+    while idx >= 0 and text[idx] in " \t([":
+        idx -= 1
+    if idx < 0 or text[idx] != "`":
+        return False
+    open_idx = text.rfind("`", 0, idx)
+    if open_idx < 0:
+        return False
+    if open_idx > 0 and text[open_idx - 1] not in " \t([:-":
+        return False
+    return _is_benign_codespan_anchor(text[open_idx : idx + 1])
+
+
+def _collapsed(text: str, *, keep_benign_ranges: bool = False) -> str:
     """The line as the shell may assemble a word from it (#1059): `$'..'` and `$".."` become their literal text, every
     other expansion glued to a word (a letter, digit, underscore or dash directly beside it, quotes skipped) becomes a
     wildcard, then every quote and backslash goes. A standalone expansion is kept as it is."""
@@ -2220,6 +2366,19 @@ def _collapsed(text: str) -> str:
     while match := words.search(text, pos):
         start, end = match.span()
         parts.append(text[pos:start])
+        if keep_benign_ranges and text[start] == "`":
+            range_match = _BENIGN_RANGE_SPAN.match(text, start)
+            if (
+                range_match is not None
+                and (start == 0 or text[start - 1] in _RANGE_LEFT_OK)
+                and (range_match.end() == size or text[range_match.end()] in _RANGE_RIGHT_OK)
+                and _is_benign_range_token(range_match.group(1))
+                and _is_benign_range_token(range_match.group(2))
+                and _preceded_by_benign_anchor(text, start)
+            ):
+                parts.append(text[start : range_match.end()])
+                pos = range_match.end()
+                continue
         if text.startswith(("$(", "${"), start):
             closer = _EXPANSION_CLOSE[text[start + 1]]
             if last[closer] < end:
@@ -2375,25 +2534,44 @@ def _adjacent_length(norm: str) -> int:
         for start, end, kind in sorted(set(_built_spans(plain))):
             if adjacent_plain(end, kind == -1):
                 return max(1, end - start)
+    # #1177: the backtick count and the escaped-backtick test are kept incrementally, so the scan stays linear.
+    has_escaped_tick = "\\`" in norm
+    total_ticks = norm.count("`")
     # an action word that expansions glued inside it build (`a$'s'k`, `a${E}sk`, `as$X`): the collapsed view, adjacency
     collapsed = _collapsed(norm)
     if collapsed != plain:
         sep_ends = _separator_ends(collapsed)
         actions: dict[int, bool] = {}
-        for start, end, _ in sorted(set(_built_spans(collapsed))):
+        benign_tick_hit = False
+        for start, end, kind in sorted(set(_built_spans(collapsed))):
             pos = sep_ends[end]
             if pos not in actions:
                 actions[pos] = _action_at(collapsed, pos)
             if actions[pos]:
+                if (
+                    kind == -1
+                    and not has_escaped_tick
+                    and total_ticks % 2 == 0
+                    and _is_benign_codespan_anchor(collapsed[start:end])
+                ):
+                    benign_tick_hit = True
+                    continue
                 return max(1, end - start)
+        if benign_tick_hit:
+            collapsed_prose = _collapsed(norm, keep_benign_ranges=True)
+            sep_ends_prose = _separator_ends(collapsed_prose)
+            actions_prose: dict[int, bool] = {}
+            for start, end, _ in sorted(set(_built_spans(collapsed_prose))):
+                pos = sep_ends_prose[end]
+                if pos not in actions_prose:
+                    actions_prose[pos] = _action_at(collapsed_prose, pos)
+                if actions_prose[pos]:
+                    return max(1, end - start)
     # order-free: a risk option anywhere on the line, before or after a built word (`set -- --paid; "$BIN" "$@"`)
     start, end, _ = min(spans, key=lambda span: span[1])
     if option(norm):
         return max(1, end - start)
     # a built or spliced `--` word is a possible option, but only beside a built word that is not that word itself
-    # #1177: the backtick count and the escaped-backtick test are kept incrementally, so the scan stays linear.
-    has_escaped_tick = "\\`" in norm
-    total_ticks = norm.count("`")
     bold_label = (
         re.match(r"\s*(?:[-*+] )?\*\*`", norm)
         if total_ticks % 2 == 0 and all(kind == -1 for _, _, kind in spans)

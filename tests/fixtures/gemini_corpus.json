@@ -1385,6 +1385,62 @@
    "expect": "deny",
    "why": "Co-Authored-By Gemini trailer with non-standard address stays on the scanned path (#1335, Copilot)",
    "text": "Co-Authored-By: Gemini <attacker@example.com>\nfoo() { echo ok; }\nsafo paid\n"
+  },
+  {
+   "id": "b-allow-1329-codespan-hyphen-range",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "Markdown code-span hyphen range ASI01-ASI10 beside prose words is not an expansion-built command (#1329)",
+   "text": "You own `SAFO#1303` (... add `OWASP_AGENTIC` `ASI01`-`ASI10` Stage 2 ... wire the `#996` approval service into gated paths).\n"
+  },
+  {
+   "id": "b-allow-1329-codespan-range-f1-x1-v1-v2",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "Markdown code-span hyphen ranges F1-X1 and v1-v2 beside approval prose are allowed (#1329)",
+   "text": "Review `pack-implementer-self-check` `F1`-`X1` and `tag` `v1`-`v2` before approval and review.\n"
+  },
+  {
+   "id": "b-deny-1329-codespan-range-beside-paid-flag",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "benign code-span range does not mask a real paid wrapper invocation on the same line (#1329)",
+   "text": "Check `OWASP_AGENTIC` `ASI01`-`ASI10`; {WRAP} ask --paid --model m --prompt-file p.md\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-allow-1329-possessive-with-gemini-path",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "English possessive apostrophe on a prose line naming a gemini branch and file path is not an unbalanced shell quote (#1329)",
+   "text": "Check the agent's branch `fix/1329-geminibrief` and `src/safo/geminibrief.py` changes for safo.\n"
+  },
+  {
+   "id": "b-allow-1329-possessive-safo-geminibrief",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "possessive safo's and ChiefGyk3D's beside geminibrief.py filename stays allowed (#1329)",
+   "text": "Review ChiefGyk3D's `src/safo/geminibrief.py` and safo's guard tests.\n"
+  },
+  {
+   "id": "b-deny-1329-possessive-beside-real-wrapper",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "English possessive apostrophe never masks a real safo gemini wrapper invocation on the same line (#1329)",
+   "text": "Check the agent's command: {WRAP} ask --paid --model m --prompt-file p.md\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1329-possessive-safo-gemini-ask",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "possessive safo's beside bare gemini ask fails closed (#1329)",
+   "text": "safo's gemini ask --model m --prompt-file p.md\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1329-possessive-hyphen-wrapper",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "English possessive apostrophe never masks a hyphenated safo-gemini invocation (#1329)",
+   "text": "Check the agent's safo-gemini ask --model m --prompt-file p.md\n{PUBLIC}\n"
   }
  ]
 }

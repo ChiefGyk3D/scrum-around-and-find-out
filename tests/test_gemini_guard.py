@@ -685,11 +685,13 @@ def test_no_detector_pattern_is_missing_from_the_prefilter() -> None:
         "_BM_ASSIGN_STMT", "_BM_DOTTED_CHAIN", "_BM_CALL_HEAD", "_BM_CALL_TAIL",
         # the here-document destination text rule (#608): a shell command check, not a brief detector
         "_HEREDOC_COMPONENT",
-        # false-positive narrowing helpers (#1010, #1211, #1335): they only relax a verdict the detectors already gave
+        # false-positive narrowing helpers (#1010, #1211, #1329, #1335):
+        # they only relax a verdict the detectors already gave
         "_LITERAL_VALUE", "_PLAIN_REFERENCE", "_LIST_MARKER", "_NAME_WORD", "_PLAIN_OUTER", "_SCRIPT_REFUSED",
         "_WHOLE_REFERENCE", "_DECLARE_OPTION", "_PIECES", "_DECLARE_WORD", "_PLAIN_OPERAND",
         "_NUMBER_OPTION", "_QUOTED_NAME", "_ALIAS_WORD", "_DOT_GEMINI_PATH", "_GEMINI_BARE_WORD",
         "_CO_AUTHORED_BY_GEMINI", "_SAFE_ANSI_WS", "_ARRAY_ASSIGN_HEAD",
+        "_BENIGN_RANGE_SPAN", "_BENIGN_ANCHOR_SPAN",
     }  # fmt: skip
     in_prefilter = {id(p) for _, p in gb.PREFILTER}
     compiled = {n: v for n, v in vars(gb).items() if isinstance(v, re.Pattern)}
