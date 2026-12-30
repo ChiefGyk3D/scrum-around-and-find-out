@@ -645,17 +645,19 @@ class ApprovalReceiptStore:
         if _NONCE_RE.fullmatch(nonce) is None:
             raise ApprovalError("invalid approval nonce")
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
-        fd: int | None = os.open(USED_LOG, flags, 0o600, dir_fd=dir_fd)
+        active_fd = os.open(USED_LOG, flags, 0o600, dir_fd=dir_fd)
+        fd: int | None = active_fd
         try:
-            info = _check_regular_file_fd(fd, "approval replay log", require_0600=True)
+            info = _check_regular_file_fd(active_fd, "approval replay log", require_0600=True)
             if info.st_size + len(nonce) + 1 > USED_LOG_CAP:
                 os.replace(USED_LOG, USED_LOG + ".1", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                os.close(fd)
+                os.close(active_fd)
                 fd = None
-                fd = os.open(USED_LOG, flags | os.O_EXCL, 0o600, dir_fd=dir_fd)
-                _check_regular_file_fd(fd, "approval replay log", require_0600=True)
-            _write_all(fd, (nonce + "\n").encode("ascii"))
-            os.fsync(fd)
+                active_fd = os.open(USED_LOG, flags | os.O_EXCL, 0o600, dir_fd=dir_fd)
+                fd = active_fd
+                _check_regular_file_fd(active_fd, "approval replay log", require_0600=True)
+            _write_all(active_fd, (nonce + "\n").encode("ascii"))
+            os.fsync(active_fd)
             os.fsync(dir_fd)
         finally:
             if fd is not None:
