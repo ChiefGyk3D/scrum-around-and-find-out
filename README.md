@@ -102,6 +102,7 @@ Checked 2026-12-28 against `main` at e37ce4a1.
 | `merge-queue` (sequential multi-PR merge-queue orchestrator checking `MERGEABLE`, `CLEAN`, `CI green`, 0 unresolved threads, and `safo-review-gate`, with optional `--update-behind`, bounded `--wait`, and exact head-pinned owner handoff commands; see [`docs/merge-queue.md`](docs/merge-queue.md)) | Built for #1304; unreleased (after v0.2.0) |
 | `revert-proof` (automated revert-proof verifier that reverts only production files in an isolated throwaway worktree, proves tests fail without the fix, and cleans up unconditionally; see [`docs/revert-proof.md`](docs/revert-proof.md)) | Built for #1304; unreleased (after v0.2.0) |
 | `tools` and `registry` (unified tool-version pins, out-of-band 7-day post-cooldown release cache `safo tools check`, strictly offline advisory `safo tools advisory`, post-upgrade CLI flag contract verifier `safo tools verify`, and 0600 manifest SHA-256 verifier `safo registry verify`; see [`docs/tools.md`](docs/tools.md)) | Built for #1311; unreleased (after v0.2.0) |
+| `budgets` and `context-index` (standalone Tier-0 per-task/swarm budget circuit breakers with atomic 0600 SHA-256 state, streaming stdout/artifact DLP redactor, and read-only SHA-256 shared context index bundles; see [`docs/budgets-dlp-context-index.md`](docs/budgets-dlp-context-index.md)) | Built for #1305; unreleased (after v0.2.0) |
 | Approval broker design for complete-brief gated model approval | Proposed for #993; not implemented |
 
 <!-- status:end -->
