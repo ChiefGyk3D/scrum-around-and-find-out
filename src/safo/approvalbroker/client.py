@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import pwd
 import re
 import socket
 import stat
@@ -19,6 +20,7 @@ from safo import bounded
 from safo.approvalbroker import canonical, transport
 
 DEFAULT_SOCKET = "/run/safo-approval-broker.sock"
+DEFAULT_PEER_USER = "safo-approval-broker"
 DEFAULT_TIMEOUT_SECONDS = 5.0
 MAX_TIMEOUT_SECONDS = 15.0
 MAX_REPLY_BYTES = 4096
@@ -227,6 +229,30 @@ def send_request_on_socket(
     return _parse_reply(b"".join(chunks))
 
 
+def _resolve_peer_uids(
+    expected_uid: int | None,
+    expected_peer_uid: int | None,
+    expected_peer_user: str | None,
+) -> frozenset[int] | None:
+    """Resolve accepted SO_PEERCRED UIDs independently from the root-owned socket path owner.
+
+    In production the systemd socket unit is owned by root (expected_uid=0) while the broker daemon runs
+    unprivileged as DEFAULT_PEER_USER (`safo-approval-broker`). Returns None only when UID checks are disabled.
+    """
+    if expected_peer_uid is not None:
+        return frozenset({expected_peer_uid})
+    if expected_uid is None:
+        return None
+    if expected_uid != 0:
+        return frozenset({expected_uid})
+    if not expected_peer_user:
+        return frozenset()
+    try:
+        return frozenset({pwd.getpwnam(expected_peer_user).pw_uid})
+    except KeyError:
+        return frozenset()
+
+
 def request_approval(
     *,
     model: str,
@@ -239,6 +265,8 @@ def request_approval(
     socket_path: str | Path = DEFAULT_SOCKET,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     expected_uid: int | None = 0,
+    expected_peer_uid: int | None = None,
+    expected_peer_user: str | None = DEFAULT_PEER_USER,
     now: dt.datetime | None = None,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     clock: Callable[[], float] = time.monotonic,
@@ -280,9 +308,10 @@ def request_approval(
             return BrokerDecision(False, "unavailable", "timeout", "connect-timeout")
         sock.settimeout(left)
         sock.connect(verified_path)
-        if expected_uid is not None:
+        allowed_peer_uids = _resolve_peer_uids(expected_uid, expected_peer_uid, expected_peer_user)
+        if allowed_peer_uids is not None:
             _, peer_uid, _ = transport.peer_credentials(sock)
-            if peer_uid != expected_uid:
+            if peer_uid not in allowed_peer_uids:
                 return BrokerDecision(False, "unavailable", "socket-untrusted", "peer-uid-mismatch")
         remaining = end - clock()
         if remaining <= 0:
@@ -297,6 +326,7 @@ def request_approval(
 
 
 __all__ = [
+    "DEFAULT_PEER_USER",
     "DEFAULT_SOCKET",
     "DEFAULT_TIMEOUT_SECONDS",
     "MAX_REPLY_BYTES",

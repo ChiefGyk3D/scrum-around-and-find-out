@@ -1160,3 +1160,190 @@ def test_breaker_reset_refuses_concat_pty_and_agyhook_user_prompt_while_allowing
         "git diff src/safo/denialbreaker.py",
     ):
         guard_mode.refuse_breaker_reset({"tool_name": "Bash", "tool_input": {"command": safe_cmd}})
+
+
+def test_copilot_trip_fail_closed_fifo_race_does_not_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+    import time
+
+    folder = tmp_path / "db-fifo"
+    folder.mkdir(mode=0o700)
+    sid = "sess-fifo-race"
+    trip_path = folder / (hashlib.sha256(sid.encode()).hexdigest()[:32] + ".trip")
+    os.mkfifo(trip_path, 0o600)
+
+    # Simulate a FIFO racing in between the initial lstat and os.open (first lstat raises FileNotFoundError).
+    real_lstat = os.lstat
+    calls = 0
+
+    def racing_lstat(path: object, *, dir_fd: int | None = None) -> os.stat_result:
+        nonlocal calls
+        if dir_fd is not None and str(path).endswith(".trip"):
+            calls += 1
+            if calls == 1:
+                raise FileNotFoundError(path)
+        return real_lstat(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "lstat", racing_lstat)
+    started = time.monotonic()
+    ok = denialbreaker.trip_fail_closed(folder, sid)
+    elapsed = time.monotonic() - started
+    assert ok is True
+    assert elapsed < 0.5
+
+
+def test_copilot_approve_doctor_and_downgrade_honor_broker_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    import datetime as dt
+
+    from safo.errors import ConfigError
+    from safo.modes import approve as approve_mode
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    agents = agents_file(tmp_path / "agents.yaml")
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("broker", frozenset({"opus"})))
+    monkeypatch.setattr(safo_hooks, "enrolled_key_count", lambda: 0)
+
+    # safo approve doctor recognizes broker floor as valid (not invalid).
+    out = io.StringIO()
+    ctx = LocalContext(out, {"HOME": str(home), "PATH": ""}, dt.datetime(2026, 12, 29, 12, 0, 0, tzinfo=dt.UTC))
+    doctor_args = argparse.Namespace(agents=str(agents), agents_local="", settings="")
+    approve_mode._doctor(ctx, doctor_args)
+    rendered = out.getvalue()
+    assert "policy: valid" in rendered
+    assert "broker policy floor is set and honored" in rendered
+    assert "policy: invalid" not in rendered
+
+    # safo approve policy --floor key refuses to downgrade a broker floor.
+    policy_args = argparse.Namespace(
+        challenge="policy",
+        floor="key",
+        key_command="",
+        key_label="",
+        print_script=False,
+        check=False,
+        i_understand_lockout=False,
+    )
+    monkeypatch.setattr(approve_mode, "_floor_problem", lambda _target: None)
+    with pytest.raises(ConfigError, match="broker policy floor cannot be downgraded"):
+        approve_mode.run(ctx, policy_args)
+
+    # safo approve method refuses downgrading broker floor to token or key.
+    for target_method in ("token", "key"):
+        method_args = argparse.Namespace(
+            agents=str(agents),
+            agents_local="",
+            label=target_method,
+            file="",
+            check=True,
+            accept_weaker=False,
+        )
+        with pytest.raises(ConfigError, match="broker policy floor cannot be overridden"):
+            approve_mode._method(ctx, method_args)
+
+
+def test_copilot_enforce_allow_record_failure_fails_closed_in_agyhook_and_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as dt
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    agents = agents_file(tmp_path / "agents.yaml")
+    set_mode(home, "block")
+
+    # 1. safo-agy-hook: failed allow record in enforce mode turns allow into deny and latches .trip.
+    bin_dir = ROOT / ".tmp-1303-agy-allow-fail"
+    bin_dir.mkdir(mode=0o700, exist_ok=True)
+    try:
+        allow_stub = _make_stub_guard(bin_dir, "safo-clone-guard", "allow")
+        sid_agy = "44444444-4444-4444-8444-444444444444"
+        payload = json.dumps(
+            {
+                "conversationId": sid_agy,
+                "rootConversationId": sid_agy,
+                "cwd": "/workspace/demo",
+                "hookEventName": "PreToolUse",
+                "modelName": "gemini-4-hydrogen-low",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+            }
+        )
+        monkeypatch.setattr(denialbreaker, "record", lambda *a, **kw: "state-unavailable")
+        out_agy = io.StringIO()
+        env_agy = {
+            **os.environ,
+            "HOME": str(home),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "SAFO_DENIAL_BREAKER": "enforce",
+        }
+        rc = agyhook.main(
+            ["--event", "pre-tool", "--silent-allow", "--", str(allow_stub)],
+            stdin=io.StringIO(payload),
+            stdout=out_agy,
+            stderr=io.StringIO(),
+            env=env_agy,
+        )
+        assert rc == 0
+        parsed_agy = json.loads(out_agy.getvalue())
+        assert parsed_agy["decision"] == "deny"
+        assert "failed to persist allow state in enforce mode" in parsed_agy["reason"]
+        db_folder = denialbreaker.state_folder(env_agy)
+        assert db_folder is not None
+        assert denialbreaker.check(db_folder, sid_agy, denialbreaker.Config(mode="enforce"), now=1000.0).refuse
+    finally:
+        for item in bin_dir.glob("*"):
+            item.unlink(missing_ok=True)
+        bin_dir.rmdir()
+
+    # 2. safo-guard Bash allow path: failed allow record in enforce mode emits deny and latches .trip.
+    sid_bash = "sess-bash-allow-fail"
+    bash_ev = json.dumps(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": sid_bash,
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hi"},
+        }
+    )
+    code_b, out_b, _ = _run_guard(home, agents, bash_ev, env={"SAFO_DENIAL_BREAKER": "enforce"})
+    assert code_b == 0
+    parsed_b = json.loads(out_b)
+    assert parsed_b["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "failed to persist allow state in enforce mode" in parsed_b["hookSpecificOutput"]["permissionDecisionReason"]
+    db_folder_b = denialbreaker.state_folder({"HOME": str(home)})
+    assert db_folder_b is not None
+    assert denialbreaker.check(db_folder_b, sid_bash, denialbreaker.Config(mode="enforce"), now=1000.0).refuse
+
+    # 3. safo-guard Agent allow path (emit_then_persist): failed allow record in enforce mode emits deny + latches.
+    env_g = {"HOME": str(home), "PATH": "", "SAFO_DENIAL_BREAKER": "enforce"}
+    out_allow = io.StringIO()
+    ctx_allow = LocalContext(out_allow, env_g, dt.datetime(2026, 12, 29, 12, 0, 0, tzinfo=dt.UTC))
+    run_allow = guard_mode.Run(breaker_session="sess-agent-allow-fail")
+    allow_rec = safo_hooks.log_record("2026-12-29T12:00:00", "allow", "block", None, False, "healthy", "")
+    guard_mode.emit_then_persist(ctx_allow, run_allow, None, guardlog.state_dir(env_g), allow_rec)
+    parsed_a = json.loads(out_allow.getvalue())
+    assert parsed_a["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "failed to persist allow state in enforce mode" in parsed_a["hookSpecificOutput"]["permissionDecisionReason"]
+    assert denialbreaker.check(
+        db_folder_b, "sess-agent-allow-fail", denialbreaker.Config(mode="enforce"), now=1000.0
+    ).refuse
+
+    # 4. safo-guard deny path when both record() and trip_fail_closed() fail appends visible diagnostic note.
+    monkeypatch.setattr(denialbreaker, "trip_fail_closed", lambda *a, **kw: False)
+    out_deny = io.StringIO()
+    ctx_deny = LocalContext(out_deny, env_g, dt.datetime(2026, 12, 29, 12, 0, 0, tzinfo=dt.UTC))
+    run_deny = guard_mode.Run(breaker_session="sess-deny-unpersisted")
+    deny_rec = safo_hooks.log_record("2026-12-29T12:00:00", "deny", "block", None, False, "healthy", "")
+    deny_data = {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "rule no-issue",
+        }
+    }
+    guard_mode.emit_then_persist(ctx_deny, run_deny, deny_data, guardlog.state_dir(env_g), deny_rec)
+    parsed_d = json.loads(out_deny.getvalue())
+    assert "fail-closed trip could not be persisted" in parsed_d["hookSpecificOutput"]["permissionDecisionReason"]

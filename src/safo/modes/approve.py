@@ -1297,12 +1297,14 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
     floor, _ = hooks.approval_policy()
     report(
         "FAIL" if floor == "invalid" else "OK",
-        f"policy: {'absent' if floor == 'none' else 'valid' if floor == 'key' else 'invalid'}",
+        f"policy: {'absent' if floor == 'none' else 'valid' if floor in ('key', 'broker') else 'invalid'}",
     )
     if floor == "none" and count and count > 0:
         report("WARN", NO_FLOOR_NOTE + "; run safo approve policy --floor key")
     elif floor == "key":
         report("OK", "key policy floor is set and honored")
+    elif floor == "broker":
+        report("OK", "broker policy floor is set and honored")
     guide = Path(__file__).resolve().parents[3] / "docs" / "key-approval-recovery.md"
     report(
         "OK" if guide.is_file() else "WARN",
@@ -1726,8 +1728,10 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
     floor, _ = hooks.approval_policy()
     if floor == "invalid":
         raise ConfigError("policy unavailable; see docs/key-approval-recovery.md")
-    if value == "token" and floor == "key":
-        raise ConfigError("key policy floor cannot be overridden; see docs/key-approval-recovery.md")
+    if value == "token" and floor in ("key", "broker"):
+        raise ConfigError(f"{floor} policy floor cannot be overridden; see docs/key-approval-recovery.md")
+    if value == "key" and floor == "broker":
+        raise ConfigError("broker policy floor cannot be overridden; see docs/key-approval-recovery.md")
     shown_target = str(target).replace(str(ctx.home) + "/", "~/")
     ctx.say(f"file: {shown_target}; old value: {config.approval_method or 'default'}; new value: {value}")
     if args.check:
@@ -1969,6 +1973,8 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         floor, models = hooks.approval_policy()
         if floor == "invalid":
             raise ConfigError("invalid approval policy")
+        if floor == "broker" and not args.print_script:
+            raise ConfigError("broker policy floor cannot be downgraded via --floor key")
         if floor == "key" and not args.print_script:
             ctx.say("key policy floor is already set; no change")
             return 0

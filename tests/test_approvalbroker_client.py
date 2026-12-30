@@ -275,3 +275,123 @@ def test_send_request_on_socket_rejects_trailing_bytes_across_split_chunks() -> 
     assert not decision.approved
     assert decision.status == "unavailable"
     assert decision.code == "bad-reply"
+
+
+def test_request_approval_separates_root_socket_owner_from_broker_service_peer_uid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pwd
+    from types import SimpleNamespace
+
+    from safo.approvalbroker import transport
+
+    sock_path = tmp_path / "broker.sock"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(str(sock_path))
+        srv.listen(4)
+    except OSError:
+        srv.close()
+        pytest.skip("AF_UNIX bind unavailable")
+
+    def serve_once() -> None:
+        conn, _ = srv.accept()
+        try:
+            header = conn.recv(4)
+            if len(header) == 4:
+                length = struct.unpack(">I", header)[0]
+                remaining = length
+                while remaining > 0:
+                    chunk = conn.recv(remaining)
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                conn.sendall(b'{"code":"ok","status":"approved"}\n')
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(client, "_verify_socket_path", lambda path, *, expected_uid=0: str(sock_path))
+
+    # Production systemd unit: socket owned by root (expected_uid=0), broker daemon runs as safo-approval-broker (987).
+    monkeypatch.setattr(
+        pwd,
+        "getpwnam",
+        lambda name: (
+            SimpleNamespace(pw_uid=987) if name == client.DEFAULT_PEER_USER else (_ for _ in ()).throw(KeyError(name))
+        ),
+    )
+    monkeypatch.setattr(transport, "peer_credentials", lambda _sock: (1234, 987, 987))
+    t = threading.Thread(target=serve_once)
+    t.start()
+    try:
+        dec_ok = client.request_approval(
+            model="opus",
+            route="model-dispatch",
+            prompt="check peer uid",
+            client="claude-code",
+            socket_path=sock_path,
+            expected_uid=0,
+            now=FIXED_NOW,
+        )
+    finally:
+        t.join(2.0)
+    assert dec_ok.approved is True and dec_ok.code == "ok"
+
+    # Mismatched peer UID (e.g. UID 0 instead of broker service UID 987) is refused fail-closed.
+    monkeypatch.setattr(transport, "peer_credentials", lambda _sock: (1234, 0, 0))
+    t2 = threading.Thread(target=serve_once)
+    t2.start()
+    try:
+        dec_bad = client.request_approval(
+            model="opus",
+            route="model-dispatch",
+            prompt="check peer uid mismatch",
+            client="claude-code",
+            socket_path=sock_path,
+            expected_uid=0,
+            now=FIXED_NOW,
+        )
+    finally:
+        t2.join(2.0)
+    assert not dec_bad.approved and dec_bad.diagnostic == "peer-uid-mismatch"
+
+    # Absent broker user fails closed with peer-uid-mismatch.
+    def _missing_user(name: str) -> object:
+        raise KeyError(name)
+
+    monkeypatch.setattr(pwd, "getpwnam", _missing_user)
+    t3 = threading.Thread(target=serve_once)
+    t3.start()
+    try:
+        dec_missing = client.request_approval(
+            model="opus",
+            route="model-dispatch",
+            prompt="check missing user",
+            client="claude-code",
+            socket_path=sock_path,
+            expected_uid=0,
+            now=FIXED_NOW,
+        )
+    finally:
+        t3.join(2.0)
+    assert not dec_missing.approved and dec_missing.diagnostic == "peer-uid-mismatch"
+
+    # Explicit expected_peer_uid overrides username lookup.
+    monkeypatch.setattr(transport, "peer_credentials", lambda _sock: (1234, 4242, 4242))
+    t4 = threading.Thread(target=serve_once)
+    t4.start()
+    try:
+        dec_explicit = client.request_approval(
+            model="opus",
+            route="model-dispatch",
+            prompt="check explicit peer uid",
+            client="claude-code",
+            socket_path=sock_path,
+            expected_uid=0,
+            expected_peer_uid=4242,
+            now=FIXED_NOW,
+        )
+    finally:
+        t4.join(2.0)
+        srv.close()
+    assert dec_explicit.approved is True and dec_explicit.code == "ok"

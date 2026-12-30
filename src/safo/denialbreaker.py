@@ -16,6 +16,7 @@ owner's work. Neither is ever silent: both come back as `Verdict.diagnostic`.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -358,11 +359,23 @@ def trip_fail_closed(folder: Path, session: str) -> bool:
                     return True
                 if _tripped_count(folder) >= MAX_TRIPPED:
                     return False  # preserve MAX_TRIPPED disk cap
+                flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
                 try:
-                    fd = os.open(name, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+                    fd = os.open(name, flags, 0o600, dir_fd=dfd)
+                except FileExistsError:
+                    try:
+                        raced = os.lstat(name, dir_fd=dfd)
+                    except OSError:
+                        return False
+                    if not stat.S_ISREG(raced.st_mode):
+                        return True  # FIFO/symlink/dir raced in -> check() fails closed as state-corrupt
+                    if raced.st_uid != os.geteuid() or raced.st_nlink != 1 or raced.st_mode & 0o022:
+                        return False
+                    os.fsync(dfd)
+                    return True
                 except OSError as exc:
-                    # ELOOP: symlink raced in -> check() fails closed as corrupt.
-                    return getattr(exc, "errno", None) == 40
+                    # ELOOP/ENXIO: symlink or FIFO raced in -> check() fails closed as state-corrupt.
+                    return getattr(exc, "errno", None) in (errno.ELOOP, errno.ENXIO)
                 try:
                     info = os.fstat(fd)
                     if (

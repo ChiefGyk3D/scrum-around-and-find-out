@@ -642,7 +642,12 @@ def diagnostic(
 
 
 def _record_denial_breaker_bounded(ctx: LocalContext, run: Run, decision: str, *, before_emit: bool = False) -> bool:
-    """Persist one denialbreaker outcome under a tight bound. Returns True only when recorded with diag == ''."""
+    """Persist one denialbreaker outcome under a tight bound.
+
+    Returns True when recorded with diag == '', or (for enforce-mode deny only) when the fail-closed `.trip` latch
+    is confirmed on disk. For enforce-mode allow/warn failures, still latches `.trip` fail-closed and returns False
+    so the caller refuses the current call instead of allowing with stale breaker state.
+    """
     if not run.breaker_session or run.breaker_own or decision not in denialbreaker.DECISIONS:
         return False
     db_folder = denialbreaker.state_folder(ctx.env)
@@ -654,39 +659,47 @@ def _record_denial_breaker_bounded(ctx: LocalContext, run: Run, decision: str, *
     def write() -> str:
         return denialbreaker.record(db_folder, run.breaker_session, decision, db_cfg, now_ts, own=False)
 
+    def latch() -> bool:
+        trip_done, trip_ok = run_bounded(
+            lambda: denialbreaker.trip_fail_closed(db_folder, run.breaker_session),
+            min(denialbreaker.LOCK_SECONDS, 0.25),
+            run,
+            overrun=False,
+        )
+        return bool(trip_done and trip_ok)
+
     if before_emit:
         budget = min(io_budget(run), denialbreaker.LOCK_SECONDS)
         if budget <= 0:
-            if decision == "deny" and db_cfg.mode == "enforce":
+            if db_cfg.mode == "enforce" and decision in ("deny", "allow", "warn"):
                 with contextlib.suppress(Exception):
-                    trip_done, trip_ok = run_bounded(
-                        lambda: denialbreaker.trip_fail_closed(db_folder, run.breaker_session),
-                        min(denialbreaker.LOCK_SECONDS, 0.25),
-                        run,
-                        overrun=False,
-                    )
-                    return bool(trip_done and trip_ok)
+                    latched = latch()
+                    return latched if decision == "deny" else False
             return False
         with contextlib.suppress(Exception):
             # overrun=True ensures a timed-out pre-emit worker suppresses post-emit after() (no duplicate write race).
             done, diag = run_bounded(write, budget, run, overrun=True)
             if done and diag == "":
                 return True
-            if decision == "deny" and db_cfg.mode == "enforce" and diag not in ("state-corrupt", "session-invalid"):
-                trip_done, trip_ok = run_bounded(
-                    lambda: denialbreaker.trip_fail_closed(db_folder, run.breaker_session),
-                    min(denialbreaker.LOCK_SECONDS, 0.25),
-                    run,
-                    overrun=False,
-                )
-                return bool(trip_done and trip_ok)
+            if (
+                db_cfg.mode == "enforce"
+                and decision in ("deny", "allow", "warn")
+                and diag not in ("state-corrupt", "session-invalid")
+            ):
+                latched = latch()
+                return latched if decision == "deny" else False
         return False
     with contextlib.suppress(Exception):
         diag = write()
         if diag == "":
             return True
-        if decision == "deny" and db_cfg.mode == "enforce" and diag not in ("state-corrupt", "session-invalid"):
-            return denialbreaker.trip_fail_closed(db_folder, run.breaker_session)
+        if (
+            db_cfg.mode == "enforce"
+            and decision in ("deny", "allow", "warn")
+            and diag not in ("state-corrupt", "session-invalid")
+        ):
+            latched = denialbreaker.trip_fail_closed(db_folder, run.breaker_session)
+            return latched if decision == "deny" else False
     return False
 
 
@@ -714,10 +727,42 @@ def emit_then_persist(
       setting and never past `run.hard`. A failed or skipped append leaves a marker that the next guard run reports; it
       can never change or follow the line already written."""
     decision_val = record.get("decision")
-    pre_recorded_deny = False
-    if decision_val == "deny" and run.breaker_session and not run.breaker_own and not run.overran:
-        # Persist denials before emitting stdout so a rapid next tool call cannot race ahead of the trip state.
-        pre_recorded_deny = _record_denial_breaker_bounded(ctx, run, "deny", before_emit=True)
+    pre_recorded_breaker = False
+    if (
+        isinstance(decision_val, str)
+        and decision_val in denialbreaker.DECISIONS
+        and run.breaker_session
+        and not run.breaker_own
+        and not run.overran
+    ):
+        db_cfg_pre = denialbreaker.parse_config(ctx.env)
+        if decision_val == "deny":
+            # Persist denials before emitting stdout so a rapid next tool call cannot race ahead of the trip state.
+            pre_recorded_breaker = _record_denial_breaker_bounded(ctx, run, "deny", before_emit=True)
+            if (
+                not pre_recorded_breaker
+                and db_cfg_pre.mode == "enforce"
+                and isinstance(data, dict)
+                and isinstance(data.get("hookSpecificOutput"), dict)
+                and data["hookSpecificOutput"].get("permissionDecision") == "deny"
+            ):
+                note_msg = (
+                    "Denial circuit breaker: failed to persist denial in enforce mode; "
+                    "fail-closed trip could not be persisted."
+                )
+                prev_reason = str(data["hookSpecificOutput"].get("permissionDecisionReason", "")).strip()
+                data["hookSpecificOutput"]["permissionDecisionReason"] = (
+                    f"{prev_reason} {note_msg}" if prev_reason else note_msg
+                )
+        elif decision_val in ("allow", "warn") and db_cfg_pre.mode == "enforce":
+            pre_recorded_breaker = _record_denial_breaker_bounded(ctx, run, decision_val, before_emit=True)
+            if not pre_recorded_breaker:
+                _emit_breaker_denial(
+                    ctx,
+                    run,
+                    f"Denial circuit breaker: failed to persist {decision_val} state in enforce mode; call refused.",
+                )
+                return
     if data is not None and not emit(ctx, run, data):
         return
     if run.overran:  # a worker was left running: no more work; the entry ends the process right away
@@ -753,7 +798,7 @@ def emit_then_persist(
                     if run.breaker_soak:
                         denialbreaker.log_soak(db_folder, run.breaker_session, "would-trip", db_cfg, now_ts)
                     if (
-                        not pre_recorded_deny
+                        not pre_recorded_breaker
                         and isinstance(decision_val, str)
                         and decision_val in denialbreaker.DECISIONS
                     ):
@@ -2095,18 +2140,25 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             raise
         lead_wait(ctx, args, payload, deadline, run)
         if not run.attempted:
+            if run.breaker_session and not run.breaker_own and not run.overran:
+                db_cfg = denialbreaker.parse_config(ctx.env)
+                recorded = _record_denial_breaker_bounded(ctx, run, "allow", before_emit=True)
+                if db_cfg.mode == "enforce" and not recorded:
+                    _emit_breaker_denial(
+                        ctx,
+                        run,
+                        "Denial circuit breaker: failed to persist allow state in enforce mode; call refused.",
+                    )
+                    return
+                with contextlib.suppress(Exception):
+                    db_folder = denialbreaker.state_folder(ctx.env)
+                    if db_folder is not None and run.breaker_soak:
+                        denialbreaker.log_soak(
+                            db_folder, run.breaker_session, "would-trip", db_cfg, ctx.now.timestamp()
+                        )
             run.outage_note = quiet_outage_reminder(ctx, args, payload, deadline, run)
             if run.outage_note or run.breaker_note:
                 emit(ctx, run, {"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
-            if run.breaker_session and not run.breaker_own and not run.overran:
-                with contextlib.suppress(Exception):
-                    db_folder = denialbreaker.state_folder(ctx.env)
-                    if db_folder is not None:
-                        db_cfg = denialbreaker.parse_config(ctx.env)
-                        now_ts = ctx.now.timestamp()
-                        if run.breaker_soak:
-                            denialbreaker.log_soak(db_folder, run.breaker_session, "would-trip", db_cfg, now_ts)
-                        _record_denial_breaker_bounded(ctx, run, "allow", before_emit=True)
         return
     client = payload_client(payload, getattr(args, "host_client", None))
     if client == dispatch_hooks.ANTIGRAVITY_CLIENT and payload["tool_name"] == "SwarmModel":
@@ -2125,7 +2177,13 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
                 _record_denial_breaker_bounded(ctx, run, "deny", before_emit=True)
             emit(ctx, run, json.loads(guard_output("deny", denial)))
         elif not run.overran:
-            _record_denial_breaker_bounded(ctx, run, "allow", before_emit=True)
+            recorded = _record_denial_breaker_bounded(ctx, run, "allow", before_emit=True)
+            if run.breaker_session and denialbreaker.parse_config(ctx.env).mode == "enforce" and not recorded:
+                _emit_breaker_denial(
+                    ctx,
+                    run,
+                    "Denial circuit breaker: failed to persist allow state in enforce mode; call refused.",
+                )
         return
     if payload.get("tool_name") not in AGENT_TOOLS:
         return

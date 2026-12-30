@@ -1607,12 +1607,26 @@ def main(
                                 f"{existing_reason} {note}" if existing_reason else note
                             )
                     elif response.get("decision") == "allow":
-                        _run_bounded_db(
+                        rec_done, rec_diag = _run_bounded_db(
                             lambda: denialbreaker.record(
                                 rec_folder, rec_session, "allow", rec_cfg, now=time.time(), own=False
                             ),
                             _db_budget(deadline),
                         )
+                        if rec_cfg.mode == "enforce" and (not rec_done or rec_diag != ""):
+                            fail_diag = rec_diag if rec_done and rec_diag else "record-timeout"
+                            if fail_diag not in ("state-corrupt", "session-invalid"):
+                                _run_bounded_db(
+                                    lambda: denialbreaker.trip_fail_closed(rec_folder, rec_session),
+                                    min(denialbreaker.LOCK_SECONDS, 0.25),
+                                )
+                            response = {
+                                "decision": "deny",
+                                "reason": sanitize_reason(
+                                    "Denial circuit breaker: failed to persist allow state in enforce mode "
+                                    f"({fail_diag}); call refused."
+                                ),
+                            }
             elif event == "session-start":
                 response = translate_session_start_result(result)
             else:
