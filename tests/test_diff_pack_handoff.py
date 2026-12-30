@@ -570,6 +570,22 @@ def test_daybreak_r1_01_git_binary_patch_rejects_hidden_hunks_and_malformed_line
     with pytest.raises(diff_pack.DiffPackError, match="missing literal/delta payload"):
         diff_pack.pack_diff(empty_bin)
 
+    # Non-zero literal chunk with zero base85 payload lines MUST fail closed (R2-01).
+    truncated_chunk = "diff --git a/assets/blob.bin b/assets/blob.bin\nGIT binary patch\nliteral 4\n"
+    with pytest.raises(diff_pack.DiffPackError, match="missing literal/delta payload"):
+        diff_pack.pack_diff(truncated_chunk)
+
+    # Non-zero chunk followed directly by another chunk without base85 data fails closed (R2-01).
+    empty_first_chunk = (
+        "diff --git a/assets/blob.bin b/assets/blob.bin\nGIT binary patch\nliteral 4\nliteral 4\nLcmZQz0000100000\n"
+    )
+    with pytest.raises(diff_pack.DiffPackError, match="missing base85 payload"):
+        diff_pack.pack_diff(empty_first_chunk)
+
+    # Zero-byte literal 0 with no base85 lines remains valid.
+    zero_bin = "diff --git a/assets/empty.bin b/assets/empty.bin\nGIT binary patch\nliteral 0\n"
+    assert diff_pack.pack_diff(zero_bin, token_budget=4000)["files"][0]["metadata"] == ["GIT binary patch"]
+
 
 def test_daybreak_r1_03_unpaired_or_duplicate_metadata_headers_fail_closed() -> None:
     unpaired_rename = "diff --git a/src/safo/a.py b/src/safo/b.py\nrename from src/safo/a.py\n"

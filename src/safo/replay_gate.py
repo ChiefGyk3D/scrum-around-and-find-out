@@ -34,6 +34,9 @@ from safo.trace import format_json_payload, open_safe_regular
 REPLAY_REPORT_FORMAT = "safo-replay-report-1"
 SURFACES: tuple[str, ...] = ("rmguard", "briefscan", "instrscan", "dispatch")
 VERDICTS: tuple[str, ...] = ("allow", "warn", "deny")
+OUTCOME_STATUSES: frozenset[str] = frozenset(
+    {"pass", "false_positive", "false_negative", "rule_drift", "skipped_omitted"}
+)
 
 MAX_CORPUS_BYTES = 8 * 1024 * 1024
 MAX_RECORDS = 5_000
@@ -705,7 +708,7 @@ def _extract_outcome_map(doc: Mapping[str, Any], label: str) -> dict[str, dict[s
             not isinstance(oid, str)
             or not oid
             or not isinstance(status, str)
-            or not status
+            or status not in OUTCOME_STATUSES
             or not isinstance(surface, str)
             or surface not in SURFACES
             or not isinstance(expected_verdict, str)
@@ -761,9 +764,7 @@ def compare_replay_reports(baseline: Mapping[str, Any], candidate: Mapping[str, 
     mutated_cases = sorted(
         k
         for k, bv in b_map.items()
-        if bv["status"] != "skipped_omitted"
-        and k in c_map
-        and c_map[k]["status"] != "skipped_omitted"
+        if k in c_map
         and (
             bv["surface"] != c_map[k]["surface"]
             or bv["expected_verdict"] != c_map[k]["expected_verdict"]

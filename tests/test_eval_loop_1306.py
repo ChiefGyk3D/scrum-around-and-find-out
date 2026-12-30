@@ -1002,3 +1002,51 @@ def test_daybreak_r1_02_replay_baseline_detects_mutated_fixture_substitution(tmp
     assert reloaded["gate_passed"] is False
     assert reloaded["baseline_delta"]["mutated_cases"] == ["sec-deny-1"]
     assert any("mutated_cases=1" in r for r in reloaded["gate_reasons"])
+
+
+def test_daybreak_r2_02_and_r2_03_rejects_bogus_status_and_mutated_skipped_omitted() -> None:
+    # R2-03: unknown outcome status fails closed in compare_replay_reports.
+    fx = [
+        replay_gate.ReplayFixture(
+            record_id="c-1", surface="rmguard", expected_verdict="allow", expected_rules=(), text="ls -la"
+        )
+    ]
+    base_rep = replay_gate.run_replay(fx, now=FIXED_NOW)
+    bogus_rep = json.loads(json.dumps(base_rep))
+    bogus_rep["outcomes"][0]["status"] = "bogus"
+    with pytest.raises(replay_gate.ReplayGateError, match="outcome missing valid"):
+        replay_gate.compare_replay_reports(base_rep, bogus_rep)
+
+    # R2-02: skipped_omitted -> skipped_omitted mutation (surface, expected_verdict, or fixture_sha256)
+    # MUST be detected in mutated_cases with regressed=True.
+    skip_base = replay_gate.run_replay(
+        [
+            replay_gate.ReplayFixture(
+                record_id="om-1",
+                surface="rmguard",
+                expected_verdict="deny",
+                expected_rules=(),
+                text="",
+                text_omitted="oversize",
+            )
+        ],
+        min_cases=1,
+        now=FIXED_NOW,
+    )
+    skip_mutated = replay_gate.run_replay(
+        [
+            replay_gate.ReplayFixture(
+                record_id="om-1",
+                surface="rmguard",
+                expected_verdict="allow",
+                expected_rules=(),
+                text="",
+                text_omitted="oversize",
+            )
+        ],
+        min_cases=1,
+        now=FIXED_NOW,
+    )
+    delta = replay_gate.compare_replay_reports(skip_base, skip_mutated)
+    assert delta["mutated_cases"] == ["om-1"]
+    assert delta["regressed"] is True

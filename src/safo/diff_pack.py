@@ -62,7 +62,7 @@ _SYMBOL_TOKEN_RE = re.compile(
 _TOKEN_PIECE_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
 _MODE_HEADER_RE = re.compile(r"^(old|new|new file|deleted file) mode [0-7]{6}$")
 _SIMILARITY_HEADER_RE = re.compile(r"^(similarity|dissimilarity) index \d{1,3}%$")
-_GIT_BINARY_CHUNK_RE = re.compile(r"^(?:literal|delta) \d{1,12}$")
+_GIT_BINARY_CHUNK_RE = re.compile(r"^(?:literal|delta) (\d{1,12})$")
 _GIT_BASE85_CHARS = frozenset("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~")
 
 
@@ -395,17 +395,24 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
         is_binary_section = False
         in_git_binary_patch = False
         saw_binary_chunk_header = False
+        active_binary_chunk_needs_data = False
         seen_meta_kinds: set[str] = set()
         metadata_lines: list[str] = []
 
         for ln in body_lines:
             if in_git_binary_patch:
                 if ln == "":
+                    if active_binary_chunk_needs_data:
+                        raise DiffPackError(f"'GIT binary patch' chunk in {path!r} missing base85 payload")
                     continue
-                if _GIT_BINARY_CHUNK_RE.fullmatch(ln):
+                if (chunk_m := _GIT_BINARY_CHUNK_RE.fullmatch(ln)) is not None:
+                    if active_binary_chunk_needs_data:
+                        raise DiffPackError(f"'GIT binary patch' chunk in {path!r} missing base85 payload")
                     saw_binary_chunk_header = True
+                    active_binary_chunk_needs_data = int(chunk_m.group(1)) > 0
                     continue
                 if saw_binary_chunk_header and _is_valid_git_base85_line(ln):
+                    active_binary_chunk_needs_data = False
                     continue
                 raise DiffPackError(f"malformed line inside 'GIT binary patch' section in {path!r}")
             if ln.startswith("@@"):
@@ -491,7 +498,7 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
             if total_hunks > MAX_DIFF_HUNKS:
                 raise DiffPackError(f"diff exceeds maximum hunk count ({MAX_DIFF_HUNKS})")
             hunks.append(_build_hunk(cur_meta, cur_header, hunk_lines, path))
-        if in_git_binary_patch and not saw_binary_chunk_header:
+        if in_git_binary_patch and (not saw_binary_chunk_header or active_binary_chunk_needs_data):
             raise DiffPackError(f"'GIT binary patch' section in {path!r} missing literal/delta payload")
         if ("rename from" in seen_meta_kinds) != ("rename to" in seen_meta_kinds):
             raise DiffPackError(f"unpaired rename metadata headers in {path!r}")
