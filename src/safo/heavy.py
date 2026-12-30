@@ -23,6 +23,7 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import math
 import os
 import re
@@ -172,6 +173,8 @@ class CheckoutPyproject:
     has_build_system: bool
     has_setup_file: bool
     required_tools: tuple[str, ...] = ()
+    setup_files: tuple[str, ...] = ()
+    pyproject_sha256: str = ""
 
 
 def limit_problem(limits: Limits) -> tuple[str, str] | None:
@@ -482,7 +485,7 @@ class RaRemoteAdapter(Adapter):
             argv += ["--wait", str(limits.wait_seconds)]
         if limits.no_deps:
             argv.append("--no-deps")
-        if limits.no_editable:
+        elif limits.no_editable:
             argv.append("--no-editable")
         for rel in job.fetch:
             argv += ["--fetch", rel]
@@ -869,7 +872,7 @@ def _is_unsupported_probe_output(out_text: str, err_text: str) -> bool:
 
 def _is_unsupported_option_output(lines: Sequence[str], flag: str) -> bool:
     """True only when `lines` (ignoring up to 2 harmless per-user fallback warnings) indicate `ra-remote`
-    rejected `flag` as an unknown/unrecognized/invalid option."""
+    rejected `flag` as an unknown/unrecognized/invalid option, including wrapped multiline argparse usage."""
     escaped = re.escape(flag)
     opt_re = re.compile(
         rf"^(?:ra-remote:\s*)?(?:unknown|unrecognized|invalid)\s+option:?\s+['\"]?{escaped}['\"]?$",
@@ -879,17 +882,17 @@ def _is_unsupported_option_output(lines: Sequence[str], flag: str) -> bool:
         rf"^(?:[A-Za-z0-9._-]+:\s*)?error:\s+unrecognized arguments:\s+{escaped}$",
         re.IGNORECASE,
     )
-    cleaned = [ln.strip() for ln in lines if ln.strip()]
-    if not cleaned:
+    non_empty = [ln.rstrip("\r\n") for ln in lines if ln.strip()]
+    if not non_empty:
         return False
     idx = 0
-    while idx < len(cleaned) and idx < 2 and _PROBE_WARNING_LINE.fullmatch(cleaned[idx]):
+    while idx < len(non_empty) and idx < 2 and _PROBE_WARNING_LINE.fullmatch(non_empty[idx].strip()):
         idx += 1
-    rest = cleaned[idx:]
+    rest = non_empty[idx:]
     if len(rest) == 1:
-        return bool(opt_re.fullmatch(rest[0]))
-    if len(rest) == 2:
-        return bool(_PROBE_USAGE_LINE.match(rest[0]) and argparse_re.fullmatch(rest[1]))
+        return bool(opt_re.fullmatch(rest[0].strip()))
+    if 2 <= len(rest) <= 21 and _PROBE_USAGE_LINE.match(rest[0].strip()) and argparse_re.fullmatch(rest[-1].strip()):
+        return all(line[:1] in (" ", "\t") and not _PROBE_USAGE_LINE.match(line.strip()) for line in rest[1:-1])
     return False
 
 
@@ -920,7 +923,7 @@ def _inspect_checkout_pyproject(checkout: Path) -> CheckoutPyproject:
     except OSError:
         refuse("checkout directory could not be opened safely for packaging inspection")
     raw: bytes | None = None
-    has_setup_file = False
+    found_setup: list[str] = []
     try:
         for setup_name in ("setup.py", "setup.cfg"):
             try:
@@ -931,11 +934,15 @@ def _inspect_checkout_pyproject(checkout: Path) -> CheckoutPyproject:
                 refuse(f"{setup_name} in checkout cannot be inspected safely")
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 refuse(f"{setup_name} in checkout is a symlink or not a regular file")
-            has_setup_file = True
+            found_setup.append(setup_name)
+        setup_files = tuple(found_setup)
+        has_setup_file = bool(setup_files)
         try:
             py_fd = os.open("pyproject.toml", file_flags, dir_fd=dir_fd)
         except FileNotFoundError:
-            return CheckoutPyproject(present=False, has_build_system=False, has_setup_file=has_setup_file)
+            return CheckoutPyproject(
+                present=False, has_build_system=False, has_setup_file=has_setup_file, setup_files=setup_files
+            )
         except OSError:
             refuse("pyproject.toml in checkout is a symlink or cannot be opened safely")
         try:
@@ -952,6 +959,7 @@ def _inspect_checkout_pyproject(checkout: Path) -> CheckoutPyproject:
 
     if len(raw) > MAX_PYPROJECT_BYTES:
         refuse(f"pyproject.toml in checkout exceeds maximum size ({MAX_PYPROJECT_BYTES} bytes)")
+    pyproject_sha256 = hashlib.sha256(raw).hexdigest()
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -1002,7 +1010,16 @@ def _inspect_checkout_pyproject(checkout: Path) -> CheckoutPyproject:
         has_build_system=has_build_system,
         has_setup_file=has_setup_file,
         required_tools=required_tools,
+        setup_files=setup_files,
+        pyproject_sha256=pyproject_sha256,
     )
+
+
+def _verify_checkout_pyproject_unchanged(checkout: Path, baseline: CheckoutPyproject) -> None:
+    """Re-inspect a live `--with-uncommitted` worktree right before transfer and fail closed on any drift."""
+    current = _inspect_checkout_pyproject(checkout)
+    if current != baseline:
+        refuse("packaging metadata in worktree changed during the run; aborting before remote transfer")
 
 
 class LocalAdapter(Adapter):
@@ -2114,14 +2131,15 @@ def effective_limits(cfg: HeavyConfig, args: argparse.Namespace) -> Limits:
     profile = base.profile if args.profile is None else args.profile
     if args.py is not None and args.profile is None:
         profile = ""
+    no_deps = base.no_deps or args.no_deps
     limits = replace(
         base,
         timeout=base.timeout if args.timeout is None else args.timeout,
         cpus=base.cpus if args.cpus is None else args.cpus,
         memory=base.memory if args.memory is None else args.memory,
         python=base.python if args.py is None else args.py,
-        no_deps=base.no_deps or args.no_deps,
-        no_editable=base.no_editable or args.no_editable,
+        no_deps=no_deps,
+        no_editable=False if no_deps else (base.no_editable or args.no_editable),
         profile=profile,
         wait_seconds=base.wait_seconds if args.wait is None else args.wait,
     )
@@ -2493,20 +2511,18 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
             else CheckoutPyproject(present=False, has_build_system=False, has_setup_file=False)
         )
         editable_note: str | None = None
-        if not adapter.local and not args.check:
+        if not adapter.local and not args.check and not limits.no_deps:
             if limits.no_editable:
                 editable_note = "skipping editable install (--no-editable)"
-            elif (
-                need_editable_check
-                and pyproject_info.present
-                and not pyproject_info.has_build_system
-                and not pyproject_info.has_setup_file
-            ):
+            elif need_editable_check and not pyproject_info.has_build_system and not pyproject_info.has_setup_file:
                 limits = replace(limits, no_editable=True)
-                editable_note = (
-                    "skipping editable install: pyproject.toml omits [build-system] "
-                    "and neither setup.py nor setup.cfg is present"
-                )
+                if pyproject_info.present:
+                    editable_note = (
+                        "skipping editable install: pyproject.toml omits [build-system] "
+                        "and neither setup.py nor setup.cfg is present"
+                    )
+                else:
+                    editable_note = "skipping editable install: no pyproject.toml, setup.py, or setup.cfg is present"
         required_tools = effective_required_tools(
             cfg.preflight_required_tools, pyproject_info.required_tools, cli_required_tools
         )
@@ -2575,6 +2591,8 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
                 if stopped is not None:
                     return stopped
             if args.check:
+                if args.with_uncommitted and not adapter.local and (need_editable_check or need_preflight_tools):
+                    _verify_checkout_pyproject_unchanged(checkout, pyproject_info)
                 checked = run_preflight(
                     adapter, job, env, stream_out, log_path, check=True, required_tools=required_tools
                 )
@@ -2585,6 +2603,8 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
                 )
                 if stopped is not None:
                     return stopped
+            if args.with_uncommitted and not adapter.local and (need_editable_check or need_preflight_tools):
+                _verify_checkout_pyproject_unchanged(checkout, pyproject_info)
             summary = Summary()
             if adapter.local:
                 with local_slot(logs) as held:

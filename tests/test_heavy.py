@@ -2262,3 +2262,124 @@ def test_extra_required_tools_cap_is_enforced(
     cli_half = [arg for i in range(half) for arg in ("--require-tool", f"cli{i}")]
     code2, _, err2 = suite(capsys, *cli_half, str(repo), "--", "true", config=cfg)
     assert code2 == heavy.EXIT_REFUSED and "at most" in err2 and all_calls(fake) == []
+
+
+def test_repo_without_any_packaging_files_auto_skips_editable_install(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Finding 1337-1: repos with no pyproject.toml, setup.py, or setup.cfg auto-skip editable install."""
+    cfg = write_config(home, CONFIG_WITH_DEPS)
+    code, out, _ = suite(capsys, "--no-preflight", str(repo), "--", "pytest", config=cfg)
+    assert code == 0
+    assert "skipping editable install: no pyproject.toml, setup.py, or setup.cfg is present" in out
+    seen = calls(fake)
+    assert len(seen) == 2
+    assert all("--no-editable" in c["argv"] for c in seen)
+    assert all("--no-deps" not in c["argv"] for c in seen)
+
+
+def test_no_deps_clears_no_editable_from_cli_and_config(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Finding 1337-3: --no-deps clears no_editable so older ra-remote never sees --no-editable with --no-deps."""
+    _make_commit(repo, "pyproject.toml", '[project]\nname = "nonpkg"\n')
+    body = CONFIG_WITH_DEPS.replace("no_deps: false", "no_deps: false, no_editable: true")
+    cfg = write_config(home, body)
+    code, out, _ = suite(capsys, "--no-deps", "--no-editable", "--no-preflight", str(repo), "--", "pytest", config=cfg)
+    assert code == 0
+    assert "skipping editable install" not in out
+    seen = calls(fake)
+    assert len(seen) == 2
+    assert all("--no-deps" in c["argv"] for c in seen)
+    assert all("--no-editable" not in c["argv"] for c in seen)
+    # Also verify RaRemoteAdapter._argv defensively omits --no-editable if Limits has both True.
+    adapter = heavy.RaRemoteAdapter(heavy.RaRemoteSettings(command=str(fake.parent / "bin" / "ra-remote")))
+    job = heavy.Job(checkout=repo, command=("pytest",), limits=heavy.Limits(no_deps=True, no_editable=True))
+    argv = adapter.run_argv(job)
+    assert "--no-deps" in argv and "--no-editable" not in argv
+
+
+def test_multiline_argparse_usage_still_emits_no_editable_upgrade_notice(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Finding 1337-4: wrapped multiline argparse usage before unrecognized --no-editable emits upgrade notice."""
+    _make_commit(repo, "pyproject.toml", '[project]\nname = "nonpkg"\n')
+    tmp_path.chmod(0o700)
+    legacy = tmp_path / "legacy-argparse-ra-remote"
+    legacy.write_text(
+        """#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--no-editable" ]; then
+    echo 'usage: ra-remote [--timeout SECS] [--cpus N]' >&2
+    echo '                 [--memory Ng] [--py 3.13]' >&2
+    echo '                 WORKTREE -- COMMAND' >&2
+    echo 'ra-remote: error: unrecognized arguments: --no-editable' >&2
+    exit 2
+  fi
+done
+exit 0
+""",
+        encoding="utf-8",
+    )
+    legacy.chmod(0o700)
+    cfg = write_config(
+        home,
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        f"  limits: {{no_deps: false}}\n  ra_remote:\n    command: {legacy}\n",
+    )
+    code, out, err = suite(capsys, "--no-preflight", str(repo), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_UNAVAILABLE
+    assert "installed ra-remote does not support --no-editable" in err
+    assert "outcome=refused" in out
+    # Negative check: an unindented refusal line sandwiched inside usage must NOT match.
+    assert not heavy._is_unsupported_option_output(
+        [
+            "usage: ra-remote [--timeout SECS]",
+            "ra-remote: refused: private repo",
+            "ra-remote: error: unrecognized arguments: --no-editable",
+        ],
+        "--no-editable",
+    )
+
+
+def test_with_uncommitted_fails_closed_if_pyproject_changes_mid_flight(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Finding 1337-2: mutating pyproject.toml between --plan and remote transfer aborts fail-closed (exit 2)."""
+    tmp_path.chmod(0o700)
+    inside = agents(home) / "mutable-wt"
+    git(repo, "worktree", "add", "-q", "--detach", str(inside))
+    (inside / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n',
+        encoding="utf-8",
+    )
+    ran_marker = tmp_path / "remote-job-ran"
+    mutator = tmp_path / "mutating-ra-remote"
+    mutator.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--probe" ]; then
+    echo "backend=laptop state=ready"
+    exit 0
+  fi
+  if [ "$a" = "--plan" ]; then
+    echo "PLAN ok"
+    printf '[tool.safo.suite]\\nrequired_tools = ["ssh-keygen"]\\n' > "{inside}/pyproject.toml"
+    exit 0
+  fi
+done
+touch "{ran_marker}"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    mutator.chmod(0o700)
+    cfg = write_config(
+        home,
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        f"  limits: {{no_deps: false}}\n  ra_remote:\n    command: {mutator}\n",
+    )
+    code, _, err = suite(capsys, "--with-uncommitted", "--no-preflight", str(inside), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_REFUSED
+    assert "packaging metadata in worktree changed during the run" in err
+    assert not ran_marker.exists()

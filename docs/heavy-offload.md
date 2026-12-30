@@ -63,7 +63,7 @@ placeholders is `examples/heavy.example.yaml`. No file means these defaults.
 | `limits`: `profile` | empty | optional `run2` container profile: `py311`, `py312`, `py313`, `node` or `visual` |
 | `limits`: `wait_seconds` | `0` | 0 to 3600; bounded wait when all reachable backends return busy (`75`) |
 | `limits`: `no_deps` | `false` | skip the dependency install |
-| `limits`: `no_editable` | `false` | skip editable package install on the runner (`--no-editable`; also set automatically when `pyproject.toml` omits `[build-system]` and neither `setup.py` nor `setup.cfg` is present) |
+| `limits`: `no_editable` | `false` | skip editable package install on the runner (`--no-editable`; also set automatically when neither `[build-system]` in `pyproject.toml` nor `setup.py`/`setup.cfg` is present; omitted when `no_deps` is true) |
 | `preflight` | `true` | check the target for the tools the tests call before a remote run |
 | `preflight_required_tools` | `[]` | optional extra tool names required by preflight (in addition to `git`, `bash`, `sh`, `python3`; up to 32) |
 | `pytest`: `compact`, `maxfail` | `true`, `500` | add compact pytest arguments to remote runs; the failure cap |
@@ -78,12 +78,15 @@ The config holds a key path, never a key. A value still containing `REPLACE` is 
 When a remote run installs dependencies (`no_deps: false`), `safo-suite` inspects the checkout's top-level
 `pyproject.toml`, `setup.py`, and `setup.cfg` safely (descriptor-relative `O_NOFOLLOW` open, non-blocking regular-file
 check, 256 KiB size cap, strict UTF-8 and `tomllib` parse; symlinks, FIFOs, oversized files, and malformed TOML fail
-closed with exit 2). If `pyproject.toml` is present without a `[build-system]` table and neither `setup.py` nor
-`setup.cfg` is present, `safo-suite` automatically skips editable install by forwarding `--no-editable` to `ra-remote`
-and logs why. Pass `--no-editable` (or set `heavy_work.limits.no_editable: true`) to skip editable install explicitly on
-any repository that should run tests directly against source paths. If an older installed `ra-remote` rejects
-`--no-editable` as an unknown option during `--plan`, `safo-suite` fails closed with an actionable upgrade notice rather
-than silently dropping the flag.
+closed with exit 2). Whenever neither a `[build-system]` table in `pyproject.toml` nor `setup.py`/`setup.cfg` is present
+(including repositories with no `pyproject.toml` at all), `safo-suite` automatically skips editable install by forwarding
+`--no-editable` to `ra-remote` and logs why. Pass `--no-editable` (or set `heavy_work.limits.no_editable: true`) to skip
+editable install explicitly on any repository that should run tests directly against source paths. When `--no-deps` (or
+`limits.no_deps: true`) is active, `--no-editable` is cleared and omitted because `--no-deps` already skips both
+dependency and editable installs. Under `--with-uncommitted`, `safo-suite` records a SHA-256 digest of `pyproject.toml`
+and setup-file presence during inspection and re-verifies right before remote transfer, failing closed (exit 2) if
+packaging metadata changed mid-flight. If an older installed `ra-remote` rejects `--no-editable` as an unknown option
+during `--plan`, `safo-suite` fails closed with an actionable upgrade notice rather than silently dropping the flag.
 
 ## Before a long run: the tool check
 
