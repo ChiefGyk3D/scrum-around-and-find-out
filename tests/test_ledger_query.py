@@ -342,6 +342,6 @@ def test_query_normalizes_nonfinite_float_for_json_and_checks_scan_deadline(
     )
     bundle = trace.load_ledgers(safo_state)
     ticks = iter([100.0, 200.0, 200.0])
-    monkeypatch.setattr(ledger_query.time, "monotonic", lambda: next(ticks, 200.0))
+    monkeypatch.setattr("safo.ledger_query.time.monotonic", lambda: next(ticks, 200.0))
     with pytest.raises(ledger_query.QueryRefusedError, match="time limit"):
         ledger_query.execute_query(bundle, "SELECT COUNT(*) FROM hooks_log", now=NOW, since="24h", timeout_s=0.1)
