@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from safo import bounded, frameworks, output, shellunits, trust
 from safo.agyhook import read_bounded_stdin
@@ -86,6 +87,12 @@ _POST_TABLE_HEADING_RE = re.compile(r"^#{1,3}[ \t]+(?:Coverage|Review Coverage)[
 _HORIZONTAL_RULE_RE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
 _VERDICT_LINE_RE = re.compile(r"^verdict\s*:", re.I)
 _FRAMEWORK_LINE_ERR_RE = re.compile(r"^Line (\d+):")
+_INCOMPLETE_COVERAGE_RE = re.compile(
+    r"\b(?:not\s+(?:reviewed|checked|covered|audited|inspected|verified|tested)"
+    r"|unreviewed|unchecked|uncovered|skipped|omitted|incomplete|partial(?:ly)?|"
+    r"deferred|cut\s*off|truncated|filtered|refused|unable\s+to\s+(?:review|check|inspect|verify))\b",
+    re.I,
+)
 
 
 def _eligible(report: Data) -> None:
@@ -144,6 +151,7 @@ def parse_daybreak_report(
     has_frameworks = False
     counts = dict.fromkeys(SEVERITIES, 0)
     fields: dict[str, str] = {}
+    field_lines: dict[str, int] = {}
     header: list[str] = []
     separated = False
     finding_rows = 0
@@ -228,6 +236,7 @@ def parse_daybreak_report(
                     line=line_no,
                 )
             fields[key] = match[2].strip()
+            field_lines[key] = line_no
         elif "|" in line:
             cells = [s.strip().lower() for s in line.removeprefix("|").removesuffix("|").split("|")]
             if fields or table_ended:
@@ -313,10 +322,23 @@ def parse_daybreak_report(
             "Report is missing a Markdown findings table with header and separator.",
             reason_code="missing_findings_table",
         )
-    if not CLASSES.issubset(re.findall(r"\b[A-Z]1\b", fields.get("covered", ""))):
+    if finding_rows == 0 and not empty_sentinel:
+        raise Refusal(
+            "Findings table has no rows and no empty sentinel ('None' or '| No findings. | ... |').",
+            reason_code="empty_findings_table",
+        )
+    covered_text = fields.get("covered", "")
+    if not CLASSES.issubset(re.findall(r"\b[A-Z]1\b", covered_text)):
         raise Refusal(
             "Missing complete 12-class review coverage (F1 through X1) on COVERED line.",
             reason_code="missing_class_coverage",
+            line=field_lines.get("covered"),
+        )
+    if _INCOMPLETE_COVERAGE_RE.search(covered_text):
+        raise Refusal(
+            "COVERED line declares incomplete or skipped review coverage.",
+            reason_code="incomplete_class_coverage",
+            line=field_lines.get("covered"),
         )
     if "not covered" not in fields:
         raise Refusal("Missing NOT COVERED line in review report.", reason_code="missing_not_covered")
@@ -892,7 +914,11 @@ _HEREDOC_TAIL_BEFORE_RE = re.compile(
 def _api_creation(command: str, tokens: set[str]) -> bool:
     if not {"gh", "api"} <= tokens:
         return False
-    return "createpullrequest" in tokens or bool({"pulls", "graphql"} & tokens and _API_MUTATION.search(command))
+    if "createpullrequest" in tokens:
+        return True
+    if not _API_MUTATION.search(command):
+        return False
+    return bool({"pulls", "graphql"} & tokens or "%" in command or ".." in command)
 
 
 def _is_recoverable_api_query(word: shellunits.Word) -> bool:
@@ -1089,6 +1115,16 @@ def _is_readonly_graphql_query(query: str) -> bool:
     return bool(re.match(r"query(?:[\s({]|$)", rest))
 
 
+def _unquote_bounded(value: str) -> str:
+    cur = value
+    for _ in range(3):
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 def _api_args_creation(args: list[str | None]) -> bool:
     if None in args:
         return True
@@ -1112,12 +1148,17 @@ def _api_args_creation(args: list[str | None]) -> bool:
     if len(endpoints) != 1:
         return bool(endpoints) or has_mutation
     endpoint = endpoints[0]
+    unquoted_endpoint = _unquote_bounded(endpoint)
+    if has_mutation and ("%" in endpoint or ".." in endpoint or ".." in unquoted_endpoint):
+        return True
     clean = endpoint.strip("/")
-    is_graphql = clean.lower() == "graphql" or bool(re.search(r"\bgraphql\b", endpoint, re.I))
+    is_graphql = clean.lower() == "graphql" or bool(re.search(r"\bgraphql\b", unquoted_endpoint, re.I))
     if is_graphql:
+        if clean.lower() != "graphql" or "?" in endpoint or "%" in endpoint or ".." in endpoint:
+            return True
         if not has_mutation:
             return False
-        if clean.lower() != "graphql" or has_input or method not in (None, "POST") or not fields:
+        if has_input or method not in (None, "POST") or not fields:
             return True
         queries: list[str] = []
         for kv, is_typed in fields:
@@ -1131,7 +1172,7 @@ def _api_args_creation(args: list[str | None]) -> bool:
             if key == "query":
                 queries.append(val)
         return len(queries) != 1 or not _is_readonly_graphql_query(queries[0])
-    if re.search(r"\bpulls\b", endpoint, re.I):
+    if re.search(r"\bpulls\b", unquoted_endpoint, re.I):
         if not has_mutation:
             return False
         if has_input or ".." in endpoint or "%" in endpoint:
@@ -1145,7 +1186,7 @@ def _api_args_creation(args: list[str | None]) -> bool:
 
 
 def _static_shell_wrapped_api_only(calls: list[shellunits.Eff]) -> bool:
-    """True when the only wrapper is a shell `-c` script already parsed by shellunits and containing `gh api`."""
+    """True when the only wrapper is a plain `sh|bash -c <static>` already parsed by shellunits containing `gh api`."""
     has_gh_api = False
     for call in calls:
         if (
@@ -1154,21 +1195,18 @@ def _static_shell_wrapped_api_only(calls: list[shellunits.Eff]) -> bool:
             or any(w.value and Path(w.value).name == "xargs" for w in call.unit.words)
         ):
             return False
-        if call.cmd in shellunits.SHELLS:
-            if call.unit.heredocs or call.unit.herestrings:
-                return False
-            found_c = False
-            for idx, word in enumerate(call.args):
-                val = word.value
-                if val is None:
-                    return False
-                if val.startswith("-") and not val.startswith("--") and "c" in val[1:]:
-                    if idx + 1 >= len(call.args) or call.args[idx + 1].value is None:
-                        return False
-                    found_c = True
-                    break
-            if not found_c:
-                return False
+        if call.cmd in shellunits.SHELLS and (
+            call.wrapped
+            or call.unit.redirs
+            or call.unit.heredocs
+            or call.unit.herestrings
+            or not call.unit.words
+            or Path(call.unit.words[0].value or "").name != call.cmd
+            or len(call.args) != 2
+            or call.args[0].value != "-c"
+            or call.args[1].value is None
+        ):
+            return False
         if call.cmd == "gh":
             args = _gh_args(call.args)
             if "api" in args:

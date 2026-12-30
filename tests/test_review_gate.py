@@ -141,7 +141,7 @@ def test_a_model_layer_cannot_override_the_harness_gate() -> None:
 
 TABLE = "| id | severity | disposition |\n| --- | --- | --- |\n"
 END = "COVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1\nNOT COVERED: none\nStop rule: S1\n"
-CLEAN = TABLE + END
+CLEAN = TABLE + "| None | - | - |\n" + END
 
 
 @pytest.mark.parametrize("rule", ["S1", "S2"])
@@ -1318,9 +1318,10 @@ def test_1338_verdict_clear_reproducer_refused_with_actionable_code(repo: Path) 
         ("~~~\n" + CLEAN + "~~~\n", "fenced_report", 1),
         ("Pre-table prose intro.\n" + CLEAN, "prose_outside_table", 1),
         (TABLE + "\nStray commentary.\n" + END, "prose_outside_table", 4),
-        (CLEAN + "\nTrailing prose.\n", "prose_outside_table", 7),
+        (CLEAN + "\nTrailing prose.\n", "prose_outside_table", 8),
         (END, "missing_findings_table", 1),
         ("Reviewed-Commit: " + "a" * 40 + "\nFRAMEWORKS_COVERED: CIA\n", "missing_findings_table", None),
+        ("Reviewed-Commit: " + "a" * 40 + "\n" + TABLE + END, "empty_findings_table", None),
         (CLEAN, "missing_reviewed_commit", None),
         ("Reviewed-Commit: " + "a" * 39 + "\n" + CLEAN, "malformed_binding", 1),
         ("Reviewed-Commit: " + "a" * 40 + "\nReviewed-Commit: " + "a" * 40 + "\n" + CLEAN, "repeated_binding", 2),
@@ -1328,16 +1329,26 @@ def test_1338_verdict_clear_reproducer_refused_with_actionable_code(repo: Path) 
         ("  FRAMEWORKS_COVERED: CIA\n" + CLEAN, "malformed_frameworks_line", 1),
         ("**FRAMEWORKS_COVERED:** CIA\n" + CLEAN, "malformed_frameworks_line", 1),
         (
-            "Reviewed-Commit: " + "a" * 40 + "\n" + TABLE + "COVERED: F1\nNOT COVERED: none\nStop rule: S1\n",
+            "Reviewed-Commit: " + "a" * 40 + "\n" + TABLE + "None\nCOVERED: F1\nNOT COVERED: none\nStop rule: S1\n",
             "missing_class_coverage",
-            None,
+            5,
         ),
         (
             "Reviewed-Commit: "
             + "a" * 40
             + "\n"
             + TABLE
-            + "COVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1\nStop rule: S1\n",
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (X1 was not reviewed)\n"
+            + "NOT COVERED: none\nStop rule: S1\n",
+            "incomplete_class_coverage",
+            5,
+        ),
+        (
+            "Reviewed-Commit: "
+            + "a" * 40
+            + "\n"
+            + TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1\nStop rule: S1\n",
             "missing_not_covered",
             None,
         ),
@@ -1346,7 +1357,7 @@ def test_1338_verdict_clear_reproducer_refused_with_actionable_code(repo: Path) 
             + "a" * 40
             + "\n"
             + TABLE
-            + "COVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1\nNOT COVERED: none\n",
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1\nNOT COVERED: none\n",
             "missing_stop_rule",
             None,
         ),
@@ -1384,12 +1395,12 @@ def test_1338_verdict_clear_reproducer_refused_with_actionable_code(repo: Path) 
         (
             "Reviewed-Commit: " + "a" * 40 + "\n" + CLEAN + "Stop rule: S1\n",
             "repeated_report_field",
-            7,
+            8,
         ),
         (
             "Reviewed-Commit: " + "a" * 40 + "\n" + CLEAN + "| f1 | Low | open |\n",
             "unexpected_table_after_coverage",
-            7,
+            8,
         ),
     ],
 )
@@ -1433,7 +1444,8 @@ def test_1338_diagnostic_never_echoes_secret_or_raw_report_text(repo: Path) -> N
         "Reviewed-Commit: `{head}`\nFRAMEWORKS_COVERED: CIA\n## Security Review\n---\n"
         + TABLE
         + "| None | - | - |\n### Review Coverage\n"
-        + END,
+        + "COVERED: F1 (checked files) S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 (N/A: no workflows) X1\n"
+        + "NOT COVERED: none\nStop rule: S1\n",
     ],
 )
 def test_1338_benign_structural_wrappers_accepted(repo: Path, wrapper: str) -> None:
@@ -1467,6 +1479,15 @@ def test_1338_benign_structural_wrappers_accepted(repo: Path, wrapper: str) -> N
         CLEAN + "## Coverage\n",
         CLEAN + "---\n",
         "**Reviewed-Commit:** `" + "a" * 40 + "\n" + CLEAN,
+        TABLE + END,
+        (
+            TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (X1 was not reviewed)\n"
+            + "NOT COVERED: none\nStop rule: S1\n"
+        ),
+        TABLE + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (skipped S1)\nNOT COVERED: none\nStop rule: S1\n",
+        TABLE
+        + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (partial review)\nNOT COVERED: none\nStop rule: S1\n",
     ],
 )
 def test_1338_adversarial_wrapper_and_verdict_bypasses_refused(hostile: str) -> None:
@@ -1572,6 +1593,21 @@ def test_1339_rg01_rg02_readonly_and_noncreating_api_allowed(command: str) -> No
         "gh api repos/owner/repo/pulls/123/comments --input payload.json",
         "gh api repos/owner/repo/pulls/$NUM/comments -f body=hi",
         "gh api -iXPOST repos/owner/repo/pulls",
+        # Round 1 Daybreak RG-01 + IND-01 + IND-02 regressions
+        "gh api repos/o/r/%70ulls -f title=hi -f head=h -f base=main",
+        "gh api repos/o/r/%2570ulls -f title=hi -f head=h -f base=main",
+        "gh api %67raphql -f query='mutation { createPullRequest(input: {}) { clientMutationId } }'",
+        "gh api repos/o/r/issues/..%2fpulls -f title=hi",
+        'ruby -e \'exec "gh", "api", "repos/o/r/%70ulls", "-f", "title=hi"\'',
+        "BASH_ENV=/tmp/p.sh bash -c 'gh api graphql -f query=\"query { viewer { login } }\"'",
+        "ENV=/tmp/p.sh sh -c 'gh api graphql -f query=\"query { viewer { login } }\"'",
+        "PATH=/tmp/evil bash -c 'gh api graphql -f query=\"query { viewer { login } }\"'",
+        "bash --rcfile /tmp/p.sh -i -c 'gh api graphql -f query=\"query { viewer { login } }\"'",
+        "bash -c 'gh api graphql -f query=\"query { viewer { login } }\"' _ extra_arg",
+        "gh api 'graphql?query=mutation{mergePullRequest(input:{}){clientMutationId}}'",
+        "gh api 'graphql?query=query{viewer{login}}'",
+        "gh api %67raphql",
+        "gh api repos/o/r/../graphql",
     ],
 )
 def test_1339_rg02_hostile_api_bypasses_denied(command: str) -> None:
