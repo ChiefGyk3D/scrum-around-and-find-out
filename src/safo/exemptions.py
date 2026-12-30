@@ -1740,8 +1740,9 @@ def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> boo
     tools are judged by the resolved path (a symlink to a file counts). A Bash command is judged by its text, with
     quotes and backslashes removed. Protected names, XDG_CONFIG_HOME, SAFO_EXEMPTIONS and directory references
     require one plain read of one literal path, except isolated `/tmp/<subdir>/...` test copies checked by a closed
-    single-line allowlist (either one unchained test runner/script or pure non-link filesystem operations, only when
-    real protected paths and HOME live outside `/tmp` and every existing component is symlink-free and hardlink-free).
+    single-line allowlist of pure non-link, non-interpreter filesystem operations (only when real protected paths and
+    HOME live outside `/tmp`, `/tmp` itself is not a bind mount of a protected path, and every existing component and
+    recursive-delete descendant is symlink-free, hardlink-free, mount-free, and distinct from protected inodes).
     A config token naming just one plain child outside the exemptions
     prefix qualifies only in a single pipeline of allowlisted commands, each optionally wrapped in timeout.
     The pipeline cannot contain expansions, globs, statement separators or redirects other than descriptor
@@ -2234,19 +2235,14 @@ _ISOLATED_TMP_TOKEN = re.compile(
 )
 _TMP_SUBPATH_RE = re.compile(rf"{_TMP_PREFIX}[A-Za-z0-9._-]+/[A-Za-z0-9._/@:+-]+")
 _REL_PATH_RE = re.compile(r"[A-Za-z0-9._/@:+-]+")
-_PYTEST_K_EXPR_RE = re.compile(r"[A-Za-z0-9_]+")
-_UNITTEST_MOD_RE = re.compile(r"tests(?:\.[A-Za-z_][A-Za-z0-9_]*)+")
 _CAT_TMP_REDIR_RE = re.compile(
     rf"cat[ \t]*>>?[ \t]*(?P<q>['\"]?)(?P<path>{_TMP_PREFIX}[A-Za-z0-9._-]+/[A-Za-z0-9._/@:+-]+)(?P=q)"
 )
 _TMP_FORBIDDEN_RE = re.compile(r"[^\t\x20-\x7e]|[\n\r\\$`|()<*?\[\]{}!~#=]")
 _TMP_FS_CMDS = frozenset({"mkdir", "rm", "cd", "ls", "cat", "cp"})
-_TMP_RUNNER_CMDS = frozenset({"pytest", "python3"})
 _TMP_RM_FLAGS = frozenset({"-f", "-r", "-rf", "-fr"})
 _TMP_RM_RECURSIVE_FLAGS = frozenset({"-r", "-rf", "-fr"})
 _TMP_LS_FLAGS = frozenset({"-a", "-l", "-la", "-al", "-1"})
-_TMP_PYTEST_FLAGS = frozenset({"-q", "-v", "-vv", "-x", "-s"})
-_TMP_UNITTEST_FLAGS = frozenset({"-q", "-v", "-f", "--failfast"})
 _TMP_STRAY_AMP = re.compile(r"(?<!&)&(?!&)|&&&|;;")
 _TMP_SEG_SEP = re.compile(r"&&|;")
 
@@ -2283,9 +2279,17 @@ def _unescape_mountinfo(raw: str) -> str | None:
     return "".join(out)
 
 
-def _read_tmp_mountpoints(tmp_real: str) -> frozenset[str] | None:
+def _paths_overlap(a: str, b: str) -> bool:
+    na = os.path.normpath(a)
+    nb = os.path.normpath(b)
+    return na == nb or na.startswith(nb.rstrip("/") + "/") or nb.startswith(na.rstrip("/") + "/")
+
+
+def _read_tmp_mountpoints(tmp_real: str, protected_strs: tuple[str, ...] = ()) -> frozenset[str] | None:
     """Return normalized mount points strictly beneath `/tmp` (or `tmp_real`) from `/proc/self/mountinfo`.
-    Returns None (fail closed) on Linux when mountinfo cannot be read, exceeds the size cap, or is malformed."""
+    Also validates any mountinfo entry mounted directly at `/tmp` or `tmp_real` so a bind mount of a protected
+    path onto `/tmp` itself fails closed. Returns None (fail closed) on Linux when mountinfo cannot be read,
+    exceeds the size cap, or is malformed."""
     if not sys.platform.startswith("linux"):
         return frozenset()
     try:
@@ -2302,7 +2306,7 @@ def _read_tmp_mountpoints(tmp_real: str) -> frozenset[str] | None:
         if not line:
             continue
         fields = line.split(" ")
-        if len(fields) < 10:
+        if len(fields) < 10 or not fields[3] or not fields[4]:
             return None
         try:
             sep_idx = fields.index("-", 6)
@@ -2311,10 +2315,19 @@ def _read_tmp_mountpoints(tmp_real: str) -> frozenset[str] | None:
         if len(fields) < sep_idx + 4:
             return None
         mp = _unescape_mountinfo(fields[4])
-        if mp is None:
+        if mp is None or not mp:
             return None
         mp_norm = os.path.normpath(mp)
-        if mp_norm not in (_TMP_ROOT, tmp_real_norm) and mp_norm.startswith(prefixes):
+        if mp_norm in (_TMP_ROOT, tmp_real_norm):
+            root_src = _unescape_mountinfo(fields[3])
+            if root_src is None or not root_src:
+                return None
+            root_norm = os.path.normpath(root_src)
+            if root_norm not in (os.sep, _TMP_ROOT, tmp_real_norm) and any(
+                _paths_overlap(root_norm, p) for p in protected_strs
+            ):
+                return None
+        elif mp_norm.startswith(prefixes):
             mounts.add(mp_norm)
     return frozenset(mounts)
 
@@ -2333,8 +2346,8 @@ def _stat_identities(path: Path, out: set[tuple[int, int]]) -> bool:
 
 
 def _protected_identities(files: list[Path], folder: Path | None, home: str) -> frozenset[tuple[int, int]] | None:
-    """Collect `(st_dev, st_ino)` for all existing protected paths and direct entries of the backup directory.
-    Returns None (fail closed) on unexpected stat/scandir errors or backup directory entry overflow."""
+    """Collect `(st_dev, st_ino)` for all existing protected paths and all descendants of the backup directory.
+    Returns None (fail closed) on unexpected stat/scandir errors or backup tree entry/depth cap overflow."""
     ids: set[tuple[int, int]] = set()
     targets: list[Path] = list(files)
     if folder is not None:
@@ -2352,15 +2365,24 @@ def _protected_identities(files: list[Path], folder: Path | None, home: str) -> 
         except (OSError, ValueError):
             return None
         if st is not None and stat.S_ISDIR(st.st_mode):
-            try:
-                with os.scandir(folder) as it:
-                    for idx, entry in enumerate(it, 1):
-                        if idx > _TMP_PROTECTED_BACKUP_MAX:
-                            return None
-                        est = entry.stat(follow_symlinks=False)
-                        ids.add((est.st_dev, est.st_ino))
-            except (OSError, ValueError):
-                return None
+            seen = 0
+            stack: list[tuple[Path, int]] = [(folder, 0)]
+            while stack:
+                current_dir, depth = stack.pop()
+                if depth > _TMP_WALK_MAX_DEPTH:
+                    return None
+                try:
+                    with os.scandir(current_dir) as it:
+                        for entry in it:
+                            seen += 1
+                            if seen > _TMP_PROTECTED_BACKUP_MAX:
+                                return None
+                            est = entry.stat(follow_symlinks=False)
+                            ids.add((est.st_dev, est.st_ino))
+                            if stat.S_ISDIR(est.st_mode):
+                                stack.append((Path(entry.path), depth + 1))
+                except (OSError, ValueError):
+                    return None
     return frozenset(ids)
 
 
@@ -2554,11 +2576,6 @@ def _is_safe_rel_path(token: str) -> bool:
     return True
 
 
-def _is_safe_test_rel_path(token: str) -> bool:
-    """True only for a safe repo-relative Python test file path under `tests/`."""
-    return token.startswith("tests/") and token.endswith(".py") and _is_safe_rel_path(token)
-
-
 def _parse_plain_tmp_segment(seg: str, allowed_cmds: frozenset[str]) -> list[str] | None:
     """Split a non-redirecting segment into tokens, rejecting quoted command words or quote-spliced arguments."""
     raw_tokens = seg.split()
@@ -2580,73 +2597,6 @@ def _parse_plain_tmp_segment(seg: str, allowed_cmds: frozenset[str]) -> list[str
     except ValueError:
         return None
     return parsed if parsed == unwrapped else None
-
-
-def _pytest_args_allowed(args: list[str], ctx: _TmpContext) -> bool:
-    has_test_path = False
-    idx = 0
-    while idx < len(args):
-        arg = args[idx]
-        if arg in _TMP_PYTEST_FLAGS:
-            idx += 1
-        elif arg == "-k":
-            if idx + 1 >= len(args) or _PYTEST_K_EXPR_RE.fullmatch(args[idx + 1]) is None:
-                return False
-            idx += 2
-        elif arg == "--basetemp":
-            if idx + 1 >= len(args) or not _is_literal_tmp_subpath(args[idx + 1], ctx, check_tree=True):
-                return False
-            idx += 2
-        elif _is_safe_test_rel_path(arg):
-            has_test_path = True
-            idx += 1
-        elif not arg.endswith(".py") and _is_literal_tmp_subpath(arg, ctx, require_not_dir=True):
-            idx += 1
-        else:
-            return False
-    return has_test_path
-
-
-def _unittest_args_allowed(args: list[str], ctx: _TmpContext) -> bool:
-    has_test_target = False
-    for arg in args:
-        if arg in _TMP_UNITTEST_FLAGS:
-            continue
-        if _is_safe_test_rel_path(arg) or _UNITTEST_MOD_RE.fullmatch(arg) is not None:
-            has_test_target = True
-            continue
-        if not arg.endswith(".py") and _is_literal_tmp_subpath(arg, ctx, require_not_dir=True):
-            continue
-        return False
-    return has_test_target
-
-
-def _tmp_runner_segment_allowed(seg: str, ctx: _TmpContext) -> bool:
-    """Allow a single unchained test-runner or test-script invocation with literal `/tmp/<subdir>/...` args.
-    Never combined with any other segment (`&&`, `;`) or redirection (`>`), eliminating multi-segment TOCTOU."""
-    if ">" in seg:
-        return False
-    tokens = _parse_plain_tmp_segment(seg, _TMP_RUNNER_CMDS)
-    if tokens is None:
-        return False
-    cmd, args = tokens[0], tokens[1:]
-    if cmd == "pytest":
-        return _pytest_args_allowed(args, ctx)
-    if cmd == "python3":
-        if not args:
-            return False
-        if args[0] == "-m":
-            if len(args) < 3:
-                return False
-            if args[1] == "pytest":
-                return _pytest_args_allowed(args[2:], ctx)
-            if args[1] == "unittest":
-                return _unittest_args_allowed(args[2:], ctx)
-            return False
-        if not _is_safe_test_rel_path(args[0]):
-            return False
-        return len(args) >= 2 and all(_is_literal_tmp_subpath(a, ctx, check_tree=True) for a in args[1:])
-    return False
 
 
 def _record_mkdir_ancestors(path: str, mkdir_dirs: set[str], *, parents: bool) -> None:
@@ -2705,8 +2655,8 @@ def _tmp_fs_segment_allowed(seg: str, ctx: _TmpContext, changed_dir: bool, mkdir
 
 def _tmp_mask_command_allowed(command: str, ctx: _TmpContext) -> bool:
     """Closed single-line allowlist for `/tmp` test-copy masking. Rejects line continuations, escapes,
-    expansions, pipes, subshells, globs, env assignments, and multi-segment mixing of interpreters with
-    other commands (preventing TOCTOU symlink/hardlink creation followed by writes)."""
+    expansions, pipes, subshells, globs, env assignments, and all interpreter/runner executions so only
+    pure non-link filesystem operations on verified `/tmp/<subdir>/...` copies are masked."""
     if not command or len(command) > _TMP_MAX_CMD_LEN or _TMP_FORBIDDEN_RE.search(command) is not None:
         return False
     if _TMP_STRAY_AMP.search(command) is not None:
@@ -2714,8 +2664,6 @@ def _tmp_mask_command_allowed(command: str, ctx: _TmpContext) -> bool:
     segments = [seg.strip() for seg in _TMP_SEG_SEP.split(command)]
     if not segments or len(segments) > _TMP_MAX_SEGMENTS or any(not seg for seg in segments):
         return False
-    if len(segments) == 1 and _tmp_runner_segment_allowed(segments[0], ctx):
-        return True
     changed_dir = False
     mkdir_dirs: set[str] = set()
     for seg in segments:
@@ -2748,11 +2696,19 @@ def _build_tmp_context(files: list[Path], folder: Path | None, home: str) -> _Tm
         return None
     if not tmp_real or not stat.S_ISDIR(tmp_stat.st_mode) or not _tmp_isolation_safe(files, folder, home, tmp_real):
         return None
-    tmp_mounts = _read_tmp_mountpoints(tmp_real)
+    protected_strs = tuple(
+        str(p)
+        for p in (
+            *files,
+            *([] if folder is None else [folder, folder.parent, folder.parent.parent]),
+            *([] if not home or not os.path.isabs(home) else [Path(home)]),
+        )
+    )
+    tmp_mounts = _read_tmp_mountpoints(tmp_real, protected_strs)
     if tmp_mounts is None:
         return None
     protected_ids = _protected_identities(files, folder, home)
-    if protected_ids is None:
+    if protected_ids is None or (tmp_stat.st_dev, tmp_stat.st_ino) in protected_ids:
         return None
     return _TmpContext(tmp_real=tmp_real, tmp_dev=tmp_stat.st_dev, tmp_mounts=tmp_mounts, protected_ids=protected_ids)
 
