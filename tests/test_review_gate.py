@@ -1338,9 +1338,19 @@ def test_1338_verdict_clear_reproducer_refused_with_actionable_code(repo: Path) 
             + "a" * 40
             + "\n"
             + TABLE
-            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (X1 was not reviewed)\n"
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (X1 not assessed)\n"
             + "NOT COVERED: none\nStop rule: S1\n",
             "incomplete_class_coverage",
+            5,
+        ),
+        (
+            "Reviewed-Commit: "
+            + "a" * 40
+            + "\n"
+            + TABLE
+            + "None\nCOVERED: F1 F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1\n"
+            + "NOT COVERED: none\nStop rule: S1\n",
+            "duplicate_class_coverage",
             5,
         ),
         (
@@ -1444,7 +1454,7 @@ def test_1338_diagnostic_never_echoes_secret_or_raw_report_text(repo: Path) -> N
         "Reviewed-Commit: `{head}`\nFRAMEWORKS_COVERED: CIA\n## Security Review\n---\n"
         + TABLE
         + "| None | - | - |\n### Review Coverage\n"
-        + "COVERED: F1 (checked files) S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 (N/A: no workflows) X1\n"
+        + "COVERED: F1 (CLEAR), S1: CLEAR, O1, L1, P1 (FOUND), B1, E1, K1, T1, D1, G1 (N/A), X1: CLEAR\n"
         + "NOT COVERED: none\nStop rule: S1\n",
     ],
 )
@@ -1483,6 +1493,26 @@ def test_1338_benign_structural_wrappers_accepted(repo: Path, wrapper: str) -> N
         (
             TABLE
             + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (X1 was not reviewed)\n"
+            + "NOT COVERED: none\nStop rule: S1\n"
+        ),
+        (
+            TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (X1 not assessed)\n"
+            + "NOT COVERED: none\nStop rule: S1\n"
+        ),
+        (
+            TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (X1 excluded)\n"
+            + "NOT COVERED: none\nStop rule: S1\n"
+        ),
+        (
+            TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (X1 untouched)\n"
+            + "NOT COVERED: none\nStop rule: S1\n"
+        ),
+        (
+            TABLE
+            + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1; free-form prose\n"
             + "NOT COVERED: none\nStop rule: S1\n"
         ),
         TABLE + "None\nCOVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1 (skipped S1)\nNOT COVERED: none\nStop rule: S1\n",

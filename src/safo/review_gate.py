@@ -87,12 +87,56 @@ _POST_TABLE_HEADING_RE = re.compile(r"^#{1,3}[ \t]+(?:Coverage|Review Coverage)[
 _HORIZONTAL_RULE_RE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
 _VERDICT_LINE_RE = re.compile(r"^verdict\s*:", re.I)
 _FRAMEWORK_LINE_ERR_RE = re.compile(r"^Line (\d+):")
-_INCOMPLETE_COVERAGE_RE = re.compile(
-    r"\b(?:not\s+(?:reviewed|checked|covered|audited|inspected|verified|tested)"
-    r"|unreviewed|unchecked|uncovered|skipped|omitted|incomplete|partial(?:ly)?|"
-    r"deferred|cut\s*off|truncated|filtered|refused|unable\s+to\s+(?:review|check|inspect|verify))\b",
-    re.I,
+_COVERED_ENTRY_RE = re.compile(
+    r"(F1|S1|O1|L1|P1|B1|E1|K1|T1|D1|G1|X1)"
+    r"(?:[ \t]*:[ \t]*(?i:CLEAR|FOUND|N/A)|[ \t]*\([ \t]*(?i:CLEAR|FOUND|N/A)[ \t]*\))?"
 )
+_COVERED_SEP_RE = re.compile(r"[ \t]*[,;][ \t]*|[ \t]+")
+
+
+def _validate_covered_classes(covered_text: str, line_no: int | None) -> None:
+    text = covered_text.strip()
+    if not text:
+        raise Refusal(
+            "Missing complete 12-class review coverage (F1 through X1) on COVERED line.",
+            reason_code="missing_class_coverage",
+            line=line_no,
+        )
+    seen: set[str] = set()
+    pos = 0
+    length = len(text)
+    while pos < length:
+        entry = _COVERED_ENTRY_RE.match(text, pos)
+        if entry is None:
+            raise Refusal(
+                "COVERED line must list only the 12 class IDs (F1-X1) with optional CLEAR, FOUND, or N/A status.",
+                reason_code="incomplete_class_coverage",
+                line=line_no,
+            )
+        cls_id = entry.group(1)
+        if cls_id in seen:
+            raise Refusal(
+                f"Duplicate class {cls_id} on COVERED line.",
+                reason_code="duplicate_class_coverage",
+                line=line_no,
+            )
+        seen.add(cls_id)
+        pos = entry.end()
+        if pos < length:
+            sep = _COVERED_SEP_RE.match(text, pos)
+            if sep is None or sep.end() >= length:
+                raise Refusal(
+                    "COVERED line must list only the 12 class IDs (F1-X1) with optional CLEAR, FOUND, or N/A status.",
+                    reason_code="incomplete_class_coverage",
+                    line=line_no,
+                )
+            pos = sep.end()
+    if seen != CLASSES:
+        raise Refusal(
+            "Missing complete 12-class review coverage (F1 through X1) on COVERED line.",
+            reason_code="missing_class_coverage",
+            line=line_no,
+        )
 
 
 def _eligible(report: Data) -> None:
@@ -327,19 +371,7 @@ def parse_daybreak_report(
             "Findings table has no rows and no empty sentinel ('None' or '| No findings. | ... |').",
             reason_code="empty_findings_table",
         )
-    covered_text = fields.get("covered", "")
-    if not CLASSES.issubset(re.findall(r"\b[A-Z]1\b", covered_text)):
-        raise Refusal(
-            "Missing complete 12-class review coverage (F1 through X1) on COVERED line.",
-            reason_code="missing_class_coverage",
-            line=field_lines.get("covered"),
-        )
-    if _INCOMPLETE_COVERAGE_RE.search(covered_text):
-        raise Refusal(
-            "COVERED line declares incomplete or skipped review coverage.",
-            reason_code="incomplete_class_coverage",
-            line=field_lines.get("covered"),
-        )
+    _validate_covered_classes(fields.get("covered", ""), field_lines.get("covered"))
     if "not covered" not in fields:
         raise Refusal("Missing NOT COVERED line in review report.", reason_code="missing_not_covered")
     if "stop rule" not in fields or not fields["stop rule"]:
