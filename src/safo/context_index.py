@@ -476,6 +476,9 @@ def _write_readonly_file(dir_fd: int, filename: str, data: bytes, file_mode: int
 
 
 _INVISIBLE_CATS: frozenset[str] = frozenset({"Cf", "Mn", "Me"})
+_KV_KEY_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{3,64}")
+_KV_VALUE_TOKEN_RE = re.compile(r"[A-Za-z0-9+/_.=~!@#$%^&*-]{12,}")
+_MAX_KEY_CONTEXT = 64
 
 
 def _clean_kv_text(text: str) -> str:
@@ -491,24 +494,18 @@ def _walk_json_strings(node: Any, key_context: tuple[str, ...] = ()) -> Iterable
         yield node
         if key_context:
             cleaned = _clean_kv_text(node)
-            stripped = cleaned.strip("\"'`")
-            long_tokens = [
-                cleaned_tok for tok in cleaned.split() if len(cleaned_tok := tok.strip("\"'`()[]{},;")) >= 12
-            ]
+            value_tokens = tuple(dict.fromkeys(_KV_VALUE_TOKEN_RE.findall(cleaned)))
             for clean_k in key_context:
-                if stripped:
-                    yield f"{clean_k}={stripped}"
-                for tok in long_tokens:
-                    if tok != stripped:
-                        yield f"{clean_k}={tok}"
+                for tok in value_tokens:
+                    yield f"{clean_k}={tok}"
     elif isinstance(node, dict):
         for k, v in node.items():
             next_ctx = key_context
             if isinstance(k, str):
                 yield k
-                clean_k = _clean_kv_text(k).strip(":='\"`")
-                if clean_k and len(clean_k) <= 64 and clean_k not in key_context:
-                    next_ctx = (*key_context, clean_k)
+                added = [tok for tok in _KV_KEY_TOKEN_RE.findall(_clean_kv_text(k)) if tok not in next_ctx]
+                if added:
+                    next_ctx = (*next_ctx, *added)[:_MAX_KEY_CONTEXT]
             yield from _walk_json_strings(v, next_ctx)
     elif isinstance(node, list):
         for item in node:

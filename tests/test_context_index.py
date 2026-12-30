@@ -498,6 +498,7 @@ def test_issues_json_key_value_secret_pair_skipped_by_dlp(tmp_path: Path) -> Non
                 {"number": 6, "password": {"value": "    " + secret_val}},
                 {"number": 7, "password: ": zwsp + "   " + secret_val},
                 {"number": 8, "secret": f"see ({secret_val}), rotate"},
+                {"number": 9, "password": f"see({secret_val}), rotate"},
             ]
         ),
         encoding="utf-8",
@@ -509,5 +510,5 @@ def test_issues_json_key_value_secret_pair_skipped_by_dlp(tmp_path: Path) -> Non
     assert secret_val not in manifest_text
     manifest = json.loads(manifest_text)
     skipped_paths = {item["path"]: item["classes"] for item in manifest["skipped_dlp"]}
-    for idx in range(1, 8):
+    for idx in range(1, 9):
         assert "assignment" in skipped_paths[f"issues_cache[{idx}]"]
