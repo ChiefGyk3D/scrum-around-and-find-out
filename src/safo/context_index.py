@@ -481,6 +481,8 @@ def _walk_json_strings(node: Any) -> Iterable[str]:
         for k, v in node.items():
             if isinstance(k, str):
                 yield k
+                if isinstance(v, str):
+                    yield f"{k}={v}"
             yield from _walk_json_strings(v)
     elif isinstance(node, list):
         for item in node:
@@ -541,6 +543,14 @@ def _load_issues_cache(
             )
             if summary.redacted:
                 classes.update(summary.classes)
+        serialized_summary = scan_for_secrets(
+            json.dumps(item, ensure_ascii=False),
+            deny_terms=deny_terms,
+            allow_terms=allow_terms,
+            redact_private=redact_private,
+        )
+        if serialized_summary.redacted:
+            classes.update(serialized_summary.classes)
         if classes:
             skipped_dlp.append({"path": f"issues_cache[{idx}]", "classes": sorted(classes)})
         else:

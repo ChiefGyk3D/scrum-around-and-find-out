@@ -480,3 +480,28 @@ def test_world_readable_refuses_issues_json_and_verifies_exact_root_and_blobs_mo
     assert priv_rep.verified is False
     assert "0700" in priv_rep.error
     priv_bundle.chmod(0o700)
+
+
+def test_issues_json_key_value_secret_pair_skipped_by_dlp(tmp_path: Path) -> None:
+    repo = _make_sample_repo(tmp_path)
+    secret_val = "A1b2C3d4" + "E5f6G7h8"
+    issues = tmp_path / "issues_kv.json"
+    issues.write_text(
+        json.dumps(
+            [
+                {"number": 1, "title": "Clean issue", "state": "open"},
+                {"number": 2, "password": secret_val},
+                {"number": 3, "meta": {"api_key": secret_val}},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    bundle = tmp_path / "b_issues_kv"
+    rep = context_index.build_bundle(repo, bundle, swarm_id="sw-kv", issues_json=issues)
+    assert rep.issues_count == 1
+    manifest_text = (bundle / "manifest.json").read_text(encoding="utf-8")
+    assert secret_val not in manifest_text
+    manifest = json.loads(manifest_text)
+    skipped_paths = {item["path"]: item["classes"] for item in manifest["skipped_dlp"]}
+    assert "assignment" in skipped_paths["issues_cache[1]"]
+    assert "assignment" in skipped_paths["issues_cache[2]"]

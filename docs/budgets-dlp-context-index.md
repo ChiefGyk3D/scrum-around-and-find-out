@@ -69,8 +69,9 @@ placeholders `[REDACTED:<class>]`.
   is missing or untrusted), and private network/host/identifier shapes while preserving the approved placeholders
   `N0CALL`, `N0TST`, and `FN31pr`.
 - Measures overlap over visible characters, bounds consecutive invisible-character padding, holds open partial
-  multi-anchor prefixes (PEM, JWT, URL credentials, token prefixes), and runs detection on both raw text and an NFKC +
-  invisible-character-stripped view mapped back to raw offsets.
+  multi-anchor prefixes (PEM, JWT up to 4000 characters, URL credentials, token prefixes) up to the bounded lookback
+  cap (4096 visible characters), and runs detection on both raw text and an NFKC + invisible-character-stripped view
+  mapped back to raw offsets.
 - `RedactionSummary` and errors report only redaction classes and counts, never raw secret text.
 - `redact_file` opens the source with `O_NOFOLLOW | O_NONBLOCK`, checks `S_ISREG` on the descriptor, caps read size,
   and writes the redacted artifact atomically with mode `0600`.

@@ -45,7 +45,7 @@ MIN_OVERLAP_CHARS = 64
 MAX_OVERLAP_CHARS = 4096
 MAX_WINDOW_STEP = 16_384
 MAX_TOKEN_HOLD = 1024
-MAX_ANCHOR_LOOKBACK = 680
+MAX_ANCHOR_LOOKBACK = 4096
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_DENY_TERMS = 500
 MAX_DENY_TERM_LEN = 200
@@ -155,8 +155,8 @@ def _continuation_predicate(matched_text: str, cls: str) -> Callable[[str], bool
 _PARTIAL_TAIL_ANCHORS: tuple[re.Pattern[str], ...] = (
     # Partial PEM header (opening dashes + optional BEGIN ... up to 110 chars without newline)
     re.compile(r"(?i)(?<!-)-{3,10}[ \t]{0,5}(?:[A-Z0-9 -]{0,100})?$"),
-    # Partial JWT (eyJ + up to 2 dots, bounded at 640 chars)
-    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_.-]{0,640}$"),
+    # Partial JWT (eyJ + up to 2 dots, bounded at 4000 chars)
+    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_.-]{0,4000}$"),
     # Partial URL with credentials before '@'
     re.compile(r"(?i)\b(?:https?|ftp|ssh|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?)://[^\s/@]{0,220}$"),
     # Partial known token prefixes
@@ -792,14 +792,14 @@ class StreamRedactor:
                 if sp.end <= cut:
                     emit_spans.append(sp)
                 elif sp.anchor_start < cut:
-                    if sp.end < len(self._buf):
+                    if not _reaches_span_end(self._buf, sp.end, len(self._buf)):
                         # Match already ended cleanly before the buffer tail: redact and advance cut.
                         emit_spans.append(sp)
                         cut = max(cut, sp.end)
                     elif (len(self._buf) - sp.start) >= MAX_TOKEN_HOLD:
-                        # Match reached buffer tail at the hold cap: emit one placeholder and drain any
-                        # contiguous continuation characters in subsequent chunks so zero suffix leaks.
-                        emit_spans.append(sp)
+                        # Match reached buffer tail (including trailing invisible chars) at the hold cap:
+                        # emit one placeholder and drain any contiguous continuation characters in subsequent chunks.
+                        emit_spans.append(_Span(sp.start, len(self._buf), sp.cls, sp.hold_start, sp.constituents))
                         cut = len(self._buf)
                         enter_drain = _span_continuation_predicate(self._buf, sp)
                     else:

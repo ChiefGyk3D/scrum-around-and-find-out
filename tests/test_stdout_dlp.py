@@ -400,3 +400,25 @@ def test_overlapping_detectors_union_continuation_predicates_across_max_token_ho
             assert tail not in out
             assert "C7dK8LmN9P_" not in out and "A1b2C3d4" not in out
             assert summary.total == 1
+
+
+def test_trailing_invisible_char_on_split_token_and_long_jwt_over_700_chars() -> None:
+    zwsp = chr(0x200B)
+    # 1. R1: token ending with trailing U+200B right at a chunk boundary (both < and > MAX_TOKEN_HOLD)
+    # must NOT emit early and leak the next chunk's suffix.
+    for body_len in (700, 1200):
+        redactor = stdout_dlp.StreamRedactor(overlap_chars=64)
+        part1 = "lead " + "ghp" + "_" + ("A" * body_len) + zwsp
+        part2 = "TailSecretZ9 done\n"
+        out = redactor.feed(part1) + redactor.feed(part2) + redactor.flush()
+        assert out == "lead [REDACTED:secret] done\n"
+        assert "TailSecretZ9" not in out and "AAAA" not in out
+        assert redactor.summary().total == 1
+
+    # 2. R2: real-world 900+ char JWT split across small chunks at MIN_OVERLAP_CHARS (64)
+    # must hold its opening anchor up to MAX_ANCHOR_LOOKBACK (4096) and redact completely.
+    long_jwt = "ey" + "J" + ("A" * 300) + ".ey" + "J" + ("B" * 300) + "." + ("C" * 300)
+    out_jwt, sum_jwt = _stream_in_chunks(f"start {long_jwt} end\n", 19, overlap_chars=64)
+    assert out_jwt == "start [REDACTED:jwt] end\n"
+    assert "eyJ" not in out_jwt and ("A" * 50) not in out_jwt and ("C" * 50) not in out_jwt
+    assert sum_jwt.total == 1
