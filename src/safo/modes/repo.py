@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""safo repo add|approve: atomic, owner-authorized repository onboarding for agents.yaml and board.yaml (#1343)."""
+"""safo repo add|approve|recover: atomic, owner-authorized onboarding for agents.yaml and board.yaml (#1343)."""
 
 from __future__ import annotations
 
@@ -60,10 +60,20 @@ def _add_repo_params(parser: argparse.ArgumentParser) -> None:
         help="explicit path to agents.yaml (overrides --config-dir and $SAFO_AGENTS)",
     )
     parser.add_argument(
+        "--agents-local",
+        default="",
+        help="optional agents.local.yaml override path (default: $SAFO_AGENTS_LOCAL or sibling agents.local.yaml)",
+    )
+    parser.add_argument(
         "--board",
         dest="repo_board",
         default="",
         help="explicit path to board.yaml (overrides --config-dir and $SAFO_BOARD)",
+    )
+    parser.add_argument(
+        "--backup-dir",
+        default="",
+        help="private 0700 backup directory bound into approval digest (default: <config-dir>/backups)",
     )
     parser.add_argument(
         "--allow-reclassify",
@@ -105,11 +115,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="atomically register OWNER/REPO in agents.yaml and board.yaml with owner authorization",
     )
     _add_repo_params(add_p)
-    add_p.add_argument(
-        "--backup-dir",
-        default="",
-        help="private 0700 backup directory (default: <config-dir>/backups)",
-    )
     add_p.add_argument(
         "--dry-run",
         dest="repo_dry_run",
@@ -278,6 +283,7 @@ def _authorize_inband_hardware_key(
         ctx.say(f"  gate_app:   {plan.action.gate_app_id}")
     if plan.action.area is not None:
         ctx.say(f"  area:       {plan.action.area}")
+    ctx.say(f"  backup_dir: {plan.action.backup_dir}")
     ctx.say(f"  digest:     {plan.action.digest()[:16]}")
     if plan.is_downgrade:
         ctx.say(f"WARNING: data_class downgrade requested ({plan.previous_data_class} -> {plan.action.data_class})")
@@ -314,6 +320,18 @@ def _state_dir(ctx: LocalContext, args: argparse.Namespace) -> Path:
     return repo_add.default_approval_state_dir(ctx.env)
 
 
+def _backup_dir_arg(args: argparse.Namespace) -> Path | None:
+    raw = str(getattr(args, "backup_dir", "") or "")
+    if not raw:
+        return None
+    if "\x00" in raw:
+        raise ConfigError("--backup-dir contains a NUL byte")
+    path = Path(raw).expanduser()
+    if not path.is_absolute() or ".." in path.parts:
+        raise ConfigError("--backup-dir must be an absolute path without '..'")
+    return path
+
+
 def _board_arg(args: argparse.Namespace) -> str:
     return str(getattr(args, "repo_board", "") or getattr(args, "board", "") or "")
 
@@ -326,7 +344,9 @@ def _owner_command_for_args(
     args: argparse.Namespace,
     *,
     agents_path: Path,
+    agents_local_path: Path,
     board_path: Path,
+    backup_dir: Path | None,
     state_dir: Path,
 ) -> str:
     config_dir_arg = Path(args.config_dir).expanduser() if args.config_dir else None
@@ -339,7 +359,9 @@ def _owner_command_for_args(
         area=args.area,
         config_dir=config_dir_arg,
         agents_path=agents_path if args.agents else None,
+        agents_local_path=agents_local_path if getattr(args, "agents_local", "") else None,
         board_path=board_path if _board_arg(args) else None,
+        backup_dir=backup_dir,
         approval_state_dir=state_dir if args.approval_state_dir else None,
         allow_reclassify=bool(args.allow_reclassify),
     )
@@ -352,11 +374,12 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
         agents_file=args.agents or None,
         board_file=_board_arg(args) or None,
     )
-    backup_dir: Path | None = None
-    if args.backup_dir:
-        backup_dir = Path(args.backup_dir).expanduser()
-        if not backup_dir.is_absolute() or ".." in backup_dir.parts or "\x00" in args.backup_dir:
-            raise ConfigError("--backup-dir must be an absolute path without '..'")
+    agents_local_path = repo_add.resolve_agents_local_path(
+        ctx.env,
+        agents_path,
+        agents_local_file=args.agents_local or None,
+    )
+    backup_dir = _backup_dir_arg(args)
 
     do_dry_run = bool(ctx.dry_run or args.repo_dry_run)
     if do_dry_run:
@@ -370,6 +393,8 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
             gate_app_id=args.gate_app_id,
             area=args.area,
             allow_reclassify=bool(args.allow_reclassify),
+            backup_dir=backup_dir,
+            agents_local_path=agents_local_path,
         )
         if args.json:
             ctx.say(repo_add.format_json_result(plan, dry_run=True))
@@ -390,7 +415,9 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
     copy_paste = _owner_command_for_args(
         args,
         agents_path=agents_path,
+        agents_local_path=agents_local_path,
         board_path=board_path,
+        backup_dir=backup_dir,
         state_dir=state_dir,
     )
 
@@ -433,6 +460,7 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
         area=args.area,
         allow_reclassify=bool(args.allow_reclassify),
         backup_dir=backup_dir,
+        agents_local_path=agents_local_path,
         now=ctx.now,
         authorize=_authorize,
     )
@@ -469,6 +497,12 @@ def _run_approve(ctx: LocalContext, args: argparse.Namespace) -> int:
         agents_file=args.agents or None,
         board_file=_board_arg(args) or None,
     )
+    agents_local_path = repo_add.resolve_agents_local_path(
+        ctx.env,
+        agents_path,
+        agents_local_file=args.agents_local or None,
+    )
+    backup_dir = _backup_dir_arg(args)
     plan = repo_add.plan_repo_add(
         agents_path,
         board_path,
@@ -479,6 +513,8 @@ def _run_approve(ctx: LocalContext, args: argparse.Namespace) -> int:
         gate_app_id=args.gate_app_id,
         area=args.area,
         allow_reclassify=bool(args.allow_reclassify),
+        backup_dir=backup_dir,
+        agents_local_path=agents_local_path,
     )
     if not plan.changed:
         ctx.say(f"repo approve: {plan.action.repo} is already registered; no approval needed")
@@ -493,6 +529,7 @@ def _run_approve(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say(f"  gate_app:   {plan.action.gate_app_id}")
     if plan.action.area is not None:
         ctx.say(f"  area:       {plan.action.area}")
+    ctx.say(f"  backup_dir: {plan.action.backup_dir}")
     ctx.say(f"  ttl:        {ttl}s")
     ctx.say(f"  digest:     {plan.action.digest()[:16]}")
     if plan.is_downgrade:
@@ -514,7 +551,9 @@ def _run_approve(ctx: LocalContext, args: argparse.Namespace) -> int:
     base_cmd = _owner_command_for_args(
         args,
         agents_path=agents_path,
+        agents_local_path=agents_local_path,
         board_path=board_path,
+        backup_dir=backup_dir,
         state_dir=state_dir,
     )
     if args.json:
@@ -538,73 +577,55 @@ def _run_approve(ctx: LocalContext, args: argparse.Namespace) -> int:
 
 
 def _run_recover(ctx: LocalContext, args: argparse.Namespace) -> int:
-    """Owner-authorized recovery of a pending .repo-add.txn crash-recovery journal."""
+    """Owner-authorized recovery bound under lock to the exact pending journal and backup digests."""
     agents_path, board_path = repo_add.resolve_config_paths(
         ctx.env,
         config_dir=args.config_dir or None,
         agents_file=args.agents or None,
         board_file=_board_arg(args) or None,
     )
-    dir_fd = repo_add._open_confined_dir(agents_path.parent, require_private=False)
-    try:
-        has_txn = repo_add._has_txn_journal(dir_fd)
-    finally:
-        os.close(dir_fd)
-    if not has_txn:
-        if args.json:
-            ctx.say(json.dumps({"recovered": False, "status": "clean"}, sort_keys=True, separators=(",", ":")))
-        else:
-            ctx.say("repo recover: no pending .repo-add.txn journal; nothing to recover")
-        return EXIT_OK
-
     ttl = repo_add.validate_ttl(args.approval_ttl)
     state_dir = _state_dir(ctx, args)
     trust_cfg = _trust_cfg()
-    recover_action = repo_add.RepoAddAction(
-        repo="safo/repo-recover",
-        data_class="sensitive",
-        stage="production",
-        gate="recover",
-        gate_app_id=None,
-        area=None,
-        agents_path=str(agents_path),
-        board_path=str(board_path),
-    )
 
-    if args.use_broker:
-        repo_add.authorize_via_broker(
-            recover_action,
-            state_dir=state_dir,
-            now=ctx.now,
-            ttl_seconds=ttl,
-            socket_path=broker_client.DEFAULT_SOCKET,
-            expected_uid=0,
-        )
-    elif not args.non_interactive:
-        stream = _interactive_stream(ctx)
-        if stream is None:
-            raise repo_add.ApprovalError(
-                "owner authorization required to recover .repo-add.txn "
-                "(run `safo repo recover` at your terminal with an enrolled hardware key, or pass --use-broker)"
+    def _authorize_recover(recover_action: repo_add.RepoRecoverAction) -> repo_add.VerifiedApproval:
+        if args.use_broker:
+            return repo_add.authorize_via_broker(
+                recover_action,
+                state_dir=state_dir,
+                now=ctx.now,
+                ttl_seconds=ttl,
+                socket_path=broker_client.DEFAULT_SOCKET,
+                expected_uid=0,
             )
-        ctx.say(f"Recover incomplete transaction ({repo_add.TXN_JOURNAL_NAME}) for:")
-        ctx.say(f"  agents: {agents_path}")
-        ctx.say(f"  board:  {board_path}")
-        ctx.say("Type y to sign recovery with your enrolled hardware security key:")
-        if stream.readline().strip().lower() != "y":
-            raise repo_add.ApprovalError("recovery declined; nothing was modified")
-        token, payload = repo_add.build_receipt_payload(recover_action, now=ctx.now, ttl_seconds=ttl)
-        signature = _sign_with_hardware_key(ctx, args, payload, "repo-recover", ttl, trust_cfg)
-        store = repo_add.ApprovalReceiptStore(state_dir)
-        store.put_signed_receipt(payload, signature, trust_cfg=trust_cfg, now=ctx.now)
-        store.verify_and_consume_token(token, recover_action, trust_cfg=trust_cfg, now=ctx.now)
-    else:
+        if not args.non_interactive:
+            stream = _interactive_stream(ctx)
+            if stream is not None:
+                ctx.say("Recover incomplete transaction from verified 0600 backups:")
+                ctx.say(f"  agents:        {recover_action.agents_path}")
+                ctx.say(f"  agents_backup: {recover_action.agents_backup} ({recover_action.agents_sha256[:16]})")
+                ctx.say(f"  board:         {recover_action.board_path}")
+                ctx.say(f"  board_backup:  {recover_action.board_backup} ({recover_action.board_sha256[:16]})")
+                ctx.say(f"  journal_hash:  {recover_action.journal_sha256[:16]}")
+                ctx.say(f"  digest:        {recover_action.digest()[:16]}")
+                ctx.say("Type y to sign recovery with your enrolled hardware security key:")
+                if stream.readline().strip().lower() != "y":
+                    raise repo_add.ApprovalError("recovery declined; nothing was modified")
+                token, payload = repo_add.build_receipt_payload(recover_action, now=ctx.now, ttl_seconds=ttl)
+                signature = _sign_with_hardware_key(ctx, args, payload, "repo-recover", ttl, trust_cfg)
+                store = repo_add.ApprovalReceiptStore(state_dir)
+                store.put_signed_receipt(payload, signature, trust_cfg=trust_cfg, now=ctx.now)
+                return store.verify_and_consume_token(token, recover_action, trust_cfg=trust_cfg, now=ctx.now)
         raise repo_add.ApprovalError(
-            "owner authorization required to recover .repo-add.txn "
+            "owner authorization required to recover pending transaction "
             "(run `safo repo recover` at your terminal with an enrolled hardware key, or pass --use-broker)"
         )
 
-    recovered = repo_add.recover_pending_transaction(agents_path, board_path)
+    recovered = repo_add.recover_pending_transaction(
+        agents_path,
+        board_path,
+        authorize=_authorize_recover,
+    )
     if args.json:
         ctx.say(
             json.dumps(
@@ -613,8 +634,10 @@ def _run_recover(ctx: LocalContext, args: argparse.Namespace) -> int:
                 separators=(",", ":"),
             )
         )
+    elif recovered:
+        ctx.say("repo recover: rolled back both files from verified 0600 backups and cleared crash-recovery journal")
     else:
-        ctx.say("repo recover: rolled back both files from verified 0600 backups and cleared .repo-add.txn")
+        ctx.say("repo recover: no pending crash-recovery journal; nothing to recover")
     return EXIT_OK
 
 

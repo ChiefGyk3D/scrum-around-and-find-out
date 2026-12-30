@@ -90,6 +90,15 @@ def _approval_for(plan: repo_add.RepoAddPlan) -> repo_add.VerifiedApproval:
     )
 
 
+def _recover_approval_for(action: repo_add.RepoRecoverAction) -> repo_add.VerifiedApproval:
+    return repo_add.VerifiedApproval(
+        method="hardware-key",
+        nonce="d" * 48,
+        signer="yubikey-primary",
+        action_digest=action.digest(),
+    )
+
+
 # -- Core happy path, validation, and idempotency -----------------------------
 
 
@@ -450,6 +459,7 @@ def test_single_use_receipt_accepts_once_and_rejects_replay(tmp_path: Path, monk
         ("area", "Docs"),
         ("agents_path", "/tmp/other/agents.yaml"),
         ("board_path", "/tmp/other/board.yaml"),
+        ("backup_dir", "/tmp/other/backups"),
         ("allow_reclassify", True),
         ("previous_data_class", "private"),
     ],
@@ -475,6 +485,7 @@ def test_receipt_rejects_tampering_of_every_bound_parameter(
         area="Core",
         agents_path=str(agents_path),
         board_path=str(board_path),
+        backup_dir=str(agents_path.parent / "backups"),
         allow_reclassify=False,
         previous_data_class=None,
     )
@@ -491,6 +502,7 @@ def test_receipt_rejects_tampering_of_every_bound_parameter(
         "area": action.area,
         "agents_path": action.agents_path,
         "board_path": action.board_path,
+        "backup_dir": action.backup_dir,
         "allow_reclassify": action.allow_reclassify,
         "previous_data_class": action.previous_data_class,
     }
@@ -1237,7 +1249,7 @@ def test_crash_recovery_journal_rolls_back_simulated_mid_commit_crash(tmp_path: 
         )
 
     # Recovery rolls back agents.yaml from verified 0600 backup and clears .repo-add.txn
-    recovered = repo_add.recover_pending_transaction(agents_path, board_path)
+    recovered = repo_add.recover_pending_transaction(agents_path, board_path, authorize=_recover_approval_for)
     assert recovered is True
     assert not txn.exists()
     assert agents_path.read_bytes() == agents_orig
@@ -1539,6 +1551,224 @@ def test_append_used_nonce_rotation_failure_never_double_closes_fd(
         real_close(dir_fd)
 
     assert len(closed_fds) == len(set(closed_fds)), f"double-closed fd detected: {closed_fds}"
+
+
+# -- Copilot PR #1350 regression tests ----------------------------------------
+
+
+def test_backup_dir_is_bound_in_action_digest_and_printed_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Copilot #5100053191 / #5100053312: --backup-dir must be bound in action digest and owner command."""
+    cfg, agents_path, board_path = _setup_config_dir(tmp_path)
+    state_dir = tmp_path / "approvals"
+    custom_bak = tmp_path / "custom-backups"
+    other_bak = tmp_path / "other-backups"
+    trust_cfg = _fake_trust(tmp_path)
+    _mock_hardware_verify(monkeypatch)
+    fake_sig = "-----BEGIN SSH SIGNATURE-----\nFAKE-HW-SIG\n-----END SSH SIGNATURE-----\n"
+
+    from safo.modes import repo as repo_mode
+
+    monkeypatch.setattr(repo_mode, "_trust_cfg", lambda: trust_cfg)
+
+    plan = repo_add.plan_repo_add(
+        agents_path,
+        board_path,
+        repo="acme/bak-bound",
+        data_class="public",
+        stage="development",
+        area="Core",
+        backup_dir=custom_bak,
+    )
+    assert plan.action.backup_dir == str(custom_bak)
+    token, payload = repo_add.build_receipt_payload(plan.action, now=FIXED_NOW, ttl_seconds=120)
+    repo_add.ApprovalReceiptStore(state_dir).put_signed_receipt(payload, fake_sig, trust_cfg=trust_cfg, now=FIXED_NOW)
+
+    # Consuming token with a DIFFERENT --backup-dir fails closed with parameter-mismatch
+    out_bad = io.StringIO()
+    err_bad = io.StringIO()
+    code_bad = cli.main(
+        [
+            "repo",
+            "add",
+            "acme/bak-bound",
+            "--data-class",
+            "public",
+            "--stage",
+            "development",
+            "--area",
+            "Core",
+            "--config-dir",
+            str(cfg),
+            "--backup-dir",
+            str(other_bak),
+            "--approval-state-dir",
+            str(state_dir),
+            "--approval-token",
+            token,
+            "--non-interactive",
+        ],
+        env={"HOME": str(tmp_path)},
+        out=out_bad,
+        err=err_bad,
+        now=FIXED_NOW,
+    )
+    assert code_bad == 2
+    assert "parameter-mismatch" in err_bad.getvalue()
+
+    # Refusal command preserves --backup-dir
+    out_ref = io.StringIO()
+    err_ref = io.StringIO()
+    code_ref = cli.main(
+        [
+            "repo",
+            "add",
+            "acme/bak-bound",
+            "--data-class",
+            "public",
+            "--stage",
+            "development",
+            "--area",
+            "Core",
+            "--config-dir",
+            str(cfg),
+            "--backup-dir",
+            str(custom_bak),
+            "--non-interactive",
+        ],
+        env={"HOME": str(tmp_path)},
+        out=out_ref,
+        err=err_ref,
+        now=FIXED_NOW,
+    )
+    assert code_ref == 2
+    assert f"--backup-dir {custom_bak}" in err_ref.getvalue()
+
+
+def test_recovery_approval_binds_exact_journal_and_backup_digests(tmp_path: Path) -> None:
+    """Copilot #5100053264 / #5100053344: recovery rejects mismatched or swapped journal/backup digests."""
+    import hashlib
+
+    cfg, agents_path, board_path = _setup_config_dir(tmp_path)
+    agents_orig = agents_path.read_bytes()
+    board_orig = board_path.read_bytes()
+    bdir = cfg / "backups"
+    bdir.mkdir(mode=0o700)
+    bdir.chmod(0o700)
+    a_bak = bdir / "agents.yaml.rec.bak"
+    b_bak = bdir / "board.yaml.rec.bak"
+    a_bak.write_bytes(agents_orig)
+    b_bak.write_bytes(board_orig)
+    a_bak.chmod(0o600)
+    b_bak.chmod(0o600)
+
+    txn = cfg / repo_add.TXN_JOURNAL_NAME
+    txn.write_text(
+        geminisign.canonical(
+            {
+                "agents_backup": str(a_bak),
+                "agents_path": str(agents_path),
+                "agents_sha256": hashlib.sha256(agents_orig).hexdigest(),
+                "board_backup": str(b_bak),
+                "board_path": str(board_path),
+                "board_sha256": hashlib.sha256(board_orig).hexdigest(),
+                "version": 1,
+            }
+        ),
+        encoding="ascii",
+    )
+    txn.chmod(0o600)
+
+    mutated = agents_orig + b"\n# mid-crash\n"
+    agents_path.write_bytes(mutated)
+    agents_path.chmod(0o600)
+
+    # 1. Approval bound to wrong digest is rejected
+    def _wrong_digest(_action: repo_add.RepoRecoverAction) -> repo_add.VerifiedApproval:
+        return repo_add.VerifiedApproval(
+            method="hardware-key",
+            nonce="e" * 48,
+            signer="yubikey-primary",
+            action_digest="0" * 64,
+        )
+
+    with pytest.raises(repo_add.ApprovalError, match="parameter-mismatch"):
+        repo_add.recover_pending_transaction(agents_path, board_path, authorize=_wrong_digest)
+    assert agents_path.read_bytes() == mutated
+    assert txn.exists()
+
+    # 2. Tampering backup bytes during authorization is caught by re-verification before restore
+    def _swap_during_auth(action: repo_add.RepoRecoverAction) -> repo_add.VerifiedApproval:
+        a_bak.write_bytes(agents_orig + b"\n# attacker-substituted\n")
+        a_bak.chmod(0o600)
+        return _recover_approval_for(action)
+
+    with pytest.raises(ConfigError, match="backup digest does not match journal"):
+        repo_add.recover_pending_transaction(agents_path, board_path, authorize=_swap_during_auth)
+    assert agents_path.read_bytes() == mutated
+    assert txn.exists()
+
+
+def test_apply_repo_add_rejects_missing_authorize_and_no_unchecked_approval_kwarg(tmp_path: Path) -> None:
+    """Copilot #5100053384: apply_repo_add must not accept an unchecked VerifiedApproval parameter."""
+    _, agents_path, board_path = _setup_config_dir(tmp_path)
+    import inspect
+
+    sig = inspect.signature(repo_add.apply_repo_add)
+    assert "approval" not in sig.parameters
+    with pytest.raises(repo_add.ApprovalError, match="owner authorization is required"):
+        repo_add.apply_repo_add(
+            agents_path,
+            board_path,
+            repo="acme/no-auth",
+            data_class="public",
+            stage="development",
+            area="Core",
+            authorize=None,
+        )
+
+
+def test_agents_local_override_enforces_merged_invariants_and_honors_env(tmp_path: Path) -> None:
+    """Copilot #5100053444: agents.local.yaml overrides (and SAFO_AGENTS_LOCAL) are checked on merged AgentsFile."""
+    _, agents_path, board_path = _setup_config_dir(tmp_path)
+    custom_local_dir = tmp_path / "local-ov"
+    custom_local_dir.mkdir(mode=0o700)
+    custom_local_dir.chmod(0o700)
+    local_override = custom_local_dir / "agents.local.yaml"
+    local_override.write_text(
+        "repos:\n  acme/local-shadow:\n    stage: production\n    data_class: sensitive\n",
+        encoding="utf-8",
+    )
+    local_override.chmod(0o600)
+
+    resolved = repo_add.resolve_agents_local_path({"SAFO_AGENTS_LOCAL": str(local_override)}, agents_path)
+    assert resolved == local_override
+
+    # 1. Local override classifying acme/local-shadow as sensitive blocks silent downgrade to public
+    with pytest.raises(ConfigError, match="refusing silent data_class downgrade"):
+        repo_add.plan_repo_add(
+            agents_path,
+            board_path,
+            repo="acme/local-shadow",
+            data_class="public",
+            stage="production",
+            area="Core",
+            agents_local_path=local_override,
+        )
+
+    # 2. Even with allow_reclassify=True, merged effective AgentsFile is still shadowed as sensitive -> invariant fails
+    with pytest.raises(ConfigError, match=r"fields in agents\.yaml do not match request"):
+        repo_add.plan_repo_add(
+            agents_path,
+            board_path,
+            repo="acme/local-shadow",
+            data_class="public",
+            stage="production",
+            area="Core",
+            allow_reclassify=True,
+            agents_local_path=local_override,
+        )
 
 
 def test_repo_add_files_contain_no_em_dashes_or_personal_literals() -> None:

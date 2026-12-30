@@ -34,7 +34,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import yaml
 
@@ -235,6 +235,34 @@ def resolve_config_paths(
     agents_path = _pick(agents_file, "SAFO_AGENTS", "agents.yaml", "the agents file")
     board_path = _pick(board_file, "SAFO_BOARD", "board.yaml", "the board file")
     return agents_path, board_path
+
+
+def resolve_agents_local_path(
+    env: Mapping[str, str],
+    agents_path: Path,
+    *,
+    agents_local_file: str | Path | None = None,
+) -> Path:
+    """Resolve optional agents.local.yaml override honoring --agents-local and $SAFO_AGENTS_LOCAL."""
+    raw = str(agents_local_file) if agents_local_file is not None and str(agents_local_file) else ""
+    if raw:
+        if "\x00" in raw:
+            raise ConfigError("the local agents file contains a NUL byte")
+        chosen = Path(raw).expanduser()
+        if not chosen.is_absolute() or ".." in chosen.parts:
+            raise ConfigError("the local agents file must be an absolute path without '..'")
+        return localfiles.refuse_workspace(chosen, env, "the local agents file", explicit=True)
+    from_env = env.get("SAFO_AGENTS_LOCAL", "").strip()
+    if from_env:
+        if "\x00" in from_env:
+            raise ConfigError("SAFO_AGENTS_LOCAL contains a NUL byte")
+        chosen = Path(from_env).expanduser()
+        if not chosen.is_absolute() or ".." in chosen.parts:
+            raise ConfigError("SAFO_AGENTS_LOCAL must be an absolute path without '..'")
+        return localfiles.refuse_workspace(chosen, env, "the local agents file", explicit=True)
+    return localfiles.refuse_workspace(
+        agents_path.parent / "agents.local.yaml", env, "the local agents file", explicit=False
+    )
 
 
 def default_approval_state_dir(env: Mapping[str, str]) -> Path:
@@ -466,6 +494,11 @@ def _lock_dir_fd(dir_fd: int, lock_name: str = LOCK_NAME, timeout: float = DEFAU
 # -- Canonical action envelope & single-use approval receipt store ------------
 
 
+class ActionEnvelope(Protocol):
+    def digest(self) -> str: ...
+    def broker_prompt(self, nonce: str) -> str: ...
+
+
 @dataclass(frozen=True)
 class RepoAddAction:
     """Exact parameters bound by approval receipts and approvalbroker requests."""
@@ -478,6 +511,7 @@ class RepoAddAction:
     area: str | None
     agents_path: str
     board_path: str
+    backup_dir: str = ""
     allow_reclassify: bool = False
     previous_data_class: str | None = None
 
@@ -487,6 +521,7 @@ class RepoAddAction:
             "agents_path": self.agents_path,
             "allow_reclassify": self.allow_reclassify,
             "area": self.area,
+            "backup_dir": self.backup_dir,
             "board_path": self.board_path,
             "data_class": self.data_class,
             "gate": self.gate,
@@ -494,6 +529,51 @@ class RepoAddAction:
             "previous_data_class": self.previous_data_class,
             "repo": self.repo,
             "stage": self.stage,
+            "version": 1,
+        }
+
+    def canonical_json(self) -> str:
+        return geminisign.canonical(self.to_dict())
+
+    def digest(self) -> str:
+        return hashlib.sha256(self.canonical_json().encode("ascii")).hexdigest()
+
+    def broker_prompt(self, nonce: str) -> str:
+        if _NONCE_RE.fullmatch(nonce) is None:
+            raise ApprovalError("invalid approval nonce")
+        return geminisign.canonical(
+            {
+                "action_digest": self.digest(),
+                "nonce": nonce,
+                "params": self.to_dict(),
+                "purpose": REPO_ADD_PURPOSE,
+                "version": 1,
+            }
+        )
+
+
+@dataclass(frozen=True)
+class RepoRecoverAction:
+    """Exact transaction recovery parameters bound to journal and verified backup digests."""
+
+    agents_path: str
+    board_path: str
+    agents_backup: str
+    board_backup: str
+    agents_sha256: str
+    board_sha256: str
+    journal_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": "repo_recover",
+            "agents_backup": self.agents_backup,
+            "agents_path": self.agents_path,
+            "agents_sha256": self.agents_sha256,
+            "board_backup": self.board_backup,
+            "board_path": self.board_path,
+            "board_sha256": self.board_sha256,
+            "journal_sha256": self.journal_sha256,
             "version": 1,
         }
 
@@ -527,14 +607,14 @@ class ReceiptRecord:
 
 @dataclass(frozen=True)
 class VerifiedApproval:
-    method: str  # "hardware-key" | "broker" | "interactive-tty"
+    method: str  # "hardware-key" | "broker"
     nonce: str
     signer: str
     action_digest: str
 
 
 def build_receipt_payload(
-    action: RepoAddAction,
+    action: ActionEnvelope,
     *,
     now: dt.datetime,
     ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
@@ -734,7 +814,7 @@ class ApprovalReceiptStore:
     def verify_and_consume_token(
         self,
         token: str,
-        action: RepoAddAction,
+        action: ActionEnvelope,
         *,
         trust_cfg: geminisign.Trust,
         now: dt.datetime,
@@ -807,7 +887,7 @@ class ApprovalReceiptStore:
 
 
 def authorize_via_broker(
-    action: RepoAddAction,
+    action: ActionEnvelope,
     *,
     state_dir: Path,
     now: dt.datetime,
@@ -831,7 +911,12 @@ def authorize_via_broker(
         if store._is_consumed(dir_fd, consumed_fd, token):
             raise ApprovalError("replayed: broker approval nonce has already been used")
 
-    task = "repo-reclassify" if action.allow_reclassify else broker_client.REPO_ADD_ROUTE
+    if isinstance(action, RepoRecoverAction):
+        task = "repo-recover"
+    elif isinstance(action, RepoAddAction) and action.allow_reclassify:
+        task = "repo-reclassify"
+    else:
+        task = broker_client.REPO_ADD_ROUTE
     decision = broker_client.request_action_approval(
         action_payload=action.broker_prompt(token),
         route=broker_client.REPO_ADD_ROUTE,
@@ -929,7 +1014,9 @@ def format_owner_command(
     area: str | None = None,
     config_dir: Path | None = None,
     agents_path: Path | None = None,
+    agents_local_path: Path | None = None,
     board_path: Path | None = None,
+    backup_dir: Path | None = None,
     approval_state_dir: Path | None = None,
     allow_reclassify: bool = False,
     subcommand: str = "add",
@@ -955,8 +1042,12 @@ def format_owner_command(
         parts.extend(["--config-dir", str(config_dir)])
     if agents_path is not None:
         parts.extend(["--agents", str(agents_path)])
+    if agents_local_path is not None:
+        parts.extend(["--agents-local", str(agents_local_path)])
     if board_path is not None:
         parts.extend(["--board", str(board_path)])
+    if backup_dir is not None:
+        parts.extend(["--backup-dir", str(backup_dir)])
     if approval_state_dir is not None:
         parts.extend(["--approval-state-dir", str(approval_state_dir)])
     if allow_reclassify:
@@ -1211,9 +1302,11 @@ def _validate_candidate_documents(
     agents_path: Path,
     board_path: Path,
     agents_before: agentsfile.AgentsFile,
+    agents_before_merged: agentsfile.AgentsFile | None,
     board_before: schema.Board,
     agents_new_text: str,
     board_new_text: str,
+    agents_local_path: Path | None,
     repo: str,
     data_class: str,
     stage: str,
@@ -1224,14 +1317,6 @@ def _validate_candidate_documents(
 ) -> tuple[agentsfile.AgentsFile, schema.Board]:
     agents_new_data = schema._safe_load(agents_new_text, str(agents_path))
     agents_after = agentsfile.parse_agents(agents_new_data, str(agents_path), base_dir=agents_path.parent)
-    local_override = agents_path.parent / "agents.local.yaml"
-    if os.path.lexists(local_override):
-        agentsfile.load_with_base(
-            agents_path,
-            local_override,
-            trusted=True,
-            candidate=(agents_path, agents_new_text.encode("utf-8")),
-        )
     board_new_data = schema._safe_load(board_new_text, str(board_path))
     board_after = schema.parse_board(board_new_data, str(board_path), check_fields=True)
     _assert_agents_invariants(
@@ -1244,8 +1329,32 @@ def _validate_candidate_documents(
         gate_app_id=gate_app_id,
         allow_reclassify=allow_reclassify,
     )
+    if agents_local_path is not None and os.path.lexists(agents_local_path):
+        merged_after, _ = agentsfile.load_with_base(
+            agents_path,
+            agents_local_path,
+            trusted=True,
+            candidate=(agents_path, agents_new_text.encode("utf-8")),
+        )
+        _assert_agents_invariants(
+            agents_before_merged if agents_before_merged is not None else agents_before,
+            merged_after,
+            repo=repo,
+            data_class=data_class,
+            stage=stage,
+            gate=gate,
+            gate_app_id=gate_app_id,
+            allow_reclassify=allow_reclassify,
+        )
     _assert_board_invariants(board_before, board_after, repo=repo, area=area)
     return agents_after, board_after
+
+
+def _resolved_backup_dir(agents_path: Path, backup_dir: Path | None) -> Path:
+    if backup_dir is not None:
+        _check_safe_path_object(backup_dir, "backup directory")
+        return backup_dir
+    return agents_path.parent / "backups"
 
 
 def _plan_under_fds(
@@ -1261,6 +1370,8 @@ def _plan_under_fds(
     gate_app_id: int | None,
     area: str | None,
     allow_reclassify: bool,
+    backup_dir: Path | None = None,
+    agents_local_path: Path | None = None,
 ) -> RepoAddPlan:
     owner, name = validate_repo_slug(repo)
     valid_class = validate_data_class(data_class)
@@ -1268,6 +1379,8 @@ def _plan_under_fds(
     valid_gate = validate_gate(gate)
     valid_app_id = validate_gate_app_id(gate_app_id)
     valid_area = validate_area(area)
+    resolved_backup = _resolved_backup_dir(agents_path, backup_dir)
+    effective_local = agents_local_path if agents_local_path is not None else (agents_path.parent / "agents.local.yaml")
 
     agents_snap = _read_confined_file(agents_dir_fd, agents_path.name, "agents.yaml")
     board_snap = _read_confined_file(board_dir_fd, board_path.name, "board.yaml")
@@ -1276,6 +1389,14 @@ def _plan_under_fds(
     board_raw_doc = _parse_yaml_mapping(board_snap.raw, str(board_path))
 
     agents_before = agentsfile.parse_agents(agents_raw_doc, str(agents_path), base_dir=agents_path.parent)
+    agents_before_merged: agentsfile.AgentsFile | None = None
+    if os.path.lexists(effective_local):
+        agents_before_merged, _ = agentsfile.load_with_base(
+            agents_path,
+            effective_local,
+            trusted=True,
+            candidate=(agents_path, agents_snap.raw),
+        )
     board_before = schema.parse_board(board_raw_doc, str(board_path), check_fields=True)
 
     agents_updated_doc, agents_changed, previous_data_class, downgrade = _compute_agents_update(
@@ -1288,6 +1409,19 @@ def _plan_under_fds(
         gate_app_id=valid_app_id,
         allow_reclassify=allow_reclassify,
     )
+    if agents_before_merged is not None:
+        merged_existing = agents_before_merged.repo_setting(repo)
+        if merged_existing.listed:
+            merged_prev = merged_existing.data_class
+            if previous_data_class is None or DATA_CLASS_RANK[merged_prev] > DATA_CLASS_RANK[previous_data_class]:
+                previous_data_class = merged_prev
+            if is_data_class_downgrade(previous_data_class, valid_class):
+                downgrade = True
+                if not allow_reclassify:
+                    raise ConfigError(
+                        f"refusing silent data_class downgrade for {repo} ({previous_data_class} -> {valid_class}); "
+                        "pass --allow-reclassify with explicit owner approval"
+                    )
     board_updated_doc, board_changed = _compute_board_update(
         board_raw_doc,
         owner=owner,
@@ -1310,9 +1444,11 @@ def _plan_under_fds(
         agents_path=agents_path,
         board_path=board_path,
         agents_before=agents_before,
+        agents_before_merged=agents_before_merged,
         board_before=board_before,
         agents_new_text=agents_new_text,
         board_new_text=board_new_text,
+        agents_local_path=effective_local,
         repo=repo,
         data_class=valid_class,
         stage=valid_stage,
@@ -1331,6 +1467,7 @@ def _plan_under_fds(
         area=valid_area,
         agents_path=str(agents_path),
         board_path=str(board_path),
+        backup_dir=str(resolved_backup),
         allow_reclassify=allow_reclassify,
         previous_data_class=previous_data_class,
     )
@@ -1407,15 +1544,14 @@ def _read_verified_backup(backup_path: Path, expected_sha256: str, label: str) -
     return snap
 
 
-def _recover_txn_under_fds(
+def _inspect_txn_under_fds(
     agents_dir_fd: int,
-    board_dir_fd: int,
     agents_path: Path,
     board_path: Path,
-) -> bool:
-    """Detect and roll back any incomplete prior dual-file commit recorded in .repo-add.txn."""
+) -> tuple[RepoRecoverAction, FileSnapshot, FileSnapshot] | None:
+    """Read and verify pending .repo-add.txn and its 0600 backups under lock; None if no journal."""
     if not _has_txn_journal(agents_dir_fd):
-        return False
+        return None
     snap = _read_confined_file(
         agents_dir_fd,
         TXN_JOURNAL_NAME,
@@ -1452,26 +1588,27 @@ def _recover_txn_under_fds(
 
     agents_orig = _read_verified_backup(agents_bak, agents_sha, "agents.yaml")
     board_orig = _read_verified_backup(board_bak, board_sha, "board.yaml")
-
-    for target_fd, target_name, orig in (
-        (agents_dir_fd, agents_path.name, agents_orig),
-        (board_dir_fd, board_path.name, board_orig),
-    ):
-        needs_restore = True
-        try:
-            current = _read_confined_file(target_fd, target_name, target_name)
-            needs_restore = not hmac.compare_digest(current.sha256, orig.sha256)
-        except ConfigError:
-            needs_restore = True
-        if needs_restore:
-            _rollback_file(target_fd, target_name, orig)
-
-    _clear_txn_journal(agents_dir_fd)
-    return True
+    action = RepoRecoverAction(
+        agents_path=str(agents_path),
+        board_path=str(board_path),
+        agents_backup=str(agents_bak),
+        board_backup=str(board_bak),
+        agents_sha256=agents_sha,
+        board_sha256=board_sha,
+        journal_sha256=snap.sha256,
+    )
+    return action, agents_orig, board_orig
 
 
-def recover_pending_transaction(agents_path: Path, board_path: Path) -> bool:
-    """Lock config directories and roll back any incomplete prior commit from verified 0600 backups."""
+def recover_pending_transaction(
+    agents_path: Path,
+    board_path: Path,
+    *,
+    authorize: Callable[[RepoRecoverAction], VerifiedApproval],
+) -> bool:
+    """Lock config directories, authorize against exact journal/backup digests, and roll back."""
+    if not callable(authorize):
+        raise ApprovalError("owner authorization callback is required for transaction recovery")
     same_dir = agents_path.parent == board_path.parent
     agents_dir_fd = _open_confined_dir(agents_path.parent, require_private=False)
     board_dir_fd: int | None = None
@@ -1484,7 +1621,39 @@ def recover_pending_transaction(agents_path: Path, board_path: Path) -> bool:
                 ordered = sorted([(str(agents_path.parent), agents_dir_fd), (str(board_path.parent), board_dir_fd)])
                 for _, fd in ordered:
                     stack.enter_context(_lock_dir_fd(fd))
-            return _recover_txn_under_fds(agents_dir_fd, board_dir_fd, agents_path, board_path)
+
+            inspected = _inspect_txn_under_fds(agents_dir_fd, agents_path, board_path)
+            if inspected is None:
+                return False
+            action, _, _ = inspected
+
+            verified = authorize(action)
+            if not hmac.compare_digest(verified.action_digest, action.digest()):
+                raise ApprovalError("parameter-mismatch: recovery approval does not match pending transaction digests")
+
+            # Re-verify journal and backups under lock immediately before restoring.
+            rechecked = _inspect_txn_under_fds(agents_dir_fd, agents_path, board_path)
+            if rechecked is None:
+                raise ConfigError("crash-recovery journal disappeared before restore")
+            rechecked_action, agents_orig, board_orig = rechecked
+            if not hmac.compare_digest(rechecked_action.digest(), action.digest()):
+                raise ApprovalError("crash-recovery journal or backups changed after approval; nothing restored")
+
+            for target_fd, target_name, orig in (
+                (agents_dir_fd, agents_path.name, agents_orig),
+                (board_dir_fd, board_path.name, board_orig),
+            ):
+                needs_restore = True
+                try:
+                    current = _read_confined_file(target_fd, target_name, target_name)
+                    needs_restore = not hmac.compare_digest(current.sha256, orig.sha256)
+                except ConfigError:
+                    needs_restore = True
+                if needs_restore:
+                    _rollback_file(target_fd, target_name, orig)
+
+            _clear_txn_journal(agents_dir_fd)
+            return True
     finally:
         if board_dir_fd is not None and not same_dir:
             os.close(board_dir_fd)
@@ -1502,6 +1671,8 @@ def plan_repo_add(
     gate_app_id: int | None = None,
     area: str | None = None,
     allow_reclassify: bool = False,
+    backup_dir: Path | None = None,
+    agents_local_path: Path | None = None,
 ) -> RepoAddPlan:
     """Read, validate, and plan an atomic repo registration without writing anything."""
     same_dir = agents_path.parent == board_path.parent
@@ -1526,6 +1697,8 @@ def plan_repo_add(
             gate_app_id=gate_app_id,
             area=area,
             allow_reclassify=allow_reclassify,
+            backup_dir=backup_dir,
+            agents_local_path=agents_local_path,
         )
     finally:
         if board_dir_fd is not None and not same_dir:
@@ -1559,8 +1732,8 @@ def apply_repo_add(
     area: str | None = None,
     allow_reclassify: bool = False,
     backup_dir: Path | None = None,
+    agents_local_path: Path | None = None,
     now: dt.datetime | None = None,
-    approval: VerifiedApproval | None = None,
     authorize: Callable[[RepoAddPlan], VerifiedApproval] | None = None,
     _after_first_write: Callable[[], None] | None = None,
 ) -> RepoAddResult:
@@ -1577,6 +1750,7 @@ def apply_repo_add(
     agents_dir_fd = _open_confined_dir(agents_path.parent, require_private=False)
     board_dir_fd: int | None = None
     backup_dir_fd: int | None = None
+    effective_local = agents_local_path if agents_local_path is not None else (agents_path.parent / "agents.local.yaml")
     try:
         board_dir_fd = agents_dir_fd if same_dir else _open_confined_dir(board_path.parent, require_private=False)
         with contextlib.ExitStack() as stack:
@@ -1606,6 +1780,8 @@ def apply_repo_add(
                 gate_app_id=gate_app_id,
                 area=area,
                 allow_reclassify=allow_reclassify,
+                backup_dir=backup_dir,
+                agents_local_path=effective_local,
             )
             if not plan.changed:
                 return RepoAddResult(
@@ -1614,15 +1790,15 @@ def apply_repo_add(
                     agents_backup=None,
                     board_backup=None,
                     diff="",
-                    approval=approval,
+                    approval=None,
                 )
 
-            verified = approval
-            if verified is None:
-                if authorize is None:
-                    raise ApprovalError("owner authorization is required before modifying config files")
-                verified = authorize(plan)
-            if not hmac.compare_digest(verified.action_digest, plan.action.digest()):
+            if authorize is None or not callable(authorize):
+                raise ApprovalError("owner authorization is required before modifying config files")
+            verified = authorize(plan)
+            if not isinstance(verified, VerifiedApproval) or not hmac.compare_digest(
+                verified.action_digest, plan.action.digest()
+            ):
                 raise ApprovalError(
                     "parameter-mismatch: files or parameters changed before commit; re-approve and retry"
                 )
@@ -1690,7 +1866,7 @@ def apply_repo_add(
                     board_committed = True
                     os.fsync(board_dir_fd)
 
-                # Post-commit read-back verification against SAFO's real loaders.
+                # Post-commit read-back verification against SAFO's real loaders (base + merged override).
                 rb_agents_snap = _read_confined_file(agents_dir_fd, agents_path.name, "agents.yaml")
                 rb_board_snap = _read_confined_file(board_dir_fd, board_path.name, "board.yaml")
                 rb_agents = agentsfile.parse_agents(
@@ -1698,21 +1874,28 @@ def apply_repo_add(
                     str(agents_path),
                     base_dir=agents_path.parent,
                 )
+                rb_effective_agents = (
+                    agentsfile.load_with_base(agents_path, effective_local, trusted=True)[0]
+                    if os.path.lexists(effective_local)
+                    else rb_agents
+                )
                 rb_board = schema.parse_board(
                     _parse_yaml_mapping(rb_board_snap.raw, str(board_path)),
                     str(board_path),
                     check_fields=True,
                 )
-                rb_setting = rb_agents.repo_setting(repo)
-                if (
-                    not rb_setting.listed
-                    or rb_setting.data_class != plan.action.data_class
-                    or rb_setting.stage != plan.action.stage
-                    or rb_setting.gate != plan.action.gate
-                    or (plan.action.gate_app_id is not None and rb_setting.gate_app_id != plan.action.gate_app_id)
-                    or not any(item.lower() == repo.lower() for item in rb_agents.hooks.tracking_repos)
-                    or not any(item.full_name.lower() == repo.lower() for item in rb_board.repositories)
-                ):
+                for checked_agents in (rb_agents, rb_effective_agents):
+                    rb_setting = checked_agents.repo_setting(repo)
+                    if (
+                        not rb_setting.listed
+                        or rb_setting.data_class != plan.action.data_class
+                        or rb_setting.stage != plan.action.stage
+                        or rb_setting.gate != plan.action.gate
+                        or (plan.action.gate_app_id is not None and rb_setting.gate_app_id != plan.action.gate_app_id)
+                        or not any(item.lower() == repo.lower() for item in checked_agents.hooks.tracking_repos)
+                    ):
+                        raise ConfigError("post-commit read-back verification failed")
+                if not any(item.full_name.lower() == repo.lower() for item in rb_board.repositories):
                     raise ConfigError("post-commit read-back verification failed")
             except BaseException as exc:
                 rollback_errors: list[str] = []
