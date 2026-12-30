@@ -302,6 +302,108 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _ANTIGRAVITY_BRAIN_PARTS = (".gemini", "antigravity-cli", "brain")
 CLAUDE_SCRATCH_PARENT = "/tmp"  # noqa: S108 - the harness scratchpad parent, read only
+_PROC_UID_MAP = "/proc/self/uid_map"
+_PROC_MOUNTINFO = "/proc/self/mountinfo"
+_MAX_PROC_MOUNTINFO_BYTES = 1024 * 1024
+_MAX_PROC_UID_MAP_BYTES = 4096
+
+
+def _claude_scratch_root() -> Path:
+    return Path(os.path.realpath(CLAUDE_SCRATCH_PARENT)) / f"claude-{os.geteuid()}"
+
+
+def _is_claude_scratch_lexical(lexical: Path) -> bool:
+    if not lexical.is_absolute() or ".." in lexical.parts:
+        return False
+    claude_root = _claude_scratch_root()
+    return lexical.is_relative_to(claude_root) and len(lexical.relative_to(claude_root).parts) >= 1
+
+
+def _unescape_mountinfo_path(raw: str) -> str:
+    """Decode Linux proc_pid_mountinfo(5) octal escapes (for example `\\040` -> space)."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def _read_proc_text(path: str, limit: int) -> str | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                return None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8", "surrogateescape")
+
+
+def _in_single_uid_namespace() -> bool:
+    """True only when `/proc/self/uid_map` proves a single-UID user namespace mapped to this effective UID."""
+    raw = _read_proc_text(_PROC_UID_MAP, _MAX_PROC_UID_MAP_BYTES)
+    if raw is None:
+        return False
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return False
+    fields = lines[0].split()
+    if len(fields) != 3:
+        return False
+    try:
+        inside_uid, _outside_uid, count = int(fields[0]), int(fields[1]), int(fields[2])
+    except ValueError:
+        return False
+    return inside_uid == trust.effective_uid() and count == 1
+
+
+def _is_readonly_sandbox_tmpfs_dir(dir_fd: int, expected_path: Path) -> bool:
+    """Allow an intermediate `0777` Antigravity bwrap stub directory ONLY when kernel metadata on `dir_fd` proves:
+    1. `dir_fd` is a real directory owned by the effective user;
+    2. the mount backing `dir_fd` is read-only (`ST_RDONLY`);
+    3. this process runs inside a single-UID user namespace (`/proc/self/uid_map` count == 1); and
+    4. the topmost `/proc/self/mountinfo` entry for `expected_path` matches `dir_fd`'s `(major, minor)`,
+       carries the `ro` mount option, and has filesystem type `tmpfs` (never a read-only bind of a real disk dir).
+    """
+    try:
+        info = os.fstat(dir_fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != trust.effective_uid():
+            return False
+        if not (os.fstatvfs(dir_fd).f_flag & os.ST_RDONLY):
+            return False
+        opened = os.readlink(f"/proc/self/fd/{dir_fd}")
+    except OSError:
+        return False
+    if opened != str(expected_path) or not _in_single_uid_namespace():
+        return False
+    mountinfo = _read_proc_text(_PROC_MOUNTINFO, _MAX_PROC_MOUNTINFO_BYTES)
+    if mountinfo is None:
+        return False
+    dev_id = f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}"
+    expected_str = str(expected_path)
+    matched_entry: tuple[str, str, str] | None = None
+    for line in mountinfo.splitlines():
+        head, sep, tail = line.partition(" - ")
+        if not sep:
+            continue
+        pre = head.split(" ")
+        if len(pre) < 6:
+            continue
+        if _unescape_mountinfo_path(pre[4]) == expected_str:
+            fstype = tail.split(" ", 1)[0]
+            matched_entry = (pre[2], pre[5], fstype)
+    if matched_entry is None:
+        return False
+    entry_dev, mount_opts, fstype = matched_entry
+    return entry_dev == dev_id and "ro" in mount_opts.split(",") and fstype == "tmpfs"
 
 
 def _under(real: str, root: str) -> bool:
@@ -341,15 +443,23 @@ def _is_antigravity_scratch_lexical(lexical: Path, home: str) -> bool:
 
 
 def _open_checked_user_tree(
-    source: Path, *, user_owned_from: Path, allow_private_group_file: bool = False
+    source: Path,
+    *,
+    user_owned_from: Path,
+    allow_private_group_file: bool = False,
+    owner_only_root: bool = False,
+    readonly_sandbox_dir: Path | None = None,
 ) -> tuple[int, os.stat_result]:
     """Walk from `/` to `source` via `dir_fd` with `O_NOFOLLOW` at every component.
 
     Ancestors strictly above `user_owned_from` follow `trust._check_directory` (user or root, sticky-root allowed).
     `user_owned_from` and every directory below it must be owned by the current user and not writable by others or a
-    shared group (sole-member private group allowed on directories, matching SAFO's trust policy). The final file must
-    be a regular, user-owned file not writable by others (or group unless `allow_private_group_file` is True and the
-    group is the user's sole-member private group).
+    shared group (sole-member private group allowed on directories, matching SAFO's trust policy). When
+    `owner_only_root` is True, `user_owned_from` must also have no group/other permission bits (mode 0700 or stricter).
+    When `readonly_sandbox_dir` is set, that single intermediate directory may carry wider mode bits only if
+    `_is_readonly_sandbox_tmpfs_dir` proves a read-only private `tmpfs` mount inside a single-UID user namespace. The
+    final file must be a regular, user-owned file not writable by others (or group unless `allow_private_group_file`
+    is True and the group is the user's sole-member private group).
     """
     if not source.is_absolute() or not user_owned_from.is_absolute():
         raise ConfigError("the path is not absolute")
@@ -362,15 +472,30 @@ def _open_checked_user_tree(
     try:
         dir_fd = os.open(parts[0], trust._DIR_FLAGS)
         trust._check_directory(dir_fd, allow_private_group=True)
-        if user_index == 0 and os.fstat(dir_fd).st_uid != trust.effective_uid():
-            raise ConfigError("the root directory is not owned by this user")
+        if user_index == 0:
+            root_info = os.fstat(dir_fd)
+            if root_info.st_uid != trust.effective_uid():
+                raise ConfigError("the root directory is not owned by this user")
+            if owner_only_root and root_info.st_mode & 0o077:
+                raise ConfigError("the scratch root directory is not owner-only (mode 0700)")
         for idx, part in enumerate(parts[1:-1], start=1):
             nxt = os.open(part, trust._DIR_FLAGS, dir_fd=dir_fd)
             os.close(dir_fd)
             dir_fd = nxt
-            trust._check_directory(dir_fd, allow_private_group=True)
-            if idx >= user_index and os.fstat(dir_fd).st_uid != trust.effective_uid():
-                raise ConfigError("a directory in the path is not owned by this user")
+            current_path = Path(*parts[: idx + 1])
+            try:
+                trust._check_directory(dir_fd, allow_private_group=True)
+            except ConfigError:
+                if readonly_sandbox_dir is None or current_path != readonly_sandbox_dir:
+                    raise
+                if not _is_readonly_sandbox_tmpfs_dir(dir_fd, readonly_sandbox_dir):
+                    raise
+            if idx >= user_index:
+                dir_info = os.fstat(dir_fd)
+                if dir_info.st_uid != trust.effective_uid():
+                    raise ConfigError("a directory in the path is not owned by this user")
+                if owner_only_root and idx == user_index and dir_info.st_mode & 0o077:
+                    raise ConfigError("the scratch root directory is not owner-only (mode 0700)")
         file_fd = os.open(parts[-1], trust._FILE_FLAGS, dir_fd=dir_fd)
     except OSError:
         raise ConfigError(
@@ -421,7 +546,7 @@ def in_claude_scratch(real: str) -> bool:
     """`/tmp/claude-<uid>/<something>`: strictly below the literal scratchpad directory (never resolving it)."""
     if not real or "\0" in real:
         return False
-    scratch = Path(os.path.realpath(CLAUDE_SCRATCH_PARENT)) / f"claude-{os.geteuid()}"
+    scratch = _claude_scratch_root()
     candidate = Path(real)
     if not candidate.is_absolute() or ".." in candidate.parts or not candidate.is_relative_to(scratch):
         return False
@@ -444,7 +569,7 @@ def _prompt_root(lexical: Path, home: str) -> tuple[str, Path] | None:
             return "antigravity", home_path
         if len(rel) >= 4 and rel[:2] == (".local", "share") and len(rel[2]) > len("-dev") and rel[2].endswith("-dev"):
             return "dev", home_path
-    claude_root = Path(os.path.realpath(CLAUDE_SCRATCH_PARENT)) / f"claude-{os.geteuid()}"
+    claude_root = _claude_scratch_root()
     if lexical.is_relative_to(claude_root) and len(lexical.relative_to(claude_root).parts) >= 1:
         return "claude", claude_root
     return None
@@ -481,8 +606,15 @@ def read_prompt(path: str, home: str) -> Prompt:
             "harness scratchpad, or ~/.gemini/antigravity-cli/brain/<uuid>/scratch); nothing was run"
         )
     kind, user_owned_from = classified
+    readonly_stub = Path(home) / ".gemini" / "antigravity-cli" if kind == "antigravity" else None
     try:
-        fd, st = _open_checked_user_tree(lexical, user_owned_from=user_owned_from, allow_private_group_file=False)
+        fd, st = _open_checked_user_tree(
+            lexical,
+            user_owned_from=user_owned_from,
+            allow_private_group_file=False,
+            owner_only_root=kind == "claude",
+            readonly_sandbox_dir=readonly_stub,
+        )
     except ConfigError as err:
         raise CodexRunError(f"the prompt file failed trust checks ({err}); nothing was run") from None
     try:
@@ -584,6 +716,8 @@ _CONFIG_DATA_SUFFIXES = frozenset(
         ".kube",
         ".pod",
         ".sql",
+        ".patch",
+        ".diff",
     }
 )
 _ALLOWED_ATTACH_SUFFIXES = frozenset(
@@ -595,6 +729,8 @@ _ALLOWED_ATTACH_SUFFIXES = frozenset(
         ".md",
         ".rst",
         ".txt",
+        ".patch",
+        ".diff",
         ".toml",
         ".yaml",
         ".yml",
@@ -663,29 +799,40 @@ _TOO_LARGE = f"the prompt including attachments exceeds {MAX_PROMPT_BYTES} bytes
 
 def _attachment_path(path: str, home: str) -> tuple[Path, str]:
     """Validate the lexical path against a source-file allowlist and sensitive-file denylist."""
-    if not path or path.endswith(("/", "/.")) or path == ".":
+    if not path or "\0" in path or path.endswith(("/", "/.")) or path == ".":
         raise CodexRunError("expected an attachment file path; nothing was run")
     source = Path(path).absolute()
-    if not source.is_relative_to(home) or ".." in source.parts or not path.isprintable():
+    if ".." in source.parts or not path.isprintable():
         raise CodexRunError("unsafe attachment path; nothing was run")
-    relative = source.relative_to(home)
-    parts = relative.parts
-    src = len(parts) >= 2 and parts[0] == "src"
-    dev = (
-        len(parts) >= 4
-        and parts[:2] == (".local", "share")
-        and len(parts[2]) > len("-dev")
-        and parts[2].endswith("-dev")
-    )
-    agy_scratch = _antigravity_scratch_parts(parts)
-    if not (src or dev or agy_scratch is not None):
-        raise CodexRunError(
-            "attachment outside ~/src, ~/.local/share/<name>-dev, or "
-            "~/.gemini/antigravity-cli/brain/<uuid>/scratch; nothing was run"
+    home_ok = bool(home) and "\0" not in home and os.path.isabs(home)
+    check_parts: tuple[str, ...] | None = None
+    display = ""
+    if home_ok and source.is_relative_to(home):
+        relative = source.relative_to(home)
+        parts = relative.parts
+        src = len(parts) >= 2 and parts[0] == "src"
+        dev = (
+            len(parts) >= 4
+            and parts[:2] == (".local", "share")
+            and len(parts[2]) > len("-dev")
+            and parts[2].endswith("-dev")
         )
-    check_parts = agy_scratch if agy_scratch is not None else (parts[3:] if dev else parts[1:])
+        agy_scratch = _antigravity_scratch_parts(parts)
+        if src or dev or agy_scratch is not None:
+            check_parts = agy_scratch if agy_scratch is not None else (parts[3:] if dev else parts[1:])
+            display = str(relative)
+    if check_parts is None:
+        claude_root = _claude_scratch_root()
+        if source.is_relative_to(claude_root):
+            rel_claude = source.relative_to(claude_root)
+            if rel_claude.parts:
+                check_parts = rel_claude.parts
+                display = f"{claude_root.name}/{rel_claude.as_posix()}"
     if not check_parts:
-        raise CodexRunError("unsafe attachment path; nothing was run")
+        raise CodexRunError(
+            "attachment outside ~/src, ~/.local/share/<name>-dev, "
+            "~/.gemini/antigravity-cli/brain/<uuid>/scratch, or /tmp/claude-<uid>; nothing was run"
+        )
     for part in check_parts[:-1]:
         name = part.casefold()
         if name in _SENSITIVE_PARTS or name.startswith((".env.", "credentials.", "secrets.")):
@@ -714,17 +861,36 @@ def _attachment_path(path: str, home: str) -> tuple[Path, str]:
         raise CodexRunError("sensitive attachment path; nothing was run")
     if leaf not in _ALLOWED_ATTACH_NAMES and suffix not in _ALLOWED_ATTACH_SUFFIXES:
         raise CodexRunError("unsupported attachment file type; nothing was run")
-    return source, str(relative)
+    return source, display
 
 
-def _read_attachment(source: Path, remaining: int, *, scratch_home: str | None = None) -> bytes:
+def _read_attachment(
+    source: Path,
+    remaining: int,
+    *,
+    scratch_home: str | None = None,
+    claude_scratch: bool = False,
+) -> bytes:
     """Use the descriptor walk shared with trusted config reads.
 
-    Antigravity scratch attachments require user ownership from `scratch_home` down (never root) and strict
-    confinement below `scratch/`. Other attachments allow root-owned files (matching `~/src` / `*-dev`).
+    Antigravity scratch and `/tmp/claude-<uid>` attachments require user ownership (never root) and strict
+    confinement; `/tmp/claude-<uid>` also requires an owner-locked `0700` scratch root. Other attachments allow
+    root-owned files (matching `~/src` / `*-dev`).
     """
     if scratch_home is not None:
-        fd, before = _open_checked_user_tree(source, user_owned_from=Path(scratch_home), allow_private_group_file=True)
+        fd, before = _open_checked_user_tree(
+            source,
+            user_owned_from=Path(scratch_home),
+            allow_private_group_file=True,
+            readonly_sandbox_dir=Path(scratch_home) / ".gemini" / "antigravity-cli",
+        )
+    elif claude_scratch:
+        fd, before = _open_checked_user_tree(
+            source,
+            user_owned_from=_claude_scratch_root(),
+            allow_private_group_file=True,
+            owner_only_root=True,
+        )
     else:
         fd, before = trust._open_checked(
             source, allow_private_group=True, allow_root=True, allow_private_group_file=True
@@ -734,6 +900,8 @@ def _read_attachment(source: Path, remaining: int, *, scratch_home: str | None =
         if before.st_nlink != 1 or opened != str(source):
             raise CodexRunError("attachment must have one verified path; nothing was run")
         if scratch_home is not None and not in_antigravity_scratch(opened, scratch_home):
+            raise CodexRunError("attachment must have one verified path; nothing was run")
+        if claude_scratch and not in_claude_scratch(opened):
             raise CodexRunError("attachment must have one verified path; nothing was run")
         if before.st_size > remaining:
             raise CodexRunError(_TOO_LARGE)
@@ -982,6 +1150,8 @@ def attach_sources(prompt: Prompt, paths: Sequence[str], home: str, *, _boundary
                 raise CodexRunError(_TOO_LARGE)
             if _is_antigravity_scratch_lexical(source, home):
                 data = _read_attachment(source, max_data, scratch_home=home)
+            elif _is_claude_scratch_lexical(source):
+                data = _read_attachment(source, max_data, claude_scratch=True)
             else:
                 data = _read_attachment(source, max_data)
             if boundary_bytes in data:

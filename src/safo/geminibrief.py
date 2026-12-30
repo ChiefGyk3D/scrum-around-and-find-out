@@ -74,6 +74,12 @@ _DOT_GEMINI_PATH = re.compile(
     re.IGNORECASE,
 )
 _GEMINI_BARE_WORD = re.compile(r"\bgemini\b")
+_CO_AUTHORED_BY_GEMINI = re.compile(
+    r"^[ \t]*(?:[+-][ \t]*|>[ \t]*)?co-authored-by:[ \t]+(?:google[ \t]+)?gemini"
+    r"(?:[ \t]+(?:cli|code[ \t]+assist))?"
+    r"[ \t]+<noreply@google\.com>[ \t]*$",
+    re.IGNORECASE,
+)
 _DICT_LEFT_OK = frozenset(" \t\n\r([,:=`")
 _DICT_RIGHT_OK = frozenset(" \t\n\r.,;:!?)]`")
 _DICT_VALUE_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-+[]")
@@ -434,14 +440,27 @@ def _has_gemini_word(text: str) -> bool:
     return bool(_GEMINI_BARE_WORD.search(_strip_dot_gemini_paths(text)))
 
 
+def _is_co_authored_by_gemini(line: str) -> bool:
+    """True when a single folded line (before quote/backslash stripping or markdown link rewriting) is a
+    standalone git `Co-Authored-By:` trailer for Gemini with no quotes, escapes, or trailing shell tokens."""
+    return "\n" not in line and _CO_AUTHORED_BY_GEMINI.fullmatch(fold(line)) is not None
+
+
+_SAFE_ANSI_WS = re.compile(r"\$'(?:\\[rnt])+'")
+
+
 def _has_concealing_escape(text: str) -> bool:
     """True when `text` holds an escape sequence that can conceal an ASCII command, option, shell character,
     whitespace, invisible/combining character, or homoglyph. ANSI-C quoting (`$'...'`), `printf -v`, hex (`\\xNN`),
-    and octal (`\\NNN`) always count; a bare `\\uXXXX` literal counts unless its scalar value is a visible,
-    non-whitespace, non-surrogate non-ASCII character whose `fold()` is non-empty and contains no ASCII (such as
-    `\\u2014` em dash)."""
+    and octal (`\\NNN`) count, except pure control-whitespace ANSI-C literals (`$'\\r'`, `$'\\n'`, `$'\\t'`); a bare
+    `\\uXXXX` literal counts unless its scalar value is a visible, non-whitespace, non-surrogate non-ASCII character
+    whose `fold()` is non-empty and contains no ASCII (such as `\\u2014` em dash)."""
     for match in CONCEAL.finditer(text):
         token = match.group(0)
+        if token.startswith("$'"):
+            if _SAFE_ANSI_WS.match(text, match.start()):
+                continue
+            return True
         if not token.startswith("\\u"):
             return True
         cp = int(token[2:], 16)
@@ -1269,10 +1288,45 @@ def _strip_comment(text: str) -> str:
 
 
 _ASSIGNMENT_WORD = re.compile(r"[A-Za-z_]\w*\+?=")
+_ARRAY_ASSIGN_HEAD = re.compile(r"[A-Za-z_]\w*\[([^\]]+)\]\+?=")
+_COND_ARITH_OPS = frozenset({"-eq", "-ne", "-lt", "-le", "-gt", "-ge"})
 _PREFIX_WORDS = frozenset(
     {"env", "command", "exec", "nohup", "time", "sudo", "builtin", "eval", "xargs", "do", "then", "else", "elif", "if"}
     | {"while", "until", "!", "{"}
 )
+_COND_PREFIX_WORDS = frozenset({"do", "then", "else", "elif", "if", "while", "until", "!", "{"})
+_COND_UNARY_OPS = frozenset(
+    {
+        "-a",
+        "-b",
+        "-c",
+        "-d",
+        "-e",
+        "-f",
+        "-g",
+        "-h",
+        "-k",
+        "-p",
+        "-r",
+        "-s",
+        "-t",
+        "-u",
+        "-w",
+        "-x",
+        "-G",
+        "-L",
+        "-N",
+        "-O",
+        "-S",
+        "-z",
+        "-n",
+        "-o",
+        "-v",
+        "-R",
+    }
+)
+_COND_BINARY_OPS = frozenset({"==", "=", "!=", "=~", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"})
+_COND_MAX_DEPTH = 16
 _DOLLAR = re.compile(
     r"\$[\w{(@*#?!\\-]"
 )  # a shell expansion ($A, ${A}, $(cmd), $1, $@, $'..'), not a price or a bare sign
@@ -1287,11 +1341,17 @@ _COMMAND_START = re.compile(r"(?:\s*(?:[A-Za-z_]\w*\+?=\S*|env|command|exec|nohu
 
 def _backtick_command(text: str) -> bool:
     """A backtick command substitution where a command word (or an assignment value) would stand: at the start of a
-    command or after `;`, `&`, `|`, `(`, `=`. In prose a code span such as `printf -v` has text before it."""
+    command or after `;`, `&`, `|`, `=`, or a command-position `(`. In prose a parenthetical code span such as
+    `Full git diff (`git diff ...`)` has prose text before `(` and is not a shell subshell."""
     for m in _BACKTICK_CMD.finditer(text):
-        before = text[: m.start()]
-        if before.rstrip().endswith((";", "&", "|", "(", "=")) or _COMMAND_START.fullmatch(before):
+        raw_before = text[: m.start()]
+        before = raw_before.rstrip()
+        if before.endswith((";", "&", "|", "=")) or _COMMAND_START.fullmatch(raw_before):
             return True
+        if before.endswith("("):
+            head = before[:-1].rstrip()
+            if not head or head.endswith((";", "&", "|", "(", "$")) or _COMMAND_START.fullmatch(before[:-1]):
+                return True
     return False
 
 
@@ -1300,10 +1360,363 @@ def _expands(text: str) -> bool:
     return bool(_DOLLAR.search(text) or _backtick_command(text))
 
 
-def _expansion_at_command(text: str) -> bool:
+def _is_assignment_token(tok: Tok) -> bool:
+    """True for a scalar `NAME=value` or safe array element `NAME[sub]=value` assignment token."""
+    if _ASSIGNMENT_WORD.match(tok.value):
+        return True
+    match = _ARRAY_ASSIGN_HEAD.match(tok.value)
+    if match is None:
+        return False
+    sub = match.group(1)
+    return "$(" not in sub and "`" not in sub and "[" not in sub
+
+
+def _is_double_quoted_no_split(tok: Tok, raw: str) -> bool:
+    """True when `raw` is a whole double-quoted bash word (including nested-quote `${var#"$pat"}` expansions)
+    that bash never word-splits."""
+    if tok.quoted and not tok.mixed and raw.startswith('"') and raw.endswith('"'):
+        return True
+    if not (raw.startswith('"${') and raw.endswith('}"')) or "$(" in raw or "`" in raw:
+        return False
+    # Verify outer `"${...}"` has balanced double quotes and balanced braces with no unquoted shell whitespace.
+    inner = raw[3:-2]
+    in_dq = False
+    brace_depth = 1
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            in_dq = not in_dq
+        elif not in_dq:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+                if brace_depth <= 0:
+                    return False
+            elif ch.isspace() or ch in OPCHARS:
+                return False
+        i += 1
+    return not in_dq and brace_depth == 1
+
+
+def _cond_operand_safe(tok: Tok, raw: str, *, allow_param_index: bool = True) -> bool:
+    """True when a token inside `[[ ... ]]` cannot invoke a command or expand a brace list."""
+    if tok.op or tok.value in ("[[", "]]"):
+        return False
+    if "$(" in tok.value or "`" in tok.value:
+        return False
+    if (
+        "[" in tok.value
+        and _DOLLAR.search(tok.value)
+        and (not allow_param_index or "${" not in tok.value or not tok.value.startswith("${"))
+    ):
+        # Allow `${arr[$k]...}` parameter indexing in non-arithmetic string/unary tests, while rejecting bare
+        # arithmetic subscripts (`arr[$x]`) and any subscript beside arithmetic operators.
+        return False
+    return not ("{" in tok.value and not (tok.quoted and not tok.mixed) and _brace_list(raw))
+
+
+def _cond_regex_rhs_end(tokens: list[Tok], start_idx: int, close_idx: int, scan_text: str) -> int | None:
+    """Consume one contiguous unspaced regex RHS after `=~` inside `[[ ... ]]` (allowing balanced `(a|b)` alternation
+    without spaces). Fails closed on command substitution, brace lists, shell separators, or `$` beside `|`."""
+    end_idx = start_idx
+    paren_depth = 0
+    has_pipe = False
+    has_dollar = False
+    while end_idx < close_idx:
+        tok = tokens[end_idx]
+        if end_idx > start_idx and tok.start != tokens[end_idx - 1].end:
+            break
+        raw = scan_text[tok.start : tok.end]
+        if tok.op:
+            if tok.value == "(":
+                if tok.start > 0 and scan_text[tok.start - 1] == "$":
+                    return None
+                paren_depth += 1
+            elif tok.value == ")":
+                paren_depth -= 1
+                if paren_depth < 0:
+                    return None
+            elif tok.value == "|":
+                has_pipe = True
+            else:
+                return None
+        else:
+            if not _cond_operand_safe(tok, raw):
+                return None
+            if _DOLLAR.search(tok.value):
+                has_dollar = True
+        end_idx += 1
+    if end_idx == start_idx or paren_depth != 0 or (has_pipe and has_dollar):
+        return None
+    return end_idx
+
+
+def _cond_end(tokens: list[Tok], open_idx: int, scan_text: str, *, diff_prefixed: bool) -> int | None:
+    """Validate a bash `[[ ... ]]` conditional expression starting at `tokens[open_idx]` and return the index of its
+    matching unquoted `]]`, or None (fail closed) on any unclosed bracket, command/process substitution, disallowed
+    operator, or malformed clause. On `diff_prefixed` lines (`+`/`-` in column 0), any `$` expansion starting a clause
+    after `&&`/`||` must be whole-double-quoted and followed by a non-redirection binary conditional operator."""
+    close_idx: int | None = None
+    for j in range(open_idx + 1, len(tokens)):
+        tj = tokens[j]
+        if not tj.op and not tj.quoted and not tj.mixed and tj.value == "]]":
+            close_idx = j
+            break
+    if close_idx is None or close_idx == open_idx + 1:
+        return None
+    inner_raw = scan_text[tokens[open_idx].end : tokens[close_idx].start]
+    if any(marker in inner_raw for marker in ("$(", "`", "<(", ">(")):
+        return None
+    pos = open_idx + 1
+
+    def parse_expr(depth: int, after_bool_op: bool) -> bool:
+        nonlocal pos
+        if depth > _COND_MAX_DEPTH or not parse_term(depth, after_bool_op):
+            return False
+        while pos < close_idx and tokens[pos].op and tokens[pos].value in ("&&", "||"):
+            pos += 1
+            if not parse_term(depth, True):
+                return False
+        return True
+
+    def parse_term(depth: int, after_bool_op: bool) -> bool:
+        nonlocal pos
+        while (
+            pos < close_idx
+            and not tokens[pos].op
+            and not tokens[pos].quoted
+            and not tokens[pos].mixed
+            and tokens[pos].value == "!"
+        ):
+            pos += 1
+        if pos >= close_idx:
+            return False
+        t = tokens[pos]
+        if t.op:
+            if t.value != "(":
+                return False
+            pos += 1
+            if not parse_expr(depth + 1, after_bool_op):
+                return False
+            if pos >= close_idx or not tokens[pos].op or tokens[pos].value != ")":
+                return False
+            pos += 1
+            return True
+        if not t.quoted and not t.mixed and t.value in _COND_UNARY_OPS and pos + 1 < close_idx:
+            arg = tokens[pos + 1]
+            if _cond_operand_safe(arg, scan_text[arg.start : arg.end]):
+                pos += 2
+                return True
+            return False
+        raw = scan_text[t.start : t.end]
+        if pos + 2 < close_idx:
+            op_tok = tokens[pos + 1]
+            rhs = tokens[pos + 2]
+            is_bin_op = (
+                not op_tok.op and not op_tok.quoted and not op_tok.mixed and op_tok.value in _COND_BINARY_OPS
+            ) or (not diff_prefixed and op_tok.op and op_tok.value in ("<", ">"))
+            if is_bin_op:
+                allow_idx = op_tok.value not in _COND_ARITH_OPS
+                if not _cond_operand_safe(t, raw, allow_param_index=allow_idx):
+                    return False
+                if (
+                    diff_prefixed
+                    and after_bool_op
+                    and _DOLLAR.search(t.value)
+                    and not _is_double_quoted_no_split(t, raw)
+                ):
+                    return False
+                if op_tok.value == "=~":
+                    rhs_end = _cond_regex_rhs_end(tokens, pos + 2, close_idx, scan_text)
+                    if rhs_end is None:
+                        return False
+                    pos = rhs_end
+                    return True
+                if not _cond_operand_safe(rhs, scan_text[rhs.start : rhs.end], allow_param_index=allow_idx):
+                    return False
+                pos += 3
+                return True
+        if not _cond_operand_safe(t, raw):
+            return False
+        if diff_prefixed and after_bool_op and _DOLLAR.search(t.value):
+            return False
+        pos += 1
+        return True
+
+    if not parse_expr(0, False) or pos != close_idx:
+        return None
+    return close_idx
+
+
+_MAX_CMDSUB_DEPTH = 4
+
+
+def _extract_cmdsub_end(raw: str, open_idx: int) -> int | None:
+    """Return the index of the `)` closing `$(` at `open_idx` using bash's fresh quoting context inside `$(...)`,
+    or None (fail closed) if unbalanced."""
+    n = len(raw)
+    i = open_idx + 2
+    depth = 1
+    quote = ""
+    while i < n:
+        ch = raw[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n and raw[i + 1] in '$`"\\':
+                i += 2
+                continue
+            if ch == '"':
+                quote = ""
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch in "'\"":
+            quote = ch
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _quoted_cmdsub_expands(raw: str, depth: int = 0) -> bool:
+    """True when the raw token contains an active (not single-quoted, not backslash-escaped) `$(...)` whose inner
+    command has a command-position expansion. Delegates each balanced `$(...)` body to `_expansion_at_command` with
+    bounded recursion depth; fails closed on unbalanced quotes/parens, `case` patterns with trailing `)`, or depth
+    overflow."""
+    if depth >= _MAX_CMDSUB_DEPTH:
+        return True
+    n = len(raw)
+    i = 0
+    in_dq = False
+    while i < n:
+        ch = raw[i]
+        if in_dq:
+            if ch == "\\" and i + 1 < n and raw[i + 1] in '$`"\\':
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+                i += 1
+                continue
+        else:
+            if ch == "'":
+                end = raw.find("'", i + 1)
+                if end < 0:
+                    return True
+                i = end + 1
+                continue
+            if ch == '"':
+                in_dq = True
+                i += 1
+                continue
+            if ch == "\\":
+                i += 2
+                continue
+        if raw[i : i + 2] == "$(" and raw[i : i + 3] != "$((":
+            close_idx = _extract_cmdsub_end(raw, i)
+            if close_idx is None:
+                return True
+            inner = raw[i + 2 : close_idx]
+            if re.search(r"(?<![\w-])case(?![\w-])", inner) and ")" in raw[close_idx + 1 :]:
+                return True
+            if _expansion_at_command(inner, depth + 1):
+                return True
+            i = close_idx + 1
+            continue
+        i += 1
+    return False
+
+
+def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bool, depth: int = 0) -> bool:
+    at_start = True
+    can_cond = True
+    wrapper = ""
+    operand = False
+    i = 0
+    n = len(tokens)
+    while i < n:
+        t = tokens[i]
+        if t.op:
+            cmdsub_open = (
+                t.value == "("
+                and i > 0
+                and not tokens[i - 1].op
+                and tokens[i - 1].value.endswith("$")
+                and tokens[i - 1].end == t.start
+            )
+            at_start = _breaks(t.value) or t.value in ("<(", ">(") or cmdsub_open
+            can_cond = at_start
+            wrapper = ""
+            operand = False
+            i += 1
+            continue
+        if t.quoted and "$(" in t.value and _quoted_cmdsub_expands(scan_text[t.start : t.end], depth):
+            return True
+        if at_start and operand:
+            operand = False
+            i += 1
+            continue
+        if at_start and wrapper and t.value.startswith("-"):
+            operand = wrapper == "env" and t.value in {"-u", "--unset", "-C", "--chdir"}
+            i += 1
+            continue
+        if at_start and _is_assignment_token(t):
+            can_cond = False
+            i += 1
+            continue  # NAME=value before the command word: the value is judged as an assignment, not as the command
+        if at_start and can_cond and not t.quoted and not t.mixed and t.value == "[[":
+            close_idx = _cond_end(tokens, i, scan_text, diff_prefixed=diff_prefixed)
+            if close_idx is not None:
+                at_start = False
+                can_cond = False
+                wrapper = ""
+                operand = False
+                i = close_idx + 1
+                continue
+        if at_start and (
+            _DOLLAR.search(t.value)
+            or (
+                t.value.endswith("$")
+                and i + 1 < n
+                and tokens[i + 1].op
+                and tokens[i + 1].value == "("
+                and tokens[i + 1].start == t.end
+            )
+        ):
+            return True
+        # Inspect the raw unlexed word so quotes around dict keys and real shell brace expansions stay distinct.
+        if at_start and "{" in t.value and not (t.quoted and not t.mixed) and _brace_list(scan_text[t.start : t.end]):
+            return True
+        at_start = at_start and t.value in _PREFIX_WORDS
+        can_cond = can_cond and at_start and t.value in _COND_PREFIX_WORDS
+        wrapper = t.value if at_start else ""
+        i += 1
+    return False
+
+
+def _expansion_at_command(text: str, depth: int = 0) -> bool:
     """True when a command word (the first word of a command, after an operator, or after env/command/exec...) holds a
     shell expansion, an ANSI-C word or a command substitution, so what runs is not what is written. A line the lexer
     cannot read that holds one is unreadable, so True as well. A shell comment is not code."""
+    if depth >= _MAX_CMDSUB_DEPTH:
+        return True
     text = _strip_comment(text)
     scan_text = text
     tokens = _lex(text)
@@ -1319,31 +1732,40 @@ def _expansion_at_command(text: str) -> bool:
         scan_text = repaired
     if _backtick_command(text):
         return True
-    at_start = True
-    wrapper = ""
-    operand = False
-    for t in tokens:
-        if t.op:
-            at_start = _breaks(t.value)
-            wrapper = ""
-            operand = False
-            continue
-        if at_start and operand:
-            operand = False
-            continue
-        if at_start and wrapper and t.value.startswith("-"):
-            operand = wrapper == "env" and t.value in {"-u", "--unset", "-C", "--chdir"}
-            continue
-        if at_start and _ASSIGNMENT_WORD.match(t.value):
-            continue  # NAME=value before the command word: the value is judged as an assignment, not as the command
-        if at_start and _DOLLAR.search(t.value):
-            return True
-        # Inspect the raw unlexed word so quotes around dict keys and real shell brace expansions stay distinct.
-        if at_start and "{" in t.value and not (t.quoted and not t.mixed) and _brace_list(scan_text[t.start : t.end]):
-            return True
-        at_start = at_start and t.value in _PREFIX_WORDS
-        wrapper = t.value if at_start else ""
-    return False
+    if depth == 0 and len(scan_text) >= 2 and scan_text[0] in "+-" and scan_text[1] != scan_text[0]:
+        rest = scan_text[1:]
+        rest_tokens = _lex(rest)
+        if rest_tokens is not None:
+            if (
+                len(rest_tokens) == 1
+                and not rest_tokens[0].op
+                and _is_assignment_token(rest_tokens[0])
+                and not (
+                    rest_tokens[0].quoted
+                    and "$(" in rest_tokens[0].value
+                    and _quoted_cmdsub_expands(rest[rest_tokens[0].start : rest_tokens[0].end], depth)
+                )
+            ):
+                return False
+            k = 0
+            while (
+                k < len(rest_tokens)
+                and not rest_tokens[k].op
+                and not rest_tokens[k].quoted
+                and not rest_tokens[k].mixed
+                and rest_tokens[k].value in _COND_PREFIX_WORDS
+            ):
+                k += 1
+            if (
+                k < len(rest_tokens)
+                and not rest_tokens[k].op
+                and not rest_tokens[k].quoted
+                and not rest_tokens[k].mixed
+                and rest_tokens[k].value == "[["
+                and _cond_end(rest_tokens, k, rest, diff_prefixed=True) is not None
+            ):
+                return _scan_command_tokens(rest_tokens, rest, diff_prefixed=True, depth=depth)
+    return _scan_command_tokens(tokens, scan_text, diff_prefixed=False, depth=depth)
 
 
 _GEMINI_OPTION = re.compile(r"--paid|--approval|--cap(?![\w-])|--max-usd|--job(?![\w-])")
@@ -1632,6 +2054,11 @@ _SPLICED_OPTION_TEXT = r"(?<![\w-])--[^\s]*(?:''|\"\"|\\|\$|`|\{)"
 # #1177: a comment terminator or one simple regex atom with a literal end anchor.
 # Bound the class body and keep shell expansions and quote splices out of it.
 _ANCHORED_REGEX_TEXT = r"--(?:>(?:\\s[*+?]?)?|(?:\.|\[\^?(?:[-A-Za-z0-9_>]|\\[nrt]){1,64}\])[*+?]?)\$[.,;:)\]]*"
+# #1335: a bounded CLI-flag ERE pattern whose only `$` is a regex end anchor `|$)` (never `$VAR`, quotes, or braces).
+_CLI_FLAG_REGEX_TEXT = (
+    r"--[a-zA-Z0-9][a-zA-Z0-9_-]{0,40}"
+    r"(?:\((?:[a-zA-Z0-9_=:-]|\[\[:[a-z]{1,12}:\]\]|\|){1,120}(?:\|\$)?\)[*+?]?){1,3}[.,;:)\]]*"
+)
 # Three more cases, all on one line (#1059): a risk OPTION anywhere after a built word (`$BIN job.md --paid`); a built
 # or spliced `--` word after one; and a risk option or action INSIDE a built word (`$(approve)`, `$(which x --paid)`;
 # a backtick span counts for an option only, since `ask` in backticks is ordinary prose). A bare risk ACTION after a
@@ -1765,6 +2192,18 @@ def _collapsed(text: str) -> str:
             left -= 1
         right = end
         while right < size and text[right] in "'\"\\":
+            # A closing quote followed by a Python/C string escape (`\n`, `\r`, `\t`) at word end is a
+            # line/tab separator in embedded code literals (`"$VAR"\n'`), not a shell letter glued to `$VAR`.
+            if (
+                text[right] == "\\"
+                and right > end
+                and text[right - 1] in "'\""
+                and right + 1 < size
+                and text[right + 1] in "nrt"
+                and (right + 2 >= size or not (text[right + 2].isalnum() or text[right + 2] in "_-"))
+            ):
+                right = size
+                break
             right += 1
         before = text[left] if left >= 0 else ""
         after = text[right] if right < size else ""
@@ -1893,15 +2332,24 @@ def _adjacent_length(norm: str) -> int:
     # #1177: a separator run is skipped once per offset and each end is judged once. Among the spans that share an
     # end and a kind of check, the first in order (the earliest start) holds every later one as a suffix, so it
     # matches whenever any of them would; the later ones are never sliced or searched again.
-    def adjacent_at(text: str) -> Callable[[int], bool]:
+    def adjacent_at(text: str) -> Callable[[int, bool], bool]:
         sep_ends = _separator_ends(text)
         seen: dict[int, bool] = {}
 
-        def adjacent(end: int) -> bool:
+        def adjacent(end: int, backtick: bool = False) -> bool:
             pos = sep_ends[end]
             if pos not in seen:
                 seen[pos] = body.match(text, pos) is not None
-            return seen[pos]
+            if not seen[pos]:
+                return False
+            if backtick:
+                sep = text[end:pos]
+                # A Markdown code span followed by a parenthetical prose aside (`foo` (approve ...)) cannot
+                # invoke a shell command (`(` after a word without `;|&` is a bash syntax error); `--` options
+                # stay caught below.
+                if "(" in sep and not any(c in sep for c in ";|&") and not text.startswith("--", pos):
+                    return False
+            return True
 
         return adjacent
 
@@ -1910,7 +2358,7 @@ def _adjacent_length(norm: str) -> int:
     # search of the same kind. Still check adjacency at each distinct end.
     searched_until = {False: 0, True: 0}
     for start, end, kind in spans:
-        if adjacent(end):
+        if adjacent(end, kind == -1):
             return max(1, end - start)
         if kind == -1 or norm.startswith(("$(", "${", "$[", "$'", "{"), start):
             options_only = kind == -1
@@ -1924,8 +2372,8 @@ def _adjacent_length(norm: str) -> int:
     plain = _dequoted(norm)
     if plain != norm:
         adjacent_plain = adjacent_at(plain)
-        for start, end, _ in sorted(set(_built_spans(plain))):
-            if adjacent_plain(end):
+        for start, end, kind in sorted(set(_built_spans(plain))):
+            if adjacent_plain(end, kind == -1):
                 return max(1, end - start)
     # an action word that expansions glued inside it build (`a$'s'k`, `a${E}sk`, `as$X`): the collapsed view, adjacency
     collapsed = _collapsed(norm)
@@ -1994,7 +2442,7 @@ def _adjacent_length(norm: str) -> int:
             unwrapped = _unwrap_slash_codespan_option(norm, word.start(), text)
             if unwrapped is not None:
                 text = unwrapped
-        if re.fullmatch(_ANCHORED_REGEX_TEXT, text):
+        if re.fullmatch(_ANCHORED_REGEX_TEXT, text) or re.fullmatch(_CLI_FLAG_REGEX_TEXT, text):
             continue
         if not re.search(_SPLICED_OPTION_TEXT, text):
             continue
@@ -2265,7 +2713,12 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
             found.append(("a variable or escape sequence that is the command", number, "flow"))
         if at_command and not resolved:
             found.append(("an expansion that is the command", number, "weak"))
-        if callables and _has_gemini_word(low) and _runs_defined_callable(text, callables):
+        if (
+            callables
+            and not _is_co_authored_by_gemini(text)
+            and _has_gemini_word(low)
+            and _runs_defined_callable(text, callables)
+        ):
             found.append(("a function or alias the brief defines, run on a line that names Gemini", number, "always"))
         if _gemini_expansion(text, low, names, callables):
             found.append(("a variable or expansion on a line that names Gemini", number, "flow"))
@@ -2307,7 +2760,8 @@ def _findings(
     joined = _join(prompt)
     lines = joined.splitlines()
     whole = "\n".join(_views(line)[2] for line in lines)
-    runtime_scan = _has_gemini_word(whole) and bool(
+    gemini_whole = "\n".join("" if _is_co_authored_by_gemini(line) else _views(line)[2] for line in lines)
+    runtime_scan = _has_gemini_word(gemini_whole) and bool(
         re.search(r"(?<![\w-])(?:ask|approve|paid-dryrun|paid)(?![\w-])|--paid", whole)
     )
     steps: list[Step] = []
@@ -2315,10 +2769,10 @@ def _findings(
     materials: list[str] = []
     budget = [MAX_CANDIDATES]
     constructs = _flows(lines, tick, prose)
-    named = bool(re.search(r"\bsafo\b", whole) and _has_gemini_word(whole))
+    named = bool(re.search(r"\bsafo\b", whole) and _has_gemini_word(gemini_whole))
     surface = bool(
         re.search(r"\bsafo\b", whole)
-        or _has_gemini_word(whole)
+        or _has_gemini_word(gemini_whole)
         or PAID_CONFIG.search(whole)
         or VENDOR_HOST in whole
         or SDK.search(whole)
