@@ -6,6 +6,7 @@ import pytest
 from safo.bounded import MAX_BYTES
 from safo.frameworks import (
     FRAMEWORKS,
+    OWASP_AGENTIC_RISKS,
     FrameworkError,
     format_framework_prompt,
     required_frameworks,
@@ -13,6 +14,7 @@ from safo.frameworks import (
 )
 
 AI = ("MITRE_ATLAS", "OWASP_LLM")
+AGENTIC = "OWASP_AGENTIC"
 WEB = "OWASP_WEB_API"
 ATTACK = "MITRE_ATTACK"
 CI = "OWASP_CICD"
@@ -42,6 +44,12 @@ CI = "OWASP_CICD"
                 ".agents/foo skills/test model_router",
             ),
             (
+                (AGENTIC,),
+                "agent subagent hook hooks agyhook mcp orchestration swarm dispatch skill harness memory memstore "
+                "codexrun agyrun clauderun poolguard denialbreaker approvalbroker review_gate run_workflow "
+                "tool_call tool_use brief prompt",
+            ),
+            (
                 (WEB,),
                 "x.html x.jinja x.j2 x.jsx x.tsx x.vue x.svelte api/v1 routes/x views/x http graphql "
                 "oauth auth session web site/index hugo nginx caddy templates static",
@@ -64,7 +72,7 @@ def test_union_order_and_allowlist() -> None:
     paths = ["mcp/server.py", ".github/workflows/build.yml", "views/index.html"]
     assert required_frameworks(paths + paths[::-1]) == FRAMEWORKS
     assert required_frameworks(paths, enabled=FRAMEWORKS[::-1]) == FRAMEWORKS
-    assert required_frameworks(["agent.py"], enabled=["CIA", *AI]) == ("CIA", *AI)
+    assert required_frameworks(["agent.py"], enabled=["CIA", *AI, AGENTIC]) == ("CIA", *AI, AGENTIC)
     for missing in FRAMEWORKS[1:]:
         enabled = [key for key in FRAMEWORKS if key != missing]
         with pytest.raises(FrameworkError, match=missing):
@@ -111,11 +119,12 @@ def test_invalid_paths(paths: list[str]) -> None:
 @pytest.mark.parametrize(
     ("path", "tags"),
     [
-        ("agent.py", "AML.T0010.001 | LLM01"),
+        ("agent.py", "AML.T0010.001 | LLM01 | ASI01"),
         ("auth/api.py", "Spoofing | T1195.002 | API1:2023"),
         (".github/workflows/test.yml", "T1195.002 | CICD-SEC-4"),
         ("src/util.py", "Utility"),
-        ("mcp.py", "STRIDE-T | T1195.002 | AML.T0010 | LLM10"),
+        ("mcp.py", "STRIDE-T | T1195.002 | AML.T0010 | LLM10 | ASI02"),
+        ("src/safo/orchestrator.py", "ASI07"),
     ],
 )
 def test_prompt_roundtrip(path: str, tags: str) -> None:
@@ -286,6 +295,13 @@ def test_respect_columns() -> None:
         "LLM99",
         "LLM1",
         "LLM00",
+        "ASI00",
+        "ASI1",
+        "ASI11",
+        "ASI99",
+        "asi01",
+        "ASI01x",
+        "ASI\uff10\uff11",
         "A1",
         "A01:1900",
         "A11",
@@ -309,8 +325,28 @@ def test_bad_citations_even_when_optional(bad: str) -> None:
 @pytest.mark.parametrize("web", ["API1:2023", "API10:2023", "A01:2021", "A10:2021"])
 def test_all_ids(web: str) -> None:
     report = "FRAMEWORKS_COVERED: " + ", ".join(FRAMEWORKS)
-    report += f"\nLow | Availability | STRIDE-D | T1195.002, AML.T0010 LLM01 {web} CICD-SEC-4 | Dependency substitution"
+    report += (
+        f"\nLow | Availability | STRIDE-D | T1195.002, AML.T0010 LLM01 ASI08 {web} CICD-SEC-4 | Dependency substitution"
+    )
     assert validate_framework_coverage(report, FRAMEWORKS).ok
+
+
+@pytest.mark.parametrize("asi", [f"ASI{i:02d}" for i in range(1, 11)])
+def test_owasp_agentic_all_ten_ids(asi: str) -> None:
+    assert asi in OWASP_AGENTIC_RISKS
+    report = f"FRAMEWORKS_COVERED: CIA, OWASP_AGENTIC\nHigh | Integrity | {asi} | Agentic boundary violation"
+    assert validate_framework_coverage(report, ["CIA", AGENTIC]).ok
+
+
+def test_owasp_agentic_missing_id_and_waiver() -> None:
+    required = ["CIA", AGENTIC]
+    report = "FRAMEWORKS_COVERED: CIA, OWASP_AGENTIC\nHigh | Integrity | Unchecked tool execution"
+    verdict = validate_framework_coverage(report, required)
+    assert not verdict.ok
+    assert "OWASP_AGENTIC" in verdict.errors[0]
+    waived = report + " | OWASP_AGENTIC N/A: no agent tool boundary touched"
+    assert not validate_framework_coverage(waived, required).ok
+    assert validate_framework_coverage(waived, required, approved_waivers=(AGENTIC,)).ok
 
 
 def test_missing_evidence_is_local_to_row_and_framework() -> None:
@@ -364,9 +400,25 @@ def test_missing_id_and_unrelated_na() -> None:
     ).ok
 
 
-@pytest.mark.parametrize("path", ["src/safo/frameworks.py", "src/safo/rbac.py"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/safo/frameworks.py",
+        "src/safo/rbac.py",
+        "src/safo/guardlog.py",
+        "src/safo/guard.py",
+        "src/safo/guardcapture.py",
+    ],
+)
 def test_policy_surfaces(path: str) -> None:
-    assert {"CIA", "STRIDE", ATTACK} <= set(required_frameworks([path]))
+    req = set(required_frameworks([path]))
+    assert {"CIA", "STRIDE", ATTACK} <= req
+    if "rbac" not in path:
+        assert AGENTIC in req
+
+
+def test_agentic_guard_boundary_does_not_match_unrelated_substring() -> None:
+    assert AGENTIC not in required_frameworks(["src/lifeguardian.py"])
 
 
 @pytest.mark.parametrize(
