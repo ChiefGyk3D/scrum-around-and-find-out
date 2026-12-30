@@ -347,6 +347,12 @@ diff --git a/src/safo/generated/requirements.txt b/src/safo/generated/requiremen
 @@ -1,1 +1,2 @@
  PyYAML==6.0.4
 +requests==2.32.3
+diff --git a/docs/requirements.txt b/docs/requirements.txt
+--- a/docs/requirements.txt
++++ b/docs/requirements.txt
+@@ -1,1 +1,2 @@
+ mkdocs==1.6.1
++PyYAML==6.0.4
 diff --git a/assets/dist/bundle.min.js b/assets/dist/bundle.min.js
 --- a/assets/dist/bundle.min.js
 +++ b/assets/dist/bundle.min.js
@@ -362,8 +368,26 @@ diff --git a/assets/dist/bundle.min.js b/assets/dist/bundle.min.js
     assert by_path[".github/workflows/dist/deploy.yml"]["compressed"] is False
     assert by_path["src/safo/generated/requirements.txt"]["risk_tier"] == 0
     assert by_path["src/safo/generated/requirements.txt"]["compressed"] is False
+    assert by_path["docs/requirements.txt"]["risk_tier"] == 0
+    assert by_path["docs/requirements.txt"]["compressed"] is False
     assert by_path["assets/dist/bundle.min.js"]["risk_tier"] == 4
     assert by_path["assets/dist/bundle.min.js"]["compressed"] is True
+
+
+def test_r4_1306_r3_01_hunk_accepts_triple_plus_and_triple_minus_body_lines() -> None:
+    frontmatter_and_inc = (
+        "diff --git a/src/safo/counter.py b/src/safo/counter.py\n"
+        "--- a/src/safo/counter.py\n"
+        "+++ b/src/safo/counter.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "----\n"
+        " keep\n"
+        "+++counter;\n"
+    )
+    packed = diff_pack.pack_diff(frontmatter_and_inc, token_budget=4000)
+    assert packed["file_count"] == 1
+    assert packed["files"][0]["added"] == 1
+    assert packed["files"][0]["removed"] == 1
 
 
 def test_r1_1306_08_diff_pack_fails_closed_on_malformed_hunk_or_quoted_git_header() -> None:

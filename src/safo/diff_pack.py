@@ -224,15 +224,14 @@ def classify_diff_path(path: str) -> tuple[int, str, tuple[str, ...]]:
     if is_lockfile(norm) and "STRIDE" not in req_set:
         return 4, "generated-or-lockfile", req
     low = norm.lower()
-    base = low.rsplit("/", 1)[-1]
-    if low.startswith(("tests/", "docs/")) or (
-        low.endswith((".md", ".txt")) and not _REQUIREMENTS_LOCK_RE.fullmatch(base)
-    ):
+    if (low.startswith("docs/") and low.endswith(".md")) or (low.startswith("tests/") and low.endswith(".py")):
         return 3, "tests-or-docs", req
     if "STRIDE" in req_set or "OWASP_CICD" in req_set:
         return 0, "security-critical", req
     if req_set & {"MITRE_ATTACK", "MITRE_ATLAS", "OWASP_LLM", "OWASP_WEB_API"}:
         return 1, "security-elevated", req
+    if low.startswith(("tests/", "docs/")) or low.endswith((".md", ".txt")):
+        return 3, "tests-or-docs", req
     if is_generated_artifact(norm):
         return 4, "generated-or-lockfile", req
     return 2, "standard-code", req
@@ -317,9 +316,9 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
             for ln in lines_buf:
                 if ln.startswith("\\ No newline"):
                     continue
-                if ln.startswith("+") and not ln.startswith("+++"):
+                if ln.startswith("+"):
                     add_c += 1
-                elif ln.startswith("-") and not ln.startswith("---"):
+                elif ln.startswith("-"):
                     rem_c += 1
                 elif ln.startswith(" "):
                     ctx_c += 1
@@ -370,9 +369,9 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
                 hunk_lines = []
             elif cur_meta is not None:
                 hunk_lines.append(ln)
-                if ln.startswith("+") and not ln.startswith("+++"):
+                if ln.startswith("+"):
                     added_total += 1
-                elif ln.startswith("-") and not ln.startswith("---"):
+                elif ln.startswith("-"):
                     removed_total += 1
             elif ln.startswith("--- "):
                 saw_text_file_headers = True

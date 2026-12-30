@@ -529,6 +529,8 @@ def test_r1_1306_02_promote_scrubs_required_format_and_fixture_id() -> None:
         "regex:Authorization: Bearer syntheticToken1234567890abcd",
         r"regex:host 192\.168\.1\.50",
         "regex:host 192[.]168[.]1[.]50",
+        "regex:192[.]168[.]1[.](?:50)",
+        "regex:(1)(9)(2)[.-.](1)(6)(8)[.](1)[.](?:50)",
         r"regex:host 192\x2e168\x2e1\x2e50",
         r"regex:host 192\u002e168\u002e1\u002e50",
     ):
@@ -548,13 +550,17 @@ def test_r1_1306_09_promote_rejects_redos_regex_patterns() -> None:
         "(a*)*b",
         "([a-z]+){2,5}",
         "(a|ab)+",
+        "a+a+a+a+a+a+$",
+        "a{1,200}",
         r"(foo)\1",
         "(?=(a+)+$)a",
         "(?>(a+)+$)",
         r"(?=(foo)\1)",
         "a" * 300,
     ):
-        with pytest.raises(eval_loop.EvalLoopError, match=r"ReDoS|length cap|disallowed construct|escapes"):
+        with pytest.raises(
+            eval_loop.EvalLoopError, match=r"ReDoS|length cap|disallowed construct|escapes|repeat count|repeat bound"
+        ):
             eval_loop.promote_failure_to_fixture(
                 fixture_id="ci-log-digest/redos",
                 task="ci-log-digest",
@@ -562,7 +568,9 @@ def test_r1_1306_09_promote_rejects_redos_regex_patterns() -> None:
                 facts=("Step 1",),
                 required_format=f"regex:{evil}",
             )
-        with pytest.raises(eval_loop.EvalLoopError, match=r"ReDoS|length cap|disallowed construct|escapes"):
+        with pytest.raises(
+            eval_loop.EvalLoopError, match=r"ReDoS|length cap|disallowed construct|escapes|repeat count|repeat bound"
+        ):
             eval_loop.promote_failure_to_fixture(
                 fixture_id="ci-log-digest/redos-f",
                 task="ci-log-digest",
