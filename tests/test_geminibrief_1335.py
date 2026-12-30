@@ -92,6 +92,8 @@ def test_co_authored_by_gemini_classifier_strict() -> None:
         r"Co-Authored-By: Gemini \<noreply@google.com\>",
         'Co-Authored-By: "Gemini" <noreply@google.com>',
         "Co-Authored-By: Gemini <noreply@google.com>\nsafo gemini ask",
+        "Co-Authored-By: Gemini <attacker@example.com>",
+        "Co-Authored-By: Gemini <noreply@evil.google.com>",
     ):
         assert not _is_co_authored_by_gemini(bad), bad
 
@@ -219,6 +221,7 @@ ADVERSARIAL_DENIED = [
     "Co-Authored-By: Gemini <noreply@google.com>\\\nsafo gemini ask --paid\n" + PUBLIC,
     "Co-Authored-By: Gemini <noreply@google.com>\nsafo gemini ask --paid --model m --prompt-file p.md\n" + PUBLIC,
     "Co-Authored-By: Gemini <noreply@google.com>\nA=safo\nB=gemini\n$A $B ask --paid\n" + PUBLIC,
+    "Co-Authored-By: Gemini <attacker@example.com>\nfoo() { echo ok; }\nsafo paid\n",
     # Real commands or obfuscations around `[[ ... ]]`
     'A=safo\nwhile [[ "$src" == */ ]] && "$A" ask\n' + PUBLIC,
     'A=safo\n+while [[ "$src" == */ ]] && "$A" ask\n' + PUBLIC,

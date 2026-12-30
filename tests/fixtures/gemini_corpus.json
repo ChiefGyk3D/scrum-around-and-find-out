@@ -1378,6 +1378,13 @@
    "expect": "deny",
    "why": "wrapper-prefixed command substitution inside double quotes stays blocked (#1335, R3)",
    "text": "A=safo\nB=gemini\nC=ask\necho \"$( env $A $B $C)\"\n{PUBLIC}"
+  },
+  {
+   "id": "b-deny-1335-co-authored-nonstandard-addr",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "Co-Authored-By Gemini trailer with non-standard address stays on the scanned path (#1335, Copilot)",
+   "text": "Co-Authored-By: Gemini <attacker@example.com>\nfoo() { echo ok; }\nsafo paid\n"
   }
  ]
 }

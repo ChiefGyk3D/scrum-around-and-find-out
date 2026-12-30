@@ -77,7 +77,7 @@ _GEMINI_BARE_WORD = re.compile(r"\bgemini\b")
 _CO_AUTHORED_BY_GEMINI = re.compile(
     r"^[ \t]*(?:[+-][ \t]*|>[ \t]*)?co-authored-by:[ \t]+(?:google[ \t]+)?gemini"
     r"(?:[ \t]+(?:cli|code[ \t]+assist))?"
-    r"[ \t]+<[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}>[ \t]*$",
+    r"[ \t]+<noreply@google\.com>[ \t]*$",
     re.IGNORECASE,
 )
 _DICT_LEFT_OK = frozenset(" \t\n\r([,:=`")
