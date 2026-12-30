@@ -837,10 +837,10 @@ def _sort_tree(node: TraceNode) -> None:
         stack.extend(current.children)
 
 
-def _creates_cycle(child_id: str, parent_id: str, parent_of: Mapping[str, str]) -> bool:
-    seen: set[str] = {child_id}
-    cursor: str | None = parent_id
-    while cursor:
+def _creates_cycle(child_key: int, parent_key: int, parent_of: Mapping[int, int]) -> bool:
+    seen: set[int] = {child_key}
+    cursor: int | None = parent_key
+    while cursor is not None:
         if cursor in seen:
             return True
         seen.add(cursor)
@@ -953,14 +953,14 @@ def build_trace(
         return result
 
     filtered: list[TraceNode] = []
-    effective_anchors: dict[str, tuple[str, str]] = {}
+    effective_anchors: dict[int, tuple[str, str]] = {}
     for node in windowed:
         eff_issue, eff_session = _effective_anchor(node)
         if clean_issue and not issue_matches(eff_issue, clean_issue):
             continue
         if clean_session and eff_session != clean_session:
             continue
-        effective_anchors[node.node_id] = (eff_issue, eff_session)
+        effective_anchors[id(node)] = (eff_issue, eff_session)
         filtered.append(node)
 
     truncated = len(filtered) > limit
@@ -973,22 +973,22 @@ def build_trace(
         if node.kind == "run" and node.run_id and node.run_id not in runs_by_id:
             runs_by_id[node.run_id] = node
 
-    parent_of: dict[str, str] = {}
+    parent_of: dict[int, int] = {}
     unattached: list[TraceNode] = []
     for node in filtered:
         attached = False
         if node.kind == "run" and node.parent_run_id and node.parent_run_id in runs_by_id:
             parent = runs_by_id[node.parent_run_id]
-            if not _creates_cycle(node.node_id, parent.node_id, parent_of):
+            if not _creates_cycle(id(node), id(parent), parent_of):
                 parent.children.append(node)
-                parent_of[node.node_id] = parent.node_id
+                parent_of[id(node)] = id(parent)
                 attached = True
         elif node.kind in ("guard", "egress"):
             target_run = node.run_id or node.parent_run_id
             if target_run and target_run in runs_by_id:
                 parent = runs_by_id[target_run]
                 parent.children.append(node)
-                parent_of[node.node_id] = parent.node_id
+                parent_of[id(node)] = id(parent)
                 attached = True
         if not attached:
             unattached.append(node)
@@ -1001,7 +1001,7 @@ def build_trace(
     session_groups: dict[str, list[TraceNode]] = defaultdict(list)
     orphan_nodes: list[TraceNode] = []
     for node in unattached:
-        eff_issue, eff_session = effective_anchors.get(node.node_id, (node.issue, node.session_id))
+        eff_issue, eff_session = effective_anchors.get(id(node), (node.issue, node.session_id))
         group_issue = node.issue or eff_issue
         group_session = node.session_id or eff_session
         if group_issue:

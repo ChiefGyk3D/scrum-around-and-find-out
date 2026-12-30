@@ -737,6 +737,44 @@ def test_trace_inherits_issue_for_linked_children_and_handles_deep_chain(tmp_pat
     assert doc_b["summary"]["total_runs"] == 1
     assert doc_b["roots"][0]["issue"] == "ChiefGyk3D/scrum-around-and-find-out#200"
 
+    # Unfiltered trace with two ledgers sharing run_id (one without issue, one with #200) must not misgroup
+    safo_unf, env_unf = _base_env(tmp_path / "collide_unfiltered")
+    _write_jsonl(
+        safo_unf / "codex-runs.jsonl",
+        [
+            {
+                "run": "shared-u",
+                "status": "finished",
+                "ts": "2026-12-29T16:00:00Z",
+                "class": "implementer",
+            }
+        ],
+    )
+    _write_jsonl(
+        safo_unf / "agy-runs.jsonl",
+        [
+            {
+                "run": "shared-u",
+                "status": "finished",
+                "ts": "2026-12-29T16:05:00Z",
+                "class": "review",
+                "issue": "ChiefGyk3D/scrum-around-and-find-out#200",
+            }
+        ],
+    )
+    code_u, out_u, err_u = _run_safo(["trace", "--json"], env=env_unf)
+    assert code_u == 0, err_u
+    doc_u = json.loads(out_u)
+    assert doc_u["summary"]["total_runs"] == 2
+    assert len(doc_u["roots"]) == 2
+    issue_roots = [r for r in doc_u["roots"] if r["kind"] == "issue"]
+    orphan_roots = [r for r in doc_u["roots"] if r["kind"] == "run"]
+    assert len(issue_roots) == 1
+    assert len(issue_roots[0]["children"]) == 1
+    assert issue_roots[0]["children"][0]["source"] == "agy-runs"
+    assert len(orphan_roots) == 1
+    assert orphan_roots[0]["source"] == "codex-runs"
+
 
 def test_digest_cli_wires_local_prose_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from safo import ollama
