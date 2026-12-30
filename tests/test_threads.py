@@ -7,6 +7,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import textwrap
 from pathlib import Path
@@ -834,3 +835,70 @@ def test_an_argument_encoding_error_from_the_subprocess_is_a_controlled_failure(
         raise UnicodeEncodeError("utf-8", "x", 0, 1, "surrogate")
 
     assert threads.Gh("gh", {}, boom).call("api") == (127, "")
+
+
+def test_fetch_unresolved_thread_ids_uses_lightweight_status_query_without_comments() -> None:
+    seen_queries: list[str] = []
+
+    def fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        query = next(a.split("=", 1)[1] for a in argv if a.startswith("query="))
+        seen_queries.append(query)
+        cursor = next((a.split("=", 1)[1] for a in argv if a.startswith("cursor=")), "")
+        if not cursor:
+            block = {
+                "pageInfo": {"hasNextPage": True, "endCursor": "c2"},
+                "nodes": [
+                    {"id": "PRRT_open1", "isResolved": False, "isOutdated": False},
+                    {"id": "PRRT_closed", "isResolved": True, "isOutdated": False},
+                ],
+            }
+        else:
+            block = {
+                "pageInfo": {"hasNextPage": False, "endCursor": ""},
+                "nodes": [
+                    {"id": "PRRT_outdated", "isResolved": False, "isOutdated": True},
+                ],
+            }
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": block}}}}), ""
+        )
+
+    gh = threads.Gh("/fake/gh", {}, fake_run)
+    got = threads.fetch_unresolved_thread_ids(gh, REPO, 5)
+    assert got == ["PRRT_open1", "PRRT_outdated"]
+    assert seen_queries == [threads.STATUS_QUERY, threads.STATUS_QUERY]
+    assert "comments" not in threads.STATUS_QUERY and "body" not in threads.STATUS_QUERY
+
+
+def test_fetch_unresolved_thread_ids_fails_closed_on_bad_shape_and_over_max_pages() -> None:
+    def make_gh(block: dict[str, Any]) -> threads.Gh:
+        body = json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": block}}}})
+        return threads.Gh("/fake/gh", {}, lambda argv, **kw: subprocess.CompletedProcess(argv, 0, body, ""))
+
+    # Missing endCursor when hasNextPage is True
+    with pytest.raises(threads.ThreadsError) as exc1:
+        threads.fetch_unresolved_thread_ids(
+            make_gh({"pageInfo": {"hasNextPage": True, "endCursor": ""}, "nodes": []}), REPO, 5
+        )
+    assert exc1.value.code == threads.EXIT_READ
+
+    # Malformed thread id on unresolved thread
+    with pytest.raises(threads.ThreadsError) as exc2:
+        threads.fetch_unresolved_thread_ids(
+            make_gh(
+                {
+                    "pageInfo": {"hasNextPage": False, "endCursor": ""},
+                    "nodes": [{"id": "bad id!", "isResolved": False, "isOutdated": False}],
+                }
+            ),
+            REPO,
+            5,
+        )
+    assert exc2.value.code == threads.EXIT_READ
+
+    # Exceeding MAX_PAGES fails closed
+    with pytest.raises(threads.ThreadsError) as exc3:
+        threads.fetch_unresolved_thread_ids(
+            make_gh({"pageInfo": {"hasNextPage": True, "endCursor": "next"}, "nodes": []}), REPO, 5
+        )
+    assert exc3.value.code == threads.EXIT_READ and "not read in full" in str(exc3.value)

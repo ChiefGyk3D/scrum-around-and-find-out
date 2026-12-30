@@ -131,6 +131,11 @@ QUERY = (
     "nodes{id isResolved isOutdated path line comments(first:100){pageInfo{hasNextPage}"
     "nodes{databaseId author{login} body}}}}}}}"
 )
+STATUS_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name)"
+    "{pullRequest(number:$number){reviewThreads(first:50,after:$cursor){pageInfo{hasNextPage endCursor}"
+    "nodes{id isResolved isOutdated}}}}}"
+)
 COMMITS_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name)"
     "{pullRequest(number:$number){commits(first:100,after:$cursor){pageInfo{hasNextPage endCursor}"
@@ -574,6 +579,43 @@ def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
         except ThreadsError:
             raise
         except (KeyError, TypeError, IndexError, AttributeError, ValueError, UnicodeEncodeError) as error:
+            raise ThreadsError(EXIT_READ, "unreadable review-thread answer") from error
+        if not more:
+            return found
+        if not cursor:
+            raise ThreadsError(EXIT_READ, "unreadable review-thread answer")
+    raise ThreadsError(EXIT_READ, f"more than {PAGE * MAX_PAGES} review threads: not read in full")
+
+
+def fetch_unresolved_thread_ids(gh: Gh, repo: str, number: int) -> list[str]:
+    """Unresolved thread IDs of the PR (outdated included), without fetching comment transcripts.
+
+    Used by merge gates (`leadmerge`, `mergequeue`) so they do not pull full comment bodies or fail on threads with
+    more than `COMMENTS_PAGE` comments. Fails closed with exit 4 on non-boolean flags, bad IDs, or >1000 threads."""
+    owner, name = repo.split("/", 1)
+    found: list[str] = []
+    cursor = ""
+    for _ in range(MAX_PAGES):
+        args = ["api", "graphql", "-f", f"query={STATUS_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}"]
+        args += ["-F", f"number={number}"] + (["-f", f"cursor={cursor}"] if cursor else [])
+        data = gh.json(EXIT_READ, *args)
+        try:
+            nodes, more, cursor = _extract_pr_block(data, "reviewThreads")
+            for node in nodes:
+                if not isinstance(node, dict):
+                    raise ValueError("thread node")
+                resolved, outdated = node["isResolved"], node["isOutdated"]
+                if not isinstance(resolved, bool) or not isinstance(outdated, bool):
+                    raise ValueError("thread flags")
+                if resolved:
+                    continue
+                thread_id = node["id"]
+                if not isinstance(thread_id, str) or not THREAD_ID.fullmatch(thread_id):
+                    raise ValueError("thread id")
+                found.append(thread_id)
+        except ThreadsError:
+            raise
+        except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:
             raise ThreadsError(EXIT_READ, "unreadable review-thread answer") from error
         if not more:
             return found

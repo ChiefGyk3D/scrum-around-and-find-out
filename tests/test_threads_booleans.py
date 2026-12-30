@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from safo.threads import EXIT_READ, Gh, ThreadsError, fetch_threads
+from safo.threads import EXIT_READ, Gh, ThreadsError, fetch_threads, fetch_unresolved_thread_ids
 
 
 def node(**over: Any) -> dict[str, Any]:
@@ -68,3 +68,17 @@ def test_real_booleans_still_work() -> None:
         gh_with([node(), node(id="PRRT_2", isResolved=True), node(id="PRRT_3", isOutdated=True)]), "o/r", 1
     )
     assert [t.thread_id for t in found] == ["PRRT_1", "PRRT_3"] and found[1].outdated is True
+
+
+@pytest.mark.parametrize("value", BAD)
+def test_status_fetch_rejects_non_boolean_flags(value: Any) -> None:
+    for field in ("isResolved", "isOutdated"):
+        with pytest.raises(ThreadsError) as caught:
+            fetch_unresolved_thread_ids(gh_with([node(**{field: value})]), "o/r", 1)
+        assert caught.value.code == EXIT_READ
+
+
+def test_status_fetch_rejects_resolved_thread_with_malformed_outdated_flag() -> None:
+    with pytest.raises(ThreadsError) as caught:
+        fetch_unresolved_thread_ids(gh_with([node(isResolved=True, isOutdated="no")]), "o/r", 1)
+    assert caught.value.code == EXIT_READ

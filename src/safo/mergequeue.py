@@ -9,7 +9,7 @@ already merged, and checks the active head PR through all five gates:
        invoke non-force `gh pr update-branch` at most once per PR and wait boundedly for the new 40-char head SHA.
     3. CI gate + mergeability: `setting.gate` (default `CI green`, app-pinned if `setting.gate_app_id` is configured)
        concluded `success` on the exact 40-char head SHA, and GitHub `mergeable` True + `mergeable_state == "clean"`.
-    4. Unresolved review threads: 0 unresolved threads via `safo.threads.fetch_threads` (outdated threads count).
+    4. Unresolved review threads: 0 unresolved threads via `safo.threads.fetch_unresolved_thread_ids` (outdated count).
     5. Daybreak review gate: verified `S1`/`S2` receipt bound to `(head_sha, tree_hash)` in the owner's fixed receipts
        directory and verified against the security run ledger, or strictly verified docs-only PR.
 
@@ -32,7 +32,7 @@ from typing import Any
 
 from safo import bounded, leadmerge, review_gate
 from safo.agentsfile import RepoSetting
-from safo.threads import Gh, ThreadsError, fetch_threads
+from safo.threads import Gh, ThreadsError, fetch_unresolved_thread_ids
 
 MAX_QUEUE_PRS = 50
 DEFAULT_DISCOVER_LIMIT = 20
@@ -568,7 +568,7 @@ def _evaluate_head_pr(
                 )
             sleep(leadmerge.INTERVAL)
 
-        open_threads = fetch_threads(gh, setting.repo, number)
+        open_threads = fetch_unresolved_thread_ids(gh, setting.repo, number)
         if open_threads:
             return qpr, QueueItemResult(
                 number=number,

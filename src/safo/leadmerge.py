@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from safo.agentsfile import RepoSetting
-from safo.threads import Gh, ThreadsError, fetch_threads
+from safo.threads import Gh, ThreadsError, fetch_unresolved_thread_ids
 
 INTERVAL = 15  # seconds between two reads under --wait: fixed
 MAX_WAIT = 3600
@@ -290,7 +290,7 @@ def evaluate(gh: Gh, setting: RepoSetting, number: int, head: str) -> Outcome | 
         verdict = verdict or judge_state(pr)
         if verdict is not None:
             return verdict
-        open_threads = fetch_threads(gh, setting.repo, number)
+        open_threads = fetch_unresolved_thread_ids(gh, setting.repo, number)
     except (Unreadable, ThreadsError) as err:
         text = str(err) if isinstance(err, Unreadable) else "the review-thread read failed"
         return refuse("cannot-tell", text)

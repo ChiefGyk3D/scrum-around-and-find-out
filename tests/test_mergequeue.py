@@ -62,10 +62,7 @@ def thread_node(resolved: bool, *, outdated: bool = False) -> dict[str, Any]:
         "isOutdated": outdated,
         "path": "src/a.py",
         "line": 10,
-        "comments": {
-            "pageInfo": {"hasNextPage": False},
-            "nodes": [{"databaseId": 1, "author": {"login": "rev"}, "body": "fix"}],
-        },
+        "comments": {"nodes": [{"databaseId": 1, "author": {"login": "rev"}, "body": "fix"}]},
     }
 
 
