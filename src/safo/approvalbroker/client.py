@@ -26,6 +26,9 @@ MAX_TIMEOUT_SECONDS = 15.0
 MAX_REPLY_BYTES = 4096
 DEFAULT_TTL_SECONDS = 300
 DEFAULT_OUTPUT_MAX_TOKENS = 4096
+REPO_ADD_ROUTE = "repo-add"
+REPO_ADD_MODEL = "repo-add"
+REPO_ADD_CLIENT = "safo-repo-add"
 PARTIAL_GATE_NOTICE = (
     "PARTIAL GATE: approval broker mediates only configured brokered routes; "
     "host subscription sessions remain out of scope."
@@ -325,14 +328,56 @@ def request_approval(
         sock.close()
 
 
+def request_action_approval(
+    *,
+    action_payload: str,
+    route: str = REPO_ADD_ROUTE,
+    model: str = REPO_ADD_MODEL,
+    client: str = REPO_ADD_CLIENT,
+    task: str = REPO_ADD_ROUTE,
+    issue: str = "",
+    socket_path: str | Path = DEFAULT_SOCKET,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    expected_uid: int | None = 0,
+    expected_peer_uid: int | None = None,
+    expected_peer_user: str | None = DEFAULT_PEER_USER,
+    now: dt.datetime | None = None,
+    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> BrokerDecision:
+    """Submit an exact-parameter canonical action payload to the approval broker (fail-closed)."""
+    if not isinstance(action_payload, str) or not action_payload:
+        return BrokerDecision(False, "refused", "schema", "request-invalid")
+    return request_approval(
+        model=model,
+        route=route,
+        prompt=action_payload,
+        client=client,
+        issue=issue,
+        task=task,
+        socket_path=socket_path,
+        timeout=timeout,
+        expected_uid=expected_uid,
+        expected_peer_uid=expected_peer_uid,
+        expected_peer_user=expected_peer_user,
+        now=now,
+        ttl_seconds=ttl_seconds,
+        clock=clock,
+    )
+
+
 __all__ = [
     "DEFAULT_PEER_USER",
     "DEFAULT_SOCKET",
     "DEFAULT_TIMEOUT_SECONDS",
     "MAX_REPLY_BYTES",
     "PARTIAL_GATE_NOTICE",
+    "REPO_ADD_CLIENT",
+    "REPO_ADD_MODEL",
+    "REPO_ADD_ROUTE",
     "BrokerDecision",
     "build_request",
+    "request_action_approval",
     "request_approval",
     "send_request_on_socket",
     "socket_available",

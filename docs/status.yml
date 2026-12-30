@@ -151,5 +151,7 @@ rows:
   state: 'Built for #1307; unreleased (after v0.2.0)'
 - piece: '`budgets` and `context-index` (standalone Tier-0 per-task/swarm budget circuit breakers with atomic 0600 SHA-256 state, streaming stdout/artifact DLP redactor, and read-only SHA-256 shared context index bundles; see [`docs/budgets-dlp-context-index.md`](docs/budgets-dlp-context-index.md))'
   state: 'Built for #1305; unreleased (after v0.2.0)'
+- piece: '`repo` (`safo repo add` and `safo repo approve`: atomic, owner-authorized repository onboarding for `agents.yaml` and `board.yaml` with `0600` backups, loader validation, automatic dual-file rollback, downgrade protection, and single-use exact-parameter `approvalbroker` / hardware-key receipts; see [`docs/repo-add.md`](docs/repo-add.md))'
+  state: 'Built for #1343; unreleased (after v0.2.0)'
 - piece: 'Approval broker design for complete-brief gated model approval'
   state: 'Proposed for #993; not implemented'

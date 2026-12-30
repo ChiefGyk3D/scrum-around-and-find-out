@@ -17,6 +17,7 @@
 
 - [The board](board.md)
 - [board.yaml reference](board-yaml.md)
+- [Repository onboarding](repo-add.md)
 - [Kind and write controls](board-kind.md)
 - [safo-cards](cards.md)
 - [safo-file](file.md)

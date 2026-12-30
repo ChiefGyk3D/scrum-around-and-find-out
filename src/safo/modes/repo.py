@@ -1,0 +1,499 @@
+# SPDX-License-Identifier: Apache-2.0
+"""safo repo add|approve: atomic, owner-authorized repository onboarding for agents.yaml and board.yaml (#1343)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import os
+import secrets
+import sys
+from pathlib import Path
+from typing import Any
+
+from safo import agentsfile, gemini, geminisign, repo_add
+from safo.approvalbroker import client as broker_client
+from safo.context import LocalContext
+from safo.errors import EXIT_OK, ConfigError
+from safo.modes import LocalMode, approve, register_local
+
+
+def _add_repo_params(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("repo", help="repository slug in OWNER/REPO format")
+    parser.add_argument(
+        "--data-class",
+        required=True,
+        choices=agentsfile.DATA_CLASSES,
+        help="data classification boundary for agents.yaml",
+    )
+    parser.add_argument(
+        "--stage",
+        required=True,
+        choices=agentsfile.STAGES,
+        help="repository lifecycle stage for agents.yaml",
+    )
+    parser.add_argument(
+        "--gate",
+        default=agentsfile.DEFAULT_GATE,
+        help=f"required check run name (default: {agentsfile.DEFAULT_GATE!r})",
+    )
+    parser.add_argument(
+        "--gate-app-id",
+        type=int,
+        default=None,
+        help="optional GitHub App ID pinning the required gate check (for example 15368 for GitHub Actions)",
+    )
+    parser.add_argument(
+        "--area",
+        default=None,
+        help="optional default_area option name for board.yaml repositories",
+    )
+    parser.add_argument(
+        "--config-dir",
+        default="",
+        help="directory containing agents.yaml and board.yaml (default: $XDG_CONFIG_HOME/safo or ~/.config/safo)",
+    )
+    parser.add_argument(
+        "--agents",
+        default="",
+        help="explicit path to agents.yaml (overrides --config-dir and $SAFO_AGENTS)",
+    )
+    parser.add_argument(
+        "--board",
+        dest="repo_board",
+        default="",
+        help="explicit path to board.yaml (overrides --config-dir and $SAFO_BOARD)",
+    )
+    parser.add_argument(
+        "--allow-reclassify",
+        action="store_true",
+        help="explicitly permit a data_class downgrade (still requires owner confirmation or approval receipt)",
+    )
+    parser.add_argument(
+        "--approval-state-dir",
+        default="",
+        help=(
+            "private 0700 directory for single-use approval receipts (default: ~/.local/state/safo/repo-add-approvals)"
+        ),
+    )
+    parser.add_argument(
+        "--approval-ttl",
+        type=int,
+        default=repo_add.DEFAULT_APPROVAL_TTL_SECONDS,
+        help=(
+            f"approval TTL in seconds (1 to {repo_add.MAX_APPROVAL_TTL_SECONDS}, "
+            f"default: {repo_add.DEFAULT_APPROVAL_TTL_SECONDS})"
+        ),
+    )
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.description = __doc__
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    add_p = sub.add_parser(
+        "add",
+        help="atomically register OWNER/REPO in agents.yaml and board.yaml with owner authorization",
+    )
+    _add_repo_params(add_p)
+    add_p.add_argument(
+        "--backup-dir",
+        default="",
+        help="private 0700 backup directory (default: <config-dir>/backups)",
+    )
+    add_p.add_argument(
+        "--dry-run",
+        dest="repo_dry_run",
+        action="store_true",
+        help="validate both YAML files and print diff -u without modifying disk",
+    )
+    auth = add_p.add_mutually_exclusive_group()
+    auth.add_argument(
+        "--approval-token",
+        default="",
+        help="single-use exact-parameter hardware-key approval receipt token from `safo repo approve`",
+    )
+    auth.add_argument(
+        "--use-broker",
+        action="store_true",
+        help="request live exact-parameter confirmation over the root-owned approvalbroker socket",
+    )
+    add_p.add_argument(
+        "--issue",
+        default="",
+        help="optional tracking issue ref (OWNER/REPO#N) included in approvalbroker caller context",
+    )
+    add_p.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="never prompt at a terminal; require --approval-token or --use-broker",
+    )
+    add_p.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON result",
+    )
+
+    approve_p = sub.add_parser(
+        "approve",
+        help="sign a single-use exact-parameter hardware-key approval receipt at the owner terminal",
+    )
+    _add_repo_params(approve_p)
+    approve_p.add_argument(
+        "--key",
+        default=None,
+        help="signing hardware key file (default: scan enrolled keys)",
+    )
+    gui = approve_p.add_mutually_exclusive_group()
+    gui.add_argument("--gui", action="store_true", help="force the askpass dialog")
+    gui.add_argument("--no-gui", action="store_true", help="require terminal signing prompts")
+    approve_p.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON receipt metadata",
+    )
+
+
+def _interactive_stream(ctx: LocalContext) -> Any | None:
+    if repo_add.is_agent_session(ctx.env):
+        return None
+    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+    try:
+        if stream.isatty() and ctx.out.isatty() and approve._terminal_available():
+            return stream
+    except (AttributeError, OSError, ValueError):
+        return None
+    return None
+
+
+def _confirm_interactive(ctx: LocalContext, plan: repo_add.RepoAddPlan, stream: Any) -> repo_add.VerifiedApproval:
+    ctx.say("Proposed atomic repository registration:")
+    ctx.say(f"  repo:       {plan.action.repo}")
+    ctx.say(f"  data_class: {plan.action.data_class}")
+    ctx.say(f"  stage:      {plan.action.stage}")
+    ctx.say(f"  gate:       {plan.action.gate}")
+    if plan.action.gate_app_id is not None:
+        ctx.say(f"  gate_app:   {plan.action.gate_app_id}")
+    if plan.action.area is not None:
+        ctx.say(f"  area:       {plan.action.area}")
+    ctx.say(f"  digest:     {plan.action.digest()[:16]}")
+    if plan.is_downgrade:
+        ctx.say(f"WARNING: data_class downgrade requested ({plan.previous_data_class} -> {plan.action.data_class})")
+    if plan.combined_diff:
+        for line in plan.combined_diff.splitlines():
+            ctx.say(line)
+    if plan.is_downgrade:
+        expected = f"downgrade {plan.action.repo}"
+        ctx.say(f"Type '{expected}' to confirm reclassification and apply both files:")
+        answer = stream.readline().strip()
+        if answer != expected:
+            raise repo_add.ApprovalError("reclassification declined; nothing was written")
+    else:
+        ctx.say("Type y to apply both files atomically:")
+        answer = stream.readline().strip().lower()
+        if answer != "y":
+            raise repo_add.ApprovalError("registration declined; nothing was written")
+    return repo_add.VerifiedApproval(
+        method="interactive-tty",
+        nonce=secrets.token_hex(16),
+        signer="owner-tty",
+        action_digest=plan.action.digest(),
+    )
+
+
+def _sign_with_hardware_key(
+    ctx: LocalContext,
+    args: argparse.Namespace,
+    payload: str,
+    label: str,
+    ttl_seconds: int,
+    trust_cfg: geminisign.Trust,
+) -> str:
+    expiry = approve._clock() + dt.timedelta(seconds=ttl_seconds)
+    env = approve._signing_environment(
+        ctx.env,
+        f"repo-add {label}"[:180],
+        hashlib.sha256(payload.encode("ascii")).hexdigest(),
+        expiry.isoformat(timespec="seconds"),
+        gui=bool(args.gui),
+        no_gui=bool(args.no_gui),
+        tty=approve._terminal_available(),
+    )
+    data = payload.encode("ascii")
+    try:
+        if approve._explicit_key(ctx, args):
+            key = approve._signing_key(ctx, args)
+            public = Path(key if key.endswith(".pub") else key + ".pub")
+            try:
+                directory = os.open(public.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    blob = approve._read_pub_blob(directory, public.name)
+                finally:
+                    os.close(directory)
+            except OSError:
+                raise ConfigError("cannot read the hardware key's public handle") from None
+            if not isinstance(blob, bytes) or geminisign._blob_type(blob) not in geminisign.HARDWARE_TYPES:
+                raise ConfigError("an enrolled hardware key is required; nothing was written")
+            signature = geminisign.sign(key, data, geminisign.MODEL_APPROVAL_NAMESPACE, env)
+        else:
+            candidates, skipped = approve._scan_candidates(ctx, args)
+            hardware = [candidate for candidate in candidates if candidate[2].hardware]
+            if not hardware:
+                raise ConfigError("no enrolled hardware key available; nothing was written")
+            signature = approve._sign_first(ctx, hardware, skipped, data, env, expiry)
+        verified = geminisign.verify(
+            trust_cfg,
+            data,
+            signature,
+            namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+            now=ctx.now,
+        )
+        if not verified.hardware or verified.user_present is not True:
+            raise ConfigError("a verified hardware key touch is required; nothing was written")
+        return signature
+    except gemini.RefusedError as failure:
+        raise ConfigError(f"not signed; nothing was written: {str(failure).split(';')[0]}") from None
+
+
+def _state_dir(ctx: LocalContext, args: argparse.Namespace) -> Path:
+    if args.approval_state_dir:
+        raw = str(args.approval_state_dir)
+        if "\x00" in raw:
+            raise ConfigError("--approval-state-dir contains a NUL byte")
+        path = Path(raw).expanduser()
+        if not path.is_absolute() or ".." in path.parts:
+            raise ConfigError("--approval-state-dir must be an absolute path without '..'")
+        return path
+    return repo_add.default_approval_state_dir(ctx.env)
+
+
+def _board_arg(args: argparse.Namespace) -> str:
+    return str(getattr(args, "repo_board", "") or getattr(args, "board", "") or "")
+
+
+def _trust_cfg() -> geminisign.Trust:
+    return geminisign.Trust(repo_add.DEFAULT_SIGNERS, repo_add.DEFAULT_REVOKED, uid=0)
+
+
+def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
+    agents_path, board_path = repo_add.resolve_config_paths(
+        ctx.env,
+        config_dir=args.config_dir or None,
+        agents_file=args.agents or None,
+        board_file=_board_arg(args) or None,
+    )
+    backup_dir: Path | None = None
+    if args.backup_dir:
+        backup_dir = Path(args.backup_dir).expanduser()
+        if not backup_dir.is_absolute() or ".." in backup_dir.parts or "\x00" in args.backup_dir:
+            raise ConfigError("--backup-dir must be an absolute path without '..'")
+
+    do_dry_run = bool(ctx.dry_run or args.repo_dry_run)
+    if do_dry_run:
+        plan = repo_add.plan_repo_add(
+            agents_path,
+            board_path,
+            repo=args.repo,
+            data_class=args.data_class,
+            stage=args.stage,
+            gate=args.gate,
+            gate_app_id=args.gate_app_id,
+            area=args.area,
+            allow_reclassify=bool(args.allow_reclassify),
+        )
+        if args.json:
+            ctx.say(repo_add.format_json_result(plan, dry_run=True))
+            return EXIT_OK
+        if not plan.changed:
+            ctx.say(f"repo add: {plan.action.repo} is already registered; no changes needed")
+            return EXIT_OK
+        for line in plan.combined_diff.splitlines():
+            ctx.say(line)
+        ctx.say(
+            f"repo add (dry-run): validated agents.yaml and board.yaml for {plan.action.repo} "
+            f"(digest={plan.action.digest()[:16]}); nothing written"
+        )
+        return EXIT_OK
+
+    config_dir_arg = Path(args.config_dir).expanduser() if args.config_dir else None
+    copy_paste = repo_add.format_owner_command(
+        repo=args.repo,
+        data_class=args.data_class,
+        stage=args.stage,
+        gate=args.gate,
+        gate_app_id=args.gate_app_id,
+        area=args.area,
+        config_dir=config_dir_arg,
+        agents_path=agents_path if config_dir_arg is None and args.agents else None,
+        board_path=board_path if config_dir_arg is None and _board_arg(args) else None,
+        allow_reclassify=bool(args.allow_reclassify),
+    )
+
+    state_dir = _state_dir(ctx, args)
+    trust_cfg = _trust_cfg()
+
+    def _authorize(plan: repo_add.RepoAddPlan) -> repo_add.VerifiedApproval:
+        if args.approval_token:
+            store = repo_add.ApprovalReceiptStore(state_dir)
+            return store.verify_and_consume_token(
+                args.approval_token,
+                plan.action,
+                trust_cfg=trust_cfg,
+                now=ctx.now,
+            )
+        if args.use_broker:
+            return repo_add.authorize_via_broker(
+                plan.action,
+                state_dir=state_dir,
+                now=ctx.now,
+                ttl_seconds=args.approval_ttl,
+                socket_path=broker_client.DEFAULT_SOCKET,
+                expected_uid=0,
+                issue=args.issue,
+            )
+        if not args.non_interactive:
+            stream = _interactive_stream(ctx)
+            if stream is not None:
+                return _confirm_interactive(ctx, plan, stream)
+        raise repo_add.ApprovalError(
+            f"owner authorization required (run at your terminal or pass --approval-token / --use-broker): {copy_paste}"
+        )
+
+    result = repo_add.apply_repo_add(
+        agents_path,
+        board_path,
+        repo=args.repo,
+        data_class=args.data_class,
+        stage=args.stage,
+        gate=args.gate,
+        gate_app_id=args.gate_app_id,
+        area=args.area,
+        allow_reclassify=bool(args.allow_reclassify),
+        backup_dir=backup_dir,
+        now=ctx.now,
+        authorize=_authorize,
+    )
+    if args.json:
+        ctx.say(repo_add.format_json_result(result))
+        return EXIT_OK
+    if not result.changed:
+        ctx.say(f"repo add: {result.action.repo} is already registered; no changes needed")
+        return EXIT_OK
+    if result.agents_backup is not None:
+        ctx.say(f"backup: {result.agents_backup}")
+    if result.board_backup is not None:
+        ctx.say(f"backup: {result.board_backup}")
+    for line in result.diff.splitlines():
+        ctx.say(line)
+    method = result.approval.method if result.approval else "unknown"
+    ctx.say(
+        f"repo add: registered {result.action.repo} (data_class={result.action.data_class}, "
+        f"stage={result.action.stage}, auth={method}); read back and verified"
+    )
+    return EXIT_OK
+
+
+def _run_approve(ctx: LocalContext, args: argparse.Namespace) -> int:
+    stream = _interactive_stream(ctx)
+    if stream is None or ctx.dry_run:
+        raise repo_add.ApprovalError(
+            "safo repo approve requires a real owner terminal outside an agent session (and no --dry-run)"
+        )
+    ttl = repo_add.validate_ttl(args.approval_ttl)
+    agents_path, board_path = repo_add.resolve_config_paths(
+        ctx.env,
+        config_dir=args.config_dir or None,
+        agents_file=args.agents or None,
+        board_file=_board_arg(args) or None,
+    )
+    plan = repo_add.plan_repo_add(
+        agents_path,
+        board_path,
+        repo=args.repo,
+        data_class=args.data_class,
+        stage=args.stage,
+        gate=args.gate,
+        gate_app_id=args.gate_app_id,
+        area=args.area,
+        allow_reclassify=bool(args.allow_reclassify),
+    )
+    if not plan.changed:
+        ctx.say(f"repo approve: {plan.action.repo} is already registered; no approval needed")
+        return EXIT_OK
+
+    ctx.say("Sign a single-use exact-parameter approval receipt for:")
+    ctx.say(f"  repo:       {plan.action.repo}")
+    ctx.say(f"  data_class: {plan.action.data_class}")
+    ctx.say(f"  stage:      {plan.action.stage}")
+    ctx.say(f"  gate:       {plan.action.gate}")
+    if plan.action.gate_app_id is not None:
+        ctx.say(f"  gate_app:   {plan.action.gate_app_id}")
+    if plan.action.area is not None:
+        ctx.say(f"  area:       {plan.action.area}")
+    ctx.say(f"  ttl:        {ttl}s")
+    ctx.say(f"  digest:     {plan.action.digest()[:16]}")
+    if plan.is_downgrade:
+        ctx.say(f"WARNING: data_class downgrade requested ({plan.previous_data_class} -> {plan.action.data_class})")
+    for line in plan.combined_diff.splitlines():
+        ctx.say(line)
+    ctx.say("Type y to sign with your enrolled hardware security key:")
+    if stream.readline().strip().lower() != "y":
+        raise repo_add.ApprovalError("approval declined; nothing was signed")
+
+    token, payload = repo_add.build_receipt_payload(plan.action, now=ctx.now, ttl_seconds=ttl)
+    trust_cfg = _trust_cfg()
+    label = f"{plan.action.repo} {plan.action.data_class}/{plan.action.stage}"
+    signature = _sign_with_hardware_key(ctx, args, payload, label, ttl, trust_cfg)
+    store = repo_add.ApprovalReceiptStore(_state_dir(ctx, args))
+    record = store.put_signed_receipt(payload, signature, trust_cfg=trust_cfg, now=ctx.now)
+
+    config_dir_arg = Path(args.config_dir).expanduser() if args.config_dir else None
+    base_cmd = repo_add.format_owner_command(
+        repo=plan.action.repo,
+        data_class=plan.action.data_class,
+        stage=plan.action.stage,
+        gate=plan.action.gate,
+        gate_app_id=plan.action.gate_app_id,
+        area=plan.action.area,
+        config_dir=config_dir_arg,
+        agents_path=agents_path if config_dir_arg is None and args.agents else None,
+        board_path=board_path if config_dir_arg is None and _board_arg(args) else None,
+        allow_reclassify=plan.action.allow_reclassify,
+    )
+    if args.json:
+        import json
+
+        ctx.say(
+            json.dumps(
+                {
+                    "token": token,
+                    "action_digest": record.action_digest,
+                    "expires_at": record.expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "command": f"{base_cmd} --approval-token {token}",
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return EXIT_OK
+    ctx.say(f"approval token: {token}")
+    ctx.say(f"expires at:     {record.expires_at.strftime('%Y-%m-%dT%H:%M:%SZ')}")
+    ctx.say(f"run: {base_cmd} --approval-token {token}")
+    return EXIT_OK
+
+
+def run(ctx: LocalContext, args: argparse.Namespace) -> int:
+    if args.action == "approve":
+        return _run_approve(ctx, args)
+    return _run_add(ctx, args)
+
+
+register_local(
+    LocalMode(
+        "repo",
+        "atomically register a repository in agents.yaml and board.yaml with owner authorization",
+        add_arguments,
+        run,
+    )
+)

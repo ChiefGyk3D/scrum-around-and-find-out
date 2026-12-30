@@ -1326,6 +1326,7 @@ TOP_LEVEL_COMMANDS = (
     "ready",
     "reconcile",
     "registry",
+    "repo",
     "revert-proof",
     "route",
     "routing-selftest",
