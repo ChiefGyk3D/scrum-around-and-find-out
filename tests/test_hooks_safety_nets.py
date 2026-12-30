@@ -87,9 +87,9 @@ def test_safo_guard_denialbreaker_soak_then_enforce_and_reset(tmp_path: Path) ->
     code, out, _ = _run_guard(home, agents, clean, env={"SAFO_DENIAL_BREAKER": "enforce"})
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
-    # Piped JSON without UserPromptSubmit hook_event_name is refused (exit 1).
-    bad_pipe = json.dumps({"hook_event_name": "PreToolUse", "session_id": sid})
-    code, _, _ = hooks("breaker-reset", home=home, stdin=bad_pipe)
+    # Piped JSON (even with UserPromptSubmit) is refused (exit 1): breaker-reset is interactive TTY only.
+    piped_prompt = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid})
+    code, _, _ = hooks("breaker-reset", home=home, stdin=piped_prompt)
     assert code == 1
     code, out, _ = _run_guard(home, agents, clean, env={"SAFO_DENIAL_BREAKER": "enforce"})
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -138,10 +138,25 @@ def test_safo_guard_denialbreaker_symlink_tamper_fails_closed_even_in_report_mod
     assert parsed["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "state-corrupt" in parsed["hookSpecificOutput"]["permissionDecisionReason"]
 
-    # Human prompt JSON piped to `safo hooks breaker-reset` quarantines symlink and restores clean state.
+    # Piped UserPromptSubmit JSON to `safo hooks breaker-reset` is refused (surface removed, R4-01).
     prompt_event = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid})
     code, _, _ = hooks("breaker-reset", home=home, stdin=prompt_event)
-    assert code == 0
+    assert code == 1
+
+    # Interactive TTY `safo hooks breaker-reset --session` quarantines symlink and restores clean state.
+    class FakeTty(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    tty_out = io.StringIO()
+    rc = cli.main(
+        ["hooks", "breaker-reset", "--session", sid],
+        env={"HOME": str(home), "PATH": ""},
+        out=tty_out,
+        err=io.StringIO(),
+        stdin=FakeTty(),
+    )
+    assert rc == 0 and "ok" in tty_out.getvalue()
     code, out, _ = _run_guard(home, agents, clean, env={"SAFO_DENIAL_BREAKER": "enforce"})
     assert code == 0
     assert out == "" or json.loads(out)["hookSpecificOutput"].get("permissionDecision") != "deny"
@@ -809,3 +824,115 @@ def test_r3_agyhook_reserves_record_budget_and_fails_closed_on_record_failure(
     db_folder = denialbreaker.state_folder(env)
     assert db_folder is not None
     assert denialbreaker.check(db_folder, sid2, denialbreaker.Config(mode="enforce"), now=1000.0).refuse is True
+
+
+def test_r4_quoted_brace_expansions_denied_and_piped_breaker_reset_removed() -> None:
+    # Quoted closing braces inside ${...} cannot terminate stripping early (R4-01).
+    for cmd in (
+        'safo hooks br${x+"}"}eaker-reset',
+        "safo hooks br${x+'}'}eaker-reset",
+        'safo hooks br${x+"${y+"}"}"}eaker-reset',
+        'echo "\'" ; safo hooks br${x+"}"}eaker-reset',
+    ):
+        with pytest.raises(guard_mode.GeminiEventDeny):
+            guard_mode.refuse_breaker_reset({"tool_name": "Bash", "tool_input": {"command": cmd}})
+
+
+def test_r4_trip_latch_survives_concurrent_json_write_and_honest_enospc_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    env = {"HOME": str(home), "XDG_STATE_HOME": str(home / ".local/state"), "SAFO_DENIAL_BREAKER": "enforce"}
+    db_folder = denialbreaker.state_folder(env)
+    assert db_folder is not None
+    sid = "88888888-8888-4888-8888-888888888888"
+    cfg = denialbreaker.Config(mode="enforce")
+
+    # Separate 0-byte .trip latch cannot be overwritten by concurrent untripped .json writes (R4-02).
+    assert denialbreaker.trip_fail_closed(db_folder, sid) is True
+    trip_files = list(db_folder.glob("*.trip"))
+    assert len(trip_files) == 1 and trip_files[0].stat().st_size == 0
+    assert denialbreaker.record(db_folder, sid, "allow", cfg, now=1000.0) == ""
+    assert denialbreaker.check(db_folder, sid, cfg, now=1000.0).refuse is True
+    # Human reset clears .trip latch cleanly.
+    assert denialbreaker.reset(db_folder, sid) == ""
+    assert not list(db_folder.glob("*.trip"))
+    assert denialbreaker.check(db_folder, sid, cfg, now=1000.0).tripped is False
+
+    # Symlinked .trip latch fails closed as state-corrupt even in report mode.
+    trip_target = tmp_path / "outside-trip"
+    trip_target.write_text("")
+    trip_file = denialbreaker._trip_path(db_folder, sid)
+    trip_file.symlink_to(trip_target)
+    corrupt_v = denialbreaker.check(db_folder, sid, denialbreaker.Config(mode="report"), now=1000.0)
+    assert corrupt_v.tripped is True and corrupt_v.diagnostic == "state-corrupt"
+    assert denialbreaker.reset(db_folder, sid) == ""
+
+    # Honest trip_ok reporting + ENOSPC statvfs fail-closed (R4-03).
+    sid3 = "99999999-9999-4999-8999-999999999999"
+    bash_payload = json.dumps(
+        {
+            "conversationId": sid3,
+            "rootConversationId": sid3,
+            "cwd": "/workspace/demo",
+            "hookEventName": "PreToolUse",
+            "modelName": "gemini-4-hydrogen-low",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /tmp/demo"}},
+        }
+    )
+    guard_path = tmp_path / "rm-guard"
+    guard_path.write_text("#!/bin/sh\nexit 0\n")
+    guard_path.chmod(0o700)
+    monkeypatch.setattr(agyhook, "_validate_guard_argv", lambda event, argv, e: (str(guard_path),))
+    monkeypatch.setattr(
+        agyhook,
+        "run_guard",
+        lambda *a, **kw: agyhook.GuardResult(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": "blocked by rm-guard",
+                    }
+                }
+            ).encode("utf-8"),
+            stderr=b"",
+        ),
+    )
+    monkeypatch.setattr(denialbreaker, "record", lambda *a, **kw: "state-unavailable")
+    monkeypatch.setattr(denialbreaker, "trip_fail_closed", lambda *a, **kw: False)
+    out = io.StringIO()
+    rc = agyhook.main(
+        ["--event", "pre-tool", "--timeout", "10", "--silent-allow", "--", "rm-guard"],
+        stdin=io.StringIO(bash_payload),
+        stdout=out,
+        stderr=io.StringIO(),
+        env=env,
+    )
+    assert rc == 0
+    parsed = json.loads(out.getvalue())
+    assert parsed["decision"] == "deny"
+    assert "fail-closed trip could not be persisted" in parsed["reason"]
+    assert "session tripped fail-closed" not in parsed["reason"]
+
+    # Zero available blocks on statvfs -> state-unavailable -> enforce mode refuses next call.
+    monkeypatch.setattr(os, "statvfs", lambda p: SimpleNamespace(f_bavail=0, f_files=100, f_favail=100))
+    v_enospc = denialbreaker.check(db_folder, sid3, cfg, now=1000.0)
+    assert v_enospc.diagnostic == "state-unavailable"
+    out_enospc = io.StringIO()
+    rc_enospc = agyhook.main(
+        ["--event", "pre-tool", "--timeout", "10", "--silent-allow", "--", "rm-guard"],
+        stdin=io.StringIO(bash_payload),
+        stdout=out_enospc,
+        stderr=io.StringIO(),
+        env=env,
+    )
+    assert rc_enospc == 0
+    parsed_enospc = json.loads(out_enospc.getvalue())
+    assert parsed_enospc["decision"] == "deny"
+    assert "state-unavailable" in parsed_enospc["reason"]

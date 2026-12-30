@@ -1772,33 +1772,91 @@ _BREAKER_RESET_CONTEXT = ("hooks", "safo", "python", "cli", "denialbreaker")
 def _strip_brace_expansions(command: str) -> str:
     """Single-pass O(n) stripper for arbitrarily nested balanced `${...}` expansions.
 
-    Unmatched `${` tokens keep their trailing text intact so an attacker cannot hide a reset command after an unclosed
-    expansion.
+    Tracks single quotes, double quotes, and backslash escapes inside `${...}` so quoted closing braces such as
+    `${x+"}"}` or `${x+'}'}` do not terminate the expansion early. Unmatched `${` tokens keep their trailing text
+    intact so an attacker cannot hide a reset command after an unclosed expansion.
     """
     out: list[str] = []
-    opens: list[tuple[bool, int]] = []
+    # Stack frames: (is_param_expansion, start_idx_in_out, outer_in_sq, outer_in_dq)
+    opens: list[tuple[bool, int, bool, bool]] = []
+    in_sq = False
+    in_dq = False
     i = 0
     n = len(command)
     while i < n:
         ch = command[i]
-        if ch == "\\" and opens and i + 1 < n:
+        if not opens:
+            if ch == "$" and i + 1 < n and command[i + 1] == "{":
+                opens.append((True, len(out), False, False))
+                in_sq = False
+                in_dq = False
+                out.append("$")
+                out.append("{")
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if in_sq:
+            out.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(command[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                out.append(ch)
+                in_dq = False
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and command[i + 1] == "{":
+                opens.append((True, len(out), in_sq, in_dq))
+                in_sq = False
+                in_dq = False
+                out.append("$")
+                out.append("{")
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
             out.append(ch)
             out.append(command[i + 1])
             i += 2
             continue
+        if ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
         if ch == "$" and i + 1 < n and command[i + 1] == "{":
-            opens.append((True, len(out)))
+            opens.append((True, len(out), in_sq, in_dq))
+            in_sq = False
+            in_dq = False
             out.append("$")
             out.append("{")
             i += 2
             continue
-        if ch == "{" and opens:
-            opens.append((False, len(out)))
+        if ch == "{":
+            opens.append((False, len(out), in_sq, in_dq))
+            in_sq = False
+            in_dq = False
             out.append(ch)
             i += 1
             continue
-        if ch == "}" and opens:
-            is_param, pos = opens.pop()
+        if ch == "}":
+            is_param, pos, in_sq, in_dq = opens.pop()
             if is_param:
                 del out[pos:]
             else:
@@ -3020,43 +3078,28 @@ def run_capture_wipe(ctx: LocalContext, args: argparse.Namespace) -> int:
 
 
 def run_breaker_reset(ctx: LocalContext, args: argparse.Namespace) -> int:
-    """Reset the denial circuit breaker for one session (interactive TTY --session or UserPromptSubmit hook JSON)."""
+    """Reset the denial circuit breaker for one session (interactive human terminal `--session` only).
+
+    Piped stdin reset is intentionally unsupported so a non-TTY agent Bash tool cannot forge a reset event; Antigravity
+    resets sessions in-process via `safo-agy-hook --event user-prompt`.
+    """
     folder = denialbreaker.state_folder(ctx.env)
     if folder is None:
         return 1
-    sid = getattr(args, "session", "") or ""
-    interactive = bool(sid)
-    if interactive:
-        stream = ctx.stdin if ctx.stdin is not None else sys.stdin
-        try:
-            is_tty = bool(stream.isatty())
-        except (AttributeError, OSError, ValueError):
-            is_tty = False
-        if not is_tty:
-            ctx.say("safo hooks breaker-reset: --session requires an interactive terminal")
-            return 1
-    else:
-        if terminal_without_event(ctx):
-            ctx.say("safo hooks breaker-reset: supply --session SESSION_ID or pipe a UserPromptSubmit JSON event")
-            return 1
-        try:
-            payload = event_input(ctx)
-        except Exception:
-            return 1
-        event_name = payload.get("hook_event_name") or payload.get("hookEventName")
-        if event_name != "UserPromptSubmit":
-            return 1
-        raw_sid = (
-            payload.get("session_id")
-            if payload.get("hook_event_name") == "UserPromptSubmit"
-            else payload.get("conversationId")
-        )
-        if not isinstance(raw_sid, str) or not raw_sid.strip():
-            return 1
-        sid = raw_sid
+    sid = (getattr(args, "session", "") or "").strip()
+    if not sid:
+        ctx.say("safo hooks breaker-reset: --session SESSION_ID is required on an interactive terminal")
+        return 1
+    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+    try:
+        is_tty = bool(stream.isatty())
+    except (AttributeError, OSError, ValueError):
+        is_tty = False
+    if not is_tty:
+        ctx.say("safo hooks breaker-reset: requires an interactive terminal")
+        return 1
     diag = denialbreaker.reset(folder, sid)
-    if interactive:
-        ctx.say(f"denial breaker reset: {diag or 'ok'}")
+    ctx.say(f"denial breaker reset: {diag or 'ok'}")
     return EXIT_OK if not diag else 1
 
 
@@ -3113,7 +3156,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     capture_wipe = sub.add_parser("capture-wipe", help="delete all retained guard command capture files")
     add_agents_arguments(capture_wipe)
     breaker_reset = sub.add_parser(
-        "breaker-reset", help="reset denial circuit breaker state for a session (or UserPromptSubmit hook)"
+        "breaker-reset", help="reset denial circuit breaker state for a session (interactive terminal only)"
     )
     breaker_reset.add_argument("--session", default="", help="session identity to reset")
 

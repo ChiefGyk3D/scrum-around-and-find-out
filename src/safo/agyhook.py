@@ -1604,16 +1604,24 @@ def main(
                         )
                         if rec_cfg.mode == "enforce" and (not rec_done or rec_diag != ""):
                             fail_diag = rec_diag if rec_done and rec_diag else "record-timeout"
-                            if fail_diag not in ("state-corrupt", "session-invalid"):
-                                _run_bounded_db(
+                            trip_persisted = fail_diag in ("state-corrupt", "session-invalid")
+                            if not trip_persisted:
+                                trip_done, trip_ok = _run_bounded_db(
                                     lambda: denialbreaker.trip_fail_closed(rec_folder, rec_session),
                                     min(denialbreaker.LOCK_SECONDS, 0.25),
                                 )
+                                trip_persisted = bool(trip_done and trip_ok)
                             existing_reason = str(response.get("reason", "")).strip()
-                            note = (
-                                f"Denial circuit breaker: failed to persist denial in enforce mode ({fail_diag}); "
-                                "session tripped fail-closed."
-                            )
+                            if trip_persisted:
+                                note = (
+                                    f"Denial circuit breaker: failed to persist denial in enforce mode ({fail_diag}); "
+                                    "session tripped fail-closed."
+                                )
+                            else:
+                                note = (
+                                    f"Denial circuit breaker: failed to persist denial in enforce mode ({fail_diag}); "
+                                    "fail-closed trip could not be persisted."
+                                )
                             response["reason"] = sanitize_reason(
                                 f"{existing_reason} {note}" if existing_reason else note
                             )
