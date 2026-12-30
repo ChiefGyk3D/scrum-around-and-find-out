@@ -2291,27 +2291,64 @@ def test_1339_ex01_config_writes_and_bypasses_still_refused(command: str) -> Non
     assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        "python3 -c 'import safo.exemptions; print(safo.exemptions.EXEMPTABLE)'",
-        "python3 -c 'import safo.exemptions as e; print(e.MAX_DAYS)'",
-        'python3 -c \'from safo import tracking; print(tracking.read_only_exempt("issue: n/a - audit", "Explore"))\'',
+def test_1339_ex02_readonly_python_c_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for k in list(os.environ):
+        if k.startswith("PYTHON") or k in ("LD_PRELOAD", "LD_LIBRARY_PATH"):
+            monkeypatch.delenv(k, raising=False)
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+
+    def call_in(cmd: str, cwd: str | None) -> dict[str, Any]:
+        payload = call("Bash", command=cmd)
+        if cwd is not None:
+            payload["cwd"] = cwd
+        return payload
+
+    for command in (
         'python3 -c \'import json; print(len(json.loads("{\\"exempt\\": 1}")))\'',
-    ],
-)
-def test_1339_ex02_readonly_python_c_allowed(command: str) -> None:
-    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+        'python3 -c \'import re; print(bool(re.search("exempt", "read_only_exempt")))\'',
+        "python3 -c 'print(\"exempt\")'",
+    ):
+        assert exemptions.writes_exemptions(call_in(command, str(clean_dir)), HOME) is False, command
+
+    # Shadowed CWD fails closed without -I/-P, passes with -I or -P (R1-04)
+    (clean_dir / "json.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
+    shadow_cmd = 'python3 -c \'import json; print(len(json.loads("{\\"exempt\\": 1}")))\''
+    assert exemptions.writes_exemptions(call_in(shadow_cmd, str(clean_dir)), HOME) is True
+    assert exemptions.writes_exemptions(call_in(shadow_cmd, None), HOME) is True
+    assert (
+        exemptions.writes_exemptions(
+            call_in('python3 -I -c \'import json; print(len(json.loads("{\\"exempt\\": 1}")))\'', str(clean_dir)),
+            HOME,
+        )
+        is False
+    )
+    assert (
+        exemptions.writes_exemptions(
+            call_in('python3 -P -c \'import json; print(len(json.loads("{\\"exempt\\": 1}")))\'', str(clean_dir)),
+            HOME,
+        )
+        is False
+    )
 
 
 @pytest.mark.parametrize(
     "command",
     [
+        # R1-02: sys.modules, module aliasing, and non-allowlisted imports/calls
+        'python3 -c \'import sys; sys.modules["os"].posix_spawn("/bin/rm", ["rm"], {})\' # exempt',
+        'python3 -c \'import sys; sys.modules["io"].FileIO("x", "w")\' # exempt',
+        'python3 -c \'import json; j = json; print(j.loads("{\\"exempt\\": 1}"))\'',
+        'python3 -c \'import json; f = json.loads; print(f("{\\"exempt\\": 1}"))\'',
+        # R1-04: writable repo safo.* imports refused (import-time code execution)
+        "python3 -c 'import safo.exemptions; print(safo.exemptions.EXEMPTABLE)'",
         "python3 -c 'import safo.exemptions as e; e.pin(None, 1)'",
-        "python3 -c 'import safo.exemptions as e; f = e.touched; f()'",
-        "python3 -c 'from safo.exemptions import touched; touched()'",
+        "python3 -c 'import safo; x = safo.exemptions; x.pin(None, 1)'",
         "python3 -c 'from safo.exemptions import save; save()'",
         "python3 -c 'import safo.modes.exempt; safo.modes.exempt.main()'",
+        # R1-04: PYTHON* and LD_PRELOAD env overrides refused
+        'PYTHONPATH=/tmp/evil python3 -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
+        'LD_PRELOAD=/tmp/evil.so python3 -I -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
         'python3 -c \'from pathlib import Path; Path("exemptions.yaml").write_text("x")\'',
         "python3 -c 'import os; os.unlink(\"exemptions.state\")'",
         'python3 -c \'getattr(__builtins__, "open")("exemptions.yaml", "w")\'',
@@ -2321,27 +2358,62 @@ def test_1339_ex02_readonly_python_c_allowed(command: str) -> None:
         "python3 -c 'def (' # exempt",
     ],
 )
-def test_1339_ex02_unsafe_python_c_still_refused(command: str) -> None:
-    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+def test_1339_ex02_unsafe_python_c_still_refused(tmp_path: Path, command: str) -> None:
+    payload = call("Bash", command=command)
+    payload["cwd"] = str(tmp_path)
+    assert exemptions.writes_exemptions(payload, HOME) is True
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
+def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for k in list(os.environ):
+        if k.startswith("PYTHON") or k in ("LD_PRELOAD", "LD_LIBRARY_PATH"):
+            monkeypatch.delenv(k, raising=False)
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+
+    def call_in(cmd: str, cwd: str | None) -> dict[str, Any]:
+        payload = call("Bash", command=cmd)
+        if cwd is not None:
+            payload["cwd"] = cwd
+        return payload
+
+    for command in (
         "find src/safo -name '*.py' -exec python3 -m py_compile {} +",
         "git diff --name-only | grep safo | xargs python3 -m py_compile",
         'uv run pytest tests/test_exemptions_1084.py -k "$FILTER"',
-        'uv run python3 -m pytest tests/test_exemptions_1084.py -k "$FILTER"',
         "git add tests/test_exemptions_1084.py && bash -n scripts/check.sh",
-    ],
-)
-def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(command: str) -> None:
-    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+    ):
+        assert exemptions.writes_exemptions(call_in(command, str(clean_dir)), HOME) is False, command
+
+    # R1-03: CWD shadow of py_compile.py or missing cwd fails closed without -I/-P
+    (clean_dir / "py_compile.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
+    assert (
+        exemptions.writes_exemptions(
+            call_in("find src/safo -name '*.py' -exec python3 -m py_compile {} +", str(clean_dir)), HOME
+        )
+        is True
+    )
+    assert (
+        exemptions.writes_exemptions(call_in("find src/safo -name '*.py' -exec python3 -m py_compile {} +", None), HOME)
+        is True
+    )
+    assert (
+        exemptions.writes_exemptions(
+            call_in("find src/safo -name '*.py' -exec python3 -I -m py_compile {} +", str(clean_dir)), HOME
+        )
+        is False
+    )
 
 
 @pytest.mark.parametrize(
     "command",
     [
+        # R1-03: PYTHONPATH / LD_PRELOAD and pytest/unittest removed from _SAFE_PYTHON_MODULES
+        "PYTHONPATH=/tmp/evil python3 -m pytest safo exempt add",
+        'PYTHONPATH=/tmp/evil uv run pytest tests/test_exemptions_1084.py -k "$FILTER"',
+        "PYTHONPATH=/tmp/evil find src/safo -name '*.py' -exec python3 -m py_compile {} +",
+        "LD_PRELOAD=/tmp/evil.so find src/safo -name '*.py' -exec python3 -I -m py_compile {} +",
+        'uv run python3 -m pytest tests/test_exemptions_1084.py -k "$FILTER"',
         "find src/safo -name '*.py' -exec python3 -m safo exempt add {} +",
         "find src/safo -name '*.py' -exec python3 {} +",
         "git diff --name-only | grep safo | xargs python3",
@@ -2352,8 +2424,10 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(command: str) -> N
         "git add tests/test_exemptions_1084.py && bash -n -c 'safo exempt add'",
     ],
 )
-def test_1339_ex03_mutating_indirect_commands_still_refused(command: str) -> None:
-    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+def test_1339_ex03_mutating_indirect_commands_still_refused(tmp_path: Path, command: str) -> None:
+    payload = call("Bash", command=command)
+    payload["cwd"] = str(tmp_path)
+    assert exemptions.writes_exemptions(payload, HOME) is True
 
 
 def test_1339_ex04_and_ex05_cwd_aware_find_and_repo_local_config(tmp_path: Path) -> None:

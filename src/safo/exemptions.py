@@ -1388,34 +1388,106 @@ def _find_exec_subcommands(args: list[tuple[str, bool]]) -> list[list[tuple[str,
     return subcommands
 
 
-_SAFE_PYTHON_MODULES = frozenset({"py_compile", "pytest", "unittest", "ruff", "mypy", "json.tool", "compileall"})
+_SAFE_PYTHON_MODULES = frozenset({"py_compile", "json.tool", "compileall"})
 _SAFE_RUNNER_TOOLS = frozenset({"pytest", "ruff", "mypy", "pyright", "flake8", "black", "isort"})
 _PYTHON_VAL_FLAGS = frozenset({"-W", "-X"})
 _SHELL_SYNTAX_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_PYTHON_EXEC_ENV_VARS = frozenset(
+    {
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONINSPECT",
+        "PYTHONBREAKPOINT",
+        "PYTHONEXECUTABLE",
+        "PYTHONPLATLIBDIR",
+        "PYTHONCASEOK",
+    }
+)
+_PY_ENV_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(sorted(_PYTHON_EXEC_ENV_VARS)) + r")(?![A-Za-z0-9_])")
+_LD_ENV_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])(?:LD_PRELOAD|LD_LIBRARY_PATH)(?![A-Za-z0-9_])")
 
 
-def _python_safe_module_args(args: list[tuple[str, bool]]) -> bool:
-    """True when `python*` invokes one static non-safo stdlib/dev module via `-m <mod>` with no `-c` before it."""
+def _has_cwd_module_shadow(cwd: str | None, top_modules: set[str]) -> bool:
+    """True (fail closed) when `cwd` is missing/unreadable or contains a file/dir/extension shadowing any module in
+    `top_modules`."""
+    if not top_modules:
+        return False
+    if not isinstance(cwd, str) or not cwd or "\x00" in cwd or not os.path.isabs(cwd):
+        return True
+    try:
+        with os.scandir(cwd) as entries:
+            names = {entry.name for entry in entries}
+    except OSError:
+        return True
+    for mod in top_modules:
+        if mod in names or f"{mod}.py" in names or f"{mod}.pyc" in names or f"{mod}.pyo" in names:
+            return True
+        prefix = f"{mod}."
+        if any(name.startswith(prefix) and name.endswith(".so") for name in names):
+            return True
+    return False
+
+
+def _python_env_unsafe(raw_command: str, *, isolated: bool) -> bool:
+    """True when `LD_PRELOAD`/`LD_LIBRARY_PATH` (always) or any `PYTHON*` env var (unless `-I`) is present in
+    `os.environ` or named in the shell command."""
+    if any(os.environ.get(k) for k in ("LD_PRELOAD", "LD_LIBRARY_PATH")):
+        return True
+    if _LD_ENV_NAME_RE.search(raw_command) is not None:
+        return True
+    if not isolated:
+        if any(os.environ.get(k) for k in _PYTHON_EXEC_ENV_VARS):
+            return True
+        if _PY_ENV_NAME_RE.search(raw_command) is not None:
+            return True
+    return False
+
+
+def _python_safe_module_args(args: list[tuple[str, bool]], *, raw_command: str = "", cwd: str | None = None) -> bool:
+    """True when `python*` invokes one static non-executing stdlib module via `-m <mod>` with no `-c`, no unsafe
+    `PYTHON*`/`LD_*` env overrides, and (unless `-I`/`-P`) no local CWD module shadow."""
     idx = 0
+    isolated = False
+    safe_path = False
+    mod: str | None = None
     while idx < len(args):
         w, dyn = args[idx]
         if dyn:
             return False
         if w == "-m":
-            return idx + 1 < len(args) and not args[idx + 1][1] and args[idx + 1][0] in _SAFE_PYTHON_MODULES
+            if idx + 1 < len(args) and not args[idx + 1][1] and args[idx + 1][0] in _SAFE_PYTHON_MODULES:
+                mod = args[idx + 1][0]
+                break
+            return False
         if w in _PYTHON_VAL_FLAGS:
             idx += 2
             continue
         if w == "-c" or w == "--" or not w.startswith("-"):
             return False
-        if len(w) > 2 and w[0] == "-" and not w.startswith("--") and ("c" in w[1:] or "m" in w[1:]):
-            if "c" in w[1:]:
+        if w.startswith("-") and not w.startswith("--"):
+            flags = w[1:]
+            if "c" in flags:
                 return False
-            # Attached `-m<mod>` form (e.g. `-mpy_compile`)
-            m_pos = w.find("m", 1)
-            return w[m_pos + 1 :] in _SAFE_PYTHON_MODULES
+            if "I" in flags:
+                isolated = True
+            if "P" in flags:
+                safe_path = True
+            if "m" in flags:
+                m_pos = flags.find("m")
+                candidate = flags[m_pos + 1 :]
+                if candidate in _SAFE_PYTHON_MODULES:
+                    mod = candidate
+                    break
+                return False
         idx += 1
-    return False
+    if mod is None:
+        return False
+    if _python_env_unsafe(raw_command, isolated=isolated):
+        return False
+    top_mod = mod.split(".")[0]
+    return isolated or safe_path or not _has_cwd_module_shadow(cwd, {top_mod})
 
 
 def _shell_syntax_check_only(args: list[tuple[str, bool]]) -> bool:
@@ -1451,7 +1523,14 @@ def _shell_syntax_check_only(args: list[tuple[str, bool]]) -> bool:
     )
 
 
-def _command_mutates_exemptions(words: list[tuple[str, bool]], has_mutation_hint: bool, depth: int = 0) -> bool:
+def _command_mutates_exemptions(
+    words: list[tuple[str, bool]],
+    has_mutation_hint: bool,
+    depth: int = 0,
+    *,
+    raw_command: str = "",
+    cwd: str | None = None,
+) -> bool:
     """True when one parsed shell statement (or a nested `find -exec` / `xargs` utility) mutates exemptions."""
     if depth > 4:
         return True
@@ -1535,14 +1614,17 @@ def _command_mutates_exemptions(words: list[tuple[str, bool]], has_mutation_hint
     base = os.path.basename(cmd_word)
     if base == "find":
         return any(
-            _command_mutates_exemptions(sub, has_mutation_hint, depth + 1) for sub in _find_exec_subcommands(args)
+            _command_mutates_exemptions(sub, has_mutation_hint, depth + 1, raw_command=raw_command, cwd=cwd)
+            for sub in _find_exec_subcommands(args)
         )
     if base == "xargs":
         util = _xargs_utility_words(args)
         if util is None:
             return has_mutation_hint or any(dyn for _, dyn in args)
         # Stdin appends extra runtime arguments to the utility `xargs` invokes, so mark an extra dynamic arg.
-        return _command_mutates_exemptions([*util, ("$XARGS", True)], has_mutation_hint, depth + 1)
+        return _command_mutates_exemptions(
+            [*util, ("$XARGS", True)], has_mutation_hint, depth + 1, raw_command=raw_command, cwd=cwd
+        )
     if base in _INDIRECT_COMMANDS:
         if base in _SHELL_SYNTAX_BINS and _shell_syntax_check_only(args):
             return False
@@ -1552,7 +1634,7 @@ def _command_mutates_exemptions(words: list[tuple[str, bool]], has_mutation_hint
     if base == "safo":
         return _has_exempt_mutation_args(args)
     if _PYTHON_BIN.fullmatch(base):
-        if _python_safe_module_args(args):
+        if _python_safe_module_args(args, raw_command=raw_command, cwd=cwd):
             return False
         if any(dyn for _, dyn in args):
             return True
@@ -1587,11 +1669,15 @@ def _command_mutates_exemptions(words: list[tuple[str, bool]], has_mutation_hint
             first_w, first_dyn = tail[0]
             if not first_dyn and not first_w.startswith("-"):
                 first_base = os.path.basename(first_w)
-                if first_base in _SAFE_RUNNER_TOOLS and not any(
-                    os.path.basename(w) in ("safo", "exempt")
-                    or _PYTHON_BIN.fullmatch(os.path.basename(w))
-                    or os.path.basename(w) in _INDIRECT_COMMANDS
-                    for w, _ in tail[1:]
+                if (
+                    first_base in _SAFE_RUNNER_TOOLS
+                    and not _python_env_unsafe(raw_command, isolated=False)
+                    and not any(
+                        os.path.basename(w) in ("safo", "exempt")
+                        or _PYTHON_BIN.fullmatch(os.path.basename(w))
+                        or os.path.basename(w) in _INDIRECT_COMMANDS
+                        for w, _ in tail[1:]
+                    )
                 ):
                     return False
                 if (
@@ -1602,7 +1688,9 @@ def _command_mutates_exemptions(words: list[tuple[str, bool]], has_mutation_hint
                     or first_base in _INDIRECT_COMMANDS
                     or first_w in _SIMPLE_WRAPPERS
                 ):
-                    return _command_mutates_exemptions(tail, has_mutation_hint, depth + 1)
+                    return _command_mutates_exemptions(
+                        tail, has_mutation_hint, depth + 1, raw_command=raw_command, cwd=cwd
+                    )
             if any(dyn for _, dyn in tail):
                 return True
             for pos, (arg_w, _) in enumerate(tail):
@@ -1614,12 +1702,14 @@ def _command_mutates_exemptions(words: list[tuple[str, bool]], has_mutation_hint
                     or arg_base in _OPT_WRAPPERS
                     or arg_base in _INDIRECT_COMMANDS
                     or arg_w in _SIMPLE_WRAPPERS
-                ) and _command_mutates_exemptions(tail[pos:], has_mutation_hint, depth + 1):
+                ) and _command_mutates_exemptions(
+                    tail[pos:], has_mutation_hint, depth + 1, raw_command=raw_command, cwd=cwd
+                ):
                     return True
     return False
 
 
-def _changes_exemptions(command: str, squeezed: str) -> bool:
+def _changes_exemptions(command: str, squeezed: str, *, cwd: str | None = None) -> bool:
     """True when a command invokes `safo exempt add` or `safo exempt remove` (directly, via `python -m safo*`, via
     wrappers, or via dynamic/indirect execution). Ordinary paths or separate statements that happen to contain those
     substrings (such as `cd .../safo-1209-ro-exempt && git add ...`) are allowed; unparseable quoting, expansions in
@@ -1639,7 +1729,9 @@ def _changes_exemptions(command: str, squeezed: str) -> bool:
         return (has_mutation_hint or has_indirect_safo) and (
             "safo" in squeezed or any(ch in command for ch in "$`*?[{")
         )
-    return any(_command_mutates_exemptions(words, has_mutation_hint) for words in commands)
+    return any(
+        _command_mutates_exemptions(words, has_mutation_hint, raw_command=command, cwd=cwd) for words in commands
+    )
 
 
 _DOTGLOB_OPT = re.compile(r"(?<![\w.-])(?:dotglob|globdots|GLOBIGNORE)(?![\w-])")
@@ -1891,7 +1983,7 @@ _WRITE_VERB = re.compile(
 # An interpreter given code on its command line can build any file name at run time: with "exempt" anywhere in the
 # command it is refused whatever else the command says (a known nuisance for `python3 -c 'import safo.exemptions'`).
 _INTERPRETER_CODE = re.compile(
-    r"(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh)\s+(?:-\w*[ce]\b|--eval|--command)"
+    r"(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh)(?:\s+-\S+)*\s+(?:-\w*[ce]\b|--eval|--command)"
 )
 _CONCAT = re.compile(r"[\s\"'\\+,(){}\[\]!^`]")
 _FD_REDIRECT = re.compile(r"(?<![0-9])[0-9]*>&[0-9-]+|(?<![0-9&])[0-9&]*>>?\s*/dev/null")
@@ -1977,16 +2069,12 @@ _FIND_FILTER_PREDICATES = frozenset(
 )
 _EXEMPT_PY_STDLIB_ALLOW = frozenset(
     {
-        "ast",
         "base64",
         "collections",
         "csv",
-        "dataclasses",
         "datetime",
         "difflib",
-        "enum",
         "fnmatch",
-        "functools",
         "hashlib",
         "itertools",
         "json",
@@ -1994,119 +2082,167 @@ _EXEMPT_PY_STDLIB_ALLOW = frozenset(
         "posixpath",
         "pprint",
         "re",
-        "shlex",
         "statistics",
         "string",
-        "sys",
         "textwrap",
-        "time",
         "tomllib",
-        "typing",
         "unicodedata",
         "urllib.parse",
     }
 )
-_EXEMPT_PY_SAFO_ALLOW = frozenset(
+_EXEMPT_PY_BUILTINS_ALLOW = frozenset(
     {
-        "safo",
-        "safo.cyber_tier",
-        "safo.detachguard",
-        "safo.envelope",
-        "safo.envelope_adapters",
-        "safo.envelope_adapters.antigravity",
-        "safo.exemptions",
-        "safo.geminibrief",
-        "safo.hooks",
-        "safo.netguard",
-        "safo.rmguard",
-        "safo.tracking",
+        "abs",
+        "all",
+        "any",
+        "ascii",
+        "bin",
+        "bool",
+        "chr",
+        "dict",
+        "divmod",
+        "enumerate",
+        "float",
+        "frozenset",
+        "hex",
+        "int",
+        "isinstance",
+        "len",
+        "list",
+        "max",
+        "min",
+        "oct",
+        "ord",
+        "pow",
+        "print",
+        "range",
+        "repr",
+        "reversed",
+        "round",
+        "set",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "zip",
     }
 )
-_EXEMPT_PY_SAFO_EXEMPTIONS_SAFE_CALLS = frozenset(
+_EXEMPT_PY_MOD_CALLS: dict[str, frozenset[str]] = {
+    "base64": frozenset({"b16decode", "b16encode", "b64decode", "b64encode", "urlsafe_b64decode", "urlsafe_b64encode"}),
+    "collections": frozenset({"Counter", "OrderedDict", "defaultdict", "deque"}),
+    "csv": frozenset({"DictReader", "reader"}),
+    "datetime": frozenset({"date", "datetime", "time", "timedelta"}),
+    "difflib": frozenset({"SequenceMatcher", "get_close_matches", "ndiff", "unified_diff"}),
+    "fnmatch": frozenset({"filter", "fnmatch", "fnmatchcase"}),
+    "hashlib": frozenset({"blake2b", "blake2s", "md5", "sha1", "sha256", "sha512"}),
+    "itertools": frozenset(
+        {
+            "accumulate",
+            "chain",
+            "combinations",
+            "dropwhile",
+            "groupby",
+            "islice",
+            "permutations",
+            "product",
+            "takewhile",
+        }
+    ),
+    "json": frozenset({"dumps", "loads"}),
+    "math": frozenset(
+        {
+            "ceil",
+            "fabs",
+            "floor",
+            "gcd",
+            "isfinite",
+            "isinf",
+            "isnan",
+            "isqrt",
+            "lcm",
+            "log",
+            "log10",
+            "log2",
+            "sqrt",
+            "trunc",
+        }
+    ),
+    "posixpath": frozenset(
+        {"basename", "commonpath", "dirname", "isabs", "join", "normpath", "relpath", "split", "splitext"}
+    ),
+    "pprint": frozenset({"pformat", "pprint"}),
+    "re": frozenset({"compile", "escape", "findall", "finditer", "fullmatch", "match", "search", "split", "sub"}),
+    "statistics": frozenset({"mean", "median", "mode", "quantiles", "stdev", "variance"}),
+    "textwrap": frozenset({"dedent", "fill", "indent", "shorten", "wrap"}),
+    "tomllib": frozenset({"loads"}),
+    "unicodedata": frozenset({"category", "name", "normalize"}),
+    "urllib.parse": frozenset({"parse_qs", "parse_qsl", "quote", "unquote", "urljoin", "urlparse", "urlsplit"}),
+}
+_EXEMPT_PY_MOD_CONSTS: dict[str, frozenset[str]] = {
+    "datetime": frozenset({"timezone"}),
+    "math": frozenset({"e", "inf", "pi"}),
+    "re": frozenset({"ASCII", "DOTALL", "I", "IGNORECASE", "M", "MULTILINE", "S", "VERBOSE"}),
+    "string": frozenset({"ascii_letters", "ascii_lowercase", "ascii_uppercase", "digits", "hexdigits"}),
+}
+_EXEMPT_PY_VALUE_METHODS = frozenset(
     {
-        "backup_dir",
-        "command_writes",
-        "default_path",
+        "append",
+        "casefold",
+        "copy",
+        "count",
+        "decode",
         "digest",
-        "protected_paths",
-        "state_path",
-        "writes_exemptions",
-    }
-)
-_EXEMPT_PY_SAFO_HOOKS_SAFE_CALLS = frozenset(
-    {"antigravity_model", "check_dispatch", "local_step", "potentially_gated", "research_findings"}
-)
-_EXEMPT_PY_FORBIDDEN_NAMES = frozenset(
-    {
-        "open",
-        "eval",
-        "exec",
-        "compile",
-        "__import__",
-        "getattr",
-        "setattr",
-        "delattr",
-        "globals",
-        "locals",
-        "vars",
-        "breakpoint",
-        "input",
-        "type",
-        "object",
-        "super",
-        "memoryview",
-        "classmethod",
-        "staticmethod",
-        "property",
-        "format",
-        "format_map",
-        "unlink",
-        "remove",
-        "rmdir",
-        "rmtree",
-        "rename",
+        "encode",
+        "end",
+        "endswith",
+        "extend",
+        "find",
+        "findall",
+        "fullmatch",
+        "get",
+        "group",
+        "groupdict",
+        "groups",
+        "hexdigest",
+        "index",
+        "isalnum",
+        "isalpha",
+        "isascii",
+        "isdigit",
+        "islower",
+        "isoformat",
+        "isspace",
+        "isupper",
+        "items",
+        "join",
+        "keys",
+        "lower",
+        "lstrip",
+        "match",
+        "most_common",
+        "partition",
+        "removeprefix",
+        "removesuffix",
         "replace",
-        "truncate",
-        "write",
-        "writelines",
-        "write_text",
-        "write_bytes",
-        "chmod",
-        "lchmod",
-        "chown",
-        "lchown",
-        "symlink",
-        "symlink_to",
-        "link",
-        "hardlink_to",
-        "mkdir",
-        "makedirs",
-        "touch",
-        "pin",
-        "save",
-        "add",
-        "delete",
-        "clear",
-        "reset",
-        "apply",
-        "record",
-        "store",
-        "dump",
-        "safe_dump",
-        "main",
-        "run",
-        "system",
-        "popen",
-        "Popen",
-        "subprocess",
-        "shutil",
-        "os",
-        "pathlib",
-        "importlib",
-        "runpy",
-        "ctypes",
-        "builtins",
-        "io",
+        "rfind",
+        "rpartition",
+        "rsplit",
+        "rstrip",
+        "search",
+        "sort",
+        "span",
+        "split",
+        "splitlines",
+        "start",
+        "startswith",
+        "strftime",
+        "strip",
+        "sub",
+        "timestamp",
+        "title",
+        "upper",
+        "values",
+        "zfill",
     }
 )
 _DELETE = re.compile(r"(?<![\w.-])-delete(?![\w-])")
@@ -2432,22 +2568,25 @@ def _is_readonly_config_inspection(command: str) -> bool:
     return True
 
 
-def _is_readonly_python_ast_for_exemptions(code: str) -> bool:
-    """Strictly allowlisted read-only Python AST check for EX-02 (`python3 -c` mentioning `exempt`)."""
+def _is_readonly_python_ast_for_exemptions(code: str) -> set[str] | None:
+    """Closed read-only Python AST allowlist for EX-02 (`python3 -c` mentioning `exempt`).
+    Returns the set of imported top-level stdlib module names on allow, or None to fail closed."""
     if not code or len(code) > 8192 or "\x00" in code:
-        return False
+        return None
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return False
+        return None
     nodes = list(ast.walk(tree))
     if len(nodes) > 500:
-        return False
+        return None
+
     callees = {call.func for call in nodes if isinstance(call, ast.Call)}
-    exemptions_aliases: set[str] = set()
-    exemptions_from_imports: set[str] = set()
-    hooks_aliases: set[str] = set()
-    hooks_from_imports: set[str] = set()
+    attr_bases = {node.value for node in nodes if isinstance(node, ast.Attribute)}
+    imported_modules: dict[str, str] = {}
+    imported_callables: dict[str, tuple[str, str]] = {}
+    imported_consts: dict[str, tuple[str, str]] = {}
+    top_modules: set[str] = set()
 
     for node in nodes:
         if isinstance(node, ast.stmt) and not isinstance(
@@ -2464,113 +2603,120 @@ def _is_readonly_python_ast_for_exemptions(code: str) -> bool:
                 ast.Import,
                 ast.ImportFrom,
                 ast.Assert,
-                ast.FunctionDef,
-                ast.Return,
             ),
         ):
-            return False
+            return None
+        if isinstance(node, (ast.Lambda, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
+            return None
         if isinstance(node, ast.Import):
             for alias in node.names:
                 mod = alias.name
-                bound = alias.asname or mod.split(".")[0]
-                if mod not in _EXEMPT_PY_STDLIB_ALLOW and mod not in _EXEMPT_PY_SAFO_ALLOW:
-                    return False
-                if mod == "safo.exemptions":
-                    exemptions_aliases.add(bound if alias.asname else "exemptions")
-                elif mod == "safo.hooks":
-                    hooks_aliases.add(bound if alias.asname else "hooks")
+                top_mod = mod.split(".")[0]
+                if mod not in _EXEMPT_PY_STDLIB_ALLOW or top_mod not in sys.stdlib_module_names:
+                    return None
+                if "." in mod and not alias.asname:
+                    return None
+                bound = alias.asname or mod
+                if bound.startswith("__") or bound in _EXEMPT_PY_BUILTINS_ALLOW:
+                    return None
+                imported_modules[bound] = mod
+                top_modules.add(top_mod)
         elif isinstance(node, ast.ImportFrom):
             if node.level != 0 or not node.module:
-                return False
+                return None
             mod = node.module
-            if mod not in _EXEMPT_PY_STDLIB_ALLOW and mod not in _EXEMPT_PY_SAFO_ALLOW:
-                return False
+            top_mod = mod.split(".")[0]
+            if mod not in _EXEMPT_PY_STDLIB_ALLOW or top_mod not in sys.stdlib_module_names:
+                return None
+            top_modules.add(top_mod)
             for alias in node.names:
                 if alias.name == "*":
-                    return False
+                    return None
                 bound = alias.asname or alias.name
-                if mod == "safo":
-                    submod = f"safo.{alias.name}"
-                    if submod not in _EXEMPT_PY_SAFO_ALLOW:
-                        return False
-                    if alias.name == "exemptions":
-                        exemptions_aliases.add(bound)
-                    elif alias.name == "hooks":
-                        hooks_aliases.add(bound)
-                elif mod == "safo.exemptions":
-                    if alias.name in _EXEMPT_PY_FORBIDDEN_NAMES or (
-                        not alias.name.isupper() and alias.name not in _EXEMPT_PY_SAFO_EXEMPTIONS_SAFE_CALLS
-                    ):
-                        return False
-                    exemptions_from_imports.add(bound)
-                elif mod == "safo.hooks":
-                    if alias.name in _EXEMPT_PY_FORBIDDEN_NAMES or (
-                        not alias.name.isupper() and alias.name not in _EXEMPT_PY_SAFO_HOOKS_SAFE_CALLS
-                    ):
-                        return False
-                    hooks_from_imports.add(bound)
+                if bound.startswith("__") or bound in _EXEMPT_PY_BUILTINS_ALLOW:
+                    return None
+                if alias.name in _EXEMPT_PY_MOD_CALLS.get(mod, frozenset()):
+                    imported_callables[bound] = (mod, alias.name)
+                elif alias.name in _EXEMPT_PY_MOD_CONSTS.get(mod, frozenset()):
+                    imported_consts[bound] = (mod, alias.name)
+                else:
+                    return None
+
+    reserved_targets = (
+        _EXEMPT_PY_BUILTINS_ALLOW | set(imported_modules) | set(imported_callables) | set(imported_consts)
+    )
+
+    def _valid_bind(target: ast.expr) -> bool:
+        if isinstance(target, (ast.Tuple, ast.List)):
+            return all(_valid_bind(el) for el in target.elts)
+        return isinstance(target, ast.Name) and not target.id.startswith("__") and target.id not in reserved_targets
+
+    for node in nodes:
         if isinstance(node, (ast.Name, ast.Attribute)):
             ident = node.id if isinstance(node, ast.Name) else node.attr
-            if ident.startswith("__") or ident in _EXEMPT_PY_FORBIDDEN_NAMES:
-                return False
-        if isinstance(node, ast.Attribute):
-            val = node.value
-            attr = node.attr
-            if (
-                (
-                    (isinstance(val, ast.Name) and val.id in exemptions_aliases)
-                    or (isinstance(val, ast.Attribute) and val.attr == "exemptions")
-                )
-                and not attr.isupper()
-                and not (node in callees and attr in _EXEMPT_PY_SAFO_EXEMPTIONS_SAFE_CALLS)
-            ):
-                return False
-            if (
-                (
-                    (isinstance(val, ast.Name) and val.id in hooks_aliases)
-                    or (isinstance(val, ast.Attribute) and val.attr == "hooks")
-                )
-                and not attr.isupper()
-                and not (node in callees and attr in _EXEMPT_PY_SAFO_HOOKS_SAFE_CALLS)
-            ):
-                return False
-        if isinstance(node, ast.FunctionDef):
-            if node.decorator_list or node.name.startswith("__") or node.name in _EXEMPT_PY_FORBIDDEN_NAMES:
-                return False
-            params = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
-            if any(p.arg.startswith("__") or p.arg in _EXEMPT_PY_FORBIDDEN_NAMES for p in params):
-                return False
+            if ident.startswith("__"):
+                return None
+        if isinstance(node, ast.Name):
+            if node.id in imported_modules and node not in attr_bases:
+                return None
+            if node.id in imported_callables and node not in callees:
+                return None
+        if isinstance(node, (ast.Assign, ast.For)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if not all(_valid_bind(t) for t in targets):
+                return None
+        if isinstance(node, ast.AugAssign) and not _valid_bind(node.target):
+            return None
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            for comp in node.generators:
+                if comp.is_async or not _valid_bind(comp.target):
+                    return None
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in imported_modules:
+            mod = imported_modules[node.value.id]
+            if node in callees:
+                if node.attr not in _EXEMPT_PY_MOD_CALLS.get(mod, frozenset()):
+                    return None
+            elif node.attr not in _EXEMPT_PY_MOD_CONSTS.get(mod, frozenset()):
+                return None
         if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Attribute):
-                attr = node.func.attr
+            if any(isinstance(arg, ast.Starred) for arg in node.args):
+                return None
+            if any(kw.arg is None for kw in node.keywords):
+                return None
+            if isinstance(node.func, ast.Name):
+                fname = node.func.id
+                if fname in _EXEMPT_PY_BUILTINS_ALLOW:
+                    if fname in ("sorted", "min", "max") and any(kw.arg == "key" for kw in node.keywords):
+                        return None
+                elif fname not in imported_callables:
+                    return None
+            elif isinstance(node.func, ast.Attribute):
                 val = node.func.value
-                # Calling an attribute on safo.exemptions or safo.hooks is limited to pure read-only helpers.
-                if (
-                    (isinstance(val, ast.Name) and val.id in exemptions_aliases)
-                    or (isinstance(val, ast.Attribute) and val.attr == "exemptions")
-                ) and attr not in _EXEMPT_PY_SAFO_EXEMPTIONS_SAFE_CALLS:
-                    return False
-                if (
-                    (isinstance(val, ast.Name) and val.id in hooks_aliases)
-                    or (isinstance(val, ast.Attribute) and val.attr == "hooks")
-                ) and attr not in _EXEMPT_PY_SAFO_HOOKS_SAFE_CALLS:
-                    return False
-            elif isinstance(node.func, ast.Name):
-                if (
-                    node.func.id in exemptions_from_imports
-                    and node.func.id not in _EXEMPT_PY_SAFO_EXEMPTIONS_SAFE_CALLS
+                attr = node.func.attr
+                if isinstance(val, ast.Name) and val.id in imported_modules:
+                    if attr not in _EXEMPT_PY_MOD_CALLS.get(imported_modules[val.id], frozenset()):
+                        return None
+                elif attr not in _EXEMPT_PY_VALUE_METHODS or (
+                    attr == "sort" and any(kw.arg == "key" for kw in node.keywords)
                 ):
-                    return False
-                if node.func.id in hooks_from_imports and node.func.id not in _EXEMPT_PY_SAFO_HOOKS_SAFE_CALLS:
-                    return False
-    return True
+                    return None
+            else:
+                return None
+    return top_modules
 
 
 def _is_readonly_python_exempt_cmd(
-    command: str, raw_loose: str, raw_squeezed: str, files: list[Path], folder: Path | None
+    command: str,
+    raw_loose: str,
+    raw_squeezed: str,
+    files: list[Path],
+    folder: Path | None,
+    *,
+    cwd: str | None = None,
 ) -> bool:
-    """True when a command hitting `_INTERPRETER_CODE` + `exempt` is strictly a read-only `python3 -c` inspection
-    that does not reference `.config`, protected paths/names, or file write redirects."""
+    """True when a command hitting `_INTERPRETER_CODE` + `exempt` is strictly a read-only stdlib `python3 -c`
+    inspection with no `.config`/protected paths, no write redirects, no `PYTHON*`/`LD_*` overrides, and no CWD
+    module shadowing."""
     if ".config" in raw_loose or ".config" in raw_squeezed:
         return False
     words = {"XDG_CONFIG_HOME", ENV_PATH, *_PROTECTED_NAMES}
@@ -2603,6 +2749,8 @@ def _is_readonly_python_exempt_cmd(
             return False
         args = stmt[idx + 1 :]
         code_str: str | None = None
+        isolated = False
+        safe_path = False
         i = 0
         while i < len(args):
             aw, adyn = args[i]
@@ -2617,13 +2765,25 @@ def _is_readonly_python_exempt_cmd(
             if aw in _PYTHON_VAL_FLAGS:
                 i += 2
                 continue
-            if aw.startswith("-") and not aw.startswith("--") and len(aw) > 2 and "c" in aw[1:]:
-                return False
-            if aw.startswith("-"):
+            if aw.startswith("-") and not aw.startswith("--"):
+                flags = aw[1:]
+                if "c" in flags:
+                    return False
+                if "I" in flags:
+                    isolated = True
+                if "P" in flags:
+                    safe_path = True
                 i += 1
                 continue
             return False
-        if code_str is None or not _is_readonly_python_ast_for_exemptions(code_str):
+        if code_str is None:
+            return False
+        if _python_env_unsafe(command, isolated=isolated):
+            return False
+        top_modules = _is_readonly_python_ast_for_exemptions(code_str)
+        if top_modules is None:
+            return False
+        if not (isolated or safe_path) and _has_cwd_module_shadow(cwd, top_modules):
             return False
         saw_python = True
     return saw_python
@@ -2711,7 +2871,7 @@ def _verified_safe_cwd(cwd: str | None, config: Path, targets: set[str], ancesto
     return real
 
 
-def _find_dot_safe(raw_command: str | None, args_text: str, words: set[str]) -> bool:
+def _find_dot_safe(raw_command: str | None, args_text: str, words: set[str], *, cwd: str | None = None) -> bool:
     """True when `find . ...` in a verified disjoint `safe_cwd` does not follow symlinks, cannot inject flags via
     unquoted expansions/command substitutions, and any `-exec` runs only read-only tools, `python3 -m py_compile`,
     or `rm` (which never follows symlinks)."""
@@ -2763,7 +2923,7 @@ def _find_dot_safe(raw_command: str | None, args_text: str, words: set[str]) -> 
                     if any(sdyn and sw != "{}" for sw, sdyn in sub[1:]):
                         return False
                 elif _PYTHON_BIN.fullmatch(sub_base):
-                    if not _python_safe_module_args(sub[1:]):
+                    if not _python_safe_module_args(sub[1:], raw_command=raw_command, cwd=cwd):
                         return False
                 else:
                     return False
@@ -2831,7 +2991,12 @@ def _protected_token(
         if (
             "." in words
             and has_find_action
-            and (safe_cwd is None or dynamic_cd or active_cd_ancestors or not _find_dot_safe(raw_command, args, words))
+            and (
+                safe_cwd is None
+                or dynamic_cd
+                or active_cd_ancestors
+                or not _find_dot_safe(raw_command, args, words, cwd=safe_cwd)
+            )
         ):
             return True
         destructive = destructive or has_find_action
@@ -3436,12 +3601,12 @@ def command_writes(
     command = _strip_quoted_heredoc_body(command)
     raw_loose = _loose_command(command)
     raw_squeezed = _CONCAT.sub("", raw_loose)
-    if _changes_exemptions(command, raw_squeezed):
+    if _changes_exemptions(command, raw_squeezed, cwd=cwd):
         return True
     if (
         "exempt" in raw_squeezed
         and _INTERPRETER_CODE.search(raw_loose)
-        and not _is_readonly_python_exempt_cmd(command, raw_loose, raw_squeezed, files, folder)
+        and not _is_readonly_python_exempt_cmd(command, raw_loose, raw_squeezed, files, folder, cwd=cwd)
     ):
         return True
     if _TMP_PREFIX in command:

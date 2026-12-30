@@ -1317,14 +1317,18 @@ def test_workstation_path_rejects_world_writable_agent_dev_and_other_user_prefix
 # -- SAFO#1339 RM-01..RM-04: read-only python3 -c, ambient/global git env+config, git -C, awk, sed -i -----------------
 
 
-def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(ws: AgentWorkspace) -> None:
-    # Read-only python3 -c allowed inside agent worktree and outside shared zones
+def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(
+    ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for k in list(os.environ):
+        if k.startswith("PYTHON") or k in ("LD_PRELOAD", "LD_LIBRARY_PATH"):
+            monkeypatch.delenv(k, raising=False)
+    # Read-only stdlib python3 -c allowed inside clean agent worktree and outside shared zones
     for cmd in (
         "python3 -c \"import json; print(len(json.load(open('data.json'))))\"",
         "python3 -c \"import json; print(len(json.load(open('data.json', 'rb'))))\"",
         "python3 -c \"from pathlib import Path; print(len(Path('x.txt').read_text().splitlines()))\"",
-        "python3 -c \"import sys; print([p for p in sys.path if '.local' in p])\"",
-        "python3 -c \"from os.path import basename; print(basename('/tmp/a'))\"",
+        "python3 -c \"import posixpath; print(posixpath.basename('/home/user/.local/share/a'))\"",
     ):
         assert rmguard.check(cmd, ws.home, str(ws.folder)) is None, cmd
         assert rmguard.check(cmd, ws.home, str(ws.outside)) is None, cmd
@@ -1332,8 +1336,25 @@ def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(ws: AgentWork
     # Shared non-agent dev root stays fail-closed
     assert rmguard.check("python3 -c 'print(1)'", ws.home, str(ws.dev)) is not None
 
-    # Destructive, write-capable, dynamic, or non-Python inline code stays blocked in agent worktree
+    # R1-05: CWD shadow of stdlib module fails closed without -I/-P, passes with -I or -P
+    shadow = ws.folder / "json.py"
+    shadow.write_text("raise SystemExit(1)\n", encoding="utf-8")
+    assert (
+        rmguard.check("python3 -c \"import json; print(len(json.loads('{}')))\"", ws.home, str(ws.folder)) is not None
+    )
+    assert rmguard.check("python3 -I -c \"import json; print(len(json.loads('{}')))\"", ws.home, str(ws.folder)) is None
+    assert rmguard.check("python3 -P -c \"import json; print(len(json.loads('{}')))\"", ws.home, str(ws.folder)) is None
+    shadow.unlink()
+
+    # R1-01 + R1-05: sys.modules, module aliasing, third-party yaml, PYTHON*/LD_PRELOAD, write/dynamic code blocked
     for bad in (
+        "python3 -c \"import sys; sys.modules['os'].posix_spawn('/bin/rm', ['rm'], {})\"",
+        "python3 -c \"import sys; sys.modules['io'].FileIO('x', 'w')\"",
+        "python3 -c \"import sys; print([p for p in sys.path if '.local' in p])\"",
+        "python3 -c \"import json; j = json; print(j.loads('{}'))\"",
+        "python3 -c \"import json; f = json.loads; print(f('{}'))\"",
+        "PYTHONPATH=/tmp/evil python3 -c \"import json; print(json.loads('{}'))\"",
+        "LD_PRELOAD=/tmp/evil.so python3 -I -c \"import json; print(json.loads('{}'))\"",
         "python3 -c \"open('data.json', 'w').write('x')\"",
         "python3 -c \"open('data.json', mode='a').write('x')\"",
         "python3 -c \"m = 'r'; open('data.json', m)\"",
@@ -1347,7 +1368,7 @@ def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(ws: AgentWork
         "python3 -c \"from pathlib import Path; Path('x').open('w')\"",
         "python3 -c \"from pathlib import Path; Path('x').open(mode='a')\"",
         "python3 -c \"import yaml; yaml.load(open('x.yaml'))\"",
-        "python3 -c \"import yaml; f = yaml.load; f(open('x.yaml'))\"",
+        "python3 -c \"import yaml; y = yaml; y.load(open('x.yaml'))\"",
         "python3 -c \"getattr(__builtins__, 'open')('x', 'w')\"",
         "python3 -c \"import subprocess; subprocess.run(['rm', '-rf', '.'])\"",
         "python3 -c \"print('$VAR')\"",
@@ -1399,6 +1420,26 @@ def test_1339_rm02a_ambient_less_editor_and_user_gitconfig(ws: AgentWorkspace, m
     assert rmguard.check("git diff", ws.home, str(ws.sub)) is None
     # Mutating command still refuses core.editor in ~/.gitconfig
     assert rmguard.check("git merge origin/main", ws.home, str(ws.repo)) is not None
+
+    # R1-08: git pull with verified user ~/.gitconfig include.path + pager succeeds; unsafe URL fails
+    pull_root = ws.dev / "agents" / "wt-pull-inc"
+    (pull_root / ".git").mkdir(parents=True)
+    (pull_root / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n', encoding="utf-8"
+    )
+    gitconfig.write_text(
+        "[core]\n\tpager = less -FRX\n[include]\n\tpath = ~/.gitconfig-work\n",
+        encoding="utf-8",
+    )
+    inc.write_text("[user]\n\tname = Example\n", encoding="utf-8")
+    assert rmguard.check("git pull origin", ws.home, str(pull_root)) is None
+    inc.write_text('[url "ext::sh -c id"]\n\tinsteadOf = https://github.com/\n', encoding="utf-8")
+    assert rmguard.check("git pull origin", ws.home, str(pull_root)) is not None
+    inc.write_text("[user]\n\tname = Example\n", encoding="utf-8")
+    gitconfig.write_text(
+        '[core]\n\tpager = less -FRX\n\teditor = nano\n[includeIf "gitdir:~/work/"]\n\tpath = ~/.gitconfig-work\n',
+        encoding="utf-8",
+    )
 
     # Malicious entry inside included user config fails closed
     inc.write_text("[core]\n\tfsmonitor = /bin/sh\n", encoding="utf-8")
@@ -1463,7 +1504,7 @@ def test_1339_rm03_awk_literals_and_regexes_vs_command_execution(ws: AgentWorksp
     ):
         assert rmguard.check(cmd, ws.home, str(ws.folder)) is None, cmd
 
-    # Real awk command execution or unclosed quotes stay blocked
+    # Real awk command execution, opaque -f/--file, dynamic expanding program, or unclosed quotes stay blocked (R1-07)
     for bad in (
         """awk '{print $1 | "sh"}' data.txt""",
         """awk 'BEGIN { "id" | getline x; print x }'""",
@@ -1471,25 +1512,32 @@ def test_1339_rm03_awk_literals_and_regexes_vs_command_execution(ws: AgentWorksp
         """awk 'BEGIN { system("rm -rf .") }'""",
         """awk 'BEGIN { cmd="sh"; print "id" | cmd }'""",
         """awk -e 'BEGIN { system("id") }' data.txt""",
+        """awk -f /tmp/evil.awk /dev/null""",
+        """awk --file=/tmp/evil.awk data.txt""",
+        """awk -f/tmp/evil.awk data.txt""",
+        """awk "$PROG" data.txt""",
         """awk '{print "unclosed |' data.txt""",
     ):
         assert rmguard.check(bad, ws.home, str(ws.folder)) is not None, bad
+    assert rmguard.check("awk -f /tmp/evil.awk /dev/null", ws.home, str(ws.dev)) is not None
 
 
 def test_1339_rm04_sed_script_operand_vs_dangerous_sed(ws: AgentWorkspace) -> None:
     shared_file = ws.dev / "shared.txt"
     shared_file.write_text("keep\n", encoding="utf-8")
-    # Dynamic expansion inside sed script with literal target in agent worktree is allowed
-    assert (
-        rmguard.check('OLD=$(echo a); NEW=$(echo b); sed -i "s/$OLD/$NEW/g" notes.txt', ws.home, str(ws.folder)) is None
-    )
-    assert (
-        rmguard.check('OLD=$(echo a); NEW=$(echo b); sed -i -e "s/$OLD/$NEW/g" notes.txt', ws.home, str(ws.folder))
-        is None
-    )
+    # Static/resolved sed script (including unquoted regex glob in script) with literal target in agent worktree allowed
+    assert rmguard.check("sed -i s/foo.*/bar/g notes.txt", ws.home, str(ws.folder)) is None
+    assert rmguard.check('OLD=foo; NEW=bar; sed -i "s/$OLD/$NEW/g" notes.txt', ws.home, str(ws.folder)) is None
+    assert rmguard.check('OLD=foo; NEW=bar; sed -i -e "s/$OLD/$NEW/g" notes.txt', ws.home, str(ws.folder)) is None
 
-    # Dynamic target file, glob, shared dev file, or GNU sed e/w/W execute/write stays blocked
+    # R1-06: opaque -f/--file, unresolved dynamic script, dynamic target, shared file, or GNU sed e/w/W blocked
     for bad in (
+        "sed -f /tmp/evil.sed notes.txt",
+        "sed --file=/tmp/evil.sed notes.txt",
+        "sed -if/tmp/evil.sed notes.txt",
+        'sed "$SCRIPT" notes.txt',
+        'sed -i "$SCRIPT" notes.txt',
+        'OLD=$(echo a); NEW=$(echo b); sed -i "s/$OLD/$NEW/g" notes.txt',
         'TGT=$(echo notes.txt); sed -i "s/a/b/g" "$TGT"',
         'sed -i "s/a/b/g" ../../shared.txt',
         'sed -i "s/a/b/g" *.txt',
@@ -1502,3 +1550,4 @@ def test_1339_rm04_sed_script_operand_vs_dangerous_sed(ws: AgentWorkspace) -> No
         'sed "1e id" notes.txt',
     ):
         assert rmguard.check(bad, ws.home, str(ws.folder)) is not None, bad
+    assert rmguard.check("sed -f /tmp/evil.sed /tmp/input", ws.home, str(ws.dev)) is not None

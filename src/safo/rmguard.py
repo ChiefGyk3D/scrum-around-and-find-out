@@ -266,24 +266,30 @@ _GIT_BENIGN_AMBIENT_ENV: dict[str, frozenset[str]] = {
 _LESS_BLOCKED_ENV = frozenset({"LESSOPEN", "LESSCLOSE", "LESSKEY", "LESSKEYIN", "LESSKEY_SYSTEM", "LESSKEYIN_SYSTEM"})
 _LESS_SAFE_FLAGS = re.compile(r"^-[FRXimqSMNcegsw]+$")
 _MORE_SAFE_FLAGS = re.compile(r"^-[dfpclsu]+$")
+_PYTHON_EXEC_ENV_VARS = frozenset(
+    {
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONINSPECT",
+        "PYTHONBREAKPOINT",
+        "PYTHONEXECUTABLE",
+        "PYTHONPLATLIBDIR",
+        "PYTHONCASEOK",
+    }
+)
+_PY_RISK_ENV = re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(sorted(_PYTHON_EXEC_ENV_VARS)) + r")(?![A-Za-z0-9_])")
+_LD_RISK_ENV = re.compile(r"(?<![A-Za-z0-9_])(?:LD_PRELOAD|LD_LIBRARY_PATH)(?![A-Za-z0-9_])")
 _PY_RO_STDLIB_ALLOW = frozenset(
     {
-        "ast",
         "base64",
         "collections",
-        "configparser",
         "csv",
-        "dataclasses",
         "datetime",
-        "decimal",
         "difflib",
-        "enum",
         "fnmatch",
-        "fractions",
-        "functools",
-        "glob",
         "hashlib",
-        "html",
         "itertools",
         "json",
         "math",
@@ -291,133 +297,190 @@ _PY_RO_STDLIB_ALLOW = frozenset(
         "posixpath",
         "pprint",
         "re",
-        "shlex",
         "statistics",
         "string",
-        "sys",
         "textwrap",
-        "time",
         "tomllib",
-        "typing",
         "unicodedata",
         "urllib.parse",
-        "xml.etree.ElementTree",
-        "yaml",
-    }
-)
-_PY_RO_OS_PATH_FUNCS = frozenset(
-    {
-        "abspath",
-        "basename",
-        "commonpath",
-        "dirname",
-        "exists",
-        "expanduser",
-        "getmtime",
-        "getsize",
-        "isabs",
-        "isdir",
-        "isfile",
-        "islink",
-        "join",
-        "normpath",
-        "realpath",
-        "relpath",
-        "split",
-        "splitext",
     }
 )
 _PY_RO_OPEN_MODES = frozenset({"r", "rb", "rt", "rU", "U"})
 _PY_RO_OPEN_KWARGS = frozenset({"mode", "encoding", "errors", "newline"})
-_PY_RO_FORBIDDEN_NAMES = frozenset(
+_PY_RO_BUILTINS_ALLOW = frozenset(
     {
-        "eval",
-        "exec",
-        "compile",
-        "__import__",
-        "getattr",
-        "setattr",
-        "delattr",
-        "globals",
-        "locals",
-        "vars",
-        "breakpoint",
-        "input",
-        "type",
-        "object",
-        "super",
-        "memoryview",
-        "classmethod",
-        "staticmethod",
-        "property",
-        "format",
-        "format_map",
-        "unlink",
-        "remove",
-        "rmdir",
-        "rmtree",
-        "rename",
-        "truncate",
-        "write",
-        "writelines",
-        "write_text",
-        "write_bytes",
-        "chmod",
-        "lchmod",
-        "chown",
-        "lchown",
-        "symlink",
-        "symlink_to",
-        "link",
-        "hardlink_to",
-        "mkdir",
-        "makedirs",
-        "touch",
-        "mknod",
-        "mkfifo",
-        "shutil",
-        "subprocess",
-        "system",
-        "popen",
-        "Popen",
-        "spawn",
-        "spawnl",
-        "spawnv",
-        "execv",
-        "execl",
-        "execve",
-        "fork",
-        "kill",
-        "killpg",
-        "dump",
-        "safe_dump",
-        "unsafe_load",
-        "move",
+        "abs",
+        "all",
+        "any",
+        "ascii",
+        "bin",
+        "bool",
+        "chr",
+        "dict",
+        "divmod",
+        "enumerate",
+        "float",
+        "frozenset",
+        "hex",
+        "int",
+        "isinstance",
+        "len",
+        "list",
+        "max",
+        "min",
+        "oct",
+        "ord",
+        "pow",
+        "print",
+        "range",
+        "repr",
+        "reversed",
+        "round",
+        "set",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "zip",
+    }
+)
+_PY_RO_MOD_CALLS: dict[str, frozenset[str]] = {
+    "base64": frozenset({"b16decode", "b16encode", "b64decode", "b64encode", "urlsafe_b64decode", "urlsafe_b64encode"}),
+    "collections": frozenset({"Counter", "OrderedDict", "defaultdict", "deque"}),
+    "csv": frozenset({"DictReader", "reader"}),
+    "datetime": frozenset({"date", "datetime", "time", "timedelta"}),
+    "difflib": frozenset({"SequenceMatcher", "get_close_matches", "ndiff", "unified_diff"}),
+    "fnmatch": frozenset({"filter", "fnmatch", "fnmatchcase"}),
+    "hashlib": frozenset({"blake2b", "blake2s", "md5", "sha1", "sha256", "sha512"}),
+    "itertools": frozenset(
+        {
+            "accumulate",
+            "chain",
+            "combinations",
+            "dropwhile",
+            "groupby",
+            "islice",
+            "permutations",
+            "product",
+            "takewhile",
+        }
+    ),
+    "json": frozenset({"dumps", "load", "loads"}),
+    "math": frozenset(
+        {
+            "ceil",
+            "fabs",
+            "floor",
+            "gcd",
+            "isfinite",
+            "isinf",
+            "isnan",
+            "isqrt",
+            "lcm",
+            "log",
+            "log10",
+            "log2",
+            "sqrt",
+            "trunc",
+        }
+    ),
+    "pathlib": frozenset({"Path", "PurePath", "PurePosixPath"}),
+    "posixpath": frozenset(
+        {"basename", "commonpath", "dirname", "isabs", "join", "normpath", "relpath", "split", "splitext"}
+    ),
+    "pprint": frozenset({"pformat", "pprint"}),
+    "re": frozenset({"compile", "escape", "findall", "finditer", "fullmatch", "match", "search", "split", "sub"}),
+    "statistics": frozenset({"mean", "median", "mode", "quantiles", "stdev", "variance"}),
+    "textwrap": frozenset({"dedent", "fill", "indent", "shorten", "wrap"}),
+    "tomllib": frozenset({"load", "loads"}),
+    "unicodedata": frozenset({"category", "name", "normalize"}),
+    "urllib.parse": frozenset({"parse_qs", "parse_qsl", "quote", "unquote", "urljoin", "urlparse", "urlsplit"}),
+}
+_PY_RO_MOD_CONSTS: dict[str, frozenset[str]] = {
+    "datetime": frozenset({"timezone"}),
+    "math": frozenset({"e", "inf", "pi"}),
+    "re": frozenset({"ASCII", "DOTALL", "I", "IGNORECASE", "M", "MULTILINE", "S", "VERBOSE"}),
+    "string": frozenset({"ascii_letters", "ascii_lowercase", "ascii_uppercase", "digits", "hexdigits"}),
+}
+_PY_RO_VALUE_METHODS = frozenset(
+    {
+        "append",
+        "as_posix",
+        "casefold",
+        "close",
         "copy",
-        "copy2",
-        "copyfile",
-        "copytree",
-        "copymode",
-        "copystat",
-        "chdir",
-        "fchdir",
-        "chroot",
-        "putenv",
-        "unsetenv",
-        "umask",
-        "utime",
-        "opener",
-        "closefd",
-        "dup",
-        "dup2",
-        "fdopen",
-        "os",
-        "importlib",
-        "runpy",
-        "ctypes",
-        "builtins",
-        "io",
-        "operator",
+        "count",
+        "decode",
+        "digest",
+        "encode",
+        "end",
+        "endswith",
+        "exists",
+        "extend",
+        "find",
+        "findall",
+        "fullmatch",
+        "get",
+        "glob",
+        "group",
+        "groupdict",
+        "groups",
+        "hexdigest",
+        "index",
+        "is_dir",
+        "is_file",
+        "is_symlink",
+        "isalnum",
+        "isalpha",
+        "isascii",
+        "isdigit",
+        "islower",
+        "isoformat",
+        "isspace",
+        "isupper",
+        "items",
+        "iterdir",
+        "join",
+        "keys",
+        "lower",
+        "lstat",
+        "lstrip",
+        "match",
+        "most_common",
+        "partition",
+        "read",
+        "read_bytes",
+        "read_text",
+        "readline",
+        "readlines",
+        "relative_to",
+        "removeprefix",
+        "removesuffix",
+        "replace",
+        "resolve",
+        "rfind",
+        "rglob",
+        "rpartition",
+        "rsplit",
+        "rstrip",
+        "search",
+        "sort",
+        "span",
+        "split",
+        "splitlines",
+        "start",
+        "startswith",
+        "stat",
+        "strftime",
+        "strip",
+        "sub",
+        "timestamp",
+        "title",
+        "upper",
+        "values",
+        "with_name",
+        "with_suffix",
+        "zfill",
     }
 )
 GIT_HOOK_SKIP_SUBCOMMANDS = _names("status diff rev-parse log branch")
@@ -862,21 +925,47 @@ def _user_gitconfig_safe(path: str, zones: Zones | None, blocked_base: str | Non
     return _stat_user_gitconfig_safe(st, path, zones, blocked_base)
 
 
-def _python_code_readonly(source: str) -> bool:
-    """Strictly allowlisted read-only Python AST check for RM-01 (`python3 -c` in agent worktrees / outside zones)."""
-    if not source or len(source) > 8192 or "\0" in source:
+def _has_cwd_module_shadow(cwd: str | None, top_modules: set[str]) -> bool:
+    """True (fail closed) when `cwd` is missing/unreadable or contains a file/dir/extension shadowing any imported
+    stdlib module."""
+    if not top_modules:
         return False
+    if not isinstance(cwd, str) or not cwd or "\x00" in cwd or not os.path.isabs(cwd):
+        return True
+    try:
+        with os.scandir(cwd) as entries:
+            names = {entry.name for entry in entries}
+    except OSError:
+        return True
+    for mod in top_modules:
+        if mod in names or f"{mod}.py" in names or f"{mod}.pyc" in names or f"{mod}.pyo" in names:
+            return True
+        prefix = f"{mod}."
+        if any(name.startswith(prefix) and name.endswith(".so") for name in names):
+            return True
+    return False
+
+
+def _python_code_readonly(source: str) -> set[str] | None:
+    """Closed read-only Python AST allowlist for RM-01 (`python3 -c` in agent worktrees / outside zones).
+    Returns the set of imported top-level stdlib module names on allow, or None to fail closed."""
+    if not source or len(source) > 8192 or "\0" in source:
+        return None
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return False
+        return None
     nodes = list(ast.walk(tree))
     if len(nodes) > 500:
-        return False
+        return None
 
     callees = {call.func for call in nodes if isinstance(call, ast.Call)}
+    attr_bases = {node.value for node in nodes if isinstance(node, ast.Attribute)}
+    imported_modules: dict[str, str] = {}
+    imported_callables: dict[str, tuple[str, str]] = {}
+    imported_consts: dict[str, tuple[str, str]] = {}
+    top_modules: set[str] = set()
     imports_pathlib = False
-    yaml_aliases: set[str] = set()
 
     for node in nodes:
         if isinstance(node, ast.stmt) and not isinstance(
@@ -894,94 +983,138 @@ def _python_code_readonly(source: str) -> bool:
                 ast.ImportFrom,
                 ast.With,
                 ast.Assert,
-                ast.Try,
-                ast.FunctionDef,
-                ast.Return,
             ),
         ):
-            return False
+            return None
+        if isinstance(node, (ast.Lambda, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
+            return None
         if isinstance(node, ast.Import):
             for alias in node.names:
                 mod = alias.name
-                if mod not in _PY_RO_STDLIB_ALLOW:
-                    return False
+                top_mod = mod.split(".")[0]
+                if mod not in _PY_RO_STDLIB_ALLOW or top_mod not in sys.stdlib_module_names:
+                    return None
+                if "." in mod and not alias.asname:
+                    return None
+                bound = alias.asname or mod
+                if bound.startswith("__") or bound in _PY_RO_BUILTINS_ALLOW or bound == "open":
+                    return None
+                imported_modules[bound] = mod
+                top_modules.add(top_mod)
                 if mod == "pathlib":
                     imports_pathlib = True
-                if mod == "yaml":
-                    yaml_aliases.add(alias.asname or "yaml")
         elif isinstance(node, ast.ImportFrom):
             if node.level != 0 or not node.module:
-                return False
+                return None
             mod = node.module
-            if mod == "os.path":
-                if any(alias.name == "*" or alias.name not in _PY_RO_OS_PATH_FUNCS for alias in node.names):
-                    return False
-                continue
-            if mod not in _PY_RO_STDLIB_ALLOW:
-                return False
+            top_mod = mod.split(".")[0]
+            if mod not in _PY_RO_STDLIB_ALLOW or top_mod not in sys.stdlib_module_names:
+                return None
+            top_modules.add(top_mod)
             if mod == "pathlib":
                 imports_pathlib = True
             for alias in node.names:
-                if alias.name == "*" or alias.name in _PY_RO_FORBIDDEN_NAMES:
-                    return False
-                if mod == "yaml" and alias.name in ("load", "load_all", "unsafe_load", "dump", "safe_dump"):
-                    return False
+                if alias.name == "*":
+                    return None
+                bound = alias.asname or alias.name
+                if bound.startswith("__") or bound in _PY_RO_BUILTINS_ALLOW or bound == "open":
+                    return None
+                if alias.name in _PY_RO_MOD_CALLS.get(mod, frozenset()):
+                    imported_callables[bound] = (mod, alias.name)
+                elif alias.name in _PY_RO_MOD_CONSTS.get(mod, frozenset()):
+                    imported_consts[bound] = (mod, alias.name)
+                else:
+                    return None
+
+    reserved_targets = (
+        _PY_RO_BUILTINS_ALLOW | {"open"} | set(imported_modules) | set(imported_callables) | set(imported_consts)
+    )
+
+    def _valid_bind(target: ast.expr) -> bool:
+        if isinstance(target, (ast.Tuple, ast.List)):
+            return all(_valid_bind(el) for el in target.elts)
+        return isinstance(target, ast.Name) and not target.id.startswith("__") and target.id not in reserved_targets
+
+    for node in nodes:
         if isinstance(node, (ast.Name, ast.Attribute)):
             ident = node.id if isinstance(node, ast.Name) else node.attr
-            if ident.startswith("__") or ident in _PY_RO_FORBIDDEN_NAMES:
-                return False
+            if ident.startswith("__"):
+                return None
             if ident == "open" and node not in callees:
-                return False
-        if isinstance(node, ast.FunctionDef):
-            if (
-                node.decorator_list
-                or node.name.startswith("__")
-                or node.name in _PY_RO_FORBIDDEN_NAMES
-                or node.name == "open"
-            ):
-                return False
-            params = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
-            if any(p.arg.startswith("__") or p.arg in _PY_RO_FORBIDDEN_NAMES or p.arg == "open" for p in params):
-                return False
-        if isinstance(node, (ast.Assign, ast.AugAssign)):
+                return None
+        if isinstance(node, ast.Name):
+            if node.id in imported_modules and node not in attr_bases:
+                return None
+            if node.id in imported_callables and node not in callees:
+                return None
+        if isinstance(node, (ast.Assign, ast.For)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                if isinstance(target, ast.Name) and target.id == "open":
-                    return False
-        if (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in yaml_aliases
-            and node.attr in ("load", "load_all", "unsafe_load", "dump", "safe_dump")
-        ):
-            return False
+            if not all(_valid_bind(t) for t in targets):
+                return None
+        if isinstance(node, ast.AugAssign) and not _valid_bind(node.target):
+            return None
+        if isinstance(node, ast.With):
+            for item in node.items:
+                if item.optional_vars is not None and not _valid_bind(item.optional_vars):
+                    return None
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            for comp in node.generators:
+                if comp.is_async or not _valid_bind(comp.target):
+                    return None
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in imported_modules:
+            mod = imported_modules[node.value.id]
+            if node in callees:
+                if node.attr not in _PY_RO_MOD_CALLS.get(mod, frozenset()):
+                    return None
+            elif node.attr not in _PY_RO_MOD_CONSTS.get(mod, frozenset()):
+                return None
         if isinstance(node, ast.Call):
+            if any(isinstance(arg, ast.Starred) for arg in node.args):
+                return None
+            if any(kw.arg is None for kw in node.keywords):
+                return None
             is_builtin_open = isinstance(node.func, ast.Name) and node.func.id == "open"
             is_method_open = isinstance(node.func, ast.Attribute) and node.func.attr == "open"
             if is_builtin_open or is_method_open:
-                if any(isinstance(arg, ast.Starred) for arg in node.args):
-                    return False
                 max_pos = 2 if is_builtin_open else 1
-                if len(node.args) > max_pos:
-                    return False
+                if len(node.args) > max_pos or (is_builtin_open and len(node.args) < 1):
+                    return None
                 mode_expr: ast.expr | None = node.args[max_pos - 1] if len(node.args) == max_pos else None
                 for kw in node.keywords:
-                    if kw.arg is None or kw.arg not in _PY_RO_OPEN_KWARGS:
-                        return False
+                    if kw.arg not in _PY_RO_OPEN_KWARGS:
+                        return None
                     if kw.arg == "mode":
                         if mode_expr is not None:
-                            return False
+                            return None
                         mode_expr = kw.value
-                if mode_expr is not None:
-                    if not (isinstance(mode_expr, ast.Constant) and isinstance(mode_expr.value, str)):
-                        return False
-                    if mode_expr.value not in _PY_RO_OPEN_MODES:
-                        return False
-    if imports_pathlib:
-        for node in nodes:
-            if isinstance(node, ast.Attribute) and node.attr == "replace":
-                return False
-    return True
+                if mode_expr is not None and not (
+                    isinstance(mode_expr, ast.Constant)
+                    and isinstance(mode_expr.value, str)
+                    and mode_expr.value in _PY_RO_OPEN_MODES
+                ):
+                    return None
+            elif isinstance(node.func, ast.Name):
+                fname = node.func.id
+                if fname in _PY_RO_BUILTINS_ALLOW:
+                    if fname in ("sorted", "min", "max") and any(kw.arg == "key" for kw in node.keywords):
+                        return None
+                elif fname not in imported_callables:
+                    return None
+            elif isinstance(node.func, ast.Attribute):
+                val = node.func.value
+                attr = node.func.attr
+                if isinstance(val, ast.Name) and val.id in imported_modules:
+                    if attr not in _PY_RO_MOD_CALLS.get(imported_modules[val.id], frozenset()):
+                        return None
+                elif (
+                    attr not in _PY_RO_VALUE_METHODS
+                    or (imports_pathlib and attr == "replace")
+                    or (attr == "sort" and any(kw.arg == "key" for kw in node.keywords))
+                ):
+                    return None
+            else:
+                return None
+    return top_modules
 
 
 _AWK_PIPE_OR_EXEC = re.compile(r"(?<!\|)\|(?!\|)|\bsystem\b|\bgetline\b")
@@ -1887,6 +2020,8 @@ class Checker:
         self.plain = False  # the text holds a delete word as written
         self.git_env = False  # the text sets GIT_DIR, GIT_WORK_TREE or GIT_CONFIG*
         self.exec_env = False  # the text names a program-running git variable (GIT_SSH_COMMAND, GIT_EXEC_PATH, ...)
+        self.py_env = False  # the text names a PYTHON* variable
+        self.ld_env = False  # the text names LD_PRELOAD or LD_LIBRARY_PATH
         self.created: set[str] = set()  # targets an earlier command of this line wrote (so they exist by now)
         self.unknown_write = False  # an earlier command wrote somewhere that could not be resolved
         self.moved = False  # the command being checked changed the shell's directory
@@ -3061,6 +3196,7 @@ class Checker:
         skip_hooks: bool,
         depth: int,
         visited: set[tuple[int, int]],
+        entries_out: list[tuple[str, str, str, str]] | None = None,
     ) -> bool:
         if depth > 2:
             return False
@@ -3087,6 +3223,7 @@ class Checker:
                     skip_hooks=skip_hooks,
                     depth=depth + 1,
                     visited=visited,
+                    entries_out=entries_out,
                 ):
                     return False
                 continue
@@ -3104,6 +3241,8 @@ class Checker:
                 assigns=self.assigns,
             ):
                 return False
+            if entries_out is not None:
+                entries_out.append((section, sub_section, key, value))
         return True
 
     def git_repo_ok(self, base: str, *, skip_hooks: bool = False, folder: str | None = None) -> bool:
@@ -3336,21 +3475,18 @@ class Checker:
         branch_remotes: list[str] = []
         blocked_base = self.agent_folder(base) or base
         for path, repo in paths:
-            entries = self.git_config_file(path)
-            if entries is None:
+            collected: list[tuple[str, str, str, str]] = []
+            if not self._check_gitconfig_tree(
+                path,
+                repo,
+                blocked_base=blocked_base,
+                skip_hooks=False,
+                depth=0,
+                visited=set(),
+                entries_out=collected,
+            ):
                 return False
-            for section, sub_section, key, value in entries:
-                if self.git_entry_bad(
-                    section,
-                    sub_section,
-                    key,
-                    value,
-                    repo,
-                    zones=self.zones,
-                    blocked_base=blocked_base,
-                    created=self.created,
-                ):
-                    return False
+            for section, sub_section, key, value in collected:
                 if section == "url":
                     if key not in ("insteadof", "pushinsteadof") or not sub_section.startswith(GIT_SAFE_URL_PREFIXES):
                         return False
@@ -3737,30 +3873,48 @@ class Checker:
             for a in args
         )
         scripts: list[Word] = []
-        skip_expr = False
+        script_files: list[Word] = []
+        skip_kind = ""
         for a in args:
             t = a.text
-            if skip_expr:
-                scripts.append(a)
-                skip_expr = False
+            if skip_kind:
+                if skip_kind == "expr":
+                    scripts.append(a)
+                elif skip_kind == "file":
+                    script_files.append(a)
+                skip_kind = ""
                 continue
             if not a.quoted and t == "--":
                 break
             if t in ("-e", "--expression"):
-                skip_expr = True
+                skip_kind = "expr"
             elif t.startswith("--expression="):
                 scripts.append(Word(t.split("=", 1)[1], None, a.expands, a.quoted))
-            elif t.startswith("-") and not t.startswith("--") and "e" in t[1:]:
-                pos = t.find("e", 1)
-                if pos + 1 < len(t):
-                    scripts.append(Word(t[pos + 1 :], None, a.expands, a.quoted))
-                else:
-                    skip_expr = True
+            elif t in ("-f", "--file"):
+                skip_kind = "file"
+            elif t.startswith("--file="):
+                script_files.append(Word(t.split("=", 1)[1], None, a.expands, a.quoted))
+            elif t.startswith("-") and not t.startswith("--"):
+                e_pos = t.find("e", 1)
+                f_pos = t.find("f", 1)
+                if e_pos > 0 and (f_pos < 0 or e_pos < f_pos):
+                    if e_pos + 1 < len(t):
+                        scripts.append(Word(t[e_pos + 1 :], None, a.expands, a.quoted))
+                    else:
+                        skip_kind = "expr"
+                elif f_pos > 0:
+                    if f_pos + 1 < len(t):
+                        script_files.append(Word(t[f_pos + 1 :], None, a.expands, a.quoted))
+                    else:
+                        skip_kind = "file"
         if not explicit and operands:
             scripts.append(operands[0])
         in_zone = self.cwd is not None and self.zones.roots(self.cwd) is not None
+        for sf in script_files:
+            if in_zone or zone_text(sf.text):
+                return Finding("a sed script file in a shared dev directory", "")
         for script in scripts:
-            if _sed_script_dangerous(script.text) and (in_zone or zone_text(script.text)):
+            if (script.expands or _sed_script_dangerous(script.text)) and (in_zone or zone_text(script.text)):
                 return Finding("a sed script that executes commands or writes files in a shared dev directory", "")
         if not inplace:
             return None
@@ -3786,6 +3940,7 @@ class Checker:
     def awk(self, args: list[Word]) -> Finding | None:
         in_zone = self.cwd is not None and self.zones.roots(self.cwd) is not None
         programs: list[Word] = []
+        program_files: list[Word] = []
         has_program_opt = False
         skip_kind = ""
         after_dd = False
@@ -3795,6 +3950,8 @@ class Checker:
             if skip_kind:
                 if skip_kind == "prog":
                     programs.append(a)
+                elif skip_kind == "file":
+                    program_files.append(a)
                 skip_kind = ""
                 continue
             if not after_dd and not a.quoted and t == "--":
@@ -3807,19 +3964,29 @@ class Checker:
                 elif t.startswith("--source="):
                     has_program_opt = True
                     programs.append(Word(t.split("=", 1)[1], None, a.expands, a.quoted))
+                elif t.startswith("-e") and not t.startswith("--"):
+                    has_program_opt = True
+                    programs.append(Word(t[2:], None, a.expands, a.quoted))
                 elif t in ("-f", "--file"):
                     has_program_opt = True
-                    skip_kind = "val"
+                    skip_kind = "file"
                 elif t.startswith("--file="):
                     has_program_opt = True
+                    program_files.append(Word(t.split("=", 1)[1], None, a.expands, a.quoted))
+                elif t.startswith("-f") and not t.startswith("--"):
+                    has_program_opt = True
+                    program_files.append(Word(t[2:], None, a.expands, a.quoted))
                 elif t in ("-F", "-v", "-i", "--field-separator", "--assign", "--include"):
                     skip_kind = "val"
                 continue
             operands.append(a)
         if not has_program_opt and operands:
             programs.append(operands[0])
+        for pf in program_files:
+            if in_zone or zone_text(pf.text):
+                return Finding("an awk program file aimed at a shared dev directory", "")
         for prog in programs:
-            if _awk_program_runs_commands(prog.text) and (in_zone or zone_text(prog.text)):
+            if (prog.expands or _awk_program_runs_commands(prog.text)) and (in_zone or zone_text(prog.text)):
                 return Finding("an awk program that runs commands, aimed at a shared dev directory", "")
         inplace = any(
             (a.text == "-i" and n + 1 < len(args) and args[n + 1].text == "inplace")
@@ -3838,11 +4005,19 @@ class Checker:
 
     def interpreter(self, args: list[Word], *, is_python: bool = False) -> Finding | None:
         """`python -c`, `perl -e`, `ruby -e`, `node -e`, `php -r`: code the hook cannot read. Fail closed when the cwd
-        is in or above a zone, or the program text names one; strictly read-only `python -c` ASTs are allowed outside
-        shared roots and inside agent worktrees."""
+        is in or above a zone, or the program text names one; strictly allowlisted read-only stdlib `python -c` ASTs
+        are allowed outside shared roots and inside agent worktrees when no `PYTHON*`/`LD_*` override or CWD module
+        shadow is present."""
         code: list[Word] = []
+        isolated = False
+        safe_path = False
         for n, a in enumerate(args):
             t = a.text
+            if not code and is_python and t.startswith("-") and not t.startswith("--"):
+                if "I" in t[1:]:
+                    isolated = True
+                if "P" in t[1:]:
+                    safe_path = True
             if t in ("-c", "-e", "-E", "-r", "--eval", "-p", "--print") and n + 1 < len(args):
                 code.append(args[n + 1])
             elif t.startswith("-c") and len(t) > 2 and not t.startswith("--") and t[1] == "c":
@@ -3858,9 +4033,23 @@ class Checker:
             is_python
             and self.cwd is not None
             and (self.zones.roots(self.cwd) is None or self.agent_folder(self.cwd) is not None)
-            and all(not c.expands and _python_code_readonly(c.text) for c in code)
+            and not self.ld_env
+            and not any(os.environ.get(k) for k in ("LD_PRELOAD", "LD_LIBRARY_PATH"))
+            and (isolated or (not self.py_env and not any(os.environ.get(k) for k in _PYTHON_EXEC_ENV_VARS)))
         ):
-            return None
+            top_modules: set[str] = set()
+            all_safe = True
+            for c in code:
+                if c.expands:
+                    all_safe = False
+                    break
+                mods = _python_code_readonly(c.text)
+                if mods is None:
+                    all_safe = False
+                    break
+                top_modules.update(mods)
+            if all_safe and (isolated or safe_path or not _has_cwd_module_shadow(self.cwd, top_modules)):
+                return None
         if self.cwd is not None and self.zones.roots(self.cwd) is not None:
             return Finding("an inline program run from a shared dev directory", "")
         for c in code:
@@ -4264,6 +4453,8 @@ def check(command: str, home: str, cwd: str | None) -> Finding | None:
     checker.plain = plain_delete_word(command)
     checker.git_env = bool(_GIT_ENV.search(_QUOTES.sub("", command)))
     checker.exec_env = bool(_GIT_RISK_ENV.search(_QUOTES.sub("", command)) or _GIT_RISK_ENV.search(command))
+    checker.py_env = bool(_PY_RISK_ENV.search(_QUOTES.sub("", command)) or _PY_RISK_ENV.search(command))
+    checker.ld_env = bool(_LD_RISK_ENV.search(_QUOTES.sub("", command)) or _LD_RISK_ENV.search(command))
     try:
         return checker.scan(command)
     except UnknownCommand:
