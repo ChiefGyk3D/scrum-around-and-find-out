@@ -649,6 +649,17 @@ def _scrub_dlp(text: str, *, deny: Sequence[localdraft.DenyEntry], label: str) -
     return clean
 
 
+def _scrub_dlp_regex(pattern: str, *, deny: Sequence[localdraft.DenyEntry], label: str) -> str:
+    """Scrub a regex pattern through DLP on both raw text and regex-unescaped text (catches 192\\.168\\.1\\.1)."""
+    clean = _scrub_dlp(pattern, deny=deny, label=label)
+    unescaped = re.sub(r"\\([.\-_/:])", r"\1", clean)
+    if unescaped != clean:
+        rows, _ = briefscan.scan_text(unescaped, {"N0CALL", "N0TST", "FN31PR"}, deny, markers=False)
+        if rows:
+            raise EvalLoopError(f"DLP scrub refused {label}: sensitive or unredactable regex content detected")
+    return clean
+
+
 def _validate_safe_regex(pattern: str, label: str) -> None:
     """Reject oversize, invalid, or catastrophic-backtracking regex patterns (ReDoS guard)."""
     if len(pattern) > MAX_PROMOTED_REGEX_CHARS:
@@ -728,7 +739,7 @@ def promote_failure_to_fixture(
     clean_required_format = required_format
     if required_format.startswith("regex:"):
         raw_pat = required_format[len("regex:") :]
-        scrubbed_req_pat = _scrub_dlp(raw_pat, deny=deny, label="required_format")
+        scrubbed_req_pat = _scrub_dlp_regex(raw_pat, deny=deny, label="required_format")
         _validate_safe_regex(scrubbed_req_pat, "required_format")
         clean_required_format = f"regex:{scrubbed_req_pat}"
 
@@ -749,7 +760,7 @@ def promote_failure_to_fixture(
 
     clean_forbidden: list[str] = []
     for idx, pat in enumerate(forbidden_seq, 1):
-        scrubbed_pat = _scrub_dlp(pat, deny=deny, label=f"forbidden[{idx}]")
+        scrubbed_pat = _scrub_dlp_regex(pat, deny=deny, label=f"forbidden[{idx}]")
         _validate_safe_regex(scrubbed_pat, f"forbidden[{idx}]")
         clean_forbidden.append(scrubbed_pat)
 
