@@ -91,15 +91,14 @@ DIGEST_RE = re.compile(r"[0-9a-f]{12}")
 COMMIT_SHA_RE = re.compile(r"[0-9a-f]{7,40}")
 COMMIT_OID_RE = re.compile(r"[0-9a-f]{40}")
 
-# Explicit structured severity markers in review comments; avoids matching ordinary prose words like "high-level".
-_SEV_LABEL_RE = re.compile(r"(?im)(?:^|[\s(\[*_])severity\s*[:=]\s*[*_`\[\s]*(?P<sev>critical|high|medium|low)\b")
-_SEV_BRACKET_RE = re.compile(r"(?i)\[\s*(?P<sev>critical|high|medium|low)(?:\s*(?:\||:|/|severity\b)[^\]]{0,80})?\s*\]")
-_SEV_BOLD_RE = re.compile(
-    r"(?im)(?:^|[\s(>])(\*\*|__|\*)(?P<sev>critical|high|medium|low)(?:\s+severity)?\s*[:\-]?\1(?:\s*[:\-]|$|\s)"
+# Explicit structured severity markers in review comments; possessive quantifiers keep matching strictly O(n).
+_SEV_LABEL_RE = re.compile(r"(?im)(?:^|[\s(\[*_])severity[ \t]*+[:=][ \t*_`\[]*+(?P<sev>critical|high|medium|low)\b")
+_SEV_BRACKET_RE = re.compile(
+    r"(?i)\[[ \t]*+(?P<sev>critical|high|medium|low)(?:[ \t]*+(?:\||:|/|severity\b)[^\]\n]{0,80})?[ \t]*+\]"
 )
-_SEV_PREFIX_RE = re.compile(
-    r"(?im)^\s*(?:[-*+>]\s+|#{1,6}\s+)?(?:\d+[.)]\s+)?[*_]{0,2}(?P<sev>critical|high|medium)"
-    r"(?:\s+severity)?(?:\s*[:]\s*[*_]{0,2}\s*\S|\s*[*_]{0,2}\s*(?:[:]\s*\S|\s+-\s+\S))"
+_SEV_BOLD_RE = re.compile(
+    r"(?im)(?:^|[ \t(>])(\*\*|__|\*)(?P<sev>critical|high|medium|low)"
+    r"(?:[ \t]++severity)?[ \t]*+[:\-]?\1(?:[ \t]*+[:\-]|$|[ \t\r\n])"
 )
 
 # Non-Cf invisible/filler/variation-selector codepoints that could pad rationale length without visible text.
@@ -181,19 +180,79 @@ def _strip_invisible_for_markers(text: str) -> str:
     return "".join(ch for ch in normalized if not _is_invisible_or_control(ch))
 
 
+def _leading_line_severity(line: str) -> str | None:
+    """Detect a line-leading severity prefix (`High: ...`, `- **Critical:** ...`, `### Medium - ...`) in O(n)."""
+    s = line.lstrip(" \t")
+    if not s:
+        return None
+    if s[0] in "-*+>" and len(s) > 1 and s[1] in " \t":
+        s = s[1:].lstrip(" \t")
+    elif s[0] == "#":
+        hashes = len(s) - len(s.lstrip("#"))
+        if 1 <= hashes <= 6 and len(s) > hashes and s[hashes] in " \t":
+            s = s[hashes:].lstrip(" \t")
+    else:
+        digits = 0
+        while digits < len(s) and s[digits].isdigit():
+            digits += 1
+        if digits > 0 and digits + 1 < len(s) and s[digits] in ".)" and s[digits + 1] in " \t":
+            s = s[digits + 1 :].lstrip(" \t")
+    lead_emph = 0
+    while lead_emph < 2 and lead_emph < len(s) and s[lead_emph] in "*_":
+        lead_emph += 1
+    s = s[lead_emph:]
+    low = s.lower()
+    matched = ""
+    for sev in ("critical", "high", "medium"):
+        if low.startswith(sev):
+            matched = sev
+            break
+    if not matched:
+        return None
+    rest = s[len(matched) :]
+    if rest and (rest[0].isalnum() or rest[0] == "_"):
+        return None
+    rest_stripped = rest.lstrip(" \t")
+    if len(rest_stripped) < len(rest) and rest_stripped.lower().startswith("severity"):
+        after_word = rest_stripped[8:]
+        if not after_word or not (after_word[0].isalnum() or after_word[0] == "_"):
+            rest = after_word
+    rest_no_ws = rest.lstrip(" \t")
+    had_space_before = len(rest_no_ws) < len(rest)
+    emph_after = 0
+    while emph_after < 2 and emph_after < len(rest_no_ws) and rest_no_ws[emph_after] in "*_":
+        emph_after += 1
+    after_emph = rest_no_ws[emph_after:]
+    after_emph_ws = after_emph.lstrip(" \t")
+    had_space_before_delim = had_space_before or len(after_emph_ws) < len(after_emph)
+    if after_emph_ws.startswith(":"):
+        tail = after_emph_ws[1:].lstrip(" \t*_")
+        return matched if tail else None
+    if after_emph_ws.startswith("-") and had_space_before_delim:
+        after_dash = after_emph_ws[1:]
+        if after_dash and after_dash[0] in " \t" and after_dash.lstrip(" \t*_"):
+            return matched
+    return None
+
+
 def detected_min_severity(comments: Sequence[ThreadComment]) -> str | None:
     """Return the highest explicit severity label detected across all comments in a thread, or None."""
     best: str | None = None
     best_rank = -1
     for item in comments:
         clean = _strip_invisible_for_markers(item.body)
-        for pattern in (_SEV_LABEL_RE, _SEV_BRACKET_RE, _SEV_BOLD_RE, _SEV_PREFIX_RE):
+        for pattern in (_SEV_LABEL_RE, _SEV_BRACKET_RE, _SEV_BOLD_RE):
             for match in pattern.finditer(clean):
                 sev = match.group("sev").lower()
                 rank = SEVERITY_RANK[sev]
                 if rank > best_rank:
                     best = sev
                     best_rank = rank
+        for line in clean.splitlines():
+            sev = _leading_line_severity(line)
+            if sev is not None and SEVERITY_RANK[sev] > best_rank:
+                best = sev
+                best_rank = SEVERITY_RANK[sev]
     return best
 
 

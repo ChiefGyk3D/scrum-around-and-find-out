@@ -490,6 +490,26 @@ def test_ordinary_prose_words_do_not_trigger_false_severity_floor(rig: Rig) -> N
     assert len(writes(calls)) == 2
 
 
+@pytest.mark.parametrize(
+    "adversarial_body",
+    [
+        "High" + " " * 10_000 + "x",
+        "Severity:" + " " * 10_000 + "x",
+        "[High" + " " * 10_000 + "x",
+        "**High" + " " * 10_000 + "x",
+        "High" + " *" * 5_000 + "x",
+    ],
+)
+def test_severity_detection_scales_linearly_on_adversarial_whitespace(adversarial_body: str) -> None:
+    from time import perf_counter
+
+    start = perf_counter()
+    got = threads.detected_min_severity([threads.ThreadComment(1, "rev", adversarial_body)])
+    elapsed = perf_counter() - start
+    assert got is None
+    assert elapsed < 0.05, f"severity detection took {elapsed:.3f}s (possible ReDoS)"
+
+
 def test_fix_commit_must_exist_uniquely_on_pr_before_any_write(rig: Rig) -> None:
     # Missing commit on PR is refused with EXIT_FILE and zero writes.
     rig.state["commits"] = [{"out": json.dumps(commits_page(["1111111222222233333334444444555555566666"]))}]
