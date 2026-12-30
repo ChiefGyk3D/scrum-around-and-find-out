@@ -87,6 +87,8 @@ def test_probe_parsing_ignores_everything_but_probe_lines() -> None:
     assert hr.parse_probe(lines) == ({"git"}, {"ssh-keygen"})
     cmd = hr.probe_command()
     assert cmd[:2] == ("sh", "-c") and cmd[3] == hr.PROBE_PREFIX and "ssh-keygen" in cmd[4:]
+    assert "ssh-keygen" not in hr.REQUIRED_TOOLS and "ssh-keygen" in hr.OPTIONAL_TOOLS
+    assert {"git", "bash", "sh", "python3"} == set(hr.REQUIRED_TOOLS)
     assert not any(tool in hr.PROBE_SCRIPT for tool in cmd[4:])  # the script is constant; names are arguments
 
 

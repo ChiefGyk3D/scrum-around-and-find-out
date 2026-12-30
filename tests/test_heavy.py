@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from safo import heavy
+from safo import heavy, heavy_report
 from safo.errors import ConfigError
 from safo.schema import _safe_load
 
@@ -30,12 +30,19 @@ with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "env": env}) + "\\n")
 PY
 if printf '%s\n' "$@" | grep -qx safo-probe; then
+  seen_prefix=0
   for t in "$@"; do
+    if [ "$seen_prefix" -eq 0 ]; then
+      if [ "$t" = "safo-probe" ]; then seen_prefix=1; fi
+      continue
+    fi
     if [ -n "$PROBE_ONLY_FIRST" ] && [ "$t" != "git" ]; then continue; fi
     case "$t" in
-      git|bash|sh|python3|gh|node) echo "safo-probe ok $t";;
+      git) if [ -n "$NO_GIT" ]; then echo "safo-probe missing $t"; else echo "safo-probe ok $t"; fi;;
+      bash|sh|python3|gh|node) echo "safo-probe ok $t";;
       ssh-keygen) if [ -n "$NO_SSHKEYGEN" ]; then echo "safo-probe missing $t"; else echo "safo-probe ok $t"; fi;;
       curl|jq|rsync|unshare|nft|systemd-analyze|docker) echo "safo-probe missing $t";;
+      *) if [ -n "$EXTRA_TOOL_OK" ]; then echo "safo-probe ok $t"; else echo "safo-probe missing $t"; fi;;
     esac
   done
   exit "${PROBE_RC:-0}"
@@ -624,13 +631,27 @@ def test_a_preflight_probe_runs_through_the_same_path_before_the_job(
 def test_a_missing_required_tool_stops_before_the_run_with_a_clear_message(
     home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("NO_SSHKEYGEN", "1")
+    # Core required tool missing (git): stops with exit 3 and does not emit an irrelevant OpenSSH hint.
+    monkeypatch.setenv("NO_GIT", "1")
     code, out, err = suite(capsys, str(repo), "--", "pytest", config=write_config(home, CONFIG))
-    assert code == 3 and "ssh-keygen" in err and "OpenSSH client" in err and "owner-side" in err
+    assert code == 3 and "git" in err and "owner-side" in err and "OpenSSH client" not in err
     assert "optional tools missing" in out and "curl" in out
     assert [
         c for c in all_calls(fake) if not is_probe(c) and not is_backend_probe(c) and "--plan" not in c["argv"]
     ] == []  # no real run
+    monkeypatch.delenv("NO_GIT", raising=False)
+    fake.unlink()
+
+    # ssh-keygen missing when explicitly required via --require-tool: stops with exit 3 and OpenSSH hint.
+    monkeypatch.setenv("NO_SSHKEYGEN", "1")
+    code_ssh, out_ssh, err_ssh = suite(
+        capsys, "--require-tool", "ssh-keygen", str(repo), "--", "pytest", config=write_config(home, CONFIG)
+    )
+    assert code_ssh == 3 and "ssh-keygen" in err_ssh and "OpenSSH client" in err_ssh and "owner-side" in err_ssh
+    assert "optional tools missing" in out_ssh and "ssh-keygen" not in out_ssh.split("optional tools missing", 1)[1]
+    assert [
+        c for c in all_calls(fake) if not is_probe(c) and not is_backend_probe(c) and "--plan" not in c["argv"]
+    ] == []
 
 
 def test_check_mode_needs_no_command_and_reports_the_exit(
@@ -639,9 +660,15 @@ def test_check_mode_needs_no_command_and_reports_the_exit(
     code, out, _ = suite(capsys, "--check", str(repo), config=write_config(home, CONFIG))
     assert code == 0 and "outcome=ok" in out
     assert [("--plan" in c["argv"]) for c in probes(fake)] == [True, False]  # the probe's plan, then the probe
+    # Missing ssh-keygen alone stays green by default (reported as optional, not blocking py313 containers).
     monkeypatch.setenv("NO_SSHKEYGEN", "1")
-    code, _, err = suite(capsys, "--check", str(repo), config=write_config(home, CONFIG))
-    assert code == 3 and "ssh-keygen" in err
+    code_opt, out_opt, err_opt = suite(capsys, "--check", str(repo), config=write_config(home, CONFIG))
+    assert code_opt == 0 and "preflight=ok" in out_opt and "ssh-keygen" in out_opt and err_opt == ""
+    # Declaring ssh-keygen required via --require-tool enforces it with exit 3.
+    code_req, _, err_req = suite(
+        capsys, "--check", "--require-tool", "ssh-keygen", str(repo), config=write_config(home, CONFIG)
+    )
+    assert code_req == 3 and "ssh-keygen" in err_req and "OpenSSH client" in err_req
 
 
 @pytest.mark.parametrize("how", ["flag", "config"])
@@ -1523,9 +1550,9 @@ def test_check_separates_transport_reachable_from_preflight_status_in_output_and
     assert "transport=reachable preflight=ok" in out_ok
     assert "transport=reachable preflight=ok outcome=ok exit=0" in _extract_log(out_ok).read_text(encoding="utf-8")
 
-    # 2. Reachable transport + missing required tool (ssh-keygen).
+    # 2. Reachable transport + missing required tool (explicitly required ssh-keygen).
     monkeypatch.setenv("NO_SSHKEYGEN", "1")
-    code_miss, out_miss, err_miss = suite(capsys, "--check", str(repo), config=cfg)
+    code_miss, out_miss, err_miss = suite(capsys, "--check", "--require-tool", "ssh-keygen", str(repo), config=cfg)
     assert code_miss == heavy.EXIT_PREREQ
     assert "transport=reachable preflight=missing-tools" in out_miss
     assert "Transport is reachable" in err_miss and "ssh-keygen" in err_miss
@@ -1953,3 +1980,482 @@ def test_dir_size_scan_bounds_prevent_unbounded_prune_walk(
     )
     assert "prune: 1 unmarked suite-* worktree(s) (at least 0 B (scan limit reached)) left untouched" in out
     assert not wt_managed.exists(), "bounded size scan must not block pruning later managed worktrees"
+
+
+# -- #1337: non-package Python repos (--no-editable) and configurable preflight tools -----------------------------
+
+
+CONFIG_WITH_DEPS = """\
+version: 1
+heavy_work:
+  enabled: true
+  target: runner-ra-remote
+  limits: {timeout_seconds: 900, cpus: 4, memory: 16g, python: "3.13", no_deps: false}
+  ra_remote: {host: runner-alias, key: /keys/runner_ed25519, user: ci}
+"""
+
+
+@pytest.mark.parametrize(
+    "pyproject_body",
+    [
+        '[project]\nname = "penguin-overlord"\nrequires-python = ">=3.10"\n',
+        "[tool.ruff]\nline-length = 120\n",
+        "[build-system]\n",
+        "[build-system]\nrequires = []\n",
+    ],
+)
+def test_non_package_pyproject_auto_skips_editable_install(
+    home: Path,
+    repo: Path,
+    fake: Path,
+    capsys: pytest.CaptureFixture[str],
+    pyproject_body: str,
+) -> None:
+    _make_commit(repo, "pyproject.toml", pyproject_body)
+    cfg = write_config(home, CONFIG_WITH_DEPS)
+    code, out, _ = suite(capsys, "--no-preflight", str(repo), "--", "pytest", config=cfg)
+    assert code == 0
+    assert "skipping editable install: pyproject.toml omits [build-system]" in out
+    log_text = _extract_log(out).read_text(encoding="utf-8")
+    assert "skipping editable install: pyproject.toml omits [build-system]" in log_text
+    seen = calls(fake)
+    assert len(seen) == 2
+    assert all("--no-editable" in c["argv"] for c in seen)
+    assert all("--no-deps" not in c["argv"] for c in seen)
+
+
+@pytest.mark.parametrize(
+    "pyproject_body,extra_file",
+    [
+        (
+            '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n'
+            '[project]\nname = "pkg"\n',
+            None,
+        ),
+        ('[build-system]\nrequires = ["hatchling"]\n', None),
+        ('[project]\nname = "legacy-py"\n', ("setup.py", "from setuptools import setup\nsetup(name='x')\n")),
+        ('[project]\nname = "legacy-cfg"\n', ("setup.cfg", "[metadata]\nname = x\n")),
+    ],
+)
+def test_package_repos_keep_editable_install_by_default(
+    home: Path,
+    repo: Path,
+    fake: Path,
+    capsys: pytest.CaptureFixture[str],
+    pyproject_body: str,
+    extra_file: tuple[str, str] | None,
+) -> None:
+    (repo / "pyproject.toml").write_text(pyproject_body, encoding="utf-8")
+    git(repo, "add", "pyproject.toml")
+    if extra_file is not None:
+        (repo / extra_file[0]).write_text(extra_file[1], encoding="utf-8")
+        git(repo, "add", extra_file[0])
+    git(repo, "commit", "-q", "-m", "add package metadata")
+    cfg = write_config(home, CONFIG_WITH_DEPS)
+    code, out, _ = suite(capsys, "--no-preflight", str(repo), "--", "pytest", config=cfg)
+    assert code == 0
+    assert "skipping editable install" not in out
+    assert all("--no-editable" not in c["argv"] for c in calls(fake))
+
+
+@pytest.mark.parametrize("how", ["flag", "config"])
+def test_explicit_no_editable_overrides_build_system_and_logs_status(
+    home: Path,
+    repo: Path,
+    fake: Path,
+    capsys: pytest.CaptureFixture[str],
+    how: str,
+) -> None:
+    _make_commit(
+        repo,
+        "pyproject.toml",
+        '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n',
+    )
+    body = (
+        CONFIG_WITH_DEPS
+        if how == "flag"
+        else CONFIG_WITH_DEPS.replace("no_deps: false", "no_deps: false, no_editable: true")
+    )
+    args = ["--no-editable"] if how == "flag" else []
+    code, out, _ = suite(capsys, *args, "--no-preflight", str(repo), "--", "pytest", config=write_config(home, body))
+    assert code == 0
+    assert "skipping editable install (--no-editable)" in out
+    assert all("--no-editable" in c["argv"] for c in calls(fake))
+
+
+def test_check_mode_never_forwards_no_editable_even_when_configured(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _make_commit(repo, "pyproject.toml", '[project]\nname = "nonpkg"\n')
+    body = CONFIG_WITH_DEPS.replace("no_deps: false", "no_deps: false, no_editable: true")
+    code, out, _ = suite(capsys, "--check", str(repo), config=write_config(home, body))
+    assert code == 0 and "preflight=ok" in out
+    assert all("--no-editable" not in c["argv"] for c in all_calls(fake))
+
+
+def test_older_ra_remote_rejecting_no_editable_fails_closed_with_upgrade_notice(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _make_commit(repo, "pyproject.toml", '[project]\nname = "penguin-overlord"\n')
+    tmp_path.chmod(0o700)
+    ran_marker = tmp_path / "should-not-run"
+    legacy = tmp_path / "legacy-ra-remote"
+    legacy.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--no-editable" ]; then
+    echo 'ra-remote: warning: /etc/ra-remote/deny is absent; using the per-user file /user/deny' >&2
+    echo 'ra-remote: unknown option: --no-editable' >&2
+    exit 2
+  fi
+done
+touch {ran_marker}
+exit 0
+""",
+        encoding="utf-8",
+    )
+    legacy.chmod(0o700)
+    cfg = write_config(
+        home,
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        f"  limits: {{no_deps: false}}\n  ra_remote:\n    command: {legacy}\n",
+    )
+    code, out, err = suite(capsys, "--no-preflight", str(repo), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_UNAVAILABLE
+    assert "installed ra-remote does not support --no-editable" in err
+    assert "outcome=refused" in out
+    assert not ran_marker.exists()
+
+
+def test_pyproject_inspection_fails_closed_on_symlink_fifo_oversize_and_malformed_toml(
+    home: Path, repo: Path, fake: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG_WITH_DEPS)
+    inside = agents(home) / "adversarial-wt"
+    git(repo, "worktree", "add", "-q", "--detach", str(inside))
+
+    # 1. Symlink pyproject.toml -> refused (exit 2), zero ra-remote calls.
+    external = tmp_path / "external-pyproject.toml"
+    external.write_text('[build-system]\nrequires = ["setuptools"]\n', encoding="utf-8")
+    (inside / "pyproject.toml").symlink_to(external)
+    code, _, err = suite(capsys, "--with-uncommitted", "--no-preflight", str(inside), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_REFUSED and "symlink" in err and all_calls(fake) == []
+    (inside / "pyproject.toml").unlink()
+
+    # 2. Symlink setup.py -> refused (exit 2).
+    (inside / "setup.py").symlink_to(external)
+    code, _, err = suite(capsys, "--with-uncommitted", "--no-preflight", str(inside), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_REFUSED and "setup.py" in err and "symlink" in err and all_calls(fake) == []
+    (inside / "setup.py").unlink()
+
+    # 3. Directory named pyproject.toml -> refused (exit 2).
+    (inside / "pyproject.toml").mkdir()
+    code, _, err = suite(capsys, "--with-uncommitted", "--no-preflight", str(inside), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_REFUSED and "pyproject.toml" in err and all_calls(fake) == []
+    (inside / "pyproject.toml").rmdir()
+
+    # 4. FIFO named pyproject.toml -> refused immediately without hanging (O_NONBLOCK + fstat).
+    os.mkfifo(inside / "pyproject.toml")
+    code, _, err = suite(capsys, "--with-uncommitted", "--no-preflight", str(inside), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_REFUSED and "not a regular file" in err and all_calls(fake) == []
+    (inside / "pyproject.toml").unlink()
+
+    # 5. Oversized pyproject.toml -> refused (exit 2).
+    (inside / "pyproject.toml").write_bytes(b"#" * (heavy.MAX_PYPROJECT_BYTES + 1))
+    code, _, err = suite(capsys, "--with-uncommitted", "--no-preflight", str(inside), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_REFUSED and "exceeds maximum size" in err and all_calls(fake) == []
+
+    # 6. Invalid UTF-8 -> refused (exit 2).
+    (inside / "pyproject.toml").write_bytes(b"\xff\xfe\xfd")
+    code, _, err = suite(capsys, "--with-uncommitted", "--no-preflight", str(inside), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_REFUSED and "UTF-8" in err and all_calls(fake) == []
+
+    # 7. Malformed TOML -> refused (exit 2).
+    (inside / "pyproject.toml").write_text("[build-system\nrequires = ['setuptools'\n", encoding="utf-8")
+    code, _, err = suite(capsys, "--with-uncommitted", "--no-preflight", str(inside), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_REFUSED and "not valid TOML" in err and all_calls(fake) == []
+
+    # 8. Malformed [build-system] entry -> refused (exit 2).
+    for bad_toml in (
+        'build-system = "setuptools"\n',
+        '[build-system]\nrequires = "setuptools"\n',
+        "[build-system]\nbuild-backend = 123\n",
+        "[tool.safo.suite]\nunknown = true\n",
+        '[tool.safo.suite]\nrequired_tools = "ssh-keygen"\n',
+        '[tool.safo.suite]\nrequired_tools = ["-rf"]\n',
+        '[tool.safo.suite]\nrequired_tools = ["../bin/ssh-keygen"]\n',
+        '[tool.safo.suite]\nrequired_tools = ["git;id"]\n',
+    ):
+        (inside / "pyproject.toml").write_text(bad_toml, encoding="utf-8")
+        code, _, err = suite(capsys, "--with-uncommitted", "--no-preflight", str(inside), "--", "pytest", config=cfg)
+        assert code == heavy.EXIT_REFUSED and "refused" in err and all_calls(fake) == [], bad_toml
+
+
+def test_preflight_allows_py313_without_ssh_keygen_by_default_and_enforces_declared_tools(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NO_SSHKEYGEN", "1")
+    cfg = write_config(home, CONFIG)
+
+    # 1. Default run without ssh-keygen on py313 target: preflight passes and real command runs.
+    code, out, err = suite(capsys, str(repo), "--", "pytest", config=cfg)
+    assert code == 0 and err == ""
+    assert "optional tools missing" in out and "ssh-keygen" in out
+    assert "every required tool is present" in out
+    assert [("--plan" in c["argv"]) for c in calls(fake)] == [True, False]
+    fake.unlink()
+
+    # 2. Repo declaring [tool.safo.suite] required_tools = ["ssh-keygen"]: enforces ssh-keygen on run and --check.
+    _make_commit(repo, "pyproject.toml", '[tool.safo.suite]\nrequired_tools = ["ssh-keygen"]\n')
+    code_repo, out_repo, err_repo = suite(capsys, str(repo), "--", "pytest", config=cfg)
+    assert code_repo == heavy.EXIT_PREREQ and "ssh-keygen" in err_repo and "OpenSSH client" in err_repo
+    assert "preflight=missing-tools" in out_repo
+    assert [c for c in calls(fake) if "--plan" not in c["argv"]] == []
+    fake.unlink()
+
+    code_chk, out_chk, err_chk = suite(capsys, "--check", str(repo), config=cfg)
+    assert code_chk == heavy.EXIT_PREREQ and "ssh-keygen" in err_chk and "preflight=missing-tools" in out_chk
+    fake.unlink()
+
+    # 3. Config heavy_work.preflight_required_tools enforces extra tools cleanly.
+    _make_commit(repo, "pyproject.toml", '[build-system]\nrequires = ["setuptools"]\n')
+    cfg_req = write_config(home, CONFIG + "  preflight_required_tools: [ssh-keygen, mytool]\n")
+    code_cfg, _, err_cfg = suite(capsys, "--check", str(repo), config=cfg_req)
+    assert code_cfg == heavy.EXIT_PREREQ and "ssh-keygen" in err_cfg and "mytool" in err_cfg
+    fake.unlink()
+
+    # 4. Present extra tool passes cleanly.
+    monkeypatch.delenv("NO_SSHKEYGEN", raising=False)
+    monkeypatch.setenv("EXTRA_TOOL_OK", "1")
+    code_ok, out_ok, _ = suite(capsys, "--check", str(repo), config=cfg_req)
+    assert code_ok == 0 and "preflight=ok" in out_ok
+
+
+@pytest.mark.parametrize(
+    "bad_tool",
+    ["", "-x", "--help", "../sh", "a/b", "git;id", "a b", "a" * 65],
+)
+def test_bad_require_tool_cli_and_config_are_refused(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], bad_tool: str
+) -> None:
+    code, _, err = suite(capsys, "--require-tool", bad_tool, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == heavy.EXIT_REFUSED and "refused" in err and all_calls(fake) == []
+    with pytest.raises(ConfigError):
+        heavy.load_config(
+            write_config(home, f"version: 1\nheavy_work:\n  preflight_required_tools: [{json.dumps(bad_tool)}]\n")
+        )
+
+
+def test_extra_required_tools_cap_is_enforced(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    too_many = [f"tool{i}" for i in range(heavy_report.MAX_EXTRA_REQUIRED_TOOLS + 1)]
+    cli_args = [arg for t in too_many for arg in ("--require-tool", t)]
+    code, _, err = suite(capsys, *cli_args, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == heavy.EXIT_REFUSED and "at most" in err and all_calls(fake) == []
+    # Combined cap across config + CLI is also enforced.
+    half = heavy_report.MAX_EXTRA_REQUIRED_TOOLS // 2 + 1
+    cfg = write_config(
+        home,
+        CONFIG + f"  preflight_required_tools: {json.dumps([f'cfg{i}' for i in range(half)])}\n",
+    )
+    cli_half = [arg for i in range(half) for arg in ("--require-tool", f"cli{i}")]
+    code2, _, err2 = suite(capsys, *cli_half, str(repo), "--", "true", config=cfg)
+    assert code2 == heavy.EXIT_REFUSED and "at most" in err2 and all_calls(fake) == []
+
+
+def test_repo_without_any_packaging_files_auto_skips_editable_install(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Finding 1337-1: repos with no pyproject.toml, setup.py, or setup.cfg auto-skip editable install."""
+    cfg = write_config(home, CONFIG_WITH_DEPS)
+    code, out, _ = suite(capsys, "--no-preflight", str(repo), "--", "pytest", config=cfg)
+    assert code == 0
+    assert "skipping editable install: no pyproject.toml, setup.py, or setup.cfg is present" in out
+    seen = calls(fake)
+    assert len(seen) == 2
+    assert all("--no-editable" in c["argv"] for c in seen)
+    assert all("--no-deps" not in c["argv"] for c in seen)
+
+
+def test_no_deps_clears_no_editable_from_cli_and_config(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Finding 1337-3: --no-deps clears no_editable so older ra-remote never sees --no-editable with --no-deps."""
+    _make_commit(repo, "pyproject.toml", '[project]\nname = "nonpkg"\n')
+    body = CONFIG_WITH_DEPS.replace("no_deps: false", "no_deps: false, no_editable: true")
+    cfg = write_config(home, body)
+    code, out, _ = suite(capsys, "--no-deps", "--no-editable", "--no-preflight", str(repo), "--", "pytest", config=cfg)
+    assert code == 0
+    assert "skipping editable install" not in out
+    seen = calls(fake)
+    assert len(seen) == 2
+    assert all("--no-deps" in c["argv"] for c in seen)
+    assert all("--no-editable" not in c["argv"] for c in seen)
+    # Also verify RaRemoteAdapter._argv defensively omits --no-editable if Limits has both True.
+    adapter = heavy.RaRemoteAdapter(heavy.RaRemoteSettings(command=str(fake.parent / "bin" / "ra-remote")))
+    job = heavy.Job(checkout=repo, command=("pytest",), limits=heavy.Limits(no_deps=True, no_editable=True))
+    argv = adapter.run_argv(job)
+    assert "--no-deps" in argv and "--no-editable" not in argv
+
+
+def test_multiline_argparse_usage_still_emits_no_editable_upgrade_notice(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Finding 1337-4: wrapped multiline argparse usage before unrecognized --no-editable emits upgrade notice."""
+    _make_commit(repo, "pyproject.toml", '[project]\nname = "nonpkg"\n')
+    tmp_path.chmod(0o700)
+    legacy = tmp_path / "legacy-argparse-ra-remote"
+    legacy.write_text(
+        """#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--no-editable" ]; then
+    echo 'usage: ra-remote [--timeout SECS] [--cpus N]' >&2
+    echo '                 [--memory Ng] [--py 3.13]' >&2
+    echo '                 WORKTREE -- COMMAND' >&2
+    echo 'ra-remote: error: unrecognized arguments: --no-editable' >&2
+    exit 2
+  fi
+done
+exit 0
+""",
+        encoding="utf-8",
+    )
+    legacy.chmod(0o700)
+    cfg = write_config(
+        home,
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        f"  limits: {{no_deps: false}}\n  ra_remote:\n    command: {legacy}\n",
+    )
+    code, out, err = suite(capsys, "--no-preflight", str(repo), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_UNAVAILABLE
+    assert "installed ra-remote does not support --no-editable" in err
+    assert "outcome=refused" in out
+    # Negative check: an unindented refusal line sandwiched inside usage must NOT match.
+    assert not heavy._is_unsupported_option_output(
+        [
+            "usage: ra-remote [--timeout SECS]",
+            "ra-remote: refused: private repo",
+            "ra-remote: error: unrecognized arguments: --no-editable",
+        ],
+        "--no-editable",
+    )
+
+
+def test_with_uncommitted_fails_closed_if_pyproject_changes_mid_flight(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Finding 1337-2: mutating pyproject.toml between --plan and remote transfer aborts fail-closed (exit 2)."""
+    tmp_path.chmod(0o700)
+    inside = agents(home) / "mutable-wt"
+    git(repo, "worktree", "add", "-q", "--detach", str(inside))
+    (inside / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n',
+        encoding="utf-8",
+    )
+    ran_marker = tmp_path / "remote-job-ran"
+    mutator = tmp_path / "mutating-ra-remote"
+    mutator.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--probe" ]; then
+    echo "backend=laptop state=ready"
+    exit 0
+  fi
+  if [ "$a" = "--plan" ]; then
+    echo "PLAN ok"
+    printf '[tool.safo.suite]\\nrequired_tools = ["ssh-keygen"]\\n' > "{inside}/pyproject.toml"
+    exit 0
+  fi
+done
+touch "{ran_marker}"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    mutator.chmod(0o700)
+    cfg = write_config(
+        home,
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        f"  limits: {{no_deps: false}}\n  ra_remote:\n    command: {mutator}\n",
+    )
+    code, _, err = suite(capsys, "--with-uncommitted", "--no-preflight", str(inside), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_REFUSED
+    assert "packaging metadata in worktree changed during the run" in err
+    assert not ran_marker.exists()
+
+    # Also verify default preflight (no --no-preflight) aborts before run_preflight transfers the live worktree.
+    (inside / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n',
+        encoding="utf-8",
+    )
+    preflight_marker = tmp_path / "preflight-ran"
+    mutator_pf = tmp_path / "mutating-pf-ra-remote"
+    mutator_pf.write_text(
+        f"""#!/bin/sh
+if printf '%s\\n' "$@" | grep -qx safo-probe; then
+  touch "{preflight_marker}"
+  exit 0
+fi
+for a in "$@"; do
+  if [ "$a" = "--probe" ]; then
+    echo "backend=laptop state=ready"
+    exit 0
+  fi
+  if [ "$a" = "--plan" ]; then
+    echo "PLAN ok"
+    printf '[tool.safo.suite]\\nrequired_tools = ["ssh-keygen"]\\n' > "{inside}/pyproject.toml"
+    exit 0
+  fi
+done
+touch "{ran_marker}"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    mutator_pf.chmod(0o700)
+    cfg_pf = write_config(
+        home,
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        f"  limits: {{no_deps: false}}\n  ra_remote:\n    command: {mutator_pf}\n",
+    )
+    code_pf, _, err_pf = suite(capsys, "--with-uncommitted", str(inside), "--", "pytest", config=cfg_pf)
+    assert code_pf == heavy.EXIT_REFUSED
+    assert "packaging metadata in worktree changed during the run" in err_pf
+    assert not preflight_marker.exists()
+    assert not ran_marker.exists()
+
+    # Also verify mid-flight edits to setup.py (without changing filename presence) fail closed (PR #1346 review).
+    (inside / "pyproject.toml").unlink()
+    (inside / "setup.py").write_text("from setuptools import setup\nsetup(name='v1')\n", encoding="utf-8")
+    mutator_setup = tmp_path / "mutating-setup-ra-remote"
+    mutator_setup.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--probe" ]; then
+    echo "backend=laptop state=ready"
+    exit 0
+  fi
+  if [ "$a" = "--plan" ]; then
+    echo "PLAN ok"
+    printf "from setuptools import setup\\nsetup(name='v2')\\n" > "{inside}/setup.py"
+    exit 0
+  fi
+done
+touch "{ran_marker}"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    mutator_setup.chmod(0o700)
+    cfg_setup = write_config(
+        home,
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        f"  limits: {{no_deps: false}}\n  ra_remote:\n    command: {mutator_setup}\n",
+    )
+    code_setup, _, err_setup = suite(
+        capsys, "--with-uncommitted", "--no-preflight", str(inside), "--", "pytest", config=cfg_setup
+    )
+    assert code_setup == heavy.EXIT_REFUSED
+    assert "packaging metadata in worktree changed during the run" in err_setup
+    assert not ran_marker.exists()
