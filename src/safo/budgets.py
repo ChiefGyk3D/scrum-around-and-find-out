@@ -293,9 +293,9 @@ def _open_state_dir(state_dir: Path, *, create: bool) -> int:
                 if not create:
                     raise BudgetError("budget state directory does not exist") from None
                 try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
+                    os.mkdir(part, stat.S_IRWXU, dir_fd=fd)
                     nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
-                    os.fchmod(nxt, 0o700)
+                    os.fchmod(nxt, stat.S_IRWXU)
                 except OSError as exc:
                     raise BudgetError(f"cannot create budget state directory ({type(exc).__name__})") from None
             except OSError as exc:
@@ -694,16 +694,26 @@ def record_usage(
                             os.unlink(leftover, dir_fd=dir_fd)
                 # Roll back task FIRST if both were replaced; only roll back swarm if task was never
                 # replaced or task rollback succeeded (so swarm can never be under-counted vs task).
+                # Never suppress rollback failures silently: surface an explicit recovery error so
+                # callers do not blindly retry on an uncertain pair.
                 can_rollback_swarm = not primary_replaced
+                rollback_failed = False
                 if primary_replaced:
                     try:
                         _write_state_fd(dir_fd, primary_file, primary_prior)
                         can_rollback_swarm = True
                     except (OSError, BudgetError):
                         can_rollback_swarm = False
+                        rollback_failed = True
                 if swarm_replaced and can_rollback_swarm:
-                    with contextlib.suppress(OSError, BudgetError):
+                    try:
                         _write_state_fd(dir_fd, swarm_file, swarm_prior)
+                    except (OSError, BudgetError):
+                        rollback_failed = True
+                if rollback_failed:
+                    raise BudgetError(
+                        "dual budget rollback failed after write error; inspect task and swarm state before retrying"
+                    ) from None
                 raise
             return _combine_with_swarm(primary, swarm_v)
         _write_state_fd(dir_fd, primary_file, primary_state)

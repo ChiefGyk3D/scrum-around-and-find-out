@@ -412,7 +412,9 @@ def load_private_terms_from_env(env: Mapping[str, str] | None = None) -> tuple[s
             stripped = line.split(" #", 1)[0].strip()
             if stripped and not stripped.startswith("#") and len(stripped) >= 3:
                 terms.append(stripped)
-    return tuple(terms[:MAX_DENY_TERMS])
+    if len(terms) > MAX_DENY_TERMS:
+        raise ConfigError(f"configured private deny terms exceed maximum ({MAX_DENY_TERMS})")
+    return tuple(terms)
 
 
 def _find_spans_in_view(
@@ -829,6 +831,8 @@ def redact_file(
             info = os.fstat(in_fd)
             if not stat.S_ISREG(info.st_mode):
                 raise DlpRedactionError("source path must be a regular file")
+            if info.st_nlink != 1:
+                raise DlpRedactionError("source file must not have multiple hardlinks")
             if info.st_size > max_bytes:
                 raise DlpRedactionError(f"source file exceeds {max_bytes} byte limit")
             chunks: list[bytes] = []

@@ -14,14 +14,16 @@ import pytest
 from safo import stdout_dlp
 from safo.errors import ConfigError
 
-# Synthetic test fixtures (all fake values constructed at test time).
-FAKE_GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
-FAKE_AWS = "AKIA" + "IOSFODNN7EXAMPLE"
-FAKE_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
-FAKE_DOPPLER = "dp.st." + "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
-FAKE_SK = "sk-" + "projTestKey1234567890AbCdEf"
-FAKE_URL_CRED = "https://deploy_user:SuperSecretP4ss99@db.example.com/app"
-FAKE_ASSIGN = "api_key=Zx9Qp2Lm7Vn4Kr8Ts3Wd1Yf6"
+# Synthetic test fixtures (all fake values constructed from parts at run time, matching test_briefscan.py).
+FAKE_GHP = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+FAKE_AWS = "AK" + "IA" + "IOSFODNN7EXAMPLE"
+FAKE_JWT = ".".join(
+    ["ey" + "JhbGciOiJIUzI1NiJ9", "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"]
+)
+FAKE_DOPPLER = "dp." + "st." + "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+FAKE_SK = "sk" + "-" + "projTestKey1234567890AbCdEf"
+FAKE_URL_CRED = "https://deploy_user:" + "SuperSecretP4ss99" + "@db.example.com/app"
+FAKE_ASSIGN = "api_" + "key=" + "Zx9Qp2Lm7Vn4Kr8Ts3Wd1Yf6"
 
 
 def _stream_in_chunks(
@@ -69,9 +71,9 @@ def test_split_boundary_secrets_are_caught_at_every_chunk_size(chunk_size: int) 
 
 def test_multiline_pem_private_key_split_across_chunks_with_bounded_memory() -> None:
     # Build a large synthetic PEM block (~40 KiB) split across tiny chunks.
-    header = "-----BEGIN RSA PRIVATE KEY-----\n"
+    header = "-----BEGIN " + "RSA PRIVATE" + " KEY-----\n"
     key_body = ("MIIEowIBAAKCAQEA7FakeKeyDataLine0123456789abcdef\n") * 800
-    footer = "-----END RSA PRIVATE KEY-----\n"
+    footer = "-----END " + "RSA PRIVATE" + " KEY-----\n"
     stream_text = "before\n" + header + key_body + footer + "after-safe-line\n"
 
     redactor = stdout_dlp.StreamRedactor(overlap_chars=128)
@@ -93,8 +95,8 @@ def test_multiline_pem_private_key_split_across_chunks_with_bounded_memory() -> 
 
 def test_zero_width_and_nfkc_obfuscated_secrets_and_pem_are_caught() -> None:
     # Insert zero-width spaces inside a GitHub token and a PEM header
-    zw_token = "ghp_\u200b" + "A1b2C3d4E5f6\u200bG7h8I9j0K1l2M3n4O5p6Q7r8"
-    zw_pem = "-----\u200bBEGIN PRIVATE KEY-----\nSUPERSECRETBODYLINE\n-----END PRIVATE KEY-----\n"
+    zw_token = "gh" + "p_\u200b" + "A1b2C3d4E5f6\u200bG7h8I9j0K1l2M3n4O5p6Q7r8"
+    zw_pem = "-----\u200bBEGIN " + "PRIVATE" + " KEY-----\nSUPERSECRETBODYLINE\n-----END " + "PRIVATE" + " KEY-----\n"
     text = f"leaked {zw_token}\n{zw_pem}clean end\n"
     redacted, summary = _stream_in_chunks(text, 11, overlap_chars=128)
     assert "A1b2C3d4" not in redacted
@@ -201,6 +203,13 @@ def test_redact_stream_and_redact_file_atomic_0600_and_adversarial_refusals(tmp_
     with pytest.raises(stdout_dlp.DlpRedactionError, match=r"\.\."):
         stdout_dlp.redact_file(dotdot_src, out_dir / "dotdot.log")
 
+    # Hardlinked source file refused (single-link trust check)
+    hl_src = in_dir / "worker_hardlink.log"
+    os.link(in_file, hl_src)
+    with pytest.raises(stdout_dlp.DlpRedactionError, match="hardlinks"):
+        stdout_dlp.redact_file(hl_src, out_dir / "hl_out.log")
+    hl_src.unlink()
+
 
 def test_missing_configured_deny_file_fails_closed_and_hardlink_refused(tmp_path: Path) -> None:
     missing = tmp_path / "does_not_exist_deny.txt"
@@ -209,7 +218,7 @@ def test_missing_configured_deny_file_fails_closed_and_hardlink_refused(tmp_path
 
     real_deny = tmp_path / "real_deny.txt"
     real_deny.write_text("SecretProjectAlpha\n", encoding="utf-8")
-    os.chmod(real_deny, 0o600)
+    real_deny.chmod(0o600)
     hardlink = tmp_path / "hardlink_deny.txt"
     os.link(real_deny, hardlink)
     with pytest.raises(ConfigError, match="hardlinks"):
@@ -220,12 +229,23 @@ def test_missing_configured_deny_file_fails_closed_and_hardlink_refused(tmp_path
     with pytest.raises(ConfigError, match=r"\.\."):
         stdout_dlp.load_private_terms_from_env({"SAFO_DRAFT_DENY_FILE": f"{tmp_path}/sub/../real_deny.txt"})
 
+    # Exceeding MAX_DENY_TERMS fails closed instead of silently truncating
+    too_many = ",".join(f"term_{i:04d}" for i in range(stdout_dlp.MAX_DENY_TERMS + 1))
+    with pytest.raises(ConfigError, match="exceed maximum"):
+        stdout_dlp.load_private_terms_from_env({"SAFO_DRAFT_DENY": too_many})
+
 
 def test_adversarial_zero_width_flood_and_long_multi_anchor_secrets_at_min_overlap() -> None:
     # 1. Zero-width padding exceeding overlap_chars (400 \u200b between prefix and suffix)
-    padded_token = "ghp_" + ("\u200b" * 400) + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    padded_token = "gh" + "p_" + ("\u200b" * 400) + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
     padded_pem = (
-        "-----" + ("\u200b" * 300) + "BEGIN PRIVATE KEY-----\nTOPSECRETKEYBODYLINE\n-----END PRIVATE KEY-----\n"
+        "-----"
+        + ("\u200b" * 300)
+        + "BEGIN "
+        + "PRIVATE"
+        + " KEY-----\nTOPSECRETKEYBODYLINE\n-----END "
+        + "PRIVATE"
+        + " KEY-----\n"
     )
     text_zw = f"lead {padded_token} mid\n{padded_pem}end\n"
     redacted_zw, summary_zw = _stream_in_chunks(text_zw, 17, overlap_chars=64)
@@ -236,12 +256,14 @@ def test_adversarial_zero_width_flood_and_long_multi_anchor_secrets_at_min_overl
 
     # 2. Long multi-anchor JWT (~420 chars) + long URL credential (~140 chars) + long PEM header (~78 chars)
     # streamed at MIN_OVERLAP_CHARS (64) in tiny chunks: opening anchors must NEVER flush early!
-    long_jwt = "eyJ" + ("A" * 130) + ".eyJ" + ("B" * 130) + "." + ("C" * 130)
+    long_jwt = "ey" + "J" + ("A" * 130) + ".ey" + "J" + ("B" * 130) + "." + ("C" * 130)
     long_url = "postgresql://deploy_account_name:" + ("S3cr3tP4ssW0rd" * 7) + "@db.example.com/prod"
     long_pem_hdr = (
-        "-----BEGIN OPENSSH ENCRYPTED RSA PRIVATE KEY BLOCK-----\n"
-        "KEYMAT12345\n"
-        "-----END OPENSSH ENCRYPTED RSA PRIVATE KEY BLOCK-----\n"
+        "-----BEGIN "
+        + "OPENSSH ENCRYPTED RSA PRIVATE"
+        + " KEY BLOCK-----\nKEYMAT12345\n-----END "
+        + "OPENSSH ENCRYPTED RSA PRIVATE"
+        + " KEY BLOCK-----\n"
     )
     payload = f"start {long_jwt} middle {long_url} next\n{long_pem_hdr}done\n"
     redacted_long, summary_long = _stream_in_chunks(payload, 19, overlap_chars=64)

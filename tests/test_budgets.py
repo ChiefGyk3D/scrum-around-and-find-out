@@ -184,11 +184,11 @@ def test_adversarial_symlink_fifo_hardlink_and_bad_mode_refused(tmp_path: Path) 
     state_file = next(sdir.glob("task-*.json"))
     raw_bytes = state_file.read_bytes()
 
-    # 1. Wrong file mode (0644 instead of 0600)
-    os.chmod(state_file, 0o644)
+    # 1. Wrong file mode (0640 instead of 0600)
+    state_file.chmod(0o640)
     with pytest.raises(budgets.BudgetTamperError, match="0600"):
         budgets.check_budget(sdir, scope="task", budget_id="sec-1", now=5001.0)
-    os.chmod(state_file, 0o600)
+    state_file.chmod(0o600)
 
     # 2. Multi-link hardlink
     alias = sdir / "hardlink.json"
@@ -220,10 +220,10 @@ def test_adversarial_symlink_fifo_hardlink_and_bad_mode_refused(tmp_path: Path) 
         budgets.check_budget(link_dir, scope="task", budget_id="sec-1", now=5001.0)
 
     # 6. Overly permissive state directory (0740 instead of 0700)
-    os.chmod(sdir, 0o740)
+    sdir.chmod(0o740)
     with pytest.raises(budgets.BudgetTamperError, match="0700"):
         budgets.check_budget(sdir, scope="task", budget_id="sec-1", now=5001.0)
-    os.chmod(sdir, 0o700)
+    sdir.chmod(0o700)
 
 
 def test_adversarial_duplicate_keys_bool_as_int_and_swap_refused(tmp_path: Path) -> None:
@@ -527,3 +527,37 @@ def test_dual_cascade_fsync_failure_rolls_back_task_and_swarm_symmetrically(
     sw_after = budgets.check_budget(sdir, scope="swarm", budget_id="sw-fs", now=11_006.0)
     tk_after = budgets.check_budget(sdir, scope="task", budget_id="tk-fs", now=11_006.0)
     assert sw_after.used["tokens"] == 0 and tk_after.used["tokens"] == 0
+
+
+def test_dual_cascade_rollback_failure_surfaces_explicit_budget_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sdir = _state_dir(tmp_path)
+    budgets.init_budget(
+        sdir, scope="swarm", budget_id="sw-rb", limits=budgets.BudgetLimits(max_tokens=100), now=12_000.0
+    )
+    budgets.init_budget(
+        sdir, scope="task", budget_id="tk-rb", limits=budgets.BudgetLimits(max_tokens=100), now=12_000.0
+    )
+
+    real_replace = os.replace
+    calls = 0
+
+    def fail_second_and_rollback(src: Any, dst: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise OSError("persistent disk error")
+        real_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_second_and_rollback)
+    with pytest.raises(budgets.BudgetError, match="rollback failed"):
+        budgets.record_usage(
+            sdir,
+            scope="task",
+            budget_id="tk-rb",
+            delta=budgets.BudgetDelta(tokens=25),
+            swarm_id="sw-rb",
+            now=12_005.0,
+        )
+    monkeypatch.setattr(os, "replace", real_replace)

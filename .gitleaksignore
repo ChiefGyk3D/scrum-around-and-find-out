@@ -38,3 +38,15 @@ dc1868e352b0ff43dc0ffe7d31f6da28c2f3f28b:tests/test_lead_merge.py:generic-api-ke
 ad12ada125e0ac749ca8d3965217055391d5e5b1:tests/test_lead_merge.py:generic-api-key:29
 1dbe91fa2e21a83f2ae2cc76d951607b9a41d335:tests/test_lead_merge.py:generic-api-key:30
 2e944c21500c933a7e51761792e35c2424e18b56:tests/test_lead_merge.py:generic-api-key:30
+
+# tests/test_stdout_dlp.py (#1305): synthetic fake secret fixtures in earlier commits of PR #1332.
+# Later commit constructs every fake token/PEM header from parts at run time (matching tests/test_briefscan.py);
+# none is a real credential. Can go after squash-merge.
+tests/test_stdout_dlp.py:jwt:20
+tests/test_stdout_dlp.py:generic-api-key:24
+tests/test_stdout_dlp.py:private-key:74
+tests/test_stdout_dlp.py:private-key:244
+a1052d97fbf16f2d95955e8148e1eb0da614e841:tests/test_stdout_dlp.py:jwt:20
+a1052d97fbf16f2d95955e8148e1eb0da614e841:tests/test_stdout_dlp.py:generic-api-key:24
+a1052d97fbf16f2d95955e8148e1eb0da614e841:tests/test_stdout_dlp.py:private-key:74
+d1a221b3ed4a1797096c4dd1fa9f2721b2562063:tests/test_stdout_dlp.py:private-key:244

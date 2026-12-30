@@ -10,6 +10,11 @@ library only, zero GPU assumption):
 3. `safo context-index` (`src/safo/context_index.py`, `src/safo/modes/context_index.py`): per-swarm read-only SHA-256
    content-addressed shared context bundles.
 
+Scope note: this release delivers the standalone Tier-0 library primitives and CLI commands (`safo budgets`,
+`src/safo/stdout_dlp.py`, and `safo context-index`). Automatic enforcement inside the existing worker wrappers
+(`safo-codex-run`, `safo-agy-run`, `safo-claude-run`) is tracked as a separate follow-up integration step so each
+runner boundary can be wired and tested independently.
+
 ## `safo budgets` (Gap 27)
 
 Tracks hard ceilings for `max_tokens`, `max_wall_seconds`, `max_tool_calls`, `max_subagents`, `max_retries`, and

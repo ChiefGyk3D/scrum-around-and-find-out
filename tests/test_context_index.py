@@ -351,10 +351,10 @@ def test_read_bundle_file_rejects_sibling_tamper_and_private_dir_mode_and_cleans
     # 2. Existing empty non-0700 directory (0740) is refused for private bundle at build time
     perm_dir = tmp_path / "existing_0740"
     perm_dir.mkdir(mode=0o700)
-    os.chmod(perm_dir, 0o740)
+    perm_dir.chmod(0o740)
     with pytest.raises(context_index.BundleIntegrityError, match="0700"):
         context_index.build_bundle(repo, perm_dir, swarm_id="sw-perm", data_class="private")
-    os.chmod(perm_dir, 0o700)
+    perm_dir.chmod(0o700)
 
     # 3. Partial build cleanup: if build fails mid-way (bad issues_json), --out is cleaned up for retry
     bad_issues = tmp_path / "bad_issues.json"
