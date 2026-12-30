@@ -71,8 +71,6 @@ MAX_NOTE_CHARS = 500
 MAX_FIXTURE_INPUT_CHARS = 32_768
 MAX_FIXTURE_FACTS = 64
 MAX_PROMOTED_REGEX_CHARS = 256
-MAX_PROMOTED_REGEX_REPEATS = 1
-MAX_PROMOTED_REGEX_FINITE_BOUND = 64
 MAX_PROMOTED_REGEX_AST_VIEWS = 64
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -656,23 +654,16 @@ _FORBIDDEN_REGEX_ESCAPE_RE = re.compile(r"\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U
 
 
 def _extract_regex_literal_views(parsed: Sequence[tuple[Any, Any]], label: str) -> list[str]:
-    """Flatten safe regex AST nodes into bounded literal string views for DLP scanning.
+    """Expand a validated finite regex AST into the exact set of strings it can match.
 
-    Expands SUBPATTERN, small non-negated literal IN classes (<= 4 chars), single-char RANGE,
-    ANY, BRANCH arms, and min/finite-max repeat counts up to MAX_PROMOTED_REGEX_FINITE_BOUND,
-    capped at MAX_PROMOTED_REGEX_AST_VIEWS total views.
+    Accepts only ASTs composed of LITERAL, AT, flag-free SUBPATTERN, and BRANCH nodes,
+    capped at MAX_PROMOTED_REGEX_AST_VIEWS total expanded strings.
     """
     parser_mod: Any = re._parser  # type: ignore[attr-defined]  # stdlib private module holding AST opcodes
     lit_op = parser_mod.LITERAL
-    any_op = parser_mod.ANY
     at_op = parser_mod.AT
-    in_op = parser_mod.IN
-    range_op = parser_mod.RANGE
-    negate_op = parser_mod.NEGATE
     subpattern_op = parser_mod.SUBPATTERN
     branch_op = parser_mod.BRANCH
-    repeat_ops = {parser_mod.MAX_REPEAT, parser_mod.MIN_REPEAT, parser_mod.POSSESSIVE_REPEAT}
-    max_repeat_sentinel = parser_mod.MAXREPEAT
 
     def _expand(nodes: Sequence[tuple[Any, Any]], views: list[str]) -> list[str]:
         cur = views
@@ -682,71 +673,34 @@ def _extract_regex_literal_views(parsed: Sequence[tuple[Any, Any]], label: str) 
                 cur = [v + ch for v in cur]
             elif op == at_op:
                 continue
-            elif op == any_op:
-                cur = [v + "." for v in cur]
             elif op == subpattern_op:
+                if av[1] != 0 or av[2] != 0:
+                    raise EvalLoopError(f"{label} regex uses disallowed scoped inline flags")
                 cur = _expand(av[3], cur)
-            elif op == in_op:
-                chars: list[str] = []
-                simple = True
-                for sub_op, sub_av in av:
-                    if sub_op == negate_op:
-                        simple = False
-                        break
-                    if sub_op == lit_op:
-                        chars.append(chr(sub_av))
-                    elif sub_op == range_op and sub_av[0] == sub_av[1]:
-                        chars.append(chr(sub_av[0]))
-                    else:
-                        simple = False
-                        break
-                if simple and chars and len(chars) <= 4:
-                    nxt: list[str] = []
-                    for v in cur:
-                        for ch in chars:
-                            nxt.append(v + ch)
-                            if len(nxt) > MAX_PROMOTED_REGEX_AST_VIEWS:
-                                raise EvalLoopError(f"{label} regex exceeds AST literal view cap")
-                    cur = nxt
-                else:
-                    cur = [v + " " for v in cur]
             elif op == branch_op:
-                nxt = []
+                nxt: list[str] = []
                 for arm in av[1]:
                     arm_views = _expand(arm, cur)
                     nxt.extend(arm_views)
                     if len(nxt) > MAX_PROMOTED_REGEX_AST_VIEWS:
                         raise EvalLoopError(f"{label} regex exceeds AST branch expansion cap")
                 cur = nxt
-            elif op in repeat_ops:
-                min_rep, max_rep, body = av
-                lo = max(1, min(int(min_rep), MAX_PROMOTED_REGEX_FINITE_BOUND))
-                counts = [lo]
-                if max_rep != max_repeat_sentinel:
-                    hi = max(1, min(int(max_rep), MAX_PROMOTED_REGEX_FINITE_BOUND))
-                    if hi != lo:
-                        counts.append(hi)
-                nxt = []
-                for times in counts:
-                    branch_cur = cur
-                    for _ in range(times):
-                        branch_cur = _expand(body, branch_cur)
-                    nxt.extend(branch_cur)
-                    if len(nxt) > MAX_PROMOTED_REGEX_AST_VIEWS:
-                        raise EvalLoopError(f"{label} regex exceeds AST repeat expansion cap")
-                cur = nxt
             else:
-                cur = [v + " " for v in cur]
+                raise EvalLoopError(
+                    f"{label} regex uses disallowed construct {op!s} "
+                    "(only literals, anchors, plain groups, and alternations are allowed)"
+                )
         return cur
 
     return _expand(parsed, [""])
 
 
-def _scrub_dlp_regex(pattern: str, *, deny: Sequence[localdraft.DenyEntry], label: str) -> str:
-    """Validate a promoted regex through DLP fail-closed without mutating regex semantics.
+def _validate_safe_regex(pattern: Any, label: str) -> Any:
+    """Restrict promoted regexes to quantifier-free, wildcard-free finite literal/anchored alternations.
 
-    Rejects hex/unicode/octal escapes, extracts flattened AST literal views via `re._parser`,
-    and refuses the pattern whenever briefscan detects any sensitive hit on raw or AST views.
+    Closed AST allowlist: LITERAL, AT, SUBPATTERN (add_flags == 0 and del_flags == 0), and BRANCH.
+    Rejects non-strings, patterns > MAX_PROMOTED_REGEX_CHARS, hex/unicode/octal escapes,
+    inline flags, all quantifiers/repeats, character classes, wildcards, lookarounds, and backreferences.
     """
     if not isinstance(pattern, str):
         raise EvalLoopError(f"{label} must be a string")
@@ -756,10 +710,49 @@ def _scrub_dlp_regex(pattern: str, *, deny: Sequence[localdraft.DenyEntry], labe
         raise EvalLoopError(f"{label} regex must not contain hex, unicode, or octal escapes")
     try:
         re.compile(pattern)
-        parsed = re._parser.parse(pattern)  # type: ignore[attr-defined]  # stdlib private AST parser for DLP check
+        parsed = re._parser.parse(pattern)  # type: ignore[attr-defined]  # stdlib private AST parser for closed allowlist
     except re.error as exc:
         raise EvalLoopError(f"invalid {label} regex: {exc}") from None
 
+    if parsed.state.flags != int(re.UNICODE):
+        raise EvalLoopError(f"{label} regex uses disallowed inline flags")
+
+    parser_mod: Any = re._parser  # type: ignore[attr-defined]  # stdlib private module holding AST opcodes
+    lit_op = parser_mod.LITERAL
+    at_op = parser_mod.AT
+    subpattern_op = parser_mod.SUBPATTERN
+    branch_op = parser_mod.BRANCH
+
+    def _walk(nodes: Sequence[tuple[Any, Any]]) -> None:
+        for op, av in nodes:
+            if op in (lit_op, at_op):
+                continue
+            if op == subpattern_op:
+                if av[1] != 0 or av[2] != 0:
+                    raise EvalLoopError(f"{label} regex uses disallowed scoped inline flags")
+                _walk(av[3])
+                continue
+            if op == branch_op:
+                for branch in av[1]:
+                    _walk(branch)
+                continue
+            raise EvalLoopError(
+                f"{label} regex uses disallowed construct {op!s} "
+                "(only literals, anchors, plain groups, and alternations are allowed)"
+            )
+
+    _walk(parsed)
+    return parsed
+
+
+def _scrub_dlp_regex(pattern: str, *, deny: Sequence[localdraft.DenyEntry], label: str) -> str:
+    """Validate and DLP-scan a promoted regex fail-closed without mutating regex semantics.
+
+    Enforces `_validate_safe_regex`, expands the exact finite string set via `_extract_regex_literal_views`
+    (capped at MAX_PROMOTED_REGEX_AST_VIEWS), and refuses the pattern whenever `briefscan` detects any
+    sensitive hit on the raw pattern or any expanded string.
+    """
+    parsed = _validate_safe_regex(pattern, label)
     ast_views = _extract_regex_literal_views(parsed, label)
     seen: set[str] = set()
     for view in (pattern, *ast_views):
@@ -772,70 +765,6 @@ def _scrub_dlp_regex(pattern: str, *, deny: Sequence[localdraft.DenyEntry], labe
         if rows:
             raise EvalLoopError(f"DLP scrub refused {label}: sensitive content detected in regex")
     return pattern
-
-
-def _validate_safe_regex(pattern: str, label: str) -> None:
-    """Reject oversize, invalid, or catastrophic-backtracking regex patterns via closed AST allowlist."""
-    if len(pattern) > MAX_PROMOTED_REGEX_CHARS:
-        raise EvalLoopError(f"{label} regex exceeds length cap ({MAX_PROMOTED_REGEX_CHARS})")
-    try:
-        re.compile(pattern)
-        parsed = re._parser.parse(pattern)  # type: ignore[attr-defined]  # stdlib private AST parser for ReDoS check
-    except re.error as exc:
-        raise EvalLoopError(f"invalid {label} regex: {exc}") from None
-
-    parser_mod: Any = re._parser  # type: ignore[attr-defined]  # stdlib private module holding AST opcodes
-    repeat_ops = {parser_mod.MAX_REPEAT, parser_mod.MIN_REPEAT, parser_mod.POSSESSIVE_REPEAT}
-    max_repeat_sentinel = parser_mod.MAXREPEAT
-    branch_op = parser_mod.BRANCH
-    subpattern_op = parser_mod.SUBPATTERN
-    in_op = parser_mod.IN
-    safe_leaf_ops = {parser_mod.LITERAL, parser_mod.NOT_LITERAL, parser_mod.ANY, parser_mod.AT, parser_mod.CATEGORY}
-    safe_class_ops = {parser_mod.LITERAL, parser_mod.RANGE, parser_mod.CATEGORY, parser_mod.NEGATE}
-    repeat_count = 0
-
-    def _walk(nodes: Sequence[tuple[Any, Any]], in_repeat: bool) -> None:
-        nonlocal repeat_count
-        for op, av in nodes:
-            if op in safe_leaf_ops:
-                continue
-            if op == in_op:
-                for sub_op, _ in av:
-                    if sub_op not in safe_class_ops:
-                        raise EvalLoopError(f"{label} regex uses disallowed character-class construct (ReDoS guard)")
-                continue
-            if op in repeat_ops:
-                if in_repeat:
-                    raise EvalLoopError(f"{label} regex contains nested quantifiers (ReDoS risk)")
-                repeat_count += 1
-                if repeat_count > MAX_PROMOTED_REGEX_REPEATS:
-                    raise EvalLoopError(
-                        f"{label} regex exceeds repeat count cap ({MAX_PROMOTED_REGEX_REPEATS}) (ReDoS risk)"
-                    )
-                min_rep, max_rep, body = av
-                if min_rep > MAX_PROMOTED_REGEX_FINITE_BOUND or (
-                    max_rep != max_repeat_sentinel and max_rep > MAX_PROMOTED_REGEX_FINITE_BOUND
-                ):
-                    raise EvalLoopError(
-                        f"{label} regex exceeds finite repeat bound ({MAX_PROMOTED_REGEX_FINITE_BOUND}) (ReDoS risk)"
-                    )
-                _walk(body, True)
-                continue
-            if op == subpattern_op:
-                _walk(av[3], in_repeat)
-                continue
-            if op == branch_op:
-                if in_repeat:
-                    raise EvalLoopError(f"{label} regex contains alternation inside a quantifier (ReDoS risk)")
-                for branch in av[1]:
-                    _walk(branch, in_repeat)
-                continue
-            raise EvalLoopError(
-                f"{label} regex uses disallowed construct {op!s} "
-                "(lookarounds, atomic groups, and backreferences refused)"
-            )
-
-    _walk(parsed, False)
 
 
 def promote_failure_to_fixture(
@@ -876,7 +805,6 @@ def promote_failure_to_fixture(
     clean_required_format = required_format
     if required_format.startswith("regex:"):
         raw_pat = required_format[len("regex:") :]
-        _validate_safe_regex(raw_pat, "required_format")
         scrubbed_req_pat = _scrub_dlp_regex(raw_pat, deny=deny, label="required_format")
         clean_required_format = f"regex:{scrubbed_req_pat}"
 
@@ -897,7 +825,6 @@ def promote_failure_to_fixture(
 
     clean_forbidden: list[str] = []
     for idx, pat in enumerate(forbidden_seq, 1):
-        _validate_safe_regex(pat, f"forbidden[{idx}]")
         scrubbed_pat = _scrub_dlp_regex(pat, deny=deny, label=f"forbidden[{idx}]")
         clean_forbidden.append(scrubbed_pat)
 

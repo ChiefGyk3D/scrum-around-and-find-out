@@ -14,7 +14,7 @@ Portable sister-project parity: `ChiefGyk3D/Strategic-Herding-of-IT-Tasks#440`.
 
 1. `src/safo/eval_loop.py` (Gaps 16, 18, 20):
    - Step-level multi-turn trajectory scoring (`score_trajectory`, `evaluate_trajectories`): scores tool-call efficiency, retries, loops, approval ask timeouts, guard-deny ratio, wrong-file edits, and turns to green CI strictly in code.
-   - Failure-to-fixture promotion (`promote_failure_to_fixture`, `write_promoted_fixture`): runs every text field through DLP redaction and post-scan verification, failing closed on `Unredactable` hits.
+   - Failure-to-fixture promotion (`promote_failure_to_fixture`, `write_promoted_fixture`): runs every text field through DLP redaction and post-scan verification, failing closed on `Unredactable` hits. Promoted regex fields (`required_format` and `forbidden`) are restricted to quantifier-free, wildcard-free finite literal and anchored alternations (max 256 chars, max 64 expanded strings) and fail closed on any DLP hit.
    - Review queue with failure-taxonomy tags (`build_review_queue`, `record_review_verdict`, `verify_review_queue`, `run_interactive_review`): tags wrong outputs (`truncation`, `hallucination`, `wrong-tool`, `guard-fp`, `guard-fn`, `loop`, `timeout`, `other`) while preserving SHA-256 binding to `runs.jsonl` and each output.
    - 6-state capability resolver (`resolve_capability_policy`): enforces `degrade_to_deterministic`, `fail_closed`, or `prompt_owner` with zero silent cloud fallback for `private` or `sensitive` data.
 2. `src/safo/replay_gate.py` (Gap 17):

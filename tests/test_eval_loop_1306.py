@@ -512,7 +512,7 @@ def test_r1_1306_01_promote_cli_loads_configured_deny_list(tmp_path: Path, monke
 
 
 def test_r1_1306_02_promote_scrubs_required_format_and_fixture_id() -> None:
-    # Clean regex passes unchanged.
+    # Clean finite literal/anchored alternation passes unchanged.
     clean_doc = eval_loop.promote_failure_to_fixture(
         fixture_id="ci-log-digest/req-clean",
         task="ci-log-digest",
@@ -523,18 +523,16 @@ def test_r1_1306_02_promote_scrubs_required_format_and_fixture_id() -> None:
     )
     assert clean_doc["required_format"] == r"regex:^(feat|fix): "
 
-    # Sensitive regexes fail closed (never mutated into character class [REDACTED]),
-    # including bearer tokens, backslash-escaped IPs, bracket-class IPs, and hex/unicode escapes.
+    # Sensitive literal/grouped/alternation regexes fail closed in exact finite AST DLP scan
+    # (never mutated into character class [REDACTED]).
     for bad_regex in (
         "regex:Authorization: Bearer syntheticToken1234567890abcd",
         r"regex:host 192\.168\.1\.50",
         "regex:host 192[.]168[.]1[.]50",
-        "regex:192[.]168[.]1[.](?:50)",
-        "regex:(1)(9)(2)[.-.](1)(6)(8)[.](1)[.](?:50)",
-        r"regex:host 192\x2e168\x2e1\x2e50",
-        r"regex:host 192\u002e168\u002e1\u002e50",
+        r"regex:192\.168\.1\.(50|61)",
+        r"regex:(1)(9)(2)\.(1)(6)(8)\.(1)\.(?:50)",
     ):
-        with pytest.raises(eval_loop.EvalLoopError, match=r"DLP scrub refused|hex, unicode, or octal"):
+        with pytest.raises(eval_loop.EvalLoopError, match="DLP scrub refused required_format"):
             eval_loop.promote_failure_to_fixture(
                 fixture_id="ci-log-digest/req-bad",
                 task="ci-log-digest",
@@ -543,22 +541,44 @@ def test_r1_1306_02_promote_scrubs_required_format_and_fixture_id() -> None:
                 required_format=bad_regex,
             )
 
-    # 1306-R2-01: finite repeat expansion up to 64 catches repeat-encoded deny terms (a{8}, a{1,8}).
-    deny_a8 = (localdraft.DenyEntry("env:1", "aaaaaaaa"),)
-    for rep_pat in ("regex:a{8}", "regex:a{1,8}"):
-        with pytest.raises(eval_loop.EvalLoopError, match="DLP scrub refused required_format"):
+    # Exact finite branch DLP catches deny-list hits hidden across alternation branches.
+    deny_top = (localdraft.DenyEntry("env:1", "topaaaaend"),)
+    with pytest.raises(eval_loop.EvalLoopError, match="DLP scrub refused required_format"):
+        eval_loop.promote_failure_to_fixture(
+            fixture_id="ci-log-digest/req-branch-deny",
+            task="ci-log-digest",
+            raw_input="Step 1 failed cleanly",
+            facts=("Step 1",),
+            required_format="regex:TOP(aaaa|bbbb)END",
+            deny=deny_top,
+        )
+
+    # Escape smuggling, character classes, and repeat-encoded patterns fail closed at AST allowlist.
+    for refused_regex in (
+        r"regex:host 192\x2e168\x2e1\x2e50",
+        r"regex:host 192\u002e168\u002e1\u002e50",
+        "regex:host 192[.-_]168[.]1[.]50",
+        "regex:TOPa{1,8}END",
+        "regex:a{8}",
+    ):
+        with pytest.raises(eval_loop.EvalLoopError, match=r"disallowed construct|hex, unicode, or octal"):
             eval_loop.promote_failure_to_fixture(
-                fixture_id="ci-log-digest/req-rep-deny",
+                fixture_id="ci-log-digest/req-refused",
                 task="ci-log-digest",
                 raw_input="Step 1 failed cleanly",
                 facts=("Step 1",),
-                required_format=rep_pat,
-                deny=deny_a8,
+                required_format=refused_regex,
+                deny=deny_top,
             )
 
 
 def test_r1_1306_09_promote_rejects_redos_regex_patterns() -> None:
+    # Closed allowlist refuses all quantifiers (even unanchored single repeats like a+b or a{1,8}),
+    # wildcards, character classes, inline flags, lookarounds, atomic groups, backreferences,
+    # oversize patterns, and combinatorial branch explosions (> 64 expanded strings).
     for evil in (
+        "a+b",
+        "TOPa{1,8}END",
         "(a+)+$",
         "(a*)*b",
         "([a-z]+){2,5}",
@@ -566,14 +586,22 @@ def test_r1_1306_09_promote_rejects_redos_regex_patterns() -> None:
         "a+a+b",
         "a+a+a+a+a+a+$",
         "a{1,200}",
+        "foo.bar",
+        "[a-z]",
+        r"\d",
+        "(?i)foo",
+        "(?i:foo)",
+        "(?-i:foo)",
         r"(foo)\1",
         "(?=(a+)+$)a",
         "(?>(a+)+$)",
         r"(?=(foo)\1)",
+        "(aa|bb)(cc|dd)(ee|ff)(gg|hh)(ii|jj)(kk|ll)(mm|nn)",
         "a" * 300,
     ):
         with pytest.raises(
-            eval_loop.EvalLoopError, match=r"ReDoS|length cap|disallowed construct|escapes|repeat count|repeat bound"
+            eval_loop.EvalLoopError,
+            match=r"length cap|disallowed construct|disallowed.*inline flags|escapes|expansion cap",
         ):
             eval_loop.promote_failure_to_fixture(
                 fixture_id="ci-log-digest/redos",
@@ -583,7 +611,8 @@ def test_r1_1306_09_promote_rejects_redos_regex_patterns() -> None:
                 required_format=f"regex:{evil}",
             )
         with pytest.raises(
-            eval_loop.EvalLoopError, match=r"ReDoS|length cap|disallowed construct|escapes|repeat count|repeat bound"
+            eval_loop.EvalLoopError,
+            match=r"length cap|disallowed construct|disallowed.*inline flags|escapes|expansion cap",
         ):
             eval_loop.promote_failure_to_fixture(
                 fixture_id="ci-log-digest/redos-f",
@@ -592,6 +621,18 @@ def test_r1_1306_09_promote_rejects_redos_regex_patterns() -> None:
                 facts=("Step 1",),
                 forbidden=(evil,),
             )
+
+
+def test_r6_1306_r5_01_non_string_forbidden_raises_eval_loop_error() -> None:
+    # Non-string forbidden entry must raise typed EvalLoopError, never uncaught TypeError.
+    with pytest.raises(eval_loop.EvalLoopError, match="must be a string"):
+        eval_loop.promote_failure_to_fixture(
+            fixture_id="ci-log-digest/non-str-forbid",
+            task="ci-log-digest",
+            raw_input="Step 1 failed cleanly",
+            facts=("Step 1",),
+            forbidden=(7,),  # type: ignore[arg-type]  # adversarial non-string input test
+        )
 
 
 def test_r1_1306_03_replay_rejects_both_text_and_text_omitted() -> None:
