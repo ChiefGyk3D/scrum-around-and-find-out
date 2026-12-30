@@ -146,6 +146,9 @@ BASH_CONDITIONAL_ALLOWED = [
     '- Summary (`[[ "$CMD" =~ (^|[[:space:]])--flag(-a|-b)?(=|[[:space:]]|$) ]]`) verified.\n',
     "    `example-org` (approve the organization permissions), choosing\n",
     "Full git diff (`git diff -U1 origin/main...0123456789abcdef`):\nReview safo docs.\n",
+    # Round 2 Daybreak finding (#331): single-quoted literal `'$($A $B $C)'` is not expanded by bash
+    "A=foo\nB=bar\nC=baz\necho '$($A $B $C)'\nReview safo docs.\n",
+    "A=foo\nB=bar\nC=baz\n+x='$($A $B $C)'\nReview safo docs.\n",
 ]
 
 
@@ -249,6 +252,10 @@ ADVERSARIAL_DENIED = [
     'A=safo\nB=gemini\nC=ask\na["$($A${IFS}$B${IFS}$C)"]=1\n' + PUBLIC,
     'A=safo\nB=gemini\nC=ask\n[[ x == "$($A${IFS}$B${IFS}$C)" ]]\n' + PUBLIC,
     "A=safo\nB=gemini\nC=ask\n[[ -f <($A $B $C) && x == x ]]\n" + PUBLIC,
+    # Round 2 Daybreak finding (#331): mixed single + double quote and diff assignment keep blocking
+    "A=safo\nB=gemini\nC=ask\necho 'a'\"$($A $B $C)\"\n" + PUBLIC,
+    'A=safo\nB=gemini\nC=ask\n+x="$($A $B $C)"\n' + PUBLIC,
+    'A=safo\nB=gemini\nC=ask\necho "$("$A" "$B" "$C")"\n' + PUBLIC,
 ]
 
 

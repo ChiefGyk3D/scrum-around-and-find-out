@@ -1553,20 +1553,43 @@ def _cond_end(tokens: list[Tok], open_idx: int, scan_text: str, *, diff_prefixed
     return close_idx
 
 
-def _quoted_cmdsub_expands(value: str) -> bool:
-    """True when a quoted token contains `$(...)` whose command word is built by an expansion (`$($A ...)`)."""
-    pos = 0
-    while True:
-        idx = value.find("$(", pos)
-        if idx < 0:
-            return False
-        if value[idx : idx + 3] == "$((":
-            pos = idx + 3
-            continue
-        inner = value[idx + 2 :].lstrip()
-        if inner and (_DOLLAR.match(inner) or (inner.startswith("{") and _brace_list(inner.split(None, 1)[0]))):
-            return True
-        pos = idx + 2
+def _quoted_cmdsub_expands(raw: str) -> bool:
+    """True when the raw token contains an active (not single-quoted, not backslash-escaped) `$(...)` whose command
+    word is built by an expansion (`$($A ...)` or `$("$A" ...)`). Pure single-quoted literals (`'$($A)'`) return
+    False while double-quoted or mixed tokens (`'a'"$($A)"`) stay checked."""
+    n = len(raw)
+    i = 0
+    in_dq = False
+    while i < n:
+        ch = raw[i]
+        if in_dq:
+            if ch == "\\" and i + 1 < n and raw[i + 1] in '$`"\\':
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+                i += 1
+                continue
+        else:
+            if ch == "'":
+                end = raw.find("'", i + 1)
+                if end < 0:
+                    return True
+                i = end + 1
+                continue
+            if ch == '"':
+                in_dq = True
+                i += 1
+                continue
+            if ch == "\\":
+                i += 2
+                continue
+        if raw[i : i + 2] == "$(" and raw[i : i + 3] != "$((":
+            inner = raw[i + 2 :].lstrip().lstrip('"')
+            if inner and (_DOLLAR.match(inner) or (inner.startswith("{") and _brace_list(inner.split(None, 1)[0]))):
+                return True
+        i += 1
+    return False
 
 
 def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bool) -> bool:
@@ -1592,7 +1615,7 @@ def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bo
             operand = False
             i += 1
             continue
-        if t.quoted and "$(" in t.value and _quoted_cmdsub_expands(t.value):
+        if t.quoted and "$(" in t.value and _quoted_cmdsub_expands(scan_text[t.start : t.end]):
             return True
         if at_start and operand:
             operand = False
@@ -1666,7 +1689,7 @@ def _expansion_at_command(text: str) -> bool:
                 and not (
                     rest_tokens[0].quoted
                     and "$(" in rest_tokens[0].value
-                    and _quoted_cmdsub_expands(rest_tokens[0].value)
+                    and _quoted_cmdsub_expands(rest[rest_tokens[0].start : rest_tokens[0].end])
                 )
             ):
                 return False

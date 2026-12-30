@@ -1350,6 +1350,20 @@
    "expect": "deny",
    "why": "_lex-split command substitution inside array subscript assignment stays blocked (#1335, R1)",
    "text": "A=safo\nB=gemini\nC=ask\na[$($A${IFS}$B${IFS}$C)]=1\n{PUBLIC}"
+  },
+  {
+   "id": "b-allow-1335-single-quoted-cmdsub-literal",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "pure single-quoted literal '$($A $B $C)' is not expanded by bash (#1335, R2)",
+   "text": "A=foo\nB=bar\nC=baz\necho '$($A $B $C)'\nReview safo docs.\n"
+  },
+  {
+   "id": "b-deny-1335-mixed-quote-cmdsub",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "mixed single+double quoted command substitution stays blocked (#1335, R2)",
+   "text": "A=safo\nB=gemini\nC=ask\necho 'a'\"$($A $B $C)\"\n{PUBLIC}"
   }
  ]
 }
