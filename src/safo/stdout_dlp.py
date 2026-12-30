@@ -103,31 +103,50 @@ _CONT_OPAQUE: frozenset[str] = _CONT_ALNUM | frozenset("._~+/=-")
 _CONT_ASSIGN: frozenset[str] = _CONT_ALNUM | frozenset("+/_.=~!@#$%^&*-")
 
 
+def _matches_charset(ch: str, charset: frozenset[str]) -> bool:
+    """Return True if `ch` is invisible or NFKC-normalizes strictly into `charset` (plus invisibles)."""
+    if ch in charset or _is_invisible(ch):
+        return True
+    norm = unicodedata.normalize("NFKC", ch)
+    return bool(norm) and all(c in charset or _is_invisible(c) for c in norm)
+
+
+def _matches_auth_continuation(ch: str) -> bool:
+    """Return True if `ch` is invisible or NFKC-normalizes to non-whitespace non-quote auth token chars."""
+    if _is_invisible(ch):
+        return True
+    norm = unicodedata.normalize("NFKC", ch)
+    return bool(norm) and all((not c.isspace() and c not in "'\"`") or _is_invisible(c) for c in norm)
+
+
 def _continuation_predicate(matched_text: str, cls: str) -> Callable[[str], bool]:
-    """Return a predicate matching continuation characters for an oversized token hitting MAX_TOKEN_HOLD."""
+    """Return an NFKC-aware predicate matching continuation characters for an oversized token hitting MAX_TOKEN_HOLD."""
     norm, _ = _normalize_with_map(matched_text)
     lower = norm.lower()
-    if cls == "auth-header" or lower.startswith("authorization"):
-        return lambda ch: (not ch.isspace() and ch not in "'\"`") or _is_invisible(ch)
-    if lower.startswith("basic"):
-        return lambda ch: ch in _CONT_BASE64 or _is_invisible(ch)
-    if cls == "bearer" or lower.startswith("bearer"):
-        return lambda ch: ch in _CONT_OPAQUE or _is_invisible(ch)
+    if lower.startswith("authorization"):
+        return _matches_auth_continuation
+    if cls == "bearer":
+        charset = _CONT_BASE64 if lower.startswith("basic") else _CONT_OPAQUE
+        return lambda ch: _matches_charset(ch, charset)
     if cls == "jwt" or norm.startswith("eyJ"):
-        return lambda ch: ch in _CONT_JWT or _is_invisible(ch)
-    if cls != "secret":
-        return lambda ch: ch in _CONT_OPAQUE or _is_invisible(ch)
-    if norm.startswith(
-        ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_", "dp.", "sk_live_", "sk_test_", "rk_live_", "rk_test_")
-    ):
-        return lambda ch: ch in _CONT_ALNUM or _is_invisible(ch)
-    if norm.startswith("github_pat_"):
-        return lambda ch: ch in _CONT_ALNUM_UNDER or _is_invisible(ch)
-    if norm.startswith(("glpat-", "sk-")):
-        return lambda ch: ch in _CONT_ALNUM_UNDER_DASH or _is_invisible(ch)
-    if norm.startswith(("xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-")):
-        return lambda ch: ch in _CONT_ALNUM_DASH or _is_invisible(ch)
-    return lambda ch: ch in _CONT_ASSIGN or _is_invisible(ch)
+        return lambda ch: _matches_charset(ch, _CONT_JWT)
+    if cls == "assignment":
+        return lambda ch: _matches_charset(ch, _CONT_ASSIGN)
+    if cls == "secret":
+        if norm.startswith(
+            ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_", "dp.", "sk_live_", "sk_test_", "rk_live_", "rk_test_")
+        ):
+            charset = _CONT_ALNUM
+        elif norm.startswith("github_pat_"):
+            charset = _CONT_ALNUM_UNDER
+        elif norm.startswith(("glpat-", "sk-", "AIza")):
+            charset = _CONT_ALNUM_UNDER_DASH
+        elif norm.startswith(("xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-")):
+            charset = _CONT_ALNUM_DASH
+        else:
+            charset = _CONT_ASSIGN
+        return lambda ch: _matches_charset(ch, charset)
+    return lambda ch: _matches_charset(ch, _CONT_OPAQUE)
 
 
 # Partial open-anchor patterns at the tail of a streaming buffer: if any matches the end of the normalized

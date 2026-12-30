@@ -342,3 +342,25 @@ def test_oversized_token_past_max_token_hold_drains_suffix_without_echo() -> Non
         assert out_basic == "lead [REDACTED:bearer]. end\n"
         assert "YYYY" not in out_basic
         assert sum_basic.total == 1
+
+
+def test_oversized_assignment_punctuation_and_nfkc_continuation_drained_without_echo() -> None:
+    # 1. Oversized assignment value with '!' continuation past MAX_TOKEN_HOLD must drain completely.
+    long_assign = "token=" + ("Ab9+/xY7" * 160) + "!K9mP"
+    payload_assign = f"lead {long_assign} tail\n"
+
+    # 2. Oversized Bearer token with full-width NFKC tail (U+FF26 + 'GHIJ') past MAX_TOKEN_HOLD must drain completely.
+    fullwidth_f = chr(0xFF26)
+    long_nfkc_bearer = "Bearer " + ("A" * 1200) + fullwidth_f + "GHIJ"
+    payload_nfkc = f"lead {long_nfkc_bearer} tail\n"
+
+    for chunk_size in (17, 64, 256):
+        out_assign, sum_assign = _stream_in_chunks(payload_assign, chunk_size, overlap_chars=64)
+        assert out_assign == "lead token=[REDACTED:assignment] tail\n"
+        assert "!K9mP" not in out_assign and "Ab9+/xY7" not in out_assign
+        assert sum_assign.total == 1
+
+        out_nfkc, sum_nfkc = _stream_in_chunks(payload_nfkc, chunk_size, overlap_chars=64)
+        assert out_nfkc == "lead [REDACTED:bearer] tail\n"
+        assert fullwidth_f not in out_nfkc and "GHIJ" not in out_nfkc
+        assert sum_nfkc.total == 1
