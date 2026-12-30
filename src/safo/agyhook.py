@@ -1453,7 +1453,8 @@ def main(
             db_folder = denialbreaker.state_folder(proc_env)
             sid = translated.get("session_id") if isinstance(translated, dict) else None
             if db_folder is not None and isinstance(sid, str) and sid:
-                _run_bounded_db(lambda: denialbreaker.reset(db_folder, sid), _db_budget(deadline))
+                reset_folder, reset_sid = db_folder, sid
+                _run_bounded_db(lambda: denialbreaker.reset(reset_folder, reset_sid), _db_budget(deadline))
             emit_json(out_stream, {})
             return 0
         pool_guard = event == "pre-tool" and Path(options.guard_argv[0]).name == "safo-pool-guard"
