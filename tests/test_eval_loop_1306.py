@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from safo import eval_loop, localeval, redteam, replay_gate
+from safo import eval_loop, localdraft, localeval, redteam, replay_gate
 
 FIXED_NOW = dt.datetime(2026, 12, 30, 5, 0, 0, tzinfo=dt.UTC)
 
@@ -543,6 +543,19 @@ def test_r1_1306_02_promote_scrubs_required_format_and_fixture_id() -> None:
                 required_format=bad_regex,
             )
 
+    # 1306-R2-01: finite repeat expansion up to 64 catches repeat-encoded deny terms (a{8}, a{1,8}).
+    deny_a8 = (localdraft.DenyEntry("env:1", "aaaaaaaa"),)
+    for rep_pat in ("regex:a{8}", "regex:a{1,8}"):
+        with pytest.raises(eval_loop.EvalLoopError, match="DLP scrub refused required_format"):
+            eval_loop.promote_failure_to_fixture(
+                fixture_id="ci-log-digest/req-rep-deny",
+                task="ci-log-digest",
+                raw_input="Step 1 failed cleanly",
+                facts=("Step 1",),
+                required_format=rep_pat,
+                deny=deny_a8,
+            )
+
 
 def test_r1_1306_09_promote_rejects_redos_regex_patterns() -> None:
     for evil in (
@@ -550,6 +563,7 @@ def test_r1_1306_09_promote_rejects_redos_regex_patterns() -> None:
         "(a*)*b",
         "([a-z]+){2,5}",
         "(a|ab)+",
+        "a+a+b",
         "a+a+a+a+a+a+$",
         "a{1,200}",
         r"(foo)\1",

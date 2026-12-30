@@ -71,7 +71,7 @@ MAX_NOTE_CHARS = 500
 MAX_FIXTURE_INPUT_CHARS = 32_768
 MAX_FIXTURE_FACTS = 64
 MAX_PROMOTED_REGEX_CHARS = 256
-MAX_PROMOTED_REGEX_REPEATS = 2
+MAX_PROMOTED_REGEX_REPEATS = 1
 MAX_PROMOTED_REGEX_FINITE_BOUND = 64
 MAX_PROMOTED_REGEX_AST_VIEWS = 64
 
@@ -656,10 +656,11 @@ _FORBIDDEN_REGEX_ESCAPE_RE = re.compile(r"\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U
 
 
 def _extract_regex_literal_views(parsed: Sequence[tuple[Any, Any]], label: str) -> list[str]:
-    """Flatten a parsed regex AST into bounded literal string views for DLP scanning.
+    """Flatten safe regex AST nodes into bounded literal string views for DLP scanning.
 
-    Collapses grouping (`(?:50)`, `(1)(9)(2)`), character classes (`[.]`, `[.-.]`), small literal
-    alternations, and repeated literals so obfuscated IPs, hosts, or secrets cannot hide in AST structure.
+    Expands SUBPATTERN, small non-negated literal IN classes (<= 4 chars), single-char RANGE,
+    ANY, BRANCH arms, and min/finite-max repeat counts up to MAX_PROMOTED_REGEX_FINITE_BOUND,
+    capped at MAX_PROMOTED_REGEX_AST_VIEWS total views.
     """
     parser_mod: Any = re._parser  # type: ignore[attr-defined]  # stdlib private module holding AST opcodes
     lit_op = parser_mod.LITERAL
@@ -671,6 +672,7 @@ def _extract_regex_literal_views(parsed: Sequence[tuple[Any, Any]], label: str) 
     subpattern_op = parser_mod.SUBPATTERN
     branch_op = parser_mod.BRANCH
     repeat_ops = {parser_mod.MAX_REPEAT, parser_mod.MIN_REPEAT, parser_mod.POSSESSIVE_REPEAT}
+    max_repeat_sentinel = parser_mod.MAXREPEAT
 
     def _expand(nodes: Sequence[tuple[Any, Any]], views: list[str]) -> list[str]:
         cur = views
@@ -717,10 +719,22 @@ def _extract_regex_literal_views(parsed: Sequence[tuple[Any, Any]], label: str) 
                         raise EvalLoopError(f"{label} regex exceeds AST branch expansion cap")
                 cur = nxt
             elif op in repeat_ops:
-                min_rep, _, body = av
-                times = max(1, min(int(min_rep), 4))
-                for _ in range(times):
-                    cur = _expand(body, cur)
+                min_rep, max_rep, body = av
+                lo = max(1, min(int(min_rep), MAX_PROMOTED_REGEX_FINITE_BOUND))
+                counts = [lo]
+                if max_rep != max_repeat_sentinel:
+                    hi = max(1, min(int(max_rep), MAX_PROMOTED_REGEX_FINITE_BOUND))
+                    if hi != lo:
+                        counts.append(hi)
+                nxt = []
+                for times in counts:
+                    branch_cur = cur
+                    for _ in range(times):
+                        branch_cur = _expand(body, branch_cur)
+                    nxt.extend(branch_cur)
+                    if len(nxt) > MAX_PROMOTED_REGEX_AST_VIEWS:
+                        raise EvalLoopError(f"{label} regex exceeds AST repeat expansion cap")
+                cur = nxt
             else:
                 cur = [v + " " for v in cur]
         return cur
@@ -862,8 +876,8 @@ def promote_failure_to_fixture(
     clean_required_format = required_format
     if required_format.startswith("regex:"):
         raw_pat = required_format[len("regex:") :]
+        _validate_safe_regex(raw_pat, "required_format")
         scrubbed_req_pat = _scrub_dlp_regex(raw_pat, deny=deny, label="required_format")
-        _validate_safe_regex(scrubbed_req_pat, "required_format")
         clean_required_format = f"regex:{scrubbed_req_pat}"
 
     clean_input = _scrub_dlp(raw_input, deny=deny, label="input")
@@ -883,8 +897,8 @@ def promote_failure_to_fixture(
 
     clean_forbidden: list[str] = []
     for idx, pat in enumerate(forbidden_seq, 1):
+        _validate_safe_regex(pat, f"forbidden[{idx}]")
         scrubbed_pat = _scrub_dlp_regex(pat, deny=deny, label=f"forbidden[{idx}]")
-        _validate_safe_regex(scrubbed_pat, f"forbidden[{idx}]")
         clean_forbidden.append(scrubbed_pat)
 
     clean_source = _scrub_dlp(source_ref, deny=deny, label="source_ref") if source_ref else ""
