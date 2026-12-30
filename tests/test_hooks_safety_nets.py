@@ -256,12 +256,37 @@ def test_agyhook_denialbreaker_multi_guard_enforce_soak_tamper_and_user_prompt_r
         assert res_enforce["decision"] == "deny"
         assert "Denial circuit breaker" in res_enforce["reason"]
 
-        # UserPromptSubmit event resets the session breaker cleanly.
+        # Antigravity hooks.json does not support UserPromptSubmit; unwired --event user-prompt is removed
+        # and fails closed without clearing the tripped breaker (O1-1 + X1-2).
         prompt_payload = json.dumps(
             {"conversationId": sid, "rootConversationId": sid, "hookEventName": "UserPromptSubmit"}
         )
-        res_reset = invoke(["--event", "user-prompt", "--", str(reset_stub), "hooks", "breaker-reset"], prompt_payload)
-        assert res_reset == {}
+        res_removed = invoke(
+            ["--event", "user-prompt", "--", str(reset_stub), "hooks", "breaker-reset"], prompt_payload
+        )
+        assert res_removed["decision"] == "deny"
+        assert "invalid hook arguments" in res_removed["reason"]
+        # Session remains tripped in enforce mode after the rejected --event user-prompt attempt.
+        res_still_tripped = invoke(
+            ["--event", "pre-tool", "--silent-allow", "--", str(allow_stub)],
+            payload,
+            {"SAFO_DENIAL_BREAKER": "enforce"},
+        )
+        assert res_still_tripped["decision"] == "deny"
+
+        # Human interactive TTY `safo hooks breaker-reset --session` resets the session cleanly.
+        class _TtyStream(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        out_reset = io.StringIO()
+        reset_code = cli.main(
+            ["hooks", "breaker-reset", "--session", sid],
+            out=out_reset,
+            env={"HOME": str(home), "XDG_STATE_HOME": str(home / ".local/state"), "PATH": ""},
+            stdin=_TtyStream(),
+        )
+        assert reset_code == 0 and "denial breaker reset: ok" in out_reset.getvalue()
         res_after = invoke(
             ["--event", "pre-tool", "--silent-allow", "--", str(allow_stub)],
             payload,
@@ -1065,3 +1090,74 @@ def test_enforce_fails_closed_for_new_session_at_max_tripped_capacity(
     v_report = denialbreaker.check(folder, "t3-new", report, now=1000.0)
     assert v_report.tripped is False and v_report.refuse is False
     assert denialbreaker.check(folder, "t1", enforce, now=1000.0).refuse is True
+
+
+def test_hooks_status_json_parity_for_denial_breaker_and_approval_broker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    agents = agents_file(tmp_path / "agents.yaml")
+    agents_broker = tmp_path / "agents-broker.yaml"
+    agents_broker.write_text(agents.read_text().replace("hooks:\n", "hooks:\n  approval_method: broker\n"))
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(safo_hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(safo_hooks, "APPROVAL_BROKER_SOCKET", tmp_path / "missing.sock")
+
+    # Broker configured: both text and --json report approval_broker and denial_breaker with identical fields.
+    code_txt, out_txt, _ = hooks(
+        "status", "--agents", str(agents_broker), home=home, env={"SAFO_DENIAL_BREAKER": "enforce"}
+    )
+    assert code_txt == 0
+    assert "approval broker: PARTIAL GATE (socket=absent)" in out_txt
+    assert "denial breaker: mode=enforce streak=3 window=10/50" in out_txt
+
+    code_js, out_js, _ = hooks(
+        "status", "--agents", str(agents_broker), "--json", home=home, env={"SAFO_DENIAL_BREAKER": "enforce"}
+    )
+    assert code_js == 0
+    data = json.loads(out_js)
+    assert data["approval"]["method"] == "broker"
+    assert data["approval_broker"] == {"partial_gate": True, "socket_present": False}
+    assert data["denial_breaker"] == {"mode": "enforce", "streak": 3, "window_denials": 10, "window": 50}
+
+    # Broker policy floor forces downgrade=True and includes approval_broker in --json even when agents.yaml is token.
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("broker", frozenset()))
+    code_floor, out_floor, _ = hooks("status", "--agents", str(agents), "--json", home=home)
+    assert code_floor == 0
+    floor_data = json.loads(out_floor)
+    assert floor_data["approval"]["method"] == "broker"
+    assert floor_data["approval"]["downgrade"] is True
+    assert floor_data["approval_broker"] == {"partial_gate": True, "socket_present": False}
+    assert floor_data["denial_breaker"] == {"mode": "report", "streak": 3, "window_denials": 10, "window": 50}
+
+    # Non-broker configuration omits approval_broker while still reporting denial_breaker in --json.
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
+    code_tok, out_tok, _ = hooks("status", "--agents", str(agents), "--json", home=home)
+    assert code_tok == 0
+    tok_data = json.loads(out_tok)
+    assert "approval_broker" not in tok_data
+    assert tok_data["denial_breaker"] == {"mode": "report", "streak": 3, "window_denials": 10, "window": 50}
+
+
+def test_breaker_reset_refuses_concat_pty_and_agyhook_user_prompt_while_allowing_benign() -> None:
+    # X1-1 + X1-2: string concatenation, join-split, pty.spawn, and legacy agy-hook user-prompt are all refused.
+    for cmd in (
+        'python3 -c \'import pty; pty.spawn(["safo","hooks","breaker-"+"re"+"set","--session","SID"])\'',
+        'python3 -c \'import subprocess; subprocess.run(["safo","hooks","breaker-"+"re"+"set","--session","SID"])\'',
+        'python3 -c \'import subprocess; subprocess.run(["safo","hooks","".join(["break","er-","re","set"])])\'',
+        'python3 -c \'import pty; pty.spawn(["safo", "hooks", "status"])\'',
+        "safo-agy-hook --event user-prompt -- safo hooks breaker-reset",
+        "script -q /dev/null -c 'safo hooks breaker-reset --session s'",
+    ):
+        with pytest.raises(guard_mode.GeminiEventDeny):
+            guard_mode.refuse_breaker_reset({"tool_name": "Bash", "tool_input": {"command": cmd}})
+
+    # Benign commands remain allowed (zero false positives).
+    for safe_cmd in (
+        "safo hooks status",
+        "safo hooks status --json",
+        "pytest tests/test_denialbreaker.py",
+        "git diff src/safo/denialbreaker.py",
+    ):
+        guard_mode.refuse_breaker_reset({"tool_name": "Bash", "tool_input": {"command": safe_cmd}})

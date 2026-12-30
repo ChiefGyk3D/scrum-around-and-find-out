@@ -1798,8 +1798,10 @@ def apply_exemptions(
 
 
 _SHELL_PARAM_PLAIN = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
-_SHELL_QUOTES = str.maketrans("", "", "'\"\\")
-_BREAKER_RESET_CONTEXT = ("hooks", "safo", "python", "cli", "denialbreaker")
+_SHELL_QUOTES = str.maketrans("", "", "'\"\\+")
+_SHELL_SPLIT_PUNCT = str.maketrans("", "", ", \t")
+_BREAKER_RESET_CONTEXT = ("hooks", "safo", "python", "cli", "denialbreaker", "agy-hook", "agyhook")
+_PTY_TOKENS = ("pty.", "import pty", "from pty", "openpty", "script -")
 
 
 def _strip_brace_expansions(command: str) -> str:
@@ -1902,23 +1904,48 @@ def _strip_brace_expansions(command: str) -> str:
 
 
 def _normalize_shell_for_breaker_reset(command: str) -> str:
-    """Linear O(n) de-obfuscation removing quotes, backslashes, and nested parameter expansions."""
+    """Linear O(n) de-obfuscation removing quotes, backslashes, concatenation `+`, and nested parameter expansions."""
     text = _strip_brace_expansions(command)
     text = _SHELL_PARAM_PLAIN.sub("", text)
     return text.translate(_SHELL_QUOTES).lower()
 
 
 def refuse_breaker_reset(payload: Mapping[str, Any]) -> None:
-    """Refuse agent Bash calls attempting to reset the denial circuit breaker (strictly O(n))."""
+    """Refuse agent Bash calls attempting to reset the denial circuit breaker (strictly O(n)).
+
+    Trust boundary (docs/design/denial-circuit-breaker.md): denialbreaker is a same-user brake against confused or
+    retry-looping agents, not an OS privilege boundary against a hostile same-user process; root-owned approvalbroker
+    provides the OS privilege boundary. This check blocks direct, string-concatenated, PTY-wrapped, and legacy
+    `safo-agy-hook --event user-prompt` reset attempts from agent Bash calls.
+    """
     if payload.get("tool_name") != BASH_TOOL:
         return
     tool_input = payload.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if not isinstance(command, str) or not command:
         return
-    for view in (command.lower(), _normalize_shell_for_breaker_reset(command)):
-        if any(tok in view for tok in _BREAKER_RESET_CONTEXT) and (
-            "breaker-reset" in view or ("breaker" in view and "reset" in view)
+    raw_lower = command.lower()
+    norm = _normalize_shell_for_breaker_reset(command)
+    compact = norm.translate(_SHELL_SPLIT_PUNCT)
+    for view in (raw_lower, norm):
+        has_context = any(tok in view for tok in _BREAKER_RESET_CONTEXT)
+        if has_context and (
+            "breaker-reset" in view
+            or ("breaker" in view and "reset" in view)
+            or "breaker-reset" in compact
+            or "breakerreset" in compact
+        ):
+            raise GeminiEventDeny(
+                BREAKER_RESET_DENIAL,
+                "rule denial-breaker: agents cannot reset the denial circuit breaker; wait for a human message",
+            )
+        if ("safo-agy-hook" in view or "agyhook" in view) and "user-prompt" in view:
+            raise GeminiEventDeny(
+                BREAKER_RESET_DENIAL,
+                "rule denial-breaker: agents cannot reset the denial circuit breaker; wait for a human message",
+            )
+        if any(tok in view for tok in _PTY_TOKENS) and (
+            "breaker" in view or "denialbreaker" in view or ("safo" in view and "hooks" in view)
         ):
             raise GeminiEventDeny(
                 BREAKER_RESET_DENIAL,
@@ -3058,6 +3085,7 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
         )
         if as_json:
             approval_info: dict[str, Any]
+            approval_broker_info: dict[str, Any] | None = None
             try:
                 doc = load_agents_for(ctx, args)
                 count = dispatch_hooks.enrolled_key_count()
@@ -3072,14 +3100,30 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
                     "keys": count,
                     "downgrade": downgrade,
                 }
+                if method == "broker" or floor == "broker":
+                    present = approvalbroker_client.socket_available(
+                        dispatch_hooks.APPROVAL_BROKER_SOCKET, expected_uid=0
+                    )
+                    approval_broker_info = {
+                        "partial_gate": True,
+                        "socket_present": present,
+                    }
             except (OSError, ValueError, ConfigError):
                 approval_info = {"method": "unknown", "floor": "unknown", "keys": None, "downgrade": False}
+            db_cfg = denialbreaker.parse_config(ctx.env)
+            denial_breaker_info: dict[str, Any] = {
+                "mode": db_cfg.mode,
+                "streak": db_cfg.streak,
+                "window_denials": db_cfg.window_denials,
+                "window": db_cfg.window,
+            }
             backends = list(configured_runner_backends(ctx.env))
             r_state, r_details = probe_runner_detail(ctx.env)
             last_job = latest_runner_job(ctx.env)
             payload: dict[str, Any] = {
                 **window_summary,
                 "approval": approval_info,
+                "denial_breaker": denial_breaker_info,
                 "runner": {
                     "backends": backends,
                     "probe": r_state,
@@ -3087,6 +3131,8 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
                     "last_job": last_job or None,
                 },
             }
+            if approval_broker_info is not None:
+                payload["approval_broker"] = approval_broker_info
             ctx.say(trace.format_json_payload("safo hooks status", payload, now=ctx.now, ok=True))
             return EXIT_OK
         for line in trace.render_hooks_window_lines(window_summary):
@@ -3170,8 +3216,9 @@ def run_capture_wipe(ctx: LocalContext, args: argparse.Namespace) -> int:
 def run_breaker_reset(ctx: LocalContext, args: argparse.Namespace) -> int:
     """Reset the denial circuit breaker for one session (interactive human terminal `--session` only).
 
-    Piped stdin reset is intentionally unsupported so a non-TTY agent Bash tool cannot forge a reset event; Antigravity
-    resets sessions in-process via `safo-agy-hook --event user-prompt`.
+    Piped stdin reset is intentionally unsupported so a non-TTY agent Bash tool cannot forge a reset event. Trust
+    boundary (docs/design/denial-circuit-breaker.md): denialbreaker is a same-user brake against confused or
+    retry-looping agents; root-owned approvalbroker provides the OS privilege boundary.
     """
     folder = denialbreaker.state_folder(ctx.env)
     if folder is None:
