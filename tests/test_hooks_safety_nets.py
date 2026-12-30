@@ -7,6 +7,7 @@ import io
 import json
 import os
 import sys
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -684,3 +685,127 @@ def test_r2_pre_emit_record_retries_on_diag_and_suppresses_after_on_timeout(
         assert timeout_calls == ["deny"]
     finally:
         release.set()
+
+
+def test_r3_nested_brace_expansion_and_unclosed_breaker_reset_denied_linear_time() -> None:
+    import time
+
+    # Nested parameter expansions and split tokens are all denied (R3-01).
+    for cmd in (
+        "safo hooks breaker${x:-${y}}-reset --session s",
+        "safo hooks br${a:-${b}}eaker-reset",
+        r"safo hooks breaker${x:-a\}b}-reset",
+        "echo '${unclosed' ; sa'f'o hooks break'e'r-reset",
+        "safo hooks --breaker reset",
+    ):
+        with pytest.raises(guard_mode.GeminiEventDeny):
+            guard_mode.refuse_breaker_reset({"tool_name": "Bash", "tool_input": {"command": cmd}})
+
+    # Benign command without reset stays allowed, and huge nested braces remain strictly O(n).
+    guard_mode.refuse_breaker_reset({"tool_name": "Bash", "tool_input": {"command": "safo hooks status"}})
+    huge_nested = "safo " + ("${a:" * 5_000) + ("}" * 5_000) + " hooks status"
+    started = time.monotonic()
+    guard_mode.refuse_breaker_reset({"tool_name": "Bash", "tool_input": {"command": huge_nested}})
+    assert time.monotonic() - started < 0.2
+
+
+def test_r3_agyhook_reserves_record_budget_and_fails_closed_on_record_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    sid = "66666666-6666-4666-8666-666666666666"
+    bash_payload = json.dumps(
+        {
+            "conversationId": sid,
+            "rootConversationId": sid,
+            "cwd": "/workspace/demo",
+            "hookEventName": "PreToolUse",
+            "modelName": "gemini-4-hydrogen-low",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /tmp/demo"}},
+        }
+    )
+    env = {"HOME": str(home), "XDG_STATE_HOME": str(home / ".local/state"), "SAFO_DENIAL_BREAKER": "enforce"}
+    guard_path = tmp_path / "rm-guard"
+    guard_path.write_text("#!/bin/sh\nexit 0\n")
+    guard_path.chmod(0o700)
+    monkeypatch.setattr(agyhook, "_validate_guard_argv", lambda event, argv, e: (str(guard_path),))
+
+    seen_timeouts: list[float] = []
+
+    def fake_run_guard(argv: tuple[str, ...], stdin_bytes: bytes, timeout: float, env: Mapping[str, str]) -> Any:
+        seen_timeouts.append(timeout)
+        return agyhook.GuardResult(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": "blocked by rm-guard",
+                    }
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(agyhook, "run_guard", fake_run_guard)
+
+    # Case 1 (R3-02): run_guard timeout reserves post-guard budget AND non-empty record diag fails closed.
+    monkeypatch.setattr(denialbreaker, "record", lambda *a, **kw: "state-unavailable")
+    out1 = io.StringIO()
+    rc1 = agyhook.main(
+        ["--event", "pre-tool", "--timeout", "10", "--silent-allow", "--", "rm-guard"],
+        stdin=io.StringIO(bash_payload),
+        stdout=out1,
+        stderr=io.StringIO(),
+        env=env,
+    )
+    assert rc1 == 0
+    assert seen_timeouts and seen_timeouts[0] <= 10.0 - min(denialbreaker.LOCK_SECONDS, 1.0)
+    parsed1 = json.loads(out1.getvalue())
+    assert parsed1["decision"] == "deny"
+    assert "state-unavailable" in parsed1["reason"]
+
+    # Next call MUST be refused fail-closed by the breaker (zero silent bypass after record failure).
+    out_next = io.StringIO()
+    rc_next = agyhook.main(
+        ["--event", "pre-tool", "--timeout", "10", "--silent-allow", "--", "rm-guard"],
+        stdin=io.StringIO(bash_payload),
+        stdout=out_next,
+        stderr=io.StringIO(),
+        env=env,
+    )
+    assert rc_next == 0
+    parsed_next = json.loads(out_next.getvalue())
+    assert parsed_next["decision"] == "deny"
+    assert "Denial circuit breaker" in parsed_next["reason"]
+    assert len(seen_timeouts) == 1  # refused before reaching run_guard
+
+    # Case 2 (R3-02): timed-out record() in enforce mode also surfaces record-timeout and trips fail-closed.
+    sid2 = "77777777-7777-4777-8777-777777777777"
+    bash_payload2 = bash_payload.replace(sid, sid2)
+    gate_ev = threading.Event()
+    monkeypatch.setattr(denialbreaker, "LOCK_SECONDS", 0.05)
+    monkeypatch.setattr(denialbreaker, "record", lambda *a, **kw: (gate_ev.wait(2.0), "")[1])
+    out2 = io.StringIO()
+    try:
+        rc2 = agyhook.main(
+            ["--event", "pre-tool", "--timeout", "10", "--silent-allow", "--", "rm-guard"],
+            stdin=io.StringIO(bash_payload2),
+            stdout=out2,
+            stderr=io.StringIO(),
+            env=env,
+        )
+        assert rc2 == 0
+        parsed2 = json.loads(out2.getvalue())
+        assert parsed2["decision"] == "deny"
+        assert "record-timeout" in parsed2["reason"]
+    finally:
+        gate_ev.set()
+
+    db_folder = denialbreaker.state_folder(env)
+    assert db_folder is not None
+    assert denialbreaker.check(db_folder, sid2, denialbreaker.Config(mode="enforce"), now=1000.0).refuse is True

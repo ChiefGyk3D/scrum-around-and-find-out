@@ -1764,14 +1764,55 @@ def apply_exemptions(
         )
 
 
-_SHELL_PARAM_BRACE = re.compile(r"\$\{[^{}]*\}")
 _SHELL_PARAM_PLAIN = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
 _SHELL_QUOTES = str.maketrans("", "", "'\"\\")
+_BREAKER_RESET_CONTEXT = ("hooks", "safo", "python", "cli", "denialbreaker")
+
+
+def _strip_brace_expansions(command: str) -> str:
+    """Single-pass O(n) stripper for arbitrarily nested balanced `${...}` expansions.
+
+    Unmatched `${` tokens keep their trailing text intact so an attacker cannot hide a reset command after an unclosed
+    expansion.
+    """
+    out: list[str] = []
+    opens: list[tuple[bool, int]] = []
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and opens and i + 1 < n:
+            out.append(ch)
+            out.append(command[i + 1])
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and command[i + 1] == "{":
+            opens.append((True, len(out)))
+            out.append("$")
+            out.append("{")
+            i += 2
+            continue
+        if ch == "{" and opens:
+            opens.append((False, len(out)))
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "}" and opens:
+            is_param, pos = opens.pop()
+            if is_param:
+                del out[pos:]
+            else:
+                out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _normalize_shell_for_breaker_reset(command: str) -> str:
-    """Linear O(n) de-obfuscation removing quotes, backslashes, and parameter expansions."""
-    text = _SHELL_PARAM_BRACE.sub("", command)
+    """Linear O(n) de-obfuscation removing quotes, backslashes, and nested parameter expansions."""
+    text = _strip_brace_expansions(command)
     text = _SHELL_PARAM_PLAIN.sub("", text)
     return text.translate(_SHELL_QUOTES).lower()
 
@@ -1785,10 +1826,8 @@ def refuse_breaker_reset(payload: Mapping[str, Any]) -> None:
     if not isinstance(command, str) or not command:
         return
     for view in (command.lower(), _normalize_shell_for_breaker_reset(command)):
-        if (
-            ("breaker-reset" in view and ("hooks" in view or "safo" in view or "python" in view or "cli" in view))
-            or ("breaker_reset" in view and ("hooks" in view or "safo" in view or "python" in view))
-            or ("denialbreaker" in view and "reset" in view)
+        if any(tok in view for tok in _BREAKER_RESET_CONTEXT) and (
+            "breaker-reset" in view or ("breaker" in view and "reset" in view)
         ):
             raise GeminiEventDeny(
                 BREAKER_RESET_DENIAL,

@@ -315,6 +315,28 @@ def record(folder: Path, session: str, decision: str, cfg: Config, now: float, o
     return ""
 
 
+def trip_fail_closed(folder: Path, session: str) -> bool:
+    """Atomically mark a session tripped without waiting on a contended lock (fail-closed fallback in enforce mode).
+
+    Returns True when the session is confirmed tripped or already fails closed (e.g. symlinked state); False on I/O
+    failure. Never raises.
+    """
+    if not _session_ok(session):
+        return False
+    path = _path(folder, session)
+    try:
+        if path.is_symlink():
+            return True  # already fails closed as state-corrupt
+        if not path.exists() and _tripped_count(folder) >= MAX_TRIPPED:
+            return False  # preserve MAX_TRIPPED disk cap
+        state = _fresh()
+        state["tripped"] = True
+        _save(path, state)
+    except (OSError, ValueError, PermissionError):
+        return False
+    return True
+
+
 def check(folder: Path, session: str, cfg: Config, now: float) -> Verdict:
     """Whether the next tool call is refused. Never raises."""
     if not _session_ok(session):
@@ -412,4 +434,5 @@ __all__ = [
     "replay",
     "reset",
     "state_folder",
+    "trip_fail_closed",
 ]

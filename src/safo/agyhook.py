@@ -1568,8 +1568,9 @@ def main(
             guard_env: dict[str, str] = dict(proc_env)
             # Pass client identity only on verified guard command lines, never in the environment or JSON.
             guard_env.pop(HOST_CLIENT_ENV, None)
+            requested_name = Path(options.guard_argv[0]).name
+            guard_timeout = remaining
             if event == "pre-tool":
-                requested_name = Path(options.guard_argv[0]).name
                 if (
                     pool_guard
                     or (needs_host_client(payload) and requested_name in ("safo-guard", "agent-dispatch-guard"))
@@ -1577,11 +1578,14 @@ def main(
                     guard_argv = (*guard_argv, "--host-client", "antigravity-cli")
                 clamped_timeout = min(MAX_GUARD_TIMEOUT_ENV, max(MIN_GUARD_TIMEOUT_ENV, int(options.timeout)))
                 guard_env[GUARD_TIMEOUT_ENV] = str(clamped_timeout)
-            result = run_guard(guard_argv, guard_stdin, remaining, env=guard_env)
+                if db_cfg is not None and requested_name != "safo-guard":
+                    # Reserve post-guard budget so denialbreaker.record has time even when run_guard nears deadline.
+                    reserve = min(denialbreaker.LOCK_SECONDS, 1.0, max(0.0, remaining * 0.5))
+                    guard_timeout = max(0.0, remaining - reserve)
+            result = run_guard(guard_argv, guard_stdin, guard_timeout, env=guard_env)
 
             if event == "pre-tool":
                 response = translate_pre_tool_result(result, silent_allow=options.silent_allow)
-                requested_name = Path(options.guard_argv[0]).name
                 if (
                     db_folder is not None
                     and db_cfg is not None
@@ -1592,12 +1596,27 @@ def main(
                     if response.get("decision") == "deny" and not str(response.get("reason", "")).startswith(
                         "safo-agy-hook fail-closed:"
                     ):
-                        _run_bounded_db(
+                        rec_done, rec_diag = _run_bounded_db(
                             lambda: denialbreaker.record(
                                 rec_folder, rec_session, "deny", rec_cfg, now=time.time(), own=False
                             ),
                             _db_budget(deadline),
                         )
+                        if rec_cfg.mode == "enforce" and (not rec_done or rec_diag != ""):
+                            fail_diag = rec_diag if rec_done and rec_diag else "record-timeout"
+                            if fail_diag not in ("state-corrupt", "session-invalid"):
+                                _run_bounded_db(
+                                    lambda: denialbreaker.trip_fail_closed(rec_folder, rec_session),
+                                    min(denialbreaker.LOCK_SECONDS, 0.25),
+                                )
+                            existing_reason = str(response.get("reason", "")).strip()
+                            note = (
+                                f"Denial circuit breaker: failed to persist denial in enforce mode ({fail_diag}); "
+                                "session tripped fail-closed."
+                            )
+                            response["reason"] = sanitize_reason(
+                                f"{existing_reason} {note}" if existing_reason else note
+                            )
                     elif response.get("decision") == "allow":
                         _run_bounded_db(
                             lambda: denialbreaker.record(
