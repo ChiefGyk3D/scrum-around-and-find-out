@@ -494,6 +494,8 @@ def evaluate_handoff_attempt(
             expected_issue=expected_issue,
             expected_stage=expected_stage,
         )
+        if env.attempt != attempt:
+            raise HandoffEnvelopeError(f"envelope attempt {env.attempt} does not match expected attempt {attempt}")
     except HandoffEnvelopeError as exc:
         if attempt < MAX_ATTEMPTS:
             return HandoffValidationOutcome(

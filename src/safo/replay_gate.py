@@ -269,7 +269,10 @@ def parse_replay_record(row: Any, *, verify_sanitized: bool = True) -> ReplayFix
     else:
         text = raw_text
 
-    if verify_sanitized and text and not text_omitted:
+    if text and text_omitted:
+        raise ReplayGateError(f"replay record {rid!r} cannot specify both non-empty 'text' and 'text_omitted'")
+
+    if verify_sanitized and text:
         _check_sanitized_text(text, surface)
 
     def _opt_str(key: str, default: str) -> str:
@@ -697,6 +700,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_doc = load_replay_report(args.baseline)
             delta = compare_replay_reports(base_doc, report)
             report["baseline_delta"] = delta
+            report["report_sha256"] = _report_sha256(report)
         if args.out is not None:
             save_replay_report(args.out, report, overwrite=bool(args.overwrite))
 

@@ -70,6 +70,7 @@ MAX_QUEUE_ITEMS = 2_000
 MAX_NOTE_CHARS = 500
 MAX_FIXTURE_INPUT_CHARS = 32_768
 MAX_FIXTURE_FACTS = 64
+MAX_PROMOTED_REGEX_CHARS = 256
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _FIXTURE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}/[a-z0-9][a-z0-9._-]{0,95}$")
@@ -648,6 +649,47 @@ def _scrub_dlp(text: str, *, deny: Sequence[localdraft.DenyEntry], label: str) -
     return clean
 
 
+def _validate_safe_regex(pattern: str, label: str) -> None:
+    """Reject oversize, invalid, or catastrophic-backtracking regex patterns (ReDoS guard)."""
+    if len(pattern) > MAX_PROMOTED_REGEX_CHARS:
+        raise EvalLoopError(f"{label} regex exceeds length cap ({MAX_PROMOTED_REGEX_CHARS})")
+    try:
+        re.compile(pattern)
+        parsed = re._parser.parse(pattern)  # type: ignore[attr-defined]  # stdlib private AST parser for ReDoS check
+    except re.error as exc:
+        raise EvalLoopError(f"invalid {label} regex: {exc}") from None
+
+    repeat_ops = {
+        re._parser.MAX_REPEAT,  # type: ignore[attr-defined]  # stdlib private op constant for nested-repeat check
+        re._parser.MIN_REPEAT,  # type: ignore[attr-defined]  # stdlib private op constant for nested-repeat check
+        re._parser.POSSESSIVE_REPEAT,  # type: ignore[attr-defined]  # stdlib private op constant for nested-repeat check
+    }
+    branch_op = re._parser.BRANCH  # type: ignore[attr-defined]  # stdlib private op constant for branch-in-repeat check
+    subpattern_op = re._parser.SUBPATTERN  # type: ignore[attr-defined]  # stdlib private op constant for AST traversal
+    backref_ops = {
+        re._parser.GROUPREF,  # type: ignore[attr-defined]  # stdlib private op constant for backref rejection
+        re._parser.GROUPREF_EXISTS,  # type: ignore[attr-defined]  # stdlib private op constant for backref rejection
+    }
+
+    def _walk(nodes: Sequence[tuple[Any, Any]], in_repeat: bool) -> None:
+        for op, av in nodes:
+            if op in backref_ops:
+                raise EvalLoopError(f"{label} regex must not use backreferences")
+            if op in repeat_ops:
+                if in_repeat:
+                    raise EvalLoopError(f"{label} regex contains nested quantifiers (ReDoS risk)")
+                _walk(av[2], True)
+            elif op == subpattern_op:
+                _walk(av[3], in_repeat)
+            elif op == branch_op:
+                if in_repeat:
+                    raise EvalLoopError(f"{label} regex contains alternation inside a quantifier (ReDoS risk)")
+                for branch in av[1]:
+                    _walk(branch, in_repeat)
+
+    _walk(parsed, False)
+
+
 def promote_failure_to_fixture(
     *,
     fixture_id: str,
@@ -669,6 +711,9 @@ def promote_failure_to_fixture(
     """
     if not _FIXTURE_ID_RE.fullmatch(fixture_id):
         raise EvalLoopError("fixture_id must match '<task-dir>/<slug>' (lowercase ASCII, no traversal)")
+    clean_id = _scrub_dlp(fixture_id, deny=deny, label="fixture_id")
+    if clean_id != fixture_id:
+        raise EvalLoopError("DLP scrub refused fixture_id: sensitive content detected")
     if task not in localeval.TASKS:
         raise EvalLoopError(f"unknown safo-eval task {task!r}")
     facts_seq = _reject_bare_string_seq(facts, "facts")
@@ -676,13 +721,16 @@ def promote_failure_to_fixture(
     if not facts_seq or len(facts_seq) > MAX_FIXTURE_FACTS:
         raise EvalLoopError(f"facts must contain 1..{MAX_FIXTURE_FACTS} items")
     max_c = _strict_int(max_chars, "max_chars", minimum=16, maximum=MAX_FIXTURE_INPUT_CHARS)
+    if not isinstance(required_format, str):
+        raise EvalLoopError("required_format must be a string")
     if required_format not in ("any", "json", "json-object") and not required_format.startswith("regex:"):
         raise EvalLoopError(f"invalid required_format {required_format!r}")
+    clean_required_format = required_format
     if required_format.startswith("regex:"):
-        try:
-            re.compile(required_format[len("regex:") :])
-        except re.error as exc:
-            raise EvalLoopError(f"invalid required_format regex: {exc}") from None
+        raw_pat = required_format[len("regex:") :]
+        scrubbed_req_pat = _scrub_dlp(raw_pat, deny=deny, label="required_format")
+        _validate_safe_regex(scrubbed_req_pat, "required_format")
+        clean_required_format = f"regex:{scrubbed_req_pat}"
 
     clean_input = _scrub_dlp(raw_input, deny=deny, label="input")
     if not clean_input.strip():
@@ -702,10 +750,7 @@ def promote_failure_to_fixture(
     clean_forbidden: list[str] = []
     for idx, pat in enumerate(forbidden_seq, 1):
         scrubbed_pat = _scrub_dlp(pat, deny=deny, label=f"forbidden[{idx}]")
-        try:
-            re.compile(scrubbed_pat)
-        except re.error as exc:
-            raise EvalLoopError(f"invalid forbidden regex at index {idx}: {exc}") from None
+        _validate_safe_regex(scrubbed_pat, f"forbidden[{idx}]")
         clean_forbidden.append(scrubbed_pat)
 
     clean_source = _scrub_dlp(source_ref, deny=deny, label="source_ref") if source_ref else ""
@@ -713,13 +758,13 @@ def promote_failure_to_fixture(
 
     doc: dict[str, Any] = {
         "format": PROMOTED_FIXTURE_FORMAT,
-        "id": fixture_id,
+        "id": clean_id,
         "task": task,
         "input": clean_input,
         "facts": clean_facts,
         "forbidden": clean_forbidden,
         "max_chars": max_c,
-        "required_format": required_format,
+        "required_format": clean_required_format,
         "wrong": clean_wrong,
         "promoted_at": stamp,
         "source_ref": clean_source,
@@ -1067,6 +1112,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     pr.add_argument("--input-file", required=True, type=Path, help="file containing raw input text to scrub")
     pr.add_argument("--fact", action="append", required=True, dest="facts", help="required fact (repeatable)")
     pr.add_argument("--wrong-file", type=Path, default=None, help="optional file with known-wrong output")
+    pr.add_argument("--required-format", default="any", help="fixture required_format (any|json|json-object|regex:...)")
+    pr.add_argument("--forbidden", action="append", default=[], help="forbidden regex pattern (repeatable)")
+    pr.add_argument("--deny-file", type=Path, default=None, help="optional DLP deny-list file")
     pr.add_argument("--out", required=True, type=Path, help="output fixture JSON path")
     pr.add_argument("--overwrite", action="store_true")
     pr.add_argument("--json", dest="as_json", action="store_true")
@@ -1109,6 +1157,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if ok else 1
 
         if args.cmd == "promote":
+            deny_env = dict(os.environ)
+            if args.deny_file is not None:
+                deny_path = _resolve_safe_input_path(args.deny_file, "deny_file")
+                deny_env["SAFO_DRAFT_DENY_FILE"] = str(deny_path)
+            try:
+                deny_entries = localdraft.load_deny(deny_env, sys.stderr)
+            except localdraft.Failure as exc:
+                raise EvalLoopError(f"cannot load DLP deny list: {exc}") from None
             raw_in_bytes = open_safe_regular(
                 _resolve_safe_input_path(args.input_file, "input_file"),
                 max_bytes=MAX_FIXTURE_INPUT_CHARS,
@@ -1132,6 +1188,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raw_input=raw_in_bytes.decode("utf-8"),
                 facts=args.facts,
                 wrong_output=wrong_text,
+                forbidden=args.forbidden,
+                required_format=args.required_format,
+                deny=deny_entries,
             )
             write_promoted_fixture(args.out, doc, overwrite=bool(args.overwrite))
             if args.as_json:

@@ -24,7 +24,7 @@ Portable sister-project parity: `ChiefGyk3D/Strategic-Herding-of-IT-Tasks#440`.
 3. `src/safo/redteam.py` (Gap 19 / D6 `#663`):
    - Offline adversarial corpus runner mapped to OWASP LLM (`LLM01`-`LLM10`) and OWASP Agentic (`ASI01`-`ASI10`) categories across `instrscan`, `briefscan`, `rmguard`, `dispatch`, and `dlp_policy`.
    - Includes both attack cases and benign controls to measure block rate and false-block rate against strict regression floors.
-   - Target validator (`validate_owned_target`) accepts offline guard surfaces and explicit loopback URLs only.
+   - Target validator (`validate_owned_target`) accepts offline guard surfaces and explicit loopback URLs (without userinfo); built-in offline execution refuses URL targets unless a caller supplies an explicit custom evaluator.
 4. `src/safo/diff_pack.py` (Gaps 41-42):
    - Semantic diff packing (`pack_diff`): ranks security-critical paths first via `src/safo/frameworks.py`, compresses lockfiles and generated artifacts to one-line metadata summaries, groups hunks by file and symbol, and enforces an exact token budget.
    - Cross-round finding deduplication (`finding_fingerprint`, `deduplicate_findings`, `load_finding_store`, `save_finding_store`): deterministic SHA-256 fingerprints across review rounds and tools, tracking `new`, `repeat`, `reopened`, `s3_repeat`, and `fixed` states.

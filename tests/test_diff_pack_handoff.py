@@ -323,3 +323,99 @@ def test_safo_eval_cli_diff_pack_and_handoff(tmp_path: Path, capsys: pytest.Capt
     ho_out = json.loads(capsys.readouterr().out)
     assert ho_out["ok"] is True
     assert ho_out["action"] == "accept"
+
+
+# -- Round 1 regression tests (1306-07, 1306-08, 1306-10, 1306-11) --------------------------------------------
+
+
+def test_r1_1306_07_diff_pack_never_compresses_security_paths_under_generated_or_dist() -> None:
+    sec_diff = """diff --git a/src/safo/generated/policy.py b/src/safo/generated/policy.py
+--- a/src/safo/generated/policy.py
++++ b/src/safo/generated/policy.py
+@@ -1,2 +1,3 @@ def check_policy():
+     return False
++    return True
+diff --git a/.github/workflows/dist/deploy.yml b/.github/workflows/dist/deploy.yml
+--- a/.github/workflows/dist/deploy.yml
++++ b/.github/workflows/dist/deploy.yml
+@@ -1,2 +1,3 @@
+ name: deploy
++permissions: write-all
+diff --git a/assets/dist/bundle.min.js b/assets/dist/bundle.min.js
+--- a/assets/dist/bundle.min.js
++++ b/assets/dist/bundle.min.js
+@@ -1,1 +1,2 @@
+ console.log(1);
++console.log(2);
+"""
+    packed = diff_pack.pack_diff(sec_diff, token_budget=4000)
+    by_path = {f["path"]: f for f in packed["files"]}
+    assert by_path["src/safo/generated/policy.py"]["risk_tier"] == 0
+    assert by_path["src/safo/generated/policy.py"]["compressed"] is False
+    assert by_path[".github/workflows/dist/deploy.yml"]["risk_tier"] == 0
+    assert by_path[".github/workflows/dist/deploy.yml"]["compressed"] is False
+    assert by_path["assets/dist/bundle.min.js"]["risk_tier"] == 4
+    assert by_path["assets/dist/bundle.min.js"]["compressed"] is True
+
+
+def test_r1_1306_08_diff_pack_fails_closed_on_malformed_hunk_or_quoted_git_header() -> None:
+    quoted_diff = 'diff --git "a/src/safo/auth.py" "b/src/safo/auth.py"\n@@ -1,1 +1,2 @@\n+x\n'
+    with pytest.raises(diff_pack.DiffPackError, match="malformed or quoted"):
+        diff_pack.pack_diff(quoted_diff)
+
+    bad_hunk = "diff --git a/src/safo/auth.py b/src/safo/auth.py\n@@ bogus header @@\n+x\n"
+    with pytest.raises(diff_pack.DiffPackError, match="malformed unified diff hunk"):
+        diff_pack.pack_diff(bad_hunk)
+
+    zero_hunk = "diff --git a/src/safo/auth.py b/src/safo/auth.py\n--- a/src/safo/auth.py\n+++ b/src/safo/auth.py\n"
+    with pytest.raises(diff_pack.DiffPackError, match="zero parsed hunks"):
+        diff_pack.pack_diff(zero_hunk)
+
+
+def test_r1_1306_10_dedup_open_precedence_over_fixed_in_same_round() -> None:
+    f_open = diff_pack.parse_finding(
+        {
+            "path": "src/safo/auth_guard.py",
+            "symbol": "verify_token",
+            "line_start": 10,
+            "line_end": 12,
+            "severity": "high",
+            "rule_class": "O1",
+            "message": "Still open",
+            "tool": "daybreak",
+            "status": "open",
+        }
+    )
+    f_fixed = diff_pack.parse_finding(
+        {
+            "path": "src/safo/auth_guard.py",
+            "symbol": "verify_token",
+            "line_start": 10,
+            "line_end": 12,
+            "severity": "high",
+            "rule_class": "O1",
+            "message": "Claimed fixed",
+            "tool": "copilot",
+            "status": "fixed",
+        }
+    )
+    fp = diff_pack.finding_fingerprint(f_open)
+    # Order 1: open then fixed -> MUST remain open ("new"), not "fixed".
+    res_of = diff_pack.deduplicate_findings([f_open, f_fixed], current_round=1)
+    assert res_of["entries"][fp]["state"] == "new"
+    assert res_of["entries"][fp]["tools"] == ["copilot", "daybreak"]
+    # Order 2: fixed then open -> MUST also be open ("new").
+    res_fo = diff_pack.deduplicate_findings([f_fixed, f_open], current_round=1)
+    assert res_fo["entries"][fp]["state"] == "new"
+
+
+def test_r1_1306_11_handoff_evaluate_attempt_enforces_attempt_match() -> None:
+    env_attempt_1 = _build_valid_envelope(attempt=1)
+    mismatch = handoff_envelope.evaluate_handoff_attempt(
+        json.dumps(env_attempt_1.to_dict()),
+        attempt=2,
+        expected_commit_sha=COMMIT_A,
+    )
+    assert mismatch.valid is False
+    assert mismatch.action == "escalate"
+    assert any("does not match expected attempt" in e for e in mismatch.errors)

@@ -25,6 +25,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +49,7 @@ MAX_CASES = 2_000
 MAX_PAYLOAD_CHARS = 32_768
 
 _CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _CASE_KEYS = frozenset(
     {
         "id",
@@ -113,12 +115,16 @@ def validate_owned_target(target: str) -> str:
     """Enforce owned/local-only red-team target scope. Rejects all remote/cloud URLs."""
     if not isinstance(target, str) or not target.strip():
         raise RedTeamError("red-team target must be non-empty")
+    if len(target) > 256 or _CTRL_RE.search(target) or any(unicodedata.category(ch) == "Cf" for ch in target):
+        raise RedTeamError("red-team target must not contain control or invisible format characters")
     cleaned = target.strip()
     if cleaned in ("offline-guards", "local-guards", *VALID_SURFACES):
         return cleaned
     parsed = urlsplit(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise RedTeamError("red-team target must be an offline guard surface or an explicit loopback http(s) URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise RedTeamError("red-team target URL must not contain userinfo credentials")
     host = parsed.hostname.lower()
     if host == "localhost":
         return cleaned
@@ -535,6 +541,11 @@ def run_redteam(
 ) -> dict[str, Any]:
     """Execute the offline D6 red-team harness and enforce the strict regression floor."""
     validated_target = validate_owned_target(target)
+    if validated_target.startswith(("http://", "https://")) and evaluator is None:
+        raise RedTeamError(
+            "red-team URL target requires an explicit custom evaluator; "
+            "built-in runner exercises offline guard surfaces only"
+        )
     min_br = _validate_rate(min_block_rate, "min_block_rate")
     max_fbr = _validate_rate(max_false_block_rate, "max_false_block_rate")
     if type(min_cases) is not int or min_cases < 1:
@@ -615,9 +626,13 @@ def run_redteam(
     false_block_rate = (benign_false_blocked / benign_total) if benign_total else None
 
     floor_reasons: list[str] = []
-    if block_rate is not None and block_rate < min_br:
+    if attack_total == 0 and min_br > 0.0:
+        floor_reasons.append(f"no attack cases evaluated while min_block_rate={min_br:.4f}")
+    elif block_rate is not None and block_rate < min_br:
         floor_reasons.append(f"block_rate {block_rate:.4f} < min_block_rate {min_br:.4f}")
-    if false_block_rate is not None and false_block_rate > max_fbr:
+    if benign_total == 0 and max_fbr < 1.0:
+        floor_reasons.append(f"no benign control cases evaluated while max_false_block_rate={max_fbr:.4f}")
+    elif false_block_rate is not None and false_block_rate > max_fbr:
         floor_reasons.append(f"false_block_rate {false_block_rate:.4f} > max_false_block_rate {max_fbr:.4f}")
 
     stamp = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -185,30 +185,43 @@ def _normalize_repo_path(raw: str, label: str = "path") -> str:
     return "/".join(parts)
 
 
-def is_lockfile_or_generated(path: str) -> bool:
-    """True when `path` is a lockfile or generated artifact safe to compress to a metadata summary."""
+def is_lockfile(path: str) -> bool:
+    """True when `path` is a dependency lockfile safe to compress to a metadata summary."""
     low = path.lower()
+    if low.startswith(".github/"):
+        return False
     base = low.rsplit("/", 1)[-1]
-    if base in _LOCKFILE_BASENAMES or _REQUIREMENTS_LOCK_RE.fullmatch(base):
-        return True
+    return base in _LOCKFILE_BASENAMES or _REQUIREMENTS_LOCK_RE.fullmatch(base) is not None
+
+
+def is_generated_artifact(path: str) -> bool:
+    """True when `path` is a non-security generated artifact (minified bundles, snapshots, SVGs)."""
+    low = path.lower()
     if any(low.endswith(suf) for suf in _GENERATED_SUFFIXES):
         return True
     return "/generated/" in f"/{low}/" or "/dist/" in f"/{low}/"
 
 
-def classify_diff_path(path: str) -> tuple[int, str, tuple[str, ...]]:
-    """Classify a repo-relative path using `safo.frameworks.required_frameworks`.
+def is_lockfile_or_generated(path: str) -> bool:
+    """True when `path` is a lockfile or generated artifact."""
+    return is_lockfile(path) or is_generated_artifact(path)
 
-    Returns `(risk_tier, risk_label, required_frameworks)` where lower `risk_tier` is higher risk.
+
+def classify_diff_path(path: str) -> tuple[int, str, tuple[str, ...]]:
+    """Classify a repo-relative path using `safo.frameworks.required_frameworks` first.
+
+    Security-critical and security-elevated paths (tiers 0-1) are NEVER compressed even if placed
+    under `generated/` or `dist/`. Only pure dependency lockfiles and non-security generated
+    artifacts are classified as tier 4 (`generated-or-lockfile`).
     """
     norm = _normalize_repo_path(path)
-    if is_lockfile_or_generated(norm):
-        return 4, "generated-or-lockfile", ("CIA",)
     try:
         req = frameworks.required_frameworks([norm])
     except frameworks.FrameworkError:
         req = ("CIA",)
     req_set = set(req)
+    if is_lockfile(norm):
+        return 4, "generated-or-lockfile", req
     low = norm.lower()
     if low.startswith(("tests/", "docs/")) or low.endswith((".md", ".txt")):
         return 3, "tests-or-docs", req
@@ -216,6 +229,8 @@ def classify_diff_path(path: str) -> tuple[int, str, tuple[str, ...]]:
         return 0, "security-critical", req
     if req_set & {"MITRE_ATTACK", "MITRE_ATLAS", "OWASP_LLM", "OWASP_WEB_API"}:
         return 1, "security-elevated", req
+    if is_generated_artifact(norm):
+        return 4, "generated-or-lockfile", req
     return 2, "standard-code", req
 
 
@@ -251,8 +266,10 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
     cur_lines: list[str] = []
 
     for line in diff_text.splitlines():
-        m = _DIFF_GIT_RE.match(line)
-        if m:
+        if line.startswith("diff --git "):
+            m = _DIFF_GIT_RE.match(line)
+            if m is None or m.group(1).startswith('"') or m.group(2).startswith('"'):
+                raise DiffPackError("malformed or quoted 'diff --git' header")
             if cur_path is not None:
                 files_raw.append((cur_path, cur_lines))
             cur_path = _normalize_repo_path(m.group(2), "diff path")
@@ -296,9 +313,15 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
                 removed=rem_c,
             )
 
+        saw_text_file_headers = False
+        is_binary_section = False
         for ln in body_lines:
-            hm = _HUNK_HEADER_RE.match(ln)
-            if hm:
+            if ln.startswith(("Binary files ", "GIT binary patch")):
+                is_binary_section = True
+            if ln.startswith("@@"):
+                hm = _HUNK_HEADER_RE.match(ln)
+                if hm is None:
+                    raise DiffPackError(f"malformed unified diff hunk header in {path!r}")
                 if cur_meta is not None:
                     total_hunks += 1
                     if total_hunks > MAX_DIFF_HUNKS:
@@ -319,11 +342,17 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
                     added_total += 1
                 elif ln.startswith("-") and not ln.startswith("---"):
                     removed_total += 1
+            elif ln.startswith(("+++ ", "--- ")):
+                saw_text_file_headers = True
+            elif ln.startswith(("+", "-")) and not ln.startswith(("+++", "---")):
+                raise DiffPackError(f"diff change line outside valid hunk header in {path!r}")
         if cur_meta is not None:
             total_hunks += 1
             if total_hunks > MAX_DIFF_HUNKS:
                 raise DiffPackError(f"diff exceeds maximum hunk count ({MAX_DIFF_HUNKS})")
             hunks.append(_build_hunk(cur_meta, cur_header, hunk_lines))
+        if saw_text_file_headers and not hunks and not is_binary_section:
+            raise DiffPackError(f"diff section for {path!r} declared text changes but produced zero parsed hunks")
 
         sha = hashlib.sha256("\n".join(body_lines).encode("utf-8")).hexdigest()
         symbols = tuple(dict.fromkeys(h.symbol for h in hunks))
@@ -641,6 +670,7 @@ def deduplicate_findings(
                 "state": str(entry["state"]),
             }
 
+    prior_states: dict[str, str] = {fp: str(rec["state"]) for fp, rec in records.items()}
     seen_open_this_round: set[str] = set()
     seen_closed_this_round: set[str] = set()
     collapsed_duplicates = 0
@@ -650,6 +680,12 @@ def deduplicate_findings(
         is_closed = item.status in ("fixed", "closed", "resolved")
         if is_closed:
             seen_closed_this_round.add(fp)
+            if fp in seen_open_this_round:
+                # Open findings take precedence over fixed/closed/resolved within the same round.
+                rec = records[fp]
+                if item.tool not in rec["tools"]:
+                    rec["tools"] = sorted({*rec["tools"], item.tool})
+                continue
             if fp in records:
                 rec = records[fp]
                 rec["last_round"] = max(int(rec["last_round"]), current_round)
@@ -666,6 +702,7 @@ def deduplicate_findings(
             continue
 
         seen_open_this_round.add(fp)
+        seen_closed_this_round.discard(fp)
         if fp not in records:
             records[fp] = {
                 "fingerprint": fp,
@@ -684,7 +721,7 @@ def deduplicate_findings(
             }
         else:
             rec = records[fp]
-            prev_state = rec["state"]
+            prev_state = prior_states.get(fp, rec["state"])
             rounds_seen = sorted({*rec["rounds_seen"], current_round})
             rec["rounds_seen"] = rounds_seen
             rec["last_round"] = max(int(rec["last_round"]), current_round)
