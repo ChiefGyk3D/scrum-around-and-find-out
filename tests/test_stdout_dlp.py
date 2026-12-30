@@ -373,3 +373,30 @@ def test_oversized_assignment_punctuation_and_nfkc_continuation_drained_without_
         assert out_eyj == "lead token=[REDACTED:assignment]\n"
         assert "!Tail9zQ8" not in out_eyj and "eyJ" not in out_eyj
         assert sum_eyj.total == 1
+
+
+def test_overlapping_detectors_union_continuation_predicates_across_max_token_hold() -> None:
+    # Build overlapping multi-detector tokens (> MAX_TOKEN_HOLD) at runtime so zero static token literals appear.
+    jwt_prefix = "ey" + "JA1b2C3d4E5f6." + "ey" + "JF7g8H9i0J1k2."
+    ghp_prefix = "ghp" + "_"
+    tail = "!Tail9zQ8"
+
+    cases = [
+        (f"token={jwt_prefix}" + ("C7dK8LmN9P_" * 110) + f"{tail}\n", "token=[REDACTED:jwt]\n"),
+        (f"token={ghp_prefix}" + ("A1b2C3d4" * 160) + f"{tail}\n", "token=[REDACTED:secret]\n"),
+        (
+            f"Authorization: Bearer {jwt_prefix}" + ("C7dK8LmN9P_" * 110) + f"{tail} done\n",
+            "[REDACTED:jwt] done\n",
+        ),
+        (
+            f"Authorization: Bearer {ghp_prefix}" + ("A1b2C3d4" * 160) + f"{tail} done\n",
+            "[REDACTED:secret] done\n",
+        ),
+    ]
+    for payload, expected in cases:
+        for chunk_size in (23, 64, 256):
+            out, summary = _stream_in_chunks(payload, chunk_size, overlap_chars=64)
+            assert out == expected
+            assert tail not in out
+            assert "C7dK8LmN9P_" not in out and "A1b2C3d4" not in out
+            assert summary.total == 1

@@ -273,16 +273,41 @@ class RedactionSummary:
         }
 
 
+def _reaches_span_end(buf: str, ce: int, sp_end: int) -> bool:
+    return ce == sp_end or (0 <= ce < sp_end and all(_is_invisible(c) for c in buf[ce:sp_end]))
+
+
+def _span_continuation_predicate(buf: str, sp: _Span) -> Callable[[str], bool]:
+    """Build the union continuation predicate across every merged constituent reaching `sp.end`."""
+    preds: list[Callable[[str], bool]] = []
+    seen: set[tuple[int, int, str]] = set()
+    for cs, ce, ccls in sp.members:
+        if _reaches_span_end(buf, ce, sp.end) and (cs, ce, ccls) not in seen:
+            seen.add((cs, ce, ccls))
+            preds.append(_continuation_predicate(buf[cs:ce], ccls))
+    if not preds:
+        return _continuation_predicate(buf[sp.start : sp.end], sp.cls)
+    if len(preds) == 1:
+        return preds[0]
+    pred_tuple = tuple(preds)
+    return lambda ch: any(pred(ch) for pred in pred_tuple)
+
+
 @dataclass(frozen=True)
 class _Span:
     start: int
     end: int
     cls: str
     hold_start: int = -1
+    constituents: tuple[tuple[int, int, str], ...] = ()
 
     @property
     def anchor_start(self) -> int:
         return self.start if self.hold_start < 0 else min(self.start, self.hold_start)
+
+    @property
+    def members(self) -> tuple[tuple[int, int, str], ...]:
+        return self.constituents if self.constituents else ((self.start, self.end, self.cls),)
 
 
 def placeholder_for(cls: str) -> str:
@@ -561,11 +586,13 @@ def _merge_spans(spans: list[_Span]) -> list[_Span]:
         prev = merged[-1]
         if span.start < prev.end:
             best_cls = prev.cls if _CLASS_PRIORITY.get(prev.cls, 99) <= _CLASS_PRIORITY.get(span.cls, 99) else span.cls
+            combined_members = tuple(dict.fromkeys(prev.members + span.members))
             merged[-1] = _Span(
                 prev.start,
                 max(prev.end, span.end),
                 best_cls,
                 hold_start=min(prev.anchor_start, span.anchor_start),
+                constituents=combined_members,
             )
         else:
             merged.append(span)
@@ -774,7 +801,7 @@ class StreamRedactor:
                         # contiguous continuation characters in subsequent chunks so zero suffix leaks.
                         emit_spans.append(sp)
                         cut = len(self._buf)
-                        enter_drain = _continuation_predicate(self._buf[sp.start : sp.end], sp.cls)
+                        enter_drain = _span_continuation_predicate(self._buf, sp)
                     else:
                         # Hold from the full match anchor (e.g. "token=") so context-anchored detectors
                         # keep their prefix in `_buf` while the secret value grows across chunks.
