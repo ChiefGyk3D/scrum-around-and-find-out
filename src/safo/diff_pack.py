@@ -186,12 +186,12 @@ def _normalize_repo_path(raw: str, label: str = "path") -> str:
 
 
 def is_lockfile(path: str) -> bool:
-    """True when `path` is a dependency lockfile safe to compress to a metadata summary."""
+    """True when `path` is a pure auto-generated dependency lockfile safe to compress."""
     low = path.lower()
     if low.startswith(".github/"):
         return False
     base = low.rsplit("/", 1)[-1]
-    return base in _LOCKFILE_BASENAMES or _REQUIREMENTS_LOCK_RE.fullmatch(base) is not None
+    return base in _LOCKFILE_BASENAMES
 
 
 def is_generated_artifact(path: str) -> bool:
@@ -210,8 +210,9 @@ def is_lockfile_or_generated(path: str) -> bool:
 def classify_diff_path(path: str) -> tuple[int, str, tuple[str, ...]]:
     """Classify a repo-relative path using `safo.frameworks.required_frameworks` first.
 
-    Security-critical and security-elevated paths (tiers 0-1) are NEVER compressed even if placed
-    under `generated/` or `dist/`. Only pure dependency lockfiles and non-security generated
+    Security-critical and security-elevated paths (tiers 0-1, including `requirements*.txt`
+    and any `STRIDE` path) are NEVER compressed even if placed under `generated/` or `dist/`.
+    Only pure auto-generated lockfiles without `STRIDE` risk and non-security generated
     artifacts are classified as tier 4 (`generated-or-lockfile`).
     """
     norm = _normalize_repo_path(path)
@@ -220,10 +221,13 @@ def classify_diff_path(path: str) -> tuple[int, str, tuple[str, ...]]:
     except frameworks.FrameworkError:
         req = ("CIA",)
     req_set = set(req)
-    if is_lockfile(norm):
+    if is_lockfile(norm) and "STRIDE" not in req_set:
         return 4, "generated-or-lockfile", req
     low = norm.lower()
-    if low.startswith(("tests/", "docs/")) or low.endswith((".md", ".txt")):
+    base = low.rsplit("/", 1)[-1]
+    if low.startswith(("tests/", "docs/")) or (
+        low.endswith((".md", ".txt")) and not _REQUIREMENTS_LOCK_RE.fullmatch(base)
+    ):
         return 3, "tests-or-docs", req
     if "STRIDE" in req_set or "OWASP_CICD" in req_set:
         return 0, "security-critical", req
@@ -261,8 +265,9 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
     if not diff_text.strip():
         raise DiffPackError("diff input is empty")
 
-    files_raw: list[tuple[str, list[str]]] = []
-    cur_path: str | None = None
+    files_raw: list[tuple[str, str, list[str]]] = []
+    cur_old_path: str | None = None
+    cur_new_path: str | None = None
     cur_lines: list[str] = []
 
     for line in diff_text.splitlines():
@@ -270,23 +275,29 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
             m = _DIFF_GIT_RE.match(line)
             if m is None or m.group(1).startswith('"') or m.group(2).startswith('"'):
                 raise DiffPackError("malformed or quoted 'diff --git' header")
-            if cur_path is not None:
-                files_raw.append((cur_path, cur_lines))
-            cur_path = _normalize_repo_path(m.group(2), "diff path")
+            if cur_old_path is not None and cur_new_path is not None:
+                files_raw.append((cur_old_path, cur_new_path, cur_lines))
+            cur_old_path = _normalize_repo_path(m.group(1), "diff old path")
+            cur_new_path = _normalize_repo_path(m.group(2), "diff path")
             cur_lines = []
             if len(files_raw) >= MAX_DIFF_FILES:
                 raise DiffPackError(f"diff exceeds maximum file count ({MAX_DIFF_FILES})")
-        elif cur_path is not None:
+        elif cur_new_path is not None:
             cur_lines.append(line)
-    if cur_path is not None:
-        files_raw.append((cur_path, cur_lines))
+    if cur_old_path is not None and cur_new_path is not None:
+        files_raw.append((cur_old_path, cur_new_path, cur_lines))
     if not files_raw:
         raise DiffPackError("no 'diff --git' file sections found in diff input")
 
     total_hunks = 0
     parsed_files: list[DiffFile] = []
-    for path, body_lines in files_raw:
+    for old_path, path, body_lines in files_raw:
         tier, label, req = classify_diff_path(path)
+        if old_path != path:
+            old_tier, old_label, old_req = classify_diff_path(old_path)
+            if old_tier < tier:
+                tier, label = old_tier, old_label
+            req = tuple(k for k in frameworks.FRAMEWORKS if k in set(req) | set(old_req))
         compressed = tier == 4
         hunks: list[DiffHunk] = []
         added_total = 0
@@ -296,10 +307,31 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
         cur_meta: tuple[int, int, int, int, str] | None = None
         hunk_lines: list[str] = []
 
-        def _build_hunk(meta: tuple[int, int, int, int, str], header_line: str, lines_buf: list[str]) -> DiffHunk:
+        def _build_hunk(
+            meta: tuple[int, int, int, int, str], header_line: str, lines_buf: list[str], file_path: str
+        ) -> DiffHunk:
             o_start, o_cnt, n_start, n_cnt, tail = meta
-            add_c = sum(1 for ln in lines_buf if ln.startswith("+") and not ln.startswith("+++"))
-            rem_c = sum(1 for ln in lines_buf if ln.startswith("-") and not ln.startswith("---"))
+            add_c = 0
+            rem_c = 0
+            ctx_c = 0
+            for ln in lines_buf:
+                if ln.startswith("\\ No newline"):
+                    continue
+                if ln.startswith("+") and not ln.startswith("+++"):
+                    add_c += 1
+                elif ln.startswith("-") and not ln.startswith("---"):
+                    rem_c += 1
+                elif ln.startswith(" "):
+                    ctx_c += 1
+                else:
+                    raise DiffPackError(f"malformed line inside unified diff hunk in {file_path!r}")
+            seen_old = ctx_c + rem_c
+            seen_new = ctx_c + add_c
+            if seen_old != o_cnt or seen_new != n_cnt:
+                raise DiffPackError(
+                    f"hunk line count mismatch in {file_path!r}: "
+                    f"header -{o_cnt},+{n_cnt} vs body -{seen_old},+{seen_new}"
+                )
             sym = _extract_symbol(tail, lines_buf)
             return DiffHunk(
                 old_start=o_start,
@@ -326,7 +358,7 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
                     total_hunks += 1
                     if total_hunks > MAX_DIFF_HUNKS:
                         raise DiffPackError(f"diff exceeds maximum hunk count ({MAX_DIFF_HUNKS})")
-                    hunks.append(_build_hunk(cur_meta, cur_header, hunk_lines))
+                    hunks.append(_build_hunk(cur_meta, cur_header, hunk_lines, path))
                 cur_header = ln
                 cur_meta = (
                     int(hm.group(1)),
@@ -342,15 +374,29 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
                     added_total += 1
                 elif ln.startswith("-") and not ln.startswith("---"):
                     removed_total += 1
-            elif ln.startswith(("+++ ", "--- ")):
+            elif ln.startswith("--- "):
                 saw_text_file_headers = True
+                hdr_target = ln[4:].split("\t", 1)[0]
+                if hdr_target != "/dev/null":
+                    if hdr_target.startswith('"') or not hdr_target.startswith("a/"):
+                        raise DiffPackError(f"malformed or quoted '---' header in {path!r}")
+                    if _normalize_repo_path(hdr_target[2:], "diff --- path") != old_path:
+                        raise DiffPackError(f"'---' header path disagrees with 'diff --git' header for {path!r}")
+            elif ln.startswith("+++ "):
+                saw_text_file_headers = True
+                hdr_target = ln[4:].split("\t", 1)[0]
+                if hdr_target != "/dev/null":
+                    if hdr_target.startswith('"') or not hdr_target.startswith("b/"):
+                        raise DiffPackError(f"malformed or quoted '+++' header in {path!r}")
+                    if _normalize_repo_path(hdr_target[2:], "diff +++ path") != path:
+                        raise DiffPackError(f"'+++' header path disagrees with 'diff --git' header for {path!r}")
             elif ln.startswith(("+", "-")) and not ln.startswith(("+++", "---")):
                 raise DiffPackError(f"diff change line outside valid hunk header in {path!r}")
         if cur_meta is not None:
             total_hunks += 1
             if total_hunks > MAX_DIFF_HUNKS:
                 raise DiffPackError(f"diff exceeds maximum hunk count ({MAX_DIFF_HUNKS})")
-            hunks.append(_build_hunk(cur_meta, cur_header, hunk_lines))
+            hunks.append(_build_hunk(cur_meta, cur_header, hunk_lines, path))
         if saw_text_file_headers and not hunks and not is_binary_section:
             raise DiffPackError(f"diff section for {path!r} declared text changes but produced zero parsed hunks")
 

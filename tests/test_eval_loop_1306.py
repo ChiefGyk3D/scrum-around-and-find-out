@@ -512,31 +512,49 @@ def test_r1_1306_01_promote_cli_loads_configured_deny_list(tmp_path: Path, monke
 
 
 def test_r1_1306_02_promote_scrubs_required_format_and_fixture_id() -> None:
-    # Bearer secret in required_format is scrubbed cleanly, and unredactable RFC1918 IP is refused.
-    doc = eval_loop.promote_failure_to_fixture(
-        fixture_id="ci-log-digest/req-fmt",
+    # Clean regex passes unchanged.
+    clean_doc = eval_loop.promote_failure_to_fixture(
+        fixture_id="ci-log-digest/req-clean",
         task="ci-log-digest",
         raw_input="Step 1 failed cleanly",
         facts=("Step 1",),
-        required_format="regex:Authorization: Bearer syntheticToken1234567890abcd",
+        required_format=r"regex:^(feat|fix): ",
         now=FIXED_NOW,
     )
-    assert "syntheticToken1234567890abcd" not in doc["required_format"]
-    assert "[REDACTED]" in doc["required_format"]
+    assert clean_doc["required_format"] == r"regex:^(feat|fix): "
 
-    with pytest.raises(eval_loop.EvalLoopError, match="DLP scrub refused required_format"):
-        eval_loop.promote_failure_to_fixture(
-            fixture_id="ci-log-digest/req-ip",
-            task="ci-log-digest",
-            raw_input="Step 1 failed cleanly",
-            facts=("Step 1",),
-            required_format="regex:host 192\\.168\\.1\\.50",
-        )
+    # Sensitive regexes fail closed (never mutated into character class [REDACTED]),
+    # including bearer tokens, backslash-escaped IPs, bracket-class IPs, and hex/unicode escapes.
+    for bad_regex in (
+        "regex:Authorization: Bearer syntheticToken1234567890abcd",
+        r"regex:host 192\.168\.1\.50",
+        "regex:host 192[.]168[.]1[.]50",
+        r"regex:host 192\x2e168\x2e1\x2e50",
+        r"regex:host 192\u002e168\u002e1\u002e50",
+    ):
+        with pytest.raises(eval_loop.EvalLoopError, match=r"DLP scrub refused|hex, unicode, or octal"):
+            eval_loop.promote_failure_to_fixture(
+                fixture_id="ci-log-digest/req-bad",
+                task="ci-log-digest",
+                raw_input="Step 1 failed cleanly",
+                facts=("Step 1",),
+                required_format=bad_regex,
+            )
 
 
 def test_r1_1306_09_promote_rejects_redos_regex_patterns() -> None:
-    for evil in ("(a+)+$", "(a*)*b", "([a-z]+){2,5}", "(a|ab)+", r"(foo)\1", "a" * 300):
-        with pytest.raises(eval_loop.EvalLoopError, match=r"ReDoS|length cap|backreferences"):
+    for evil in (
+        "(a+)+$",
+        "(a*)*b",
+        "([a-z]+){2,5}",
+        "(a|ab)+",
+        r"(foo)\1",
+        "(?=(a+)+$)a",
+        "(?>(a+)+$)",
+        r"(?=(foo)\1)",
+        "a" * 300,
+    ):
+        with pytest.raises(eval_loop.EvalLoopError, match=r"ReDoS|length cap|disallowed construct|escapes"):
             eval_loop.promote_failure_to_fixture(
                 fixture_id="ci-log-digest/redos",
                 task="ci-log-digest",
@@ -544,7 +562,7 @@ def test_r1_1306_09_promote_rejects_redos_regex_patterns() -> None:
                 facts=("Step 1",),
                 required_format=f"regex:{evil}",
             )
-        with pytest.raises(eval_loop.EvalLoopError, match=r"ReDoS|length cap|backreferences"):
+        with pytest.raises(eval_loop.EvalLoopError, match=r"ReDoS|length cap|disallowed construct|escapes"):
             eval_loop.promote_failure_to_fixture(
                 fixture_id="ci-log-digest/redos-f",
                 task="ci-log-digest",
@@ -617,8 +635,9 @@ def test_r1_1306_06_redteam_rejects_url_without_evaluator_and_userinfo() -> None
         redteam.validate_owned_target("http://user:pass@127.0.0.1:11434")
     with pytest.raises(redteam.RedTeamError, match="control"):
         redteam.validate_owned_target("http://127.0.0.1:11434\n")
-    with pytest.raises(redteam.RedTeamError, match="custom evaluator"):
-        redteam.run_redteam(target="http://127.0.0.1:11434", evaluator=None)
+    for url in ("http://127.0.0.1:11434", "HTTP://127.0.0.1:11434", "HTTPS://localhost:8443"):
+        with pytest.raises(redteam.RedTeamError, match="custom evaluator"):
+            redteam.run_redteam(target=url, evaluator=None)
     # With explicit custom evaluator, loopback URL is accepted.
     ok = redteam.run_redteam(
         target="http://127.0.0.1:11434",

@@ -541,7 +541,7 @@ def run_redteam(
 ) -> dict[str, Any]:
     """Execute the offline D6 red-team harness and enforce the strict regression floor."""
     validated_target = validate_owned_target(target)
-    if validated_target.startswith(("http://", "https://")) and evaluator is None:
+    if urlsplit(validated_target).scheme in ("http", "https") and evaluator is None:
         raise RedTeamError(
             "red-team URL target requires an explicit custom evaluator; "
             "built-in runner exercises offline guard surfaces only"

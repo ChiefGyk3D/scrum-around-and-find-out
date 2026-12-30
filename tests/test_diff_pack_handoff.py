@@ -22,7 +22,7 @@ SAMPLE_DIFF = """diff --git a/package-lock.json b/package-lock.json
 index 1111111..2222222 100644
 --- a/package-lock.json
 +++ b/package-lock.json
-@@ -1,3 +1,5 @@
+@@ -1,2 +1,4 @@
  {
 +  "lockfileVersion": 3,
 +  "packages": {"huge": "generated"}
@@ -31,14 +31,14 @@ diff --git a/docs/notes.md b/docs/notes.md
 index 1111111..2222222 100644
 --- a/docs/notes.md
 +++ b/docs/notes.md
-@@ -1,2 +1,3 @@
+@@ -1,1 +1,2 @@
  # Notes
 +Added one line.
 diff --git a/src/safo/auth_guard.py b/src/safo/auth_guard.py
 index 1111111..2222222 100644
 --- a/src/safo/auth_guard.py
 +++ b/src/safo/auth_guard.py
-@@ -10,4 +10,6 @@ def verify_token(token: str) -> bool:
+@@ -10,3 +10,5 @@ def verify_token(token: str) -> bool:
      if not token:
          return False
 +    if len(token) > 256:
@@ -68,7 +68,7 @@ def test_diff_pack_strict_budget_refuses_security_truncation() -> None:
     # Tiny budget forces truncation of Tier-0 security hunk -> fail closed in strict mode.
     big_sec = (
         "diff --git a/src/safo/auth_guard.py b/src/safo/auth_guard.py\n"
-        "@@ -1,2 +1,200 @@ def check_auth():\n" + "".join(f"+    check_line_{i} = True\n" for i in range(180))
+        "@@ -1,0 +1,180 @@ def check_auth():\n" + "".join(f"+    check_line_{i} = True\n" for i in range(180))
     )
     with pytest.raises(diff_pack.DiffPackError, match="security-critical diff hunk truncated"):
         diff_pack.pack_diff(big_sec, token_budget=128, strict_security_budget=True)
@@ -332,15 +332,21 @@ def test_r1_1306_07_diff_pack_never_compresses_security_paths_under_generated_or
     sec_diff = """diff --git a/src/safo/generated/policy.py b/src/safo/generated/policy.py
 --- a/src/safo/generated/policy.py
 +++ b/src/safo/generated/policy.py
-@@ -1,2 +1,3 @@ def check_policy():
+@@ -1,1 +1,2 @@ def check_policy():
      return False
 +    return True
 diff --git a/.github/workflows/dist/deploy.yml b/.github/workflows/dist/deploy.yml
 --- a/.github/workflows/dist/deploy.yml
 +++ b/.github/workflows/dist/deploy.yml
-@@ -1,2 +1,3 @@
+@@ -1,1 +1,2 @@
  name: deploy
 +permissions: write-all
+diff --git a/src/safo/generated/requirements.txt b/src/safo/generated/requirements.txt
+--- a/src/safo/generated/requirements.txt
++++ b/src/safo/generated/requirements.txt
+@@ -1,1 +1,2 @@
+ PyYAML==6.0.4
++requests==2.32.3
 diff --git a/assets/dist/bundle.min.js b/assets/dist/bundle.min.js
 --- a/assets/dist/bundle.min.js
 +++ b/assets/dist/bundle.min.js
@@ -354,12 +360,14 @@ diff --git a/assets/dist/bundle.min.js b/assets/dist/bundle.min.js
     assert by_path["src/safo/generated/policy.py"]["compressed"] is False
     assert by_path[".github/workflows/dist/deploy.yml"]["risk_tier"] == 0
     assert by_path[".github/workflows/dist/deploy.yml"]["compressed"] is False
+    assert by_path["src/safo/generated/requirements.txt"]["risk_tier"] == 0
+    assert by_path["src/safo/generated/requirements.txt"]["compressed"] is False
     assert by_path["assets/dist/bundle.min.js"]["risk_tier"] == 4
     assert by_path["assets/dist/bundle.min.js"]["compressed"] is True
 
 
 def test_r1_1306_08_diff_pack_fails_closed_on_malformed_hunk_or_quoted_git_header() -> None:
-    quoted_diff = 'diff --git "a/src/safo/auth.py" "b/src/safo/auth.py"\n@@ -1,1 +1,2 @@\n+x\n'
+    quoted_diff = 'diff --git "a/src/safo/auth.py" "b/src/safo/auth.py"\n@@ -1,0 +1,1 @@\n+x\n'
     with pytest.raises(diff_pack.DiffPackError, match="malformed or quoted"):
         diff_pack.pack_diff(quoted_diff)
 
@@ -370,6 +378,29 @@ def test_r1_1306_08_diff_pack_fails_closed_on_malformed_hunk_or_quoted_git_heade
     zero_hunk = "diff --git a/src/safo/auth.py b/src/safo/auth.py\n--- a/src/safo/auth.py\n+++ b/src/safo/auth.py\n"
     with pytest.raises(diff_pack.DiffPackError, match="zero parsed hunks"):
         diff_pack.pack_diff(zero_hunk)
+
+    # 1306-08a: --- / +++ path disagreeing with diff --git must fail closed.
+    spoofed = (
+        "diff --git a/docs/readme.md b/docs/readme.md\n"
+        "--- a/src/safo/auth.py\n"
+        "+++ b/src/safo/auth.py\n"
+        "@@ -1,0 +1,1 @@\n"
+        "+x\n"
+    )
+    with pytest.raises(diff_pack.DiffPackError, match="disagrees with 'diff --git'"):
+        diff_pack.pack_diff(spoofed)
+
+    # 1306-08b: truncated hunk whose body line count does not match @@ header must fail closed.
+    truncated_hunk = (
+        "diff --git a/src/safo/auth.py b/src/safo/auth.py\n"
+        "--- a/src/safo/auth.py\n"
+        "+++ b/src/safo/auth.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        " line1\n"
+        "+added1\n"
+    )
+    with pytest.raises(diff_pack.DiffPackError, match="hunk line count mismatch"):
+        diff_pack.pack_diff(truncated_hunk)
 
 
 def test_r1_1306_10_dedup_open_precedence_over_fixed_in_same_round() -> None:

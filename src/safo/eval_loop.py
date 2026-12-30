@@ -649,19 +649,39 @@ def _scrub_dlp(text: str, *, deny: Sequence[localdraft.DenyEntry], label: str) -
     return clean
 
 
+_FORBIDDEN_REGEX_ESCAPE_RE = re.compile(r"\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|N\{|[0-7]{1,3})")
+_SINGLE_CHAR_CLASS_RE = re.compile(r"\[([^\]\\^])\]")
+_ESCAPED_LITERAL_RE = re.compile(r"\\([.\-_/:@])")
+
+
 def _scrub_dlp_regex(pattern: str, *, deny: Sequence[localdraft.DenyEntry], label: str) -> str:
-    """Scrub a regex pattern through DLP on both raw text and regex-unescaped text (catches 192\\.168\\.1\\.1)."""
-    clean = _scrub_dlp(pattern, deny=deny, label=label)
-    unescaped = re.sub(r"\\([.\-_/:])", r"\1", clean)
-    if unescaped != clean:
-        rows, _ = briefscan.scan_text(unescaped, {"N0CALL", "N0TST", "FN31PR"}, deny, markers=False)
+    """Validate a promoted regex through DLP fail-closed without mutating regex semantics.
+
+    Rejects hex/unicode/octal escapes, normalizes single-char bracket classes (`[.]`) and
+    backslash-escaped literals (`\\.`), and refuses the pattern whenever briefscan detects
+    any credential, header-only key, private IP/host, callsign, grid square, or deny-list hit.
+    """
+    if not isinstance(pattern, str):
+        raise EvalLoopError(f"{label} must be a string")
+    if len(pattern) > MAX_PROMOTED_REGEX_CHARS:
+        raise EvalLoopError(f"{label} regex exceeds length cap ({MAX_PROMOTED_REGEX_CHARS})")
+    if _FORBIDDEN_REGEX_ESCAPE_RE.search(pattern):
+        raise EvalLoopError(f"{label} regex must not contain hex, unicode, or octal escapes")
+
+    normalized = _SINGLE_CHAR_CLASS_RE.sub(r"\1", pattern)
+    normalized = _ESCAPED_LITERAL_RE.sub(r"\1", normalized)
+    views = (pattern,) if normalized == pattern else (pattern, normalized)
+    for view in views:
+        if any(shape.search(view) for shape in briefscan._HEADER_ONLY):
+            raise EvalLoopError(f"DLP scrub refused {label}: sensitive content detected in regex")
+        rows, _ = briefscan.scan_text(view, {"N0CALL", "N0TST", "FN31PR"}, deny, markers=False)
         if rows:
-            raise EvalLoopError(f"DLP scrub refused {label}: sensitive or unredactable regex content detected")
-    return clean
+            raise EvalLoopError(f"DLP scrub refused {label}: sensitive content detected in regex")
+    return pattern
 
 
 def _validate_safe_regex(pattern: str, label: str) -> None:
-    """Reject oversize, invalid, or catastrophic-backtracking regex patterns (ReDoS guard)."""
+    """Reject oversize, invalid, or catastrophic-backtracking regex patterns via closed AST allowlist."""
     if len(pattern) > MAX_PROMOTED_REGEX_CHARS:
         raise EvalLoopError(f"{label} regex exceeds length cap ({MAX_PROMOTED_REGEX_CHARS})")
     try:
@@ -670,33 +690,41 @@ def _validate_safe_regex(pattern: str, label: str) -> None:
     except re.error as exc:
         raise EvalLoopError(f"invalid {label} regex: {exc}") from None
 
-    repeat_ops = {
-        re._parser.MAX_REPEAT,  # type: ignore[attr-defined]  # stdlib private op constant for nested-repeat check
-        re._parser.MIN_REPEAT,  # type: ignore[attr-defined]  # stdlib private op constant for nested-repeat check
-        re._parser.POSSESSIVE_REPEAT,  # type: ignore[attr-defined]  # stdlib private op constant for nested-repeat check
-    }
-    branch_op = re._parser.BRANCH  # type: ignore[attr-defined]  # stdlib private op constant for branch-in-repeat check
-    subpattern_op = re._parser.SUBPATTERN  # type: ignore[attr-defined]  # stdlib private op constant for AST traversal
-    backref_ops = {
-        re._parser.GROUPREF,  # type: ignore[attr-defined]  # stdlib private op constant for backref rejection
-        re._parser.GROUPREF_EXISTS,  # type: ignore[attr-defined]  # stdlib private op constant for backref rejection
-    }
+    parser_mod: Any = re._parser  # type: ignore[attr-defined]  # stdlib private module holding AST opcodes
+    repeat_ops = {parser_mod.MAX_REPEAT, parser_mod.MIN_REPEAT, parser_mod.POSSESSIVE_REPEAT}
+    branch_op = parser_mod.BRANCH
+    subpattern_op = parser_mod.SUBPATTERN
+    in_op = parser_mod.IN
+    safe_leaf_ops = {parser_mod.LITERAL, parser_mod.NOT_LITERAL, parser_mod.ANY, parser_mod.AT, parser_mod.CATEGORY}
+    safe_class_ops = {parser_mod.LITERAL, parser_mod.RANGE, parser_mod.CATEGORY, parser_mod.NEGATE}
 
     def _walk(nodes: Sequence[tuple[Any, Any]], in_repeat: bool) -> None:
         for op, av in nodes:
-            if op in backref_ops:
-                raise EvalLoopError(f"{label} regex must not use backreferences")
+            if op in safe_leaf_ops:
+                continue
+            if op == in_op:
+                for sub_op, _ in av:
+                    if sub_op not in safe_class_ops:
+                        raise EvalLoopError(f"{label} regex uses disallowed character-class construct (ReDoS guard)")
+                continue
             if op in repeat_ops:
                 if in_repeat:
                     raise EvalLoopError(f"{label} regex contains nested quantifiers (ReDoS risk)")
                 _walk(av[2], True)
-            elif op == subpattern_op:
+                continue
+            if op == subpattern_op:
                 _walk(av[3], in_repeat)
-            elif op == branch_op:
+                continue
+            if op == branch_op:
                 if in_repeat:
                     raise EvalLoopError(f"{label} regex contains alternation inside a quantifier (ReDoS risk)")
                 for branch in av[1]:
                     _walk(branch, in_repeat)
+                continue
+            raise EvalLoopError(
+                f"{label} regex uses disallowed construct {op!s} "
+                "(lookarounds, atomic groups, and backreferences refused)"
+            )
 
     _walk(parsed, False)
 
