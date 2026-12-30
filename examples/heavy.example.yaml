@@ -18,15 +18,17 @@ heavy_work:
   # its own allowed dev folders; for this repository that is the default below.
   checkout_root: ~/.local/share/safo-dev/agents
 
-  # Before a remote run, ask the target which tools the tests call are missing (needs ssh-keygen, git, bash, sh, python3
-  # there) and stop with a clear message instead of burning a long run. `safo-suite --check` does only this.
+  # Before a remote run, ask the target which tools the tests call are missing (core required: git, bash, sh, python3;
+  # optional includes ssh-keygen) and stop with a clear message instead of burning a long run. `safo-suite --check`
+  # does only this. Add repo- or operator-specific required tools with `preflight_required_tools` or `--require-tool`.
   preflight: true
+  preflight_required_tools: []
 
   # Remote pytest runs get -q, --tb=line, -rfE and --maxfail=N unless you gave your own; the summary is printed from the output.
   pytest: {compact: true, maxfail: 500}
 
   # Defaults for every job; each can be overridden on the command line
-  # (--timeout, --cpus, --memory, --py, --profile, --wait, --no-deps).
+  # (--timeout, --cpus, --memory, --py, --profile, --wait, --no-deps, --no-editable).
   limits:
     timeout_seconds: 3600 # 5..7200
     cpus: 8 # 1..16
@@ -35,6 +37,7 @@ heavy_work:
     profile: "" # optional: py311, py312, py313, node or visual (uses run2)
     wait_seconds: 0 # 0..3600; wait while all reachable backends return busy (exit 75)
     no_deps: false
+    no_editable: false
 
   # Runner settings. Leave host/key/user empty when using ~/.config/ra-remote/backends/order
   # (or RA_RUNNER_HOST, RA_RUNNER_KEY, RA_RUNNER_USER in your environment).
