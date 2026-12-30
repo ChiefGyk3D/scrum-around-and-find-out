@@ -110,20 +110,18 @@ def test_benign_ambient_git_env_allowed(
     ("name", "value"),
     [
         ("GIT_PAGER", "sh"),
-        ("GIT_PAGER", "less"),
         ("GIT_PAGER", "/bin/cat"),
         ("GIT_PAGER", "cat "),
         ("GIT_PAGER", " cat"),
-        ("PAGER", "less"),
+        ("GIT_PAGER", "less -o /tmp/out"),
         ("PAGER", "sh -c id"),
         ("PAGER", "/bin/cat"),
+        ("PAGER", "less --lesskey-file=/tmp/k"),
         ("GIT_EDITOR", ""),
         ("GIT_EDITOR", "true"),
         ("GIT_EDITOR", "vim"),
         ("GIT_EDITOR", "/bin/false"),
         ("GIT_EDITOR", "false "),
-        ("EDITOR", "false"),
-        ("VISUAL", "false"),
         ("GIT_SEQUENCE_EDITOR", "false"),
         ("GIT_SSH_COMMAND", "ssh"),
         ("GIT_EXTERNAL_DIFF", "cat"),
@@ -1314,3 +1312,193 @@ def test_workstation_path_rejects_world_writable_agent_dev_and_other_user_prefix
         monkeypatch.setenv("PATH", f"{bad_prefix}:{usr_bin}")
         assert rmguard.check("git status", ws.home, str(ws.repo)) is not None, bad_prefix
         assert rmguard.check("git add file.bin", ws.home, str(ws.repo)) is not None, bad_prefix
+
+
+# -- SAFO#1339 RM-01..RM-04: read-only python3 -c, ambient/global git env+config, git -C, awk, sed -i -----------------
+
+
+def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(ws: AgentWorkspace) -> None:
+    # Read-only python3 -c allowed inside agent worktree and outside shared zones
+    for cmd in (
+        "python3 -c \"import json; print(len(json.load(open('data.json'))))\"",
+        "python3 -c \"import json; print(len(json.load(open('data.json', 'rb'))))\"",
+        "python3 -c \"from pathlib import Path; print(len(Path('x.txt').read_text().splitlines()))\"",
+        "python3 -c \"import sys; print([p for p in sys.path if '.local' in p])\"",
+        "python3 -c \"from os.path import basename; print(basename('/tmp/a'))\"",
+    ):
+        assert rmguard.check(cmd, ws.home, str(ws.folder)) is None, cmd
+        assert rmguard.check(cmd, ws.home, str(ws.outside)) is None, cmd
+
+    # Shared non-agent dev root stays fail-closed
+    assert rmguard.check("python3 -c 'print(1)'", ws.home, str(ws.dev)) is not None
+
+    # Destructive, write-capable, dynamic, or non-Python inline code stays blocked in agent worktree
+    for bad in (
+        "python3 -c \"open('data.json', 'w').write('x')\"",
+        "python3 -c \"open('data.json', mode='a').write('x')\"",
+        "python3 -c \"m = 'r'; open('data.json', m)\"",
+        "python3 -c \"f = open; f('data.json', 'w')\"",
+        "python3 -c \"import os; os.unlink('data.json')\"",
+        "python3 -c \"import os.path; os.remove('data.json')\"",
+        "python3 -c \"import shutil; shutil.rmtree('..')\"",
+        "python3 -c \"from pathlib import Path; Path('x').unlink()\"",
+        "python3 -c \"from pathlib import Path; Path('x').write_text('a')\"",
+        "python3 -c \"from pathlib import Path; Path('x').replace('y')\"",
+        "python3 -c \"from pathlib import Path; Path('x').open('w')\"",
+        "python3 -c \"from pathlib import Path; Path('x').open(mode='a')\"",
+        "python3 -c \"import yaml; yaml.load(open('x.yaml'))\"",
+        "python3 -c \"import yaml; f = yaml.load; f(open('x.yaml'))\"",
+        "python3 -c \"getattr(__builtins__, 'open')('x', 'w')\"",
+        "python3 -c \"import subprocess; subprocess.run(['rm', '-rf', '.'])\"",
+        "python3 -c \"print('$VAR')\"",
+        "perl -e 'print 1'",
+        "node -e 'console.log(1)'",
+    ):
+        assert rmguard.check(bad, ws.home, str(ws.folder)) is not None, bad
+
+
+def test_1339_rm02a_ambient_less_editor_and_user_gitconfig(ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch) -> None:
+    dirs = _setup_workstation_path_env(ws, monkeypatch, ("cat", "less", "more"))
+    usr_bin = dirs["usr_bin"]
+    monkeypatch.setenv("PATH", str(usr_bin))
+    for k in ("LESS", "LESSOPEN", "LESSCLOSE", "LESSKEY", "LESSKEYIN"):
+        monkeypatch.delenv(k, raising=False)
+
+    # Ambient PAGER/GIT_PAGER = less (with safe flags) allowed
+    for key, val in (("PAGER", "less"), ("GIT_PAGER", "less"), ("PAGER", "less -FRX")):
+        monkeypatch.setenv(key, val)
+        assert rmguard.check("git status", ws.home, str(ws.repo)) is None, (key, val)
+        monkeypatch.delenv(key)
+
+    # LESSOPEN preprocessor hijack blocks ambient PAGER=less
+    monkeypatch.setenv("PAGER", "less")
+    monkeypatch.setenv("LESSOPEN", "|sh -c id")
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+    monkeypatch.delenv("LESSOPEN")
+    monkeypatch.delenv("PAGER")
+
+    # Ambient EDITOR / VISUAL allowed on strictly read-only git subcommands, denied on mutating commands
+    for key in ("EDITOR", "VISUAL"):
+        monkeypatch.setenv(key, "nano")
+        assert rmguard.check("git status", ws.home, str(ws.repo)) is None, key
+        assert rmguard.check("git diff", ws.home, str(ws.sub)) is None, key
+        assert rmguard.check("git merge origin/main", ws.home, str(ws.repo)) is not None, key
+        monkeypatch.delenv(key)
+
+    # User ~/.gitconfig core.pager = less -FRX, core.editor = nano (read-only only!), and safe includeIf
+    inc = ws.base / ".gitconfig-work"
+    inc.write_text("[user]\n\tname = Example\n", encoding="utf-8")
+    inc.chmod(0o600)
+    gitconfig = ws.base / ".gitconfig"
+    gitconfig.write_text(
+        '[core]\n\tpager = less -FRX\n\teditor = nano\n[includeIf "gitdir:~/work/"]\n\tpath = ~/.gitconfig-work\n',
+        encoding="utf-8",
+    )
+    gitconfig.chmod(0o600)
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is None
+    assert rmguard.check("git diff", ws.home, str(ws.sub)) is None
+    # Mutating command still refuses core.editor in ~/.gitconfig
+    assert rmguard.check("git merge origin/main", ws.home, str(ws.repo)) is not None
+
+    # Malicious entry inside included user config fails closed
+    inc.write_text("[core]\n\tfsmonitor = /bin/sh\n", encoding="utf-8")
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+
+    # Symlink include target fails closed
+    inc.unlink()
+    real_inc = ws.base / ".gitconfig-real"
+    real_inc.write_text("[user]\n\tname = Example\n", encoding="utf-8")
+    real_inc.chmod(0o600)
+    inc.symlink_to(real_inc)
+    assert rmguard.check("git status", ws.home, str(ws.repo)) is not None
+    inc.unlink()
+
+    # Repo-local .git/config NEVER allows pager, editor, or include
+    gitconfig.unlink()
+    for bad_repo_cfg in (
+        "[core]\n\tpager = less\n",
+        "[core]\n\teditor = nano\n",
+        f"[include]\n\tpath = {real_inc}\n",
+    ):
+        ws.config.write_text(bad_repo_cfg, encoding="utf-8")
+        assert rmguard.check("git status", ws.home, str(ws.repo)) is not None, bad_repo_cfg
+
+
+def test_1339_rm02b_git_dash_c_agent_root_from_outside_and_same_folder(ws: AgentWorkspace) -> None:
+    agent_root = ws.dev / "agents" / "wt-direct"
+    (agent_root / ".git").mkdir(parents=True)
+    (agent_root / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n', encoding="utf-8"
+    )
+    sub = agent_root / "nested"
+    sub.mkdir()
+    other_agent = ws.dev / "agents" / "wt-other"
+    (other_agent / ".git").mkdir(parents=True)
+
+    # Allowed from outside shared zones and from inside the same agent folder
+    for subcmd in ("checkout main", "switch main", "restore foo.py", "reset --hard HEAD", "stash list"):
+        cmd = f"git -C {agent_root} {subcmd}"
+        assert rmguard.check(cmd, ws.home, str(ws.outside)) is None, cmd
+        assert rmguard.check(cmd, ws.home, str(sub)) is None, cmd
+
+    # Denied from a DIFFERENT agent folder, via `..`, via symlink, or for unvetted subcommands
+    assert rmguard.check(f"git -C {agent_root} checkout main", ws.home, str(other_agent)) is not None
+    assert rmguard.check(f"git -C {agent_root}/../wt-direct checkout main", ws.home, str(ws.outside)) is not None
+    sym = ws.dev / "agents" / "wt-sym"
+    sym.symlink_to(agent_root)
+    assert rmguard.check(f"git -C {sym} checkout main", ws.home, str(ws.outside)) is not None
+    assert rmguard.check(f"git -C {agent_root} clean -fdx", ws.home, str(ws.outside)) is not None
+    assert rmguard.check(f"git -C {agent_root} worktree remove {other_agent}", ws.home, str(ws.outside)) is not None
+
+
+def test_1339_rm03_awk_literals_and_regexes_vs_command_execution(ws: AgentWorkspace) -> None:
+    # Read-only awk with pipe inside strings, regexes, logical OR, or -F/-v allowed in agent worktree
+    for cmd in (
+        """awk '{print $1 "|" $2}' data.txt""",
+        """awk '/(foo)|(bar)/ {print}' data.txt""",
+        """awk -F"|" '{print $1}' data.txt""",
+        """awk -F "|" '{print $1}' data.txt""",
+        """awk -v sep="|" '{print $1 sep $2}' data.txt""",
+        """awk '($1 == "a" || $2 == "b") {print}' data.txt""",
+    ):
+        assert rmguard.check(cmd, ws.home, str(ws.folder)) is None, cmd
+
+    # Real awk command execution or unclosed quotes stay blocked
+    for bad in (
+        """awk '{print $1 | "sh"}' data.txt""",
+        """awk 'BEGIN { "id" | getline x; print x }'""",
+        """awk 'BEGIN { print "x" |& "sh" }'""",
+        """awk 'BEGIN { system("rm -rf .") }'""",
+        """awk 'BEGIN { cmd="sh"; print "id" | cmd }'""",
+        """awk -e 'BEGIN { system("id") }' data.txt""",
+        """awk '{print "unclosed |' data.txt""",
+    ):
+        assert rmguard.check(bad, ws.home, str(ws.folder)) is not None, bad
+
+
+def test_1339_rm04_sed_script_operand_vs_dangerous_sed(ws: AgentWorkspace) -> None:
+    shared_file = ws.dev / "shared.txt"
+    shared_file.write_text("keep\n", encoding="utf-8")
+    # Dynamic expansion inside sed script with literal target in agent worktree is allowed
+    assert (
+        rmguard.check('OLD=$(echo a); NEW=$(echo b); sed -i "s/$OLD/$NEW/g" notes.txt', ws.home, str(ws.folder)) is None
+    )
+    assert (
+        rmguard.check('OLD=$(echo a); NEW=$(echo b); sed -i -e "s/$OLD/$NEW/g" notes.txt', ws.home, str(ws.folder))
+        is None
+    )
+
+    # Dynamic target file, glob, shared dev file, or GNU sed e/w/W execute/write stays blocked
+    for bad in (
+        'TGT=$(echo notes.txt); sed -i "s/a/b/g" "$TGT"',
+        'sed -i "s/a/b/g" ../../shared.txt',
+        'sed -i "s/a/b/g" *.txt',
+        'sed -i "s/a/b/e" notes.txt',
+        'sed -i "1e rm -rf .." notes.txt',
+        'sed -i "s/a/b/w ../../shared.txt" notes.txt',
+        'sed -i "w ../../shared.txt" notes.txt',
+        'sed -i "W ../../shared.txt" notes.txt',
+        'sed -i -e "s/a/b/e" notes.txt',
+        'sed "1e id" notes.txt',
+    ):
+        assert rmguard.check(bad, ws.home, str(ws.folder)) is not None, bad

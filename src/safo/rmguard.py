@@ -57,6 +57,7 @@ running (the hook has no session identity).
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import fnmatch
 import hashlib
@@ -69,9 +70,9 @@ import signal
 import stat
 import sys
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
-from safo import output
+from safo import output, trust
 from safo.bounded import MAX_BYTES, loads
 from safo.leadwait import WRAPPERS, _ansi_c
 
@@ -262,6 +263,163 @@ _GIT_BENIGN_AMBIENT_ENV: dict[str, frozenset[str]] = {
     "PAGER": frozenset({"", "cat"}),
     "GIT_EDITOR": frozenset({"false"}),
 }
+_LESS_BLOCKED_ENV = frozenset({"LESSOPEN", "LESSCLOSE", "LESSKEY", "LESSKEYIN", "LESSKEY_SYSTEM", "LESSKEYIN_SYSTEM"})
+_LESS_SAFE_FLAGS = re.compile(r"^-[FRXimqSMNcegsw]+$")
+_MORE_SAFE_FLAGS = re.compile(r"^-[dfpclsu]+$")
+_PY_RO_STDLIB_ALLOW = frozenset(
+    {
+        "ast",
+        "base64",
+        "collections",
+        "configparser",
+        "csv",
+        "dataclasses",
+        "datetime",
+        "decimal",
+        "difflib",
+        "enum",
+        "fnmatch",
+        "fractions",
+        "functools",
+        "glob",
+        "hashlib",
+        "html",
+        "itertools",
+        "json",
+        "math",
+        "pathlib",
+        "posixpath",
+        "pprint",
+        "re",
+        "shlex",
+        "statistics",
+        "string",
+        "sys",
+        "textwrap",
+        "time",
+        "tomllib",
+        "typing",
+        "unicodedata",
+        "urllib.parse",
+        "xml.etree.ElementTree",
+        "yaml",
+    }
+)
+_PY_RO_OS_PATH_FUNCS = frozenset(
+    {
+        "abspath",
+        "basename",
+        "commonpath",
+        "dirname",
+        "exists",
+        "expanduser",
+        "getmtime",
+        "getsize",
+        "isabs",
+        "isdir",
+        "isfile",
+        "islink",
+        "join",
+        "normpath",
+        "realpath",
+        "relpath",
+        "split",
+        "splitext",
+    }
+)
+_PY_RO_OPEN_MODES = frozenset({"r", "rb", "rt", "rU", "U"})
+_PY_RO_OPEN_KWARGS = frozenset({"mode", "encoding", "errors", "newline"})
+_PY_RO_FORBIDDEN_NAMES = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "breakpoint",
+        "input",
+        "type",
+        "object",
+        "super",
+        "memoryview",
+        "classmethod",
+        "staticmethod",
+        "property",
+        "format",
+        "format_map",
+        "unlink",
+        "remove",
+        "rmdir",
+        "rmtree",
+        "rename",
+        "truncate",
+        "write",
+        "writelines",
+        "write_text",
+        "write_bytes",
+        "chmod",
+        "lchmod",
+        "chown",
+        "lchown",
+        "symlink",
+        "symlink_to",
+        "link",
+        "hardlink_to",
+        "mkdir",
+        "makedirs",
+        "touch",
+        "mknod",
+        "mkfifo",
+        "shutil",
+        "subprocess",
+        "system",
+        "popen",
+        "Popen",
+        "spawn",
+        "spawnl",
+        "spawnv",
+        "execv",
+        "execl",
+        "execve",
+        "fork",
+        "kill",
+        "killpg",
+        "dump",
+        "safe_dump",
+        "unsafe_load",
+        "move",
+        "copy",
+        "copy2",
+        "copyfile",
+        "copytree",
+        "copymode",
+        "copystat",
+        "chdir",
+        "fchdir",
+        "chroot",
+        "putenv",
+        "unsetenv",
+        "umask",
+        "utime",
+        "opener",
+        "closefd",
+        "dup",
+        "dup2",
+        "fdopen",
+        "os",
+        "importlib",
+        "runpy",
+        "ctypes",
+        "builtins",
+        "io",
+        "operator",
+    }
+)
 GIT_HOOK_SKIP_SUBCOMMANDS = _names("status diff rev-parse log branch")
 GIT_BRANCH_READONLY_SHORT = frozenset("avrqil")
 GIT_BRANCH_READONLY_NOARG = _names(
@@ -608,6 +766,411 @@ def _inspect_path_dir(
             return None
         cur = nxt
     return cur, True
+
+
+def _less_env_safe(assigns: Sequence[Word] = ()) -> bool:
+    """True when no `less` preprocessor/keyfile environment variables are active and any `LESS` flags are safe."""
+    for name in _LESS_BLOCKED_ENV:
+        if os.environ.get(name):
+            return False
+    for assign in assigns:
+        aname = assign.text.partition("=")[0]
+        if aname in _LESS_BLOCKED_ENV or aname == "LESS":
+            return False
+    less_opts = os.environ.get("LESS", "")
+    if less_opts:
+        try:
+            parts = shlex.split(less_opts)
+        except ValueError:
+            return False
+        if not all(_LESS_SAFE_FLAGS.fullmatch(part) for part in parts):
+            return False
+    return True
+
+
+def _safe_pager_value(
+    value: str,
+    *,
+    zones: Zones | None,
+    blocked_base: str | None,
+    created: set[str] | None,
+    assigns: Sequence[Word] = (),
+    allow_quotes: bool = False,
+) -> bool:
+    """Allow empty, `cat`, `less` (with safe display flags), or `more` (with safe flags), verifying the resolved
+    binary via `_trusted_path_executable` and rejecting unsafe `less` preprocessor environment variables."""
+    if value == "":
+        return True
+    if not allow_quotes and value != value.strip():
+        return False
+    raw = value
+    if allow_quotes and len(raw) >= 2 and raw[0] in ("'", '"') and raw[-1] == raw[0]:
+        raw = raw[1:-1]
+    if raw == "":
+        return True
+    if "\0" in raw or any(ch in raw for ch in ";|&<>`$\n\r"):
+        return False
+    try:
+        parts = shlex.split(raw)
+    except ValueError:
+        return False
+    if not parts:
+        return False
+    cmd, flags = parts[0], parts[1:]
+    if cmd == "cat":
+        if flags:
+            return False
+    elif cmd == "less":
+        if not _less_env_safe(assigns) or not all(_LESS_SAFE_FLAGS.fullmatch(f) for f in flags):
+            return False
+    elif cmd == "more":
+        if not allow_quotes or not all(_MORE_SAFE_FLAGS.fullmatch(f) for f in flags):
+            return False
+    else:
+        return False
+    return _trusted_path_executable(cmd, zones=zones, blocked_base=blocked_base, created=created)
+
+
+def _stat_user_gitconfig_safe(st: os.stat_result, path: str, zones: Zones | None, blocked_base: str | None) -> bool:
+    """Verify an already-opened (`fstat`) non-repo gitconfig descriptor is owned by root or effective UID,
+    not world-writable or shared-group-writable, and outside all dev zones and agent folders."""
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if st.st_uid not in (0, os.geteuid()):
+        return False
+    if st.st_mode & 0o002:
+        return False
+    if (st.st_mode & 0o020) and not trust.private_group(st.st_gid):
+        return False
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return False
+    if zones is not None and zones.roots(real) is not None:
+        return False
+    return not (blocked_base and (real == blocked_base or real.startswith(blocked_base.rstrip("/") + "/")))
+
+
+def _user_gitconfig_safe(path: str, zones: Zones | None, blocked_base: str | None) -> bool:
+    """Verify a non-repo gitconfig path (when present) via `lstat` before recursing into an include target."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return _stat_user_gitconfig_safe(st, path, zones, blocked_base)
+
+
+def _python_code_readonly(source: str) -> bool:
+    """Strictly allowlisted read-only Python AST check for RM-01 (`python3 -c` in agent worktrees / outside zones)."""
+    if not source or len(source) > 8192 or "\0" in source:
+        return False
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    nodes = list(ast.walk(tree))
+    if len(nodes) > 500:
+        return False
+
+    callees = {call.func for call in nodes if isinstance(call, ast.Call)}
+    imports_pathlib = False
+    yaml_aliases: set[str] = set()
+
+    for node in nodes:
+        if isinstance(node, ast.stmt) and not isinstance(
+            node,
+            (
+                ast.Expr,
+                ast.Assign,
+                ast.AugAssign,
+                ast.If,
+                ast.For,
+                ast.Pass,
+                ast.Break,
+                ast.Continue,
+                ast.Import,
+                ast.ImportFrom,
+                ast.With,
+                ast.Assert,
+                ast.Try,
+                ast.FunctionDef,
+                ast.Return,
+            ),
+        ):
+            return False
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod = alias.name
+                if mod not in _PY_RO_STDLIB_ALLOW:
+                    return False
+                if mod == "pathlib":
+                    imports_pathlib = True
+                if mod == "yaml":
+                    yaml_aliases.add(alias.asname or "yaml")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level != 0 or not node.module:
+                return False
+            mod = node.module
+            if mod == "os.path":
+                if any(alias.name == "*" or alias.name not in _PY_RO_OS_PATH_FUNCS for alias in node.names):
+                    return False
+                continue
+            if mod not in _PY_RO_STDLIB_ALLOW:
+                return False
+            if mod == "pathlib":
+                imports_pathlib = True
+            for alias in node.names:
+                if alias.name == "*" or alias.name in _PY_RO_FORBIDDEN_NAMES:
+                    return False
+                if mod == "yaml" and alias.name in ("load", "load_all", "unsafe_load", "dump", "safe_dump"):
+                    return False
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            ident = node.id if isinstance(node, ast.Name) else node.attr
+            if ident.startswith("__") or ident in _PY_RO_FORBIDDEN_NAMES:
+                return False
+            if ident == "open" and node not in callees:
+                return False
+        if isinstance(node, ast.FunctionDef):
+            if (
+                node.decorator_list
+                or node.name.startswith("__")
+                or node.name in _PY_RO_FORBIDDEN_NAMES
+                or node.name == "open"
+            ):
+                return False
+            params = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            if any(p.arg.startswith("__") or p.arg in _PY_RO_FORBIDDEN_NAMES or p.arg == "open" for p in params):
+                return False
+        if isinstance(node, (ast.Assign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id == "open":
+                    return False
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in yaml_aliases
+            and node.attr in ("load", "load_all", "unsafe_load", "dump", "safe_dump")
+        ):
+            return False
+        if isinstance(node, ast.Call):
+            is_builtin_open = isinstance(node.func, ast.Name) and node.func.id == "open"
+            is_method_open = isinstance(node.func, ast.Attribute) and node.func.attr == "open"
+            if is_builtin_open or is_method_open:
+                if any(isinstance(arg, ast.Starred) for arg in node.args):
+                    return False
+                max_pos = 2 if is_builtin_open else 1
+                if len(node.args) > max_pos:
+                    return False
+                mode_expr: ast.expr | None = node.args[max_pos - 1] if len(node.args) == max_pos else None
+                for kw in node.keywords:
+                    if kw.arg is None or kw.arg not in _PY_RO_OPEN_KWARGS:
+                        return False
+                    if kw.arg == "mode":
+                        if mode_expr is not None:
+                            return False
+                        mode_expr = kw.value
+                if mode_expr is not None:
+                    if not (isinstance(mode_expr, ast.Constant) and isinstance(mode_expr.value, str)):
+                        return False
+                    if mode_expr.value not in _PY_RO_OPEN_MODES:
+                        return False
+    if imports_pathlib:
+        for node in nodes:
+            if isinstance(node, ast.Attribute) and node.attr == "replace":
+                return False
+    return True
+
+
+_AWK_PIPE_OR_EXEC = re.compile(r"(?<!\|)\|(?!\|)|\bsystem\b|\bgetline\b")
+_AWK_REGEX_PRECEDERS = frozenset("(~,;{}=!&|?:+*-/%^<>")
+_AWK_REGEX_KEYWORDS = frozenset({"if", "while", "for", "return", "print", "printf", "do", "else", "in"})
+
+
+def _awk_program_runs_commands(program: str) -> bool:
+    """True when an awk program invokes `system`, `getline`, or a pipe (`|` / `|&`) outside `#` comments,
+    quoted string literals, and `/.../` regex literals. Fails closed on unclosed strings or regexes."""
+    out: list[str] = []
+    i = 0
+    n = len(program)
+    last_tok = ""
+    while i < n:
+        ch = program[i]
+        if ch == "#":
+            nl = program.find("\n", i)
+            if nl < 0:
+                break
+            out.append("\n")
+            last_tok = "\n"
+            i = nl + 1
+            continue
+        if ch == '"':
+            i += 1
+            closed = False
+            while i < n:
+                c = program[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return True
+            out.append('""')
+            last_tok = '""'
+            continue
+        if ch == "/" and (
+            not last_tok or last_tok in _AWK_REGEX_PRECEDERS or last_tok in _AWK_REGEX_KEYWORDS or last_tok == "\n"
+        ):
+            i += 1
+            in_class = False
+            closed = False
+            while i < n:
+                c = program[i]
+                if c == "\\" and not in_class:
+                    i += 2
+                    continue
+                if c == "[" and not in_class:
+                    in_class = True
+                    i += 1
+                    if i < n and program[i] == "^":
+                        i += 1
+                    if i < n and program[i] == "]":
+                        i += 1
+                    continue
+                if c == "]" and in_class:
+                    in_class = False
+                    i += 1
+                    continue
+                if c == "/" and not in_class:
+                    i += 1
+                    closed = True
+                    break
+                if c == "\n":
+                    return True
+                i += 1
+            if not closed:
+                return True
+            out.append("//")
+            last_tok = "//"
+            continue
+        if ch.isspace():
+            out.append(ch)
+            if ch == "\n":
+                last_tok = "\n"
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (program[j].isalnum() or program[j] == "_"):
+                j += 1
+            word = program[i:j]
+            out.append(word)
+            last_tok = word
+            i = j
+            continue
+        out.append(ch)
+        last_tok = ch
+        i += 1
+    stripped = "".join(out)
+    return _AWK_PIPE_OR_EXEC.search(stripped) is not None
+
+
+def _sed_script_dangerous(script: str) -> bool:
+    """True when a sed script uses GNU sed execute (`e`, `s///e`) or file-write (`w`, `W`, `s///w`) commands."""
+    i = 0
+    n = len(script)
+
+    def skip_delimited(start: int, delim: str) -> int:
+        pos = start
+        while pos < n:
+            c = script[pos]
+            if c == "\\":
+                pos += 2
+                continue
+            if c == delim:
+                return pos + 1
+            pos += 1
+        return -1
+
+    while i < n:
+        while i < n and script[i] in " \t\n;{}!":
+            i += 1
+        if i >= n:
+            break
+        if script[i] == "#":
+            nl = script.find("\n", i)
+            if nl < 0:
+                break
+            i = nl + 1
+            continue
+        # Skip optional sed address(es): numbers, $, /regex/, \XregexX, separated by `,`.
+        while i < n:
+            if script[i].isdigit() or script[i] in "$+,~":
+                i += 1
+                continue
+            if script[i] == "/":
+                nxt = skip_delimited(i + 1, "/")
+                if nxt < 0:
+                    return True
+                i = nxt
+                continue
+            if script[i] == "\\" and i + 1 < n:
+                nxt = skip_delimited(i + 2, script[i + 1])
+                if nxt < 0:
+                    return True
+                i = nxt
+                continue
+            if script[i] in " \t!":
+                i += 1
+                continue
+            break
+        if i >= n or script[i] in ";\n{}":
+            continue
+        cmd = script[i]
+        i += 1
+        if cmd in ("e", "w", "W"):
+            return True
+        if cmd in ("s", "y"):
+            if i >= n:
+                return True
+            delim = script[i]
+            first = skip_delimited(i + 1, delim)
+            if first < 0:
+                return True
+            second = skip_delimited(first, delim)
+            if second < 0:
+                return True
+            i = second
+            if cmd == "s":
+                while i < n and script[i] not in ";\n}":
+                    if script[i] in ("e", "w", "W"):
+                        return True
+                    i += 1
+            continue
+        if cmd in ("a", "i", "c"):
+            # Insert/append/change text extends to the end of the line (with `\` line continuations).
+            while i < n:
+                nl = script.find("\n", i)
+                if nl < 0:
+                    i = n
+                    break
+                if nl > i and script[nl - 1] == "\\":
+                    i = nl + 1
+                    continue
+                i = nl + 1
+                break
+            continue
+        if cmd in ("b", "t", "T", ":", "r", "R", "q", "Q"):
+            while i < n and script[i] not in ";\n}":
+                i += 1
+            continue
+    return False
 
 
 def _trusted_path_executable(
@@ -1681,7 +2244,7 @@ class Checker:
             "nawk": self.awk,
             "install": self.install,
             "ln": self.ln,
-            "python": self.interpreter,
+            "python": self.python,
             "ruby": self.interpreter,
             "node": self.interpreter,
             "nodejs": self.interpreter,
@@ -2222,9 +2785,12 @@ class Checker:
     def agent_git_ok(
         self, sub: str, rest: list[Word], base: str | None, real_base: str | None = None, c_parent: bool = False
     ) -> bool:
-        """A per-worktree git command run exactly at an agent folder root, with nothing that could aim it elsewhere or
-        make it run a program. Anything doubtful returns False, and the caller then judges it as before."""
-        if sub not in GIT_AGENT_ROOT_OK or base is None or base != self.cwd:
+        """A per-worktree git command run at an agent folder root (or via `git -C <agent-root>` from outside shared
+        zones or from within the same agent folder), with nothing that could aim it elsewhere or make it run a program.
+        Anything doubtful returns False, and the caller then judges it as before."""
+        if sub not in GIT_AGENT_ROOT_OK or base is None or self.cwd is None:
+            return False
+        if base != self.cwd and self.zones.roots(self.cwd) is not None and self.agent_folder(self.cwd) != base:
             return False
         if c_parent or real_base != os.path.realpath(base) or os.path.realpath(base) != base:
             return False  # a `..` in `-C`, or a symlink between the lexical and the real directory
@@ -2239,11 +2805,31 @@ class Checker:
             return False
         for assign in self.assigns:
             name = assign.text.partition("=")[0]
-            if name == "PATH" or _GIT_ENV.match(name) or name in _GIT_EXEC_ENV or _GIT_RISK_ENV.fullmatch(name):
+            if (
+                name == "PATH"
+                or name == "LESS"
+                or name in _LESS_BLOCKED_ENV
+                or _GIT_ENV.match(name)
+                or name in _GIT_EXEC_ENV
+                or _GIT_RISK_ENV.fullmatch(name)
+            ):
                 return False
         blocked_base = folder or base
         for name, value in os.environ.items():
             if name in _GIT_EXEC_ENV or name in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR") or _GIT_ENV.fullmatch(name):
+                if name in ("EDITOR", "VISUAL") and skip_hooks:
+                    continue
+                if name in ("GIT_PAGER", "PAGER"):
+                    if not _safe_pager_value(
+                        value,
+                        zones=self.zones,
+                        blocked_base=blocked_base,
+                        created=self.created,
+                        assigns=self.assigns,
+                        allow_quotes=False,
+                    ):
+                        return False
+                    continue
                 allowed = _GIT_BENIGN_AMBIENT_ENV.get(name)
                 if allowed is None or value not in allowed:
                     return False
@@ -2391,8 +2977,22 @@ class Checker:
         zones: Zones | None = None,
         blocked_base: str | None = None,
         created: set[str] | None = None,
+        skip_hooks: bool = False,
+        user_config_safe: bool = False,
+        assigns: Sequence[Word] = (),
     ) -> bool:
         """The parser folds dotted and quoted subsections into the same base section."""
+        if not repo and user_config_safe and section == "core" and key == "pager":
+            return not _safe_pager_value(
+                value,
+                zones=zones,
+                blocked_base=blocked_base,
+                created=created,
+                assigns=assigns,
+                allow_quotes=True,
+            )
+        if not repo and user_config_safe and section == "core" and key == "editor" and skip_hooks:
+            return False
         if section in ("include", "includeif") or key in GIT_CONFIG_BAD_KEYS or key.startswith("recurse"):
             return True
         if section == "filter":
@@ -2426,6 +3026,86 @@ class Checker:
             )
         return repo and section == "url"
 
+    def _resolve_user_git_include(self, config_path: str, raw_target: str, blocked_base: str) -> str | None:
+        """Resolve a static `include.path` / `includeIf.*.path` from a verified non-repo gitconfig."""
+        target = raw_target.strip()
+        if len(target) >= 2 and target[0] in ("'", '"') and target[-1] == target[0]:
+            target = target[1:-1]
+        if not target or "\0" in target or "$" in target:
+            return None
+        if target.startswith("~/"):
+            expanded = posixpath.join(self.home, target[2:])
+        elif target.startswith("~"):
+            return None
+        elif target.startswith("/"):
+            expanded = target
+        else:
+            expanded = posixpath.join(posixpath.dirname(config_path), target)
+        if _PARENT_SEGMENT.search(target) or _PARENT_SEGMENT.search(expanded):
+            return None
+        expanded = posixpath.normpath(expanded)
+        for created_path in self.created:
+            for ctarget in (created_path, os.path.realpath(created_path)):
+                if ctarget in (expanded, os.path.realpath(expanded)):
+                    return None
+        if not _user_gitconfig_safe(expanded, self.zones, blocked_base):
+            return None
+        return expanded
+
+    def _check_gitconfig_tree(
+        self,
+        path: str,
+        repo: bool,
+        *,
+        blocked_base: str,
+        skip_hooks: bool,
+        depth: int,
+        visited: set[tuple[int, int]],
+    ) -> bool:
+        if depth > 2:
+            return False
+        parsed = self._read_gitconfig_with_stat(path)
+        if parsed is None:
+            return False
+        if parsed is False:
+            return True  # FileNotFoundError: missing config/include is ignored by git
+        st, entries = parsed
+        file_id = (st.st_dev, st.st_ino)
+        if file_id in visited:
+            return False
+        visited.add(file_id)
+        user_safe = (not repo) and _stat_user_gitconfig_safe(st, path, self.zones, blocked_base)
+        for section, sub_section, key, value in entries:
+            if not repo and user_safe and section in ("include", "includeif") and key == "path":
+                inc_path = self._resolve_user_git_include(path, value, blocked_base)
+                if inc_path is None:
+                    return False
+                if not self._check_gitconfig_tree(
+                    inc_path,
+                    False,
+                    blocked_base=blocked_base,
+                    skip_hooks=skip_hooks,
+                    depth=depth + 1,
+                    visited=visited,
+                ):
+                    return False
+                continue
+            if self.git_entry_bad(
+                section,
+                sub_section,
+                key,
+                value,
+                repo,
+                zones=self.zones,
+                blocked_base=blocked_base,
+                created=self.created,
+                skip_hooks=skip_hooks,
+                user_config_safe=user_safe,
+                assigns=self.assigns,
+            ):
+                return False
+        return True
+
     def git_repo_ok(self, base: str, *, skip_hooks: bool = False, folder: str | None = None) -> bool:
         """The checks every agent root git command gets: the hooks folders (unless strictly read-only) and every
         configuration file. `pull_remote_ok` judges the remote URLs on top of this."""
@@ -2447,21 +3127,15 @@ class Checker:
                     return False
         blocked_base = folder or self.agent_folder(base) or base
         for path, repo in paths:
-            entries = self.git_config_file(path)
-            if entries is None:
+            if not self._check_gitconfig_tree(
+                path,
+                repo,
+                blocked_base=blocked_base,
+                skip_hooks=skip_hooks,
+                depth=0,
+                visited=set(),
+            ):
                 return False
-            for section, sub_section, key, value in entries:
-                if self.git_entry_bad(
-                    section,
-                    sub_section,
-                    key,
-                    value,
-                    repo,
-                    zones=self.zones,
-                    blocked_base=blocked_base,
-                    created=self.created,
-                ):
-                    return False
         return True
 
     @classmethod
@@ -2516,17 +3190,20 @@ class Checker:
             i += 1
         return skip
 
-    def git_config_file(self, path: str) -> list[tuple[str, str, str, str]] | None:
-        """Entries (section, subsection, key, value) of one git configuration file, read without following a symlink.
-        A missing file is an empty list; a file that cannot be read or understood is None (the caller fails closed)."""
+    def _read_gitconfig_with_stat(
+        self, path: str
+    ) -> tuple[os.stat_result, list[tuple[str, str, str, str]]] | Literal[False] | None:
+        """Open one gitconfig once with `O_NOFOLLOW`, returning `(fstat, entries)`, `False` when missing, or `None`
+        on error/unparseable content (eliminates check-then-use race between stat and read)."""
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
-            return []
+            return False
         except OSError:
             return None
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
                 return None
             raw = os.read(fd, 1_000_001)
         except OSError:
@@ -2564,7 +3241,15 @@ class Checker:
             if key is None or not section:
                 return None
             entries.append((section, sub_section, key.group(1).lower(), (key.group(2) or "").strip()))
-        return entries
+        return st, entries
+
+    def git_config_file(self, path: str) -> list[tuple[str, str, str, str]] | None:
+        """Entries (section, subsection, key, value) of one git configuration file, read without following a symlink.
+        A missing file is an empty list; a file that cannot be read or understood is None (the caller fails closed)."""
+        parsed = self._read_gitconfig_with_stat(path)
+        if parsed is None:
+            return None
+        return [] if parsed is False else parsed[1]
 
     def git_pointer(self, path: str, prefix: str = "") -> str:
         """Resolve one Git metadata line without silently trimming or following symlinks."""
@@ -3043,10 +3728,7 @@ class Checker:
             or self.long_is(a.text, "in-place", 3)
             for a in args
         )
-        if not inplace:
-            return None
         operands, _ = self.operands(args, frozenset({"-e", "--expression", "-f", "--file", "-l", "--line-length"}))
-        found = self.judge_existing_all(operands)
         # Without an explicit script option, the first operand is the script itself.
         explicit = any(
             self.long_is(a.text, "expression", 1)
@@ -3054,7 +3736,37 @@ class Checker:
             or re.match(r"^-[a-zA-Z]*[ef]", a.text)
             for a in args
         )
-        for target in operands if explicit else operands[1:]:
+        scripts: list[Word] = []
+        skip_expr = False
+        for a in args:
+            t = a.text
+            if skip_expr:
+                scripts.append(a)
+                skip_expr = False
+                continue
+            if not a.quoted and t == "--":
+                break
+            if t in ("-e", "--expression"):
+                skip_expr = True
+            elif t.startswith("--expression="):
+                scripts.append(Word(t.split("=", 1)[1], None, a.expands, a.quoted))
+            elif t.startswith("-") and not t.startswith("--") and "e" in t[1:]:
+                pos = t.find("e", 1)
+                if pos + 1 < len(t):
+                    scripts.append(Word(t[pos + 1 :], None, a.expands, a.quoted))
+                else:
+                    skip_expr = True
+        if not explicit and operands:
+            scripts.append(operands[0])
+        in_zone = self.cwd is not None and self.zones.roots(self.cwd) is not None
+        for script in scripts:
+            if _sed_script_dangerous(script.text) and (in_zone or zone_text(script.text)):
+                return Finding("a sed script that executes commands or writes files in a shared dev directory", "")
+        if not inplace:
+            return None
+        targets = operands if explicit else operands[1:]
+        found = self.judge_existing_all(targets)
+        for target in targets:
             self.note_written(target)
         return found
 
@@ -3072,9 +3784,42 @@ class Checker:
         return self.judge_existing_all(operands)
 
     def awk(self, args: list[Word]) -> Finding | None:
-        for a in args:  # a program that runs commands (`system`, a pipe, `getline`) is read like an inline program
-            in_zone = self.cwd is not None and self.zones.roots(self.cwd) is not None
-            if not a.text.startswith("-") and _AWK_RUNS.search(a.text) and (in_zone or zone_text(a.text)):
+        in_zone = self.cwd is not None and self.zones.roots(self.cwd) is not None
+        programs: list[Word] = []
+        has_program_opt = False
+        skip_kind = ""
+        after_dd = False
+        operands: list[Word] = []
+        for a in args:
+            t = a.text
+            if skip_kind:
+                if skip_kind == "prog":
+                    programs.append(a)
+                skip_kind = ""
+                continue
+            if not after_dd and not a.quoted and t == "--":
+                after_dd = True
+                continue
+            if not after_dd and t.startswith("-") and len(t) > 1:
+                if t in ("-e", "--source"):
+                    has_program_opt = True
+                    skip_kind = "prog"
+                elif t.startswith("--source="):
+                    has_program_opt = True
+                    programs.append(Word(t.split("=", 1)[1], None, a.expands, a.quoted))
+                elif t in ("-f", "--file"):
+                    has_program_opt = True
+                    skip_kind = "val"
+                elif t.startswith("--file="):
+                    has_program_opt = True
+                elif t in ("-F", "-v", "-i", "--field-separator", "--assign", "--include"):
+                    skip_kind = "val"
+                continue
+            operands.append(a)
+        if not has_program_opt and operands:
+            programs.append(operands[0])
+        for prog in programs:
+            if _awk_program_runs_commands(prog.text) and (in_zone or zone_text(prog.text)):
                 return Finding("an awk program that runs commands, aimed at a shared dev directory", "")
         inplace = any(
             (a.text == "-i" and n + 1 < len(args) and args[n + 1].text == "inplace")
@@ -3083,12 +3828,18 @@ class Checker:
         )
         if not inplace:
             return None
-        operands, _ = self.operands(args, frozenset({"-i", "-f", "-v", "-F", "--include", "--file", "--assign"}))
-        return self.judge_existing_all(operands)
+        inplace_operands, _ = self.operands(
+            args, frozenset({"-i", "-f", "-e", "-v", "-F", "--include", "--file", "--source", "--assign"})
+        )
+        return self.judge_existing_all(inplace_operands)
 
-    def interpreter(self, args: list[Word]) -> Finding | None:
+    def python(self, args: list[Word]) -> Finding | None:
+        return self.interpreter(args, is_python=True)
+
+    def interpreter(self, args: list[Word], *, is_python: bool = False) -> Finding | None:
         """`python -c`, `perl -e`, `ruby -e`, `node -e`, `php -r`: code the hook cannot read. Fail closed when the cwd
-        is in or above a zone, or the program text names one."""
+        is in or above a zone, or the program text names one; strictly read-only `python -c` ASTs are allowed outside
+        shared roots and inside agent worktrees."""
         code: list[Word] = []
         for n, a in enumerate(args):
             t = a.text
@@ -3103,6 +3854,13 @@ class Checker:
             if reads:
                 return self.stdin_program(self.depth, program_runs_sh=False)
             return self.hidden_program(operand)
+        if (
+            is_python
+            and self.cwd is not None
+            and (self.zones.roots(self.cwd) is None or self.agent_folder(self.cwd) is not None)
+            and all(not c.expands and _python_code_readonly(c.text) for c in code)
+        ):
+            return None
         if self.cwd is not None and self.zones.roots(self.cwd) is not None:
             return Finding("an inline program run from a shared dev directory", "")
         for c in code:

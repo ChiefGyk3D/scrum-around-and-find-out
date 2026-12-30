@@ -1189,13 +1189,12 @@ def test_exempt_add_is_refused_whatever_separators_are_quoted_around_it(command:
 @pytest.mark.parametrize(
     "command",
     [
-        "python3 -c 'import safo.exemptions as e; print(e.MAX_DAYS)'",  # a known nuisance: refused
         "python3 -c \"open('ex'+'emptions.state','w')\"",
         "python3 -c \"import os; os.remove('exe' 'mpt.state')\"",
         "perl -e 'unlink glob(\"*/exempt*\")'",
         "node -e \"require('fs').unlinkSync('exemptions.state')\"",
         "python3 --version; bash -c 'rm *exempt*'",
-        "python3 -c 'print(1)' # exempt",
+        "python3 -c 'import safo.exemptions as e; e.pin(None, 1)'",
     ],
 )
 def test_an_interpreter_given_code_beside_the_word_exempt_is_refused_whatever_the_scope(command: str) -> None:
@@ -2248,3 +2247,178 @@ def test_1298_refuses_nested_mount_device_crossing_inode_and_cap_overflow_on_rec
         deep.mkdir(parents=True)
         monkeypatch.setattr(exemptions, "_TMP_WALK_MAX_DEPTH", 1)
         assert exemptions.writes_exemptions(rm_cmd, HOME) is True
+
+
+# -- SAFO#1339 EX-01..EX-05: read-only config inspection, python3 -c AST, find/uv/bash -n, cwd-aware find/.config ----
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls -ld -- ~/.config/safo",
+        "ls -ld ~/.config/safo ~/.local/state/safo",
+        'ls -ld "$HOME/.config/safo"',
+        'ls -ld "${HOME}/.config/safo"',
+        "stat -c '%a %U' ~/.config/safo/exemptions.yaml",
+        "stat -c '%a %U' ~/.config/safo/agents.yaml",
+        "ls -ld -- ~/.config/safo/agents.yaml",
+        "ls -la ~/.config/safo | head -n 20",
+        "ls -ld ~/.config/safo 2>&1",
+        "ls -ld ~/.config/safo/agents.yaml 2>/dev/null",
+    ],
+)
+def test_1339_ex01_readonly_config_metadata_allowed(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "chmod 644 ~/.config/safo/agents.yaml",
+        "ls -ld ~/.config/safo > /tmp/out",
+        "ls -ld ~/.config/safo && rm -rf ~/.config/safo",
+        "ls -ld ~/.config/safo/../safo/exemptions.yaml",
+        "ls -ld ~/.config/safo/*",
+        'ls -ld "$XDG_CONFIG_HOME/safo"',
+        "ls -ld $SAFO_EXEMPTIONS",
+        "less ~/.config/safo/exemptions.yaml | head -n 5",
+        "ls -ld ~/.config/safo/$(id)",
+        "ls -ld ~other/.config/safo",
+        "stat -c '%a' ~/.config/safo/exemptions.yaml > ~/.config/safo/exemptions.yaml",
+    ],
+)
+def test_1339_ex01_config_writes_and_bypasses_still_refused(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 -c 'import safo.exemptions; print(safo.exemptions.EXEMPTABLE)'",
+        "python3 -c 'import safo.exemptions as e; print(e.MAX_DAYS)'",
+        'python3 -c \'from safo import tracking; print(tracking.read_only_exempt("issue: n/a - audit", "Explore"))\'',
+        'python3 -c \'import json; print(len(json.loads("{\\"exempt\\": 1}")))\'',
+    ],
+)
+def test_1339_ex02_readonly_python_c_allowed(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 -c 'import safo.exemptions as e; e.pin(None, 1)'",
+        "python3 -c 'import safo.exemptions as e; f = e.touched; f()'",
+        "python3 -c 'from safo.exemptions import touched; touched()'",
+        "python3 -c 'from safo.exemptions import save; save()'",
+        "python3 -c 'import safo.modes.exempt; safo.modes.exempt.main()'",
+        'python3 -c \'from pathlib import Path; Path("exemptions.yaml").write_text("x")\'',
+        "python3 -c 'import os; os.unlink(\"exemptions.state\")'",
+        'python3 -c \'getattr(__builtins__, "open")("exemptions.yaml", "w")\'',
+        "python3 -c 'import safo.exemptions; print(1)' > ~/.config/safo/exemptions.yaml",
+        "python3 -c 'print(\"~/.config/safo/exemptions.yaml\")'",
+        "python3 -c 'print(1)' && bash -c 'rm *exempt*'",
+        "python3 -c 'def (' # exempt",
+    ],
+)
+def test_1339_ex02_unsafe_python_c_still_refused(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find src/safo -name '*.py' -exec python3 -m py_compile {} +",
+        "git diff --name-only | grep safo | xargs python3 -m py_compile",
+        'uv run pytest tests/test_exemptions_1084.py -k "$FILTER"',
+        'uv run python3 -m pytest tests/test_exemptions_1084.py -k "$FILTER"',
+        "git add tests/test_exemptions_1084.py && bash -n scripts/check.sh",
+    ],
+)
+def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find src/safo -name '*.py' -exec python3 -m safo exempt add {} +",
+        "find src/safo -name '*.py' -exec python3 {} +",
+        "git diff --name-only | grep safo | xargs python3",
+        'uv run safo exempt "$ACT"',
+        'uv run "$CMD" exempt add',
+        "git add tests/test_exemptions_1084.py && bash -c 'safo exempt add'",
+        "echo 'safo exempt add' > /tmp/x && bash /tmp/x",
+        "git add tests/test_exemptions_1084.py && bash -n -c 'safo exempt add'",
+    ],
+)
+def test_1339_ex03_mutating_indirect_commands_still_refused(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+def test_1339_ex04_and_ex05_cwd_aware_find_and_repo_local_config(tmp_path: Path) -> None:
+    home_dir = tmp_path / "home"
+    repo_dir = home_dir / "src" / "myrepo"
+    (repo_dir / ".config").mkdir(parents=True)
+    (repo_dir / "examples").mkdir()
+    (repo_dir / "configs").mkdir()
+    (home_dir / ".config" / "safo").mkdir(parents=True)
+    env = {"HOME": str(home_dir)}
+
+    def call_in(cmd: str, cwd: str | None) -> dict[str, Any]:
+        payload = call("Bash", command=cmd)
+        if cwd is not None:
+            payload["cwd"] = cwd
+        return payload
+
+    # EX-04 allowed in verified disjoint repo cwd
+    for cmd in (
+        "find . -name '*.py' -exec wc -l {} +",
+        "find . -name '*.py' -exec python3 -m py_compile {} +",
+        "find . -name '*.pyc' -delete",
+        'find . -maxdepth 2 -name "$PATTERN"',
+    ):
+        assert exemptions.writes_exemptions(call_in(cmd, str(repo_dir)), env) is False, cmd
+        # Still refused without cwd or from home dir (ancestor of ~/.config/safo)
+        assert exemptions.writes_exemptions(call_in(cmd, None), env) is True, cmd
+        assert exemptions.writes_exemptions(call_in(cmd, str(home_dir)), env) is True, cmd
+
+    # EX-04 hostile bypasses stay refused even in safe repo cwd
+    for bad in (
+        "find . -L -delete",
+        "find -H . -exec rm {} +",
+        "find . -follow -delete",
+        "find . $ACT",
+        "find . -exec chmod 777 {} +",
+        "find . -exec sh -c 'rm ~/.config/safo/exemptions.yaml' \\;",
+        "find . -fprint ~/.config/safo/exemptions.yaml",
+        "cd ~ && find . -delete",
+    ):
+        assert exemptions.writes_exemptions(call_in(bad, str(repo_dir)), env) is True, bad
+
+    # EX-05 allowed in verified disjoint repo cwd
+    for cmd in (
+        "git diff .config/settings.yaml",
+        "git add .config/template.json",
+        "cd examples && git diff *.yaml",
+        "cd configs && cp *.yaml /tmp/out/",
+    ):
+        assert exemptions.writes_exemptions(call_in(cmd, str(repo_dir)), env) is False, cmd
+
+    # EX-05 hostile bypasses stay refused
+    assert exemptions.writes_exemptions(call_in("git add .config/safo/exemptions.yaml", str(home_dir)), env) is True
+    assert exemptions.writes_exemptions(call_in("git add .config/template.json", None), env) is True
+    assert exemptions.writes_exemptions(call_in("cd ~ && rm -rf .*", str(repo_dir)), env) is True
+    assert exemptions.writes_exemptions(call_in("cd ~/.config/safo && cp *.yaml /tmp/out/", str(repo_dir)), env) is True
+    assert exemptions.writes_exemptions(call_in("git -C ~/.config/safo diff", str(repo_dir)), env) is True
+    assert exemptions.writes_exemptions(call_in("cd ~/.config/safo && git diff", str(repo_dir)), env) is True
+
+    # Symlink .config inside repo pointing to ~/.config fails closed!
+    sym_repo = home_dir / "src" / "symrepo"
+    sym_repo.mkdir(parents=True)
+    (sym_repo / ".config").symlink_to(home_dir / ".config")
+    assert exemptions.writes_exemptions(call_in("git add .config/safo/exemptions.yaml", str(sym_repo)), env) is True
+    assert exemptions.writes_exemptions(call_in("cp x .config/safo/other", str(sym_repo)), env) is True
+    sym_cd = sym_repo / "escape"
+    sym_cd.symlink_to(home_dir / ".config" / "safo")
+    assert exemptions.writes_exemptions(call_in("cd escape && cp *.yaml /tmp/out/", str(sym_repo)), env) is True
