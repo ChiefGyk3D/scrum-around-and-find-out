@@ -111,7 +111,7 @@ maintainer, with the lessons that shaped it.
 - [The idea gate and cross-project line](file.md): `safo-file` matches an idea against the tracked repos, `gh repo list` and memory, requires one answer, and counts cross-project issues.
 - [Limits](limits.md): reading each tool's real usage and deciding when to switch.
 - [Board](board.md) and the [board.yaml reference](board-yaml.md): the project as code.
-- [Repository onboarding](repo-add.md): `safo repo add` and `safo repo approve`, atomic owner-authorized registration in `agents.yaml` and `board.yaml` with `0600` backups, automatic rollback, downgrade protection, and `approvalbroker` / hardware-key receipts.
+- [Repository onboarding](repo-add.md): `safo repo` (`add`, receipt signing, and recovery), atomic owner-authorized registration in `agents.yaml` and `board.yaml` with `0600` backups, automatic rollback, downgrade protection, and `approvalbroker` / hardware-key receipts.
 - [Approval issues](approvals.md): how a gate or change approval is read and what it must say.
 - [agents-status](agents-status.md): one read-only view of what every agent is doing.
 - [activity](activity.md): what Codex, the plan windows, the spend ledger, the local model and Copilot review are doing, read only.
