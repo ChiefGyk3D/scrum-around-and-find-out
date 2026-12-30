@@ -220,8 +220,6 @@ def send_request_on_socket(
             total += len(chunk)
             if total > MAX_REPLY_BYTES:
                 return BrokerDecision(False, "unavailable", "bad-reply", "reply-oversize")
-            if b"\n" in chunk:
-                break
     except TimeoutError:
         return BrokerDecision(False, "unavailable", "timeout", "socket-timeout")
     except OSError:

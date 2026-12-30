@@ -657,14 +657,36 @@ def _record_denial_breaker_bounded(ctx: LocalContext, run: Run, decision: str, *
     if before_emit:
         budget = min(io_budget(run), denialbreaker.LOCK_SECONDS)
         if budget <= 0:
+            if decision == "deny" and db_cfg.mode == "enforce":
+                with contextlib.suppress(Exception):
+                    trip_done, trip_ok = run_bounded(
+                        lambda: denialbreaker.trip_fail_closed(db_folder, run.breaker_session),
+                        min(denialbreaker.LOCK_SECONDS, 0.25),
+                        run,
+                        overrun=False,
+                    )
+                    return bool(trip_done and trip_ok)
             return False
         with contextlib.suppress(Exception):
             # overrun=True ensures a timed-out pre-emit worker suppresses post-emit after() (no duplicate write race).
             done, diag = run_bounded(write, budget, run, overrun=True)
-            return bool(done and diag == "")
+            if done and diag == "":
+                return True
+            if decision == "deny" and db_cfg.mode == "enforce" and diag not in ("state-corrupt", "session-invalid"):
+                trip_done, trip_ok = run_bounded(
+                    lambda: denialbreaker.trip_fail_closed(db_folder, run.breaker_session),
+                    min(denialbreaker.LOCK_SECONDS, 0.25),
+                    run,
+                    overrun=False,
+                )
+                return bool(trip_done and trip_ok)
         return False
     with contextlib.suppress(Exception):
-        return write() == ""
+        diag = write()
+        if diag == "":
+            return True
+        if decision == "deny" and db_cfg.mode == "enforce" and diag not in ("state-corrupt", "session-invalid"):
+            return denialbreaker.trip_fail_closed(db_folder, run.breaker_session)
     return False
 
 
@@ -735,7 +757,15 @@ def emit_then_persist(
                         and isinstance(decision_val, str)
                         and decision_val in denialbreaker.DECISIONS
                     ):
-                        denialbreaker.record(db_folder, run.breaker_session, decision_val, db_cfg, now_ts, own=False)
+                        rec_diag = denialbreaker.record(
+                            db_folder, run.breaker_session, decision_val, db_cfg, now_ts, own=False
+                        )
+                        if (
+                            decision_val == "deny"
+                            and db_cfg.mode == "enforce"
+                            and rec_diag not in ("", "state-corrupt", "session-invalid")
+                        ):
+                            denialbreaker.trip_fail_closed(db_folder, run.breaker_session)
         if after_emit is not None:  # last and optional: the audit writes come first; this never changes the line
             with contextlib.suppress(Exception):
                 after_emit()

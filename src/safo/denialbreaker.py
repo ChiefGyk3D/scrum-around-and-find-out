@@ -388,7 +388,13 @@ def check(folder: Path, session: str, cfg: Config, now: float) -> Verdict:
     if not _session_ok(session):
         return Verdict(False, False, diagnostic="session-invalid")
     try:
-        if folder.exists():
+        try:
+            finfo = os.lstat(folder)
+        except FileNotFoundError:
+            finfo = None
+        if finfo is not None:
+            if not stat.S_ISDIR(finfo.st_mode):
+                return Verdict(True, cfg.mode == "enforce", TRIP_MESSAGE, "state-corrupt")
             if not trusted_dir(folder):
                 return Verdict(False, False, diagnostic="state-unavailable")
             if not os.access(folder, os.W_OK | os.X_OK):
@@ -431,10 +437,17 @@ def reset(folder: Path, session: str) -> str:
     (tripped, corrupt or clean), `.trip` latch, or non-regular object is cleared. Returns "" or a diagnostic."""
     if not _session_ok(session):
         return "session-invalid"
-    if not folder.exists():
-        return ""  # nothing was ever recorded: clean already, and a message must not create state
     try:
-        with file_lock(folder / ".lock", timeout=LOCK_SECONDS):
+        finfo = os.lstat(folder)
+    except FileNotFoundError:
+        return ""  # nothing was ever recorded: clean already, and a message must not create state
+    except OSError:
+        return "state-unavailable"
+    if not stat.S_ISDIR(finfo.st_mode):
+        return "state-unavailable"
+    try:
+        # Lock order across module: .lock -> .trip.lock (acyclic; linearizes reset against trip_fail_closed).
+        with file_lock(folder / ".lock", timeout=LOCK_SECONDS), file_lock(folder / ".trip.lock", timeout=LOCK_SECONDS):
             trip = _trip_path(folder, session)
             try:
                 tinfo = trip.lstat()

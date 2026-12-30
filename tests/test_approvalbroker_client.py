@@ -246,3 +246,32 @@ def test_send_request_on_socket_enforces_deadline() -> None:
     )
     assert not decision.approved
     assert decision.code == "timeout"
+
+
+def test_send_request_on_socket_rejects_trailing_bytes_across_split_chunks() -> None:
+    body = client.build_request(
+        model="opus",
+        route="model-dispatch",
+        prompt="check split trailing bytes",
+        client="claude-code",
+        now=FIXED_NOW,
+    )
+
+    class SplitSocket:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = iter(chunks)
+
+        def settimeout(self, value: float | None) -> None:
+            assert value is not None and value > 0
+
+        def send(self, data: memoryview) -> int:
+            return len(data)
+
+        def recv(self, size: int) -> bytes:
+            return next(self._chunks, b"")
+
+    sock = SplitSocket([b'{"code":"ok","status":"approved"}\n', b"extra-frame"])
+    decision = client.send_request_on_socket(sock, body, timeout=2.0)
+    assert not decision.approved
+    assert decision.status == "unavailable"
+    assert decision.code == "bad-reply"

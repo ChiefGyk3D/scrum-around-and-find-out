@@ -993,3 +993,56 @@ def test_r5_trip_fail_closed_serializes_cap_and_fsyncs_dir(tmp_path: Path, monke
     assert denialbreaker.trip_fail_closed(folder2, "sess-retry-fsync") is False
     assert denialbreaker.trip_fail_closed(folder2, "sess-retry-fsync") is True
     assert dir_fsync_calls == 2
+
+
+def test_copilot_symlinked_state_dir_is_corrupt_and_reset_shares_trip_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as dt
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    agents = agents_file(tmp_path / "agents.yaml")
+    set_mode(home, "block")
+    sid = "sess-symlink-dir"
+    set_probe(home, reachable=True, agents=agents, session=sid)
+
+    # Copilot 5093111867: symlinked denial-breaker directory is state-corrupt and fails closed in report mode.
+    db_folder = denialbreaker.state_folder({"HOME": str(home)})
+    assert db_folder is not None
+    db_folder.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    real_target = tmp_path / "other-dir"
+    real_target.mkdir(mode=0o700)
+    db_folder.symlink_to(real_target)
+
+    verdict = denialbreaker.check(db_folder, sid, denialbreaker.Config(mode="report"), now=1000.0)
+    assert verdict.tripped is True and verdict.diagnostic == "state-corrupt"
+    clean = _agent_event(sid, prompt="local-llm: n/a - code and implementation work")
+    code, out, _ = _run_guard(home, agents, clean)  # report mode default
+    assert code == 0
+    parsed = json.loads(out)
+    assert parsed["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "state-corrupt" in parsed["hookSpecificOutput"]["permissionDecisionReason"]
+
+    # Copilot 5093111956: reset() shares .trip.lock with trip_fail_closed() (linearization point).
+    folder_lock = tmp_path / "db-lock-share"
+    assert denialbreaker.trip_fail_closed(folder_lock, "sess-lock") is True
+    monkeypatch.setattr(denialbreaker, "LOCK_SECONDS", 0.05)
+    with guardlog.file_lock(folder_lock / ".trip.lock", timeout=0.5):
+        assert denialbreaker.reset(folder_lock, "sess-lock") == "state-unavailable"
+    assert denialbreaker.reset(folder_lock, "sess-lock") == ""
+    assert not list(folder_lock.glob("*.trip"))
+
+    # Copilot 5093111908: safo-guard enforce mode calls trip_fail_closed when denial record fails.
+    home2 = tmp_path / "home2"
+    home2.mkdir(mode=0o700)
+    env2 = {"HOME": str(home2), "PATH": "", "SAFO_DENIAL_BREAKER": "enforce"}
+    record = safo_hooks.log_record("2026-12-29T12:00:00", "deny", "block", None, False, "healthy", "")
+    data = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny"}}
+    monkeypatch.setattr(denialbreaker, "record", lambda *a, **kw: "state-unavailable")
+    ctx = LocalContext(io.StringIO(), env2, dt.datetime(2026, 12, 29, 12, 0, 0, tzinfo=dt.UTC))
+    run = guard_mode.Run(breaker_session="sess-guard-latch")
+    guard_mode.emit_then_persist(ctx, run, data, guardlog.state_dir(env2), record)
+    db_folder2 = denialbreaker.state_folder(env2)
+    assert db_folder2 is not None
+    assert denialbreaker.check(db_folder2, "sess-guard-latch", denialbreaker.Config(mode="enforce"), now=1000.0).refuse
