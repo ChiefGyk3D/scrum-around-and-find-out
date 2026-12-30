@@ -919,11 +919,12 @@ def build_trace(
     anchor_cache: dict[str, tuple[str, str]] = {}
 
     def _effective_anchor(node: TraceNode) -> tuple[str, str]:
-        if node.kind == "run" and node.run_id and node.run_id in anchor_cache:
+        is_canonical = node.kind == "run" and bool(node.run_id) and runs_all.get(node.run_id) is node
+        if is_canonical and node.run_id in anchor_cache:
             return anchor_cache[node.run_id]
         eff_issue = node.issue
         eff_session = node.session_id
-        seen_runs: set[str] = {node.run_id} if node.kind == "run" and node.run_id else set()
+        seen_runs: set[str] = {node.run_id} if is_canonical else set()
         cursor_id = node.parent_run_id if node.kind == "run" else (node.run_id or node.parent_run_id)
         hit_cycle = False
         while cursor_id and (not eff_issue or not eff_session):
@@ -947,7 +948,7 @@ def build_trace(
                 eff_session = parent.session_id
             cursor_id = parent.parent_run_id
         result = (eff_issue, eff_session)
-        if node.kind == "run" and node.run_id and not hit_cycle:
+        if is_canonical and not hit_cycle:
             anchor_cache[node.run_id] = result
         return result
 

@@ -699,6 +699,44 @@ def test_trace_inherits_issue_for_linked_children_and_handles_deep_chain(tmp_pat
     assert code_dt == 0, err_dt
     assert "SAFO trace: 1200 events" in out_dt
 
+    # Two distinct worker ledgers sharing the same run_id with different issues must not collide in anchor_cache
+    safo_col, env_col = _base_env(tmp_path / "collide")
+    _write_jsonl(
+        safo_col / "codex-runs.jsonl",
+        [
+            {
+                "run": "shared-1",
+                "status": "finished",
+                "ts": "2026-12-29T16:00:00Z",
+                "class": "implementer",
+                "issue": "ChiefGyk3D/scrum-around-and-find-out#100",
+            }
+        ],
+    )
+    _write_jsonl(
+        safo_col / "agy-runs.jsonl",
+        [
+            {
+                "run": "shared-1",
+                "status": "finished",
+                "ts": "2026-12-29T16:05:00Z",
+                "class": "review",
+                "issue": "ChiefGyk3D/scrum-around-and-find-out#200",
+            }
+        ],
+    )
+    code_a, out_a, err_a = _run_safo(["trace", "--issue", "#100", "--json"], env=env_col)
+    assert code_a == 0, err_a
+    doc_a = json.loads(out_a)
+    assert doc_a["summary"]["total_runs"] == 1
+    assert doc_a["roots"][0]["issue"] == "ChiefGyk3D/scrum-around-and-find-out#100"
+
+    code_b, out_b, err_b = _run_safo(["trace", "--issue", "#200", "--json"], env=env_col)
+    assert code_b == 0, err_b
+    doc_b = json.loads(out_b)
+    assert doc_b["summary"]["total_runs"] == 1
+    assert doc_b["roots"][0]["issue"] == "ChiefGyk3D/scrum-around-and-find-out#200"
+
 
 def test_digest_cli_wires_local_prose_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from safo import ollama
