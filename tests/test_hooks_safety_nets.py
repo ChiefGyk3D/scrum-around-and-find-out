@@ -1098,8 +1098,7 @@ def test_hooks_status_json_parity_for_denial_breaker_and_approval_broker(
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     agents = agents_file(tmp_path / "agents.yaml")
-    agents_broker = tmp_path / "agents-broker.yaml"
-    agents_broker.write_text(agents.read_text().replace("hooks:\n", "hooks:\n  approval_method: broker\n"))
+    agents_broker = agents_file(tmp_path / "agents-broker.yaml", approval_method="broker")
     monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
     monkeypatch.setattr(safo_hooks, "enrolled_key_count", lambda: 0)
     monkeypatch.setattr(safo_hooks, "APPROVAL_BROKER_SOCKET", tmp_path / "missing.sock")
