@@ -24,7 +24,7 @@ import re
 import sys
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -100,14 +100,18 @@ class TestResult:
     exit_code: int
     passed: bool
     summary: str = ""
+    _has_summary: bool | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "command": self.command,
             "exit_code": self.exit_code,
             "passed": self.passed,
-            "summary": self.summary,
         }
+        include_summary = self._has_summary if self._has_summary is not None else bool(self.summary)
+        if include_summary:
+            out["summary"] = self.summary
+        return out
 
 
 @dataclass(frozen=True)
@@ -155,9 +159,10 @@ class HandoffEnvelope:
     stop_rule: str = "n/a"
     finding_fingerprints: tuple[str, ...] = ()
     notes: str = ""
+    _present_optional: frozenset[str] | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "format": self.format,
             "stage": self.stage,
@@ -171,12 +176,20 @@ class HandoffEnvelope:
             "local_llm": self.local_llm,
             "created_at": self.created_at,
             "attempt": self.attempt,
-            "review_verdict": self.review_verdict,
-            "stop_rule": self.stop_rule,
-            "finding_fingerprints": list(self.finding_fingerprints),
-            "notes": self.notes,
             "envelope_sha256": self.envelope_sha256,
         }
+        present = self._present_optional
+        if (present is not None and "review_verdict" in present) or (present is None and self.review_verdict != "n/a"):
+            out["review_verdict"] = self.review_verdict
+        if (present is not None and "stop_rule" in present) or (present is None and self.stop_rule != "n/a"):
+            out["stop_rule"] = self.stop_rule
+        if (present is not None and "finding_fingerprints" in present) or (
+            present is None and bool(self.finding_fingerprints)
+        ):
+            out["finding_fingerprints"] = list(self.finding_fingerprints)
+        if (present is not None and "notes" in present) or (present is None and bool(self.notes)):
+            out["notes"] = self.notes
+        return out
 
 
 @dataclass(frozen=True)
@@ -273,11 +286,15 @@ def build_handoff_envelope(
         "local_llm": local_llm,
         "created_at": stamp,
         "attempt": attempt,
-        "review_verdict": review_verdict,
-        "stop_rule": stop_rule,
-        "finding_fingerprints": list(finding_fingerprints),
-        "notes": notes,
     }
+    if review_verdict != "n/a":
+        raw_doc["review_verdict"] = review_verdict
+    if stop_rule != "n/a":
+        raw_doc["stop_rule"] = stop_rule
+    if finding_fingerprints:
+        raw_doc["finding_fingerprints"] = list(finding_fingerprints)
+    if notes:
+        raw_doc["notes"] = notes
     raw_doc["envelope_sha256"] = compute_envelope_sha256(raw_doc)
     return parse_handoff_envelope(raw_doc)
 
@@ -381,8 +398,11 @@ def parse_handoff_envelope(
             raise HandoffEnvelopeError(f"test_results[{idx}].passed must be a boolean")
         if passed and rc != 0:
             raise HandoffEnvelopeError(f"test_results[{idx}] claims passed=True with non-zero exit_code {rc}")
+        has_summary = "summary" in item
         summary = _check_safe_str(item.get("summary", ""), f"test_results[{idx}].summary", min_len=0, max_len=512)
-        test_results.append(TestResult(command=cmd, exit_code=rc, passed=passed, summary=summary))
+        test_results.append(
+            TestResult(command=cmd, exit_code=rc, passed=passed, summary=summary, _has_summary=has_summary)
+        )
 
     raw_cleanup = doc["cleanup"]
     if not isinstance(raw_cleanup, Mapping) or set(raw_cleanup) != _CLEANUP_KEYS:
@@ -473,6 +493,7 @@ def parse_handoff_envelope(
         stop_rule=stop_rule,
         finding_fingerprints=tuple(fps),
         notes=notes,
+        _present_optional=frozenset(keys & _OPTIONAL_KEYS),
     )
 
 
@@ -551,6 +572,8 @@ def write_handoff_envelope(path: Path, envelope: HandoffEnvelope, *, overwrite: 
     doc = envelope.to_dict()
     parse_handoff_envelope(doc)
     payload = json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+    if len(payload.encode("utf-8")) > MAX_ENVELOPE_BYTES:
+        raise HandoffEnvelopeError(f"serialized handoff envelope exceeds byte cap ({MAX_ENVELOPE_BYTES})")
     try:
         eval_diff.write_text_private(path, payload, overwrite=overwrite)
     except eval_diff.EvalDiffError as exc:

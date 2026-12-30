@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CI guard-capture replay gate (#1306, Gap 17).
+"""Offline guard-capture replay gate CLI (#1306, Gap 17).
 
 Replays sanitized `guardcapture` / replay-fixture JSONL corpora deterministically offline against
 current SAFO guard surfaces (`rmguard`, `briefscan`, `instrscan`, `dispatch`) to quantify
-false-positive and false-negative deltas before merge.
+false-positive and false-negative deltas on demand or in CI workflows.
 
 Exit codes:
-- 0: replay passed within configured false-positive/false-negative floors.
-- 1: regression detected (false negatives, false positives, rule drift, or below min-cases floor).
+- 0: replay passed within configured false-positive/false-negative floors and baseline delta.
+- 1: regression detected (FP, FN, rule drift, baseline coverage loss, or below min-cases floor).
 - 2: malformed, symlinked, oversize, tampered, or unsanitized corpus/baseline (fail closed).
 """
 
@@ -500,12 +500,22 @@ def run_replay(
     min_cases: int = 1,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Replay sanitized guard fixtures and compute deterministic FP/FN metrics and gate verdict."""
+    """Replay sanitized guard fixtures and compute deterministic FP/FN metrics and gate verdict.
+
+    Class-specific rate denominators:
+    - `false_positive_rate`: `false_positives / (expected_allow + expected_warn)`, because over-enforcement
+      can occur on `allow` (`allow -> warn|deny`) and `warn` (`warn -> deny`) fixtures.
+    - `false_negative_rate`: `false_negatives / (expected_deny + expected_warn)`, because under-enforcement
+      can occur on `deny` (`deny -> allow|warn`) and `warn` (`warn -> allow`) fixtures.
+    """
     if max_false_positives < 0 or max_false_negatives < 0 or max_rule_drift < 0 or min_cases < 1:
         raise ReplayGateError("replay gate thresholds must be valid non-negative bounds (min_cases >= 1)")
     fn = evaluator or evaluate_surface
     outcomes: list[ReplayOutcome] = []
     by_surface: dict[str, dict[str, int]] = {}
+    expected_allow = 0
+    expected_warn = 0
+    expected_deny = 0
 
     for fx in fixtures:
         bucket = by_surface.setdefault(
@@ -539,6 +549,12 @@ def run_replay(
             raise ReplayGateError(f"evaluator returned invalid verdict {actual_verdict!r}")
         outcome = _classify_outcome(fx, actual_verdict, actual_rules)
         bucket["evaluated"] += 1
+        if fx.expected_verdict == "allow":
+            expected_allow += 1
+        elif fx.expected_verdict == "warn":
+            expected_warn += 1
+        else:
+            expected_deny += 1
         if outcome.status == "pass":
             bucket["passed"] += 1
         elif outcome.status == "false_positive":
@@ -555,6 +571,8 @@ def run_replay(
     fn_count = sum(b["false_negatives"] for b in by_surface.values())
     drift = sum(b["rule_drift"] for b in by_surface.values())
     skipped = sum(b["skipped_omitted"] for b in by_surface.values())
+    fp_eligible = expected_allow + expected_warn
+    fn_eligible = expected_deny + expected_warn
 
     reasons: list[str] = []
     if evaluated < min_cases:
@@ -575,6 +593,9 @@ def run_replay(
         "counts": {
             "total_records": len(fixtures),
             "evaluated": evaluated,
+            "expected_allow": expected_allow,
+            "expected_warn": expected_warn,
+            "expected_deny": expected_deny,
             "passed": passed,
             "false_positives": fp,
             "false_negatives": fn_count,
@@ -583,8 +604,8 @@ def run_replay(
         },
         "rates": {
             "pass_rate": round(passed / evaluated, 4) if evaluated else None,
-            "false_positive_rate": round(fp / evaluated, 4) if evaluated else None,
-            "false_negative_rate": round(fn_count / evaluated, 4) if evaluated else None,
+            "false_positive_rate": round(fp / fp_eligible, 4) if fp_eligible else None,
+            "false_negative_rate": round(fn_count / fn_eligible, 4) if fn_eligible else None,
         },
         "by_surface": by_surface,
         "outcomes": [o.to_dict() for o in outcomes],
@@ -623,23 +644,51 @@ def load_replay_report(path: Path) -> dict[str, Any]:
 def save_replay_report(path: Path, report: Mapping[str, Any], *, overwrite: bool = False) -> None:
     """Atomically write a sealed replay report (mode 0600, O_NOFOLLOW)."""
     payload = json.dumps(report, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+    if len(payload.encode("utf-8")) > MAX_CORPUS_BYTES:
+        raise ReplayGateError(f"serialized replay report exceeds byte cap ({MAX_CORPUS_BYTES})")
     try:
         eval_diff.write_text_private(path, payload, overwrite=overwrite)
     except eval_diff.EvalDiffError as exc:
         raise ReplayGateError(str(exc)) from None
 
 
+def _extract_outcome_map(doc: Mapping[str, Any], label: str) -> dict[str, str]:
+    raw_outcomes = doc.get("outcomes")
+    if not isinstance(raw_outcomes, list):
+        raise ReplayGateError(f"{label} replay report missing 'outcomes' list")
+    out: dict[str, str] = {}
+    for item in raw_outcomes:
+        if not isinstance(item, Mapping):
+            raise ReplayGateError(f"{label} replay report contains malformed outcome entry")
+        oid = item.get("id")
+        status = item.get("status")
+        if not isinstance(oid, str) or not oid or not isinstance(status, str) or not status:
+            raise ReplayGateError(f"{label} replay report outcome missing string 'id' or 'status'")
+        if oid in out:
+            raise ReplayGateError(f"{label} replay report contains duplicate outcome id {oid!r}")
+        out[oid] = status
+    return out
+
+
 def compare_replay_reports(baseline: Mapping[str, Any], candidate: Mapping[str, Any]) -> dict[str, Any]:
-    """Compute exact false-positive and false-negative deltas between baseline and candidate reports."""
+    """Compute exact FP/FN and coverage deltas between baseline and candidate reports.
+
+    Previously evaluated baseline fixtures that are removed or newly marked `skipped_omitted`
+    in the candidate report are treated as coverage regressions.
+    """
     b_counts = baseline.get("counts")
     c_counts = candidate.get("counts")
     if not isinstance(b_counts, Mapping) or not isinstance(c_counts, Mapping):
         raise ReplayGateError("replay reports missing 'counts'")
-    b_map = {o["id"]: o["status"] for o in baseline.get("outcomes", []) if isinstance(o, Mapping) and "id" in o}
-    c_map = {o["id"]: o["status"] for o in candidate.get("outcomes", []) if isinstance(o, Mapping) and "id" in o}
+    b_map = _extract_outcome_map(baseline, "baseline")
+    c_map = _extract_outcome_map(candidate, "candidate")
 
     new_fp = sorted(k for k, v in c_map.items() if v == "false_positive" and b_map.get(k) != "false_positive")
     new_fn = sorted(k for k, v in c_map.items() if v == "false_negative" and b_map.get(k) != "false_negative")
+    removed_cases = sorted(k for k, v in b_map.items() if v != "skipped_omitted" and k not in c_map)
+    newly_skipped_cases = sorted(
+        k for k, v in b_map.items() if v != "skipped_omitted" and c_map.get(k) == "skipped_omitted"
+    )
     resolved = sorted(
         k
         for k, v in c_map.items()
@@ -665,15 +714,34 @@ def compare_replay_reports(baseline: Mapping[str, Any], candidate: Mapping[str, 
         "fn_delta": fn_delta,
         "new_false_positives": new_fp,
         "new_false_negatives": new_fn,
+        "removed_cases": removed_cases,
+        "newly_skipped_cases": newly_skipped_cases,
         "resolved_mismatches": resolved,
-        "regressed": bool(new_fp or new_fn or fp_delta > 0 or fn_delta > 0),
+        "regressed": bool(new_fp or new_fn or fp_delta > 0 or fn_delta > 0 or removed_cases or newly_skipped_cases),
     }
+
+
+def _baseline_regression_summary(delta: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    if delta["new_false_positives"]:
+        parts.append(f"new_false_positives={len(delta['new_false_positives'])}")
+    if delta["new_false_negatives"]:
+        parts.append(f"new_false_negatives={len(delta['new_false_negatives'])}")
+    if delta["fp_delta"] > 0:
+        parts.append(f"fp_delta=+{delta['fp_delta']}")
+    if delta["fn_delta"] > 0:
+        parts.append(f"fn_delta=+{delta['fn_delta']}")
+    if delta["removed_cases"]:
+        parts.append(f"removed_cases={len(delta['removed_cases'])}")
+    if delta["newly_skipped_cases"]:
+        parts.append(f"newly_skipped_cases={len(delta['newly_skipped_cases'])}")
+    return f"baseline regression ({', '.join(parts)})" if parts else "baseline regression"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m safo.replay_gate",
-        description="CI guard-capture replay gate: quantify guard false-positive and false-negative deltas offline.",
+        description="Offline guard-capture replay gate CLI: quantify guard FP/FN and coverage deltas.",
     )
     parser.add_argument("--corpus", required=True, type=Path, help="sanitized replay JSONL corpus path")
     parser.add_argument("--baseline", type=Path, default=None, help="optional baseline replay report JSON for delta")
@@ -695,16 +763,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_rule_drift=args.max_drift,
             min_cases=args.min_cases,
         )
-        delta: dict[str, Any] | None = None
         if args.baseline is not None:
             base_doc = load_replay_report(args.baseline)
             delta = compare_replay_reports(base_doc, report)
             report["baseline_delta"] = delta
+            if delta["regressed"]:
+                report["gate_passed"] = False
+                report["gate_reasons"] = [*report["gate_reasons"], _baseline_regression_summary(delta)]
             report["report_sha256"] = _report_sha256(report)
         if args.out is not None:
             save_replay_report(args.out, report, overwrite=bool(args.overwrite))
 
-        passed = bool(report["gate_passed"]) and not (delta is not None and delta["regressed"])
+        passed = bool(report["gate_passed"])
         if args.as_json:
             output.write(sys.stdout, format_json_payload("safo-eval replay", report, ok=passed))
         else:

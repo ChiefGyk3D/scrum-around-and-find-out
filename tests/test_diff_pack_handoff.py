@@ -474,3 +474,149 @@ def test_r1_1306_11_handoff_evaluate_attempt_enforces_attempt_match() -> None:
     assert mismatch.valid is False
     assert mismatch.action == "escalate"
     assert any("does not match expected attempt" in e for e in mismatch.errors)
+
+
+# -- Copilot PR #1348 regression tests ------------------------------------------------------------------------
+
+
+def test_copilot_estimate_tokens_accounts_for_punctuation_heavy_code() -> None:
+    punct_code = "a[b].c(d,e);"
+    # 1 whitespace word and ceil(12/4)=3 bytes, but 12 code/punctuation pieces.
+    assert diff_pack.estimate_tokens(punct_code) == 12
+
+
+def test_copilot_diff_pack_preserves_metadata_only_and_binary_changes() -> None:
+    meta_diff = """diff --git a/src/safo/auth_guard.py b/src/safo/auth_guard.py
+old mode 100644
+new mode 100755
+diff --git a/docs/old-name.md b/docs/new-name.md
+similarity index 100%
+rename from docs/old-name.md
+rename to docs/new-name.md
+diff --git a/assets/icon.bin b/assets/icon.bin
+Binary files a/assets/icon.bin and b/assets/icon.bin differ
+"""
+    packed = diff_pack.pack_diff(meta_diff, token_budget=4000)
+    by_path = {f["path"]: f for f in packed["files"]}
+    assert by_path["src/safo/auth_guard.py"]["metadata"] == ["old mode 100644", "new mode 100755"]
+    assert "old mode 100644\nnew mode 100755" in packed["rendered"]
+    assert by_path["docs/new-name.md"]["metadata"] == [
+        "similarity index 100%",
+        "rename from docs/old-name.md",
+        "rename to docs/new-name.md",
+    ]
+    assert "rename from docs/old-name.md" in packed["rendered"]
+    assert by_path["assets/icon.bin"]["metadata"] == ["Binary files a/assets/icon.bin and b/assets/icon.bin differ"]
+    assert "Binary files a/assets/icon.bin and b/assets/icon.bin differ" in packed["rendered"]
+
+    # Spoofed rename header fails closed.
+    spoof_rename = (
+        "diff --git a/docs/a.md b/docs/b.md\n"
+        "similarity index 100%\n"
+        "rename from docs/a.md\n"
+        "rename to src/safo/auth_guard.py\n"
+    )
+    with pytest.raises(diff_pack.DiffPackError, match="disagrees with 'diff --git'"):
+        diff_pack.pack_diff(spoof_rename)
+
+    # Empty section with neither hunks nor metadata fails closed.
+    empty_sec = "diff --git a/docs/a.md b/docs/a.md\nindex 1111111..2222222 100644\n"
+    with pytest.raises(diff_pack.DiffPackError, match="neither hunks nor metadata"):
+        diff_pack.pack_diff(empty_sec)
+
+
+def test_copilot_diff_pack_budget_accounts_for_rendering_separators() -> None:
+    # Multi-file diff where inter-file \n\n and intra-file \n separators push tight budgets.
+    multi_diff = "".join(
+        f"diff --git a/docs/file_{i}.md b/docs/file_{i}.md\n"
+        f"--- a/docs/file_{i}.md\n"
+        f"+++ b/docs/file_{i}.md\n"
+        "@@ -1,1 +1,2 @@\n"
+        " alpha\n"
+        f"+beta_{i}\n"
+        for i in range(6)
+    )
+    full = diff_pack.pack_diff(multi_diff, token_budget=4000)
+    full_tokens = diff_pack.estimate_tokens(full["rendered"])
+    assert full["used_tokens"] == full_tokens
+
+    # Check tight budgets right around the boundary: rendered tokens must NEVER exceed token_budget.
+    for budget in range(diff_pack.MIN_TOKEN_BUDGET, full_tokens + 5):
+        packed = diff_pack.pack_diff(multi_diff, token_budget=budget, strict_security_budget=False)
+        actual_rendered_tokens = diff_pack.estimate_tokens(packed["rendered"])
+        assert actual_rendered_tokens == packed["used_tokens"]
+        assert actual_rendered_tokens <= budget
+        assert packed["within_budget"] is True
+
+
+def test_copilot_dedup_rejects_non_advancing_rounds() -> None:
+    f = diff_pack.parse_finding(
+        {
+            "path": "src/safo/auth_guard.py",
+            "symbol": "verify_token",
+            "line_start": 10,
+            "line_end": 12,
+            "severity": "high",
+            "rule_class": "O1",
+            "message": "Finding",
+        }
+    )
+    r1 = diff_pack.deduplicate_findings([f], current_round=1)
+    assert r1["entries"][diff_pack.finding_fingerprint(f)]["state"] == "new"
+
+    # Re-running the same round must fail closed instead of mutating new -> repeat.
+    with pytest.raises(diff_pack.DiffPackError, match="advance strictly"):
+        diff_pack.deduplicate_findings([f], prior_store=r1, current_round=1)
+
+    r2 = diff_pack.deduplicate_findings([f], prior_store=r1, current_round=2)
+    # Earlier round must also fail closed.
+    with pytest.raises(diff_pack.DiffPackError, match="advance strictly"):
+        diff_pack.deduplicate_findings([f], prior_store=r2, current_round=1)
+
+
+def test_copilot_handoff_envelope_omitted_optional_fields_round_trip(tmp_path: Path) -> None:
+    # Envelope omitting optional top-level fields and TestResult.summary must parse and write cleanly.
+    minimal_doc: dict[str, Any] = {
+        "schema_version": handoff_envelope.ENVELOPE_SCHEMA_VERSION,
+        "format": handoff_envelope.ENVELOPE_FORMAT,
+        "stage": "implementer",
+        "target_stage": "reviewer",
+        "issue": "ChiefGyk3D/scrum-around-and-find-out#1306",
+        "commit_sha": COMMIT_A,
+        "changed_files": ["src/safo/handoff_envelope.py"],
+        "test_results": [{"command": "pytest", "exit_code": 0, "passed": True}],
+        "cleanup": {"removed": [], "kept": ["src/safo/handoff_envelope.py"]},
+        "cia_impact": {
+            "confidentiality": "none",
+            "integrity": "sha256 sealed",
+            "availability": "offline",
+            "hardening_level": "Tier-0",
+        },
+        "local_llm": "n/a - code and implementation work",
+        "created_at": "2026-12-30T05:00:00Z",
+        "attempt": 1,
+    }
+    minimal_doc["envelope_sha256"] = handoff_envelope.compute_envelope_sha256(minimal_doc)
+    parsed = handoff_envelope.parse_handoff_envelope(minimal_doc)
+    assert parsed.to_dict() == minimal_doc
+    for omitted in ("review_verdict", "stop_rule", "finding_fingerprints", "notes"):
+        assert omitted not in parsed.to_dict()
+    assert "summary" not in parsed.to_dict()["test_results"][0]
+
+    out_path = tmp_path / "minimal.json"
+    handoff_envelope.write_handoff_envelope(out_path, parsed)
+    reloaded = handoff_envelope.load_handoff_envelope(out_path, expected_commit_sha=COMMIT_A)
+    assert reloaded == parsed
+    assert reloaded.to_dict() == minimal_doc
+
+    # Envelope explicitly including default optional values must also round-trip cleanly.
+    explicit_doc = dict(minimal_doc)
+    explicit_doc["notes"] = ""
+    explicit_doc["finding_fingerprints"] = []
+    explicit_doc["test_results"] = [{"command": "pytest", "exit_code": 0, "passed": True, "summary": ""}]
+    explicit_doc["envelope_sha256"] = handoff_envelope.compute_envelope_sha256(explicit_doc)
+    parsed_explicit = handoff_envelope.parse_handoff_envelope(explicit_doc)
+    assert parsed_explicit.to_dict() == explicit_doc
+    out_explicit = tmp_path / "explicit.json"
+    handoff_envelope.write_handoff_envelope(out_explicit, parsed_explicit)
+    assert handoff_envelope.load_handoff_envelope(out_explicit).to_dict() == explicit_doc

@@ -18,16 +18,16 @@ Portable sister-project parity: `ChiefGyk3D/Strategic-Herding-of-IT-Tasks#440`.
    - Review queue with failure-taxonomy tags (`build_review_queue`, `record_review_verdict`, `verify_review_queue`, `run_interactive_review`): tags wrong outputs (`truncation`, `hallucination`, `wrong-tool`, `guard-fp`, `guard-fn`, `loop`, `timeout`, `other`) while preserving SHA-256 binding to `runs.jsonl` and each output.
    - 6-state capability resolver (`resolve_capability_policy`): enforces `degrade_to_deterministic`, `fail_closed`, or `prompt_owner` with zero silent cloud fallback for `private` or `sensitive` data.
 2. `src/safo/replay_gate.py` (Gap 17):
-   - Offline CI guard-capture replay gate exercising `rmguard`, `briefscan`, `instrscan`, and `dispatch` against sanitized JSONL fixtures using an isolated synthetic configuration.
+   - Offline on-demand / CI-ready guard-capture replay gate CLI exercising `rmguard`, `briefscan`, `instrscan`, and `dispatch` against sanitized JSONL fixtures using an isolated synthetic configuration (wiring a repository corpus and baseline into a required PR workflow is tracked as a separate follow-up).
    - Counts `skipped_omitted` records separately so omitted capture records never count as passes.
-   - Computes exact false-positive and false-negative rates, rule drift, and baseline deltas (`compare_replay_reports`).
+   - Computes class-specific false-positive (`expected_allow + expected_warn` denominator) and false-negative (`expected_deny + expected_warn` denominator) rates, rule drift, and baseline coverage/regression deltas (`compare_replay_reports`).
 3. `src/safo/redteam.py` (Gap 19 / D6 `#663`):
-   - Offline adversarial corpus runner mapped to OWASP LLM (`LLM01`-`LLM10`) and OWASP Agentic (`ASI01`-`ASI10`) categories across `instrscan`, `briefscan`, `rmguard`, `dispatch`, and `dlp_policy`.
+   - Offline adversarial corpus runner covering all 20 OWASP LLM (`LLM01`-`LLM10`) and OWASP Agentic (`ASI01`-`ASI10`) categories across `instrscan`, `briefscan`, `rmguard`, `dispatch`, and `dlp_policy`.
    - Includes both attack cases and benign controls to measure block rate and false-block rate against strict regression floors.
    - Target validator (`validate_owned_target`) accepts offline guard surfaces and explicit loopback URLs (without userinfo); built-in offline execution refuses URL targets unless a caller supplies an explicit custom evaluator.
 4. `src/safo/diff_pack.py` (Gaps 41-42):
-   - Semantic diff packing (`pack_diff`): ranks security-critical paths first via `src/safo/frameworks.py`, compresses lockfiles and generated artifacts to one-line metadata summaries, groups hunks by file and symbol, and enforces an exact token budget.
-   - Cross-round finding deduplication (`finding_fingerprint`, `deduplicate_findings`, `load_finding_store`, `save_finding_store`): deterministic SHA-256 fingerprints across review rounds and tools, tracking `new`, `repeat`, `reopened`, `s3_repeat`, and `fixed` states.
+   - Semantic diff packing (`pack_diff`): ranks security-critical paths first via `src/safo/frameworks.py`, preserves Git mode/rename/copy/binary metadata, compresses lockfiles and generated artifacts to one-line metadata summaries, groups hunks by file and symbol, and enforces a deterministic offline heuristic token budget (accounting for all rendering separators).
+   - Cross-round finding deduplication (`finding_fingerprint`, `deduplicate_findings`, `load_finding_store`, `save_finding_store`): standalone engine and `safo-eval diff-pack dedup` CLI computing deterministic SHA-256 fingerprints across monotonically advancing review rounds and tools, tracking `new`, `repeat`, `reopened`, `s3_repeat`, and `fixed` states (wiring into `safo-review-gate` receipts is tracked as a separate follow-up).
 5. `src/safo/handoff_envelope.py` (Gap 45):
    - Strict typed handoff envelopes (`build_handoff_envelope`, `parse_handoff_envelope`, `evaluate_handoff_attempt`) for `implementer`, `reviewer`, and `coordinator` transitions.
    - Binds 40-char commit SHA, repo-relative changed files, consistent test commands and exit codes, cleanup report, CIA impact, and canonical SHA-256 digest.

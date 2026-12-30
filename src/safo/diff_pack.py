@@ -2,15 +2,17 @@
 """Semantic diff packing and cross-round finding deduplication (#1306, Gaps 41-42).
 
 Tier-0 deterministic offline module:
-- Semantic diff packing: parses unified diffs, classifies files by security risk using
-  `safo.frameworks.required_frameworks`, orders security-critical paths first, compresses
-  lockfiles and generated artifacts to one-line metadata summaries, groups hunks by file and
-  symbol, and enforces an exact token budget (failing closed if `strict_security_budget=True`
-  and any critical/high security hunk cannot fit).
-- Cross-round finding deduplication: computes deterministic canonical SHA-256 fingerprints over
-  `(normalized_path, symbol_or_line_bucket, severity, rule_class)` across review rounds and
-  tools, tracking `new`, `repeat`, `fixed`, `reopened`, and `s3_repeat` lifecycle states in a
-  SHA-256 sealed 0600 store.
+- Semantic diff packing: parses unified diffs (preserving mode, rename, copy, and binary metadata),
+  classifies files by security risk using `safo.frameworks.required_frameworks`, orders
+  security-critical paths first, compresses lockfiles and generated artifacts to one-line metadata
+  summaries, groups hunks by file and symbol, and enforces a deterministic offline heuristic token
+  budget over the complete rendered output (failing closed if `strict_security_budget=True` and any
+  critical/high security section or hunk cannot fit).
+- Cross-round finding deduplication: standalone engine and `safo-eval diff-pack dedup` CLI that
+  computes deterministic canonical SHA-256 fingerprints over
+  `(normalized_path, symbol_or_line_bucket, severity, rule_class)` across monotonically advancing
+  review rounds and tools, tracking `new`, `repeat`, `fixed`, `reopened`, and `s3_repeat` lifecycle
+  states in a SHA-256 sealed 0600 store.
 """
 
 from __future__ import annotations
@@ -57,6 +59,9 @@ _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _SYMBOL_TOKEN_RE = re.compile(
     r"(?:(?:async\s+)?def|class|fn|func|function|struct|enum|interface|type)\s+([A-Za-z_][A-Za-z0-9_.:-]{0,96})"
 )
+_TOKEN_PIECE_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
+_MODE_HEADER_RE = re.compile(r"^(?:old|new|new file|deleted file) mode [0-7]{6}$")
+_SIMILARITY_HEADER_RE = re.compile(r"^(?:similarity|dissimilarity) index \d{1,3}%$")
 
 _LOCKFILE_BASENAMES = frozenset(
     {
@@ -135,6 +140,7 @@ class DiffFile:
     content_sha256: str
     hunks: tuple[DiffHunk, ...]
     symbols: tuple[str, ...]
+    metadata_lines: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -151,13 +157,27 @@ class ReviewFinding:
     status: str = "open"
 
 
-def estimate_tokens(text: str) -> int:
-    """Deterministic conservative token count (max of whitespace words and ceil(utf8_bytes / 4))."""
+def _token_stats(text: str) -> tuple[int, int]:
+    """Return `(utf8_bytes, piece_count)` for additive heuristic token budgeting across newline joins."""
     if not text:
+        return 0, 0
+    return len(text.encode("utf-8", "replace")), len(_TOKEN_PIECE_RE.findall(text))
+
+
+def _tokens_from_stats(utf8_bytes: int, piece_count: int) -> int:
+    if utf8_bytes == 0:
         return 0
-    byte_est = math.ceil(len(text.encode("utf-8", "replace")) / 4)
-    word_est = len(text.split())
-    return max(1, byte_est, word_est)
+    return max(1, math.ceil(utf8_bytes / 4), piece_count)
+
+
+def estimate_tokens(text: str) -> int:
+    """Deterministic offline heuristic token estimator (not an exact model tokenizer).
+
+    Counts the maximum of `ceil(utf8_bytes / 4)` and punctuation/word pieces so punctuation-heavy
+    source code is conservatively budgeted without requiring a model-specific tokenizer.
+    """
+    byte_len, piece_count = _token_stats(text)
+    return _tokens_from_stats(byte_len, piece_count)
 
 
 def _normalize_repo_path(raw: str, label: str = "path") -> str:
@@ -346,9 +366,11 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
 
         saw_text_file_headers = False
         is_binary_section = False
+        in_git_binary_patch = False
+        metadata_lines: list[str] = []
         for ln in body_lines:
-            if ln.startswith(("Binary files ", "GIT binary patch")):
-                is_binary_section = True
+            if in_git_binary_patch:
+                continue
             if ln.startswith("@@"):
                 hm = _HUNK_HEADER_RE.match(ln)
                 if hm is None:
@@ -373,6 +395,30 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
                     added_total += 1
                 elif ln.startswith("-"):
                     removed_total += 1
+            elif ln.startswith("GIT binary patch"):
+                is_binary_section = True
+                in_git_binary_patch = True
+                metadata_lines.append("GIT binary patch")
+            elif ln.startswith("Binary files "):
+                is_binary_section = True
+                metadata_lines.append(_clean_str(ln, 512))
+            elif _MODE_HEADER_RE.fullmatch(ln) or _SIMILARITY_HEADER_RE.fullmatch(ln):
+                metadata_lines.append(ln)
+            elif ln.startswith(("rename from ", "copy from ")):
+                prefix = "rename from " if ln.startswith("rename from ") else "copy from "
+                target_from = ln[len(prefix) :]
+                if (
+                    target_from.startswith('"')
+                    or _normalize_repo_path(target_from, f"diff {prefix.strip()}") != old_path
+                ):
+                    raise DiffPackError(f"{prefix.strip()!r} path disagrees with 'diff --git' header for {path!r}")
+                metadata_lines.append(f"{prefix}{old_path}")
+            elif ln.startswith(("rename to ", "copy to ")):
+                prefix = "rename to " if ln.startswith("rename to ") else "copy to "
+                target_to = ln[len(prefix) :]
+                if target_to.startswith('"') or _normalize_repo_path(target_to, f"diff {prefix.strip()}") != path:
+                    raise DiffPackError(f"{prefix.strip()!r} path disagrees with 'diff --git' header for {path!r}")
+                metadata_lines.append(f"{prefix}{path}")
             elif ln.startswith("--- "):
                 saw_text_file_headers = True
                 hdr_target = ln[4:].split("\t", 1)[0]
@@ -398,6 +444,8 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
             hunks.append(_build_hunk(cur_meta, cur_header, hunk_lines, path))
         if saw_text_file_headers and not hunks and not is_binary_section:
             raise DiffPackError(f"diff section for {path!r} declared text changes but produced zero parsed hunks")
+        if not hunks and not metadata_lines:
+            raise DiffPackError(f"diff section for {path!r} produced neither hunks nor metadata changes")
 
         sha = hashlib.sha256("\n".join(body_lines).encode("utf-8")).hexdigest()
         symbols = tuple(dict.fromkeys(h.symbol for h in hunks))
@@ -413,6 +461,7 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
                 content_sha256=sha,
                 hunks=tuple(() if compressed else hunks),
                 symbols=symbols,
+                metadata_lines=tuple(metadata_lines),
             )
         )
 
@@ -427,27 +476,38 @@ def pack_diff(
     token_budget: int = DEFAULT_TOKEN_BUDGET,
     strict_security_budget: bool = True,
 ) -> dict[str, Any]:
-    """Pack a unified diff semantically under an exact token budget, security-critical hunks first."""
+    """Pack a unified diff semantically under a heuristic token budget, security-critical sections first.
+
+    Admission checks account for the complete rendered output including inter-file (`\\n\\n`) and
+    intra-file (`\\n`) separators so `estimate_tokens(result['rendered']) == result['used_tokens'] <= token_budget`.
+    """
     if type(token_budget) is not int or not MIN_TOKEN_BUDGET <= token_budget <= MAX_TOKEN_BUDGET:
         raise DiffPackError(f"token_budget must be an integer in [{MIN_TOKEN_BUDGET}, {MAX_TOKEN_BUDGET}]")
 
     files = parse_unified_diff(diff_text)
-    used_tokens = 0
+    used_bytes = 0
+    used_pieces = 0
     security_truncated = False
     truncated_files: list[str] = []
     packed_files: list[dict[str, Any]] = []
     rendered_parts: list[str] = []
 
     for df in files:
+        part_sep_bytes = 2 if rendered_parts else 0
         if df.compressed:
+            meta_suffix = f", meta={'; '.join(df.metadata_lines)}" if df.metadata_lines else ""
             summary_line = (
                 f"### [COMPRESSED:{df.risk_label}] {df.path} "
-                f"(+{df.added}/-{df.removed} lines, sha256={df.content_sha256[:16]})"
+                f"(+{df.added}/-{df.removed} lines, sha256={df.content_sha256[:16]}{meta_suffix})"
             )
-            cost = estimate_tokens(summary_line)
-            included = used_tokens + cost <= token_budget
+            s_bytes, s_pieces = _token_stats(summary_line)
+            cand_bytes = used_bytes + part_sep_bytes + s_bytes
+            cand_pieces = used_pieces + s_pieces
+            cand_tokens = _tokens_from_stats(cand_bytes, cand_pieces)
+            included = cand_tokens <= token_budget
             if included:
-                used_tokens += cost
+                used_bytes = cand_bytes
+                used_pieces = cand_pieces
                 rendered_parts.append(summary_line)
             else:
                 truncated_files.append(df.path)
@@ -462,8 +522,9 @@ def pack_diff(
                     "truncated": not included,
                     "added": df.added,
                     "removed": df.removed,
-                    "tokens": cost if included else 0,
+                    "tokens": estimate_tokens(summary_line) if included else 0,
                     "symbols": list(df.symbols),
+                    "metadata": list(df.metadata_lines),
                     "summary": summary_line,
                 }
             )
@@ -473,8 +534,11 @@ def pack_diff(
             f"### [{df.risk_label.upper()}] {df.path} "
             f"(+{df.added}/-{df.removed}, frameworks={','.join(df.frameworks_required)})"
         )
-        header_cost = estimate_tokens(file_header)
-        if used_tokens + header_cost > token_budget:
+        header_block = "\n".join((file_header, *df.metadata_lines))
+        hb_bytes, hb_pieces = _token_stats(header_block)
+        cand_bytes = used_bytes + part_sep_bytes + hb_bytes
+        cand_pieces = used_pieces + hb_pieces
+        if _tokens_from_stats(cand_bytes, cand_pieces) > token_budget:
             if df.risk_tier <= 1:
                 security_truncated = True
             truncated_files.append(df.path)
@@ -491,28 +555,31 @@ def pack_diff(
                     "removed": df.removed,
                     "tokens": 0,
                     "symbols": list(df.symbols),
+                    "metadata": list(df.metadata_lines),
                     "hunks_included": 0,
                     "hunks_total": len(df.hunks),
                 }
             )
             continue
 
-        used_tokens += header_cost
-        file_tokens = header_cost
+        used_bytes = cand_bytes
+        used_pieces = cand_pieces
         kept_hunks: list[dict[str, Any]] = []
-        file_lines = [file_header]
+        file_lines = [header_block]
         file_truncated = False
 
         for hunk in df.hunks:
             htext = hunk.text()
-            hcost = estimate_tokens(htext)
-            if used_tokens + hcost > token_budget:
+            h_bytes, h_pieces = _token_stats(htext)
+            next_bytes = used_bytes + 1 + h_bytes
+            next_pieces = used_pieces + h_pieces
+            if _tokens_from_stats(next_bytes, next_pieces) > token_budget:
                 file_truncated = True
                 if df.risk_tier <= 1:
                     security_truncated = True
                 break
-            used_tokens += hcost
-            file_tokens += hcost
+            used_bytes = next_bytes
+            used_pieces = next_pieces
             file_lines.append(htext)
             kept_hunks.append(
                 {
@@ -521,13 +588,14 @@ def pack_diff(
                     "new_start": hunk.new_start,
                     "added": hunk.added,
                     "removed": hunk.removed,
-                    "tokens": hcost,
+                    "tokens": _tokens_from_stats(h_bytes, h_pieces),
                 }
             )
 
         if file_truncated:
             truncated_files.append(df.path)
-        rendered_parts.append("\n".join(file_lines))
+        file_rendered = "\n".join(file_lines)
+        rendered_parts.append(file_rendered)
         packed_files.append(
             {
                 "path": df.path,
@@ -539,8 +607,9 @@ def pack_diff(
                 "truncated": file_truncated,
                 "added": df.added,
                 "removed": df.removed,
-                "tokens": file_tokens,
+                "tokens": estimate_tokens(file_rendered),
                 "symbols": list(df.symbols),
+                "metadata": list(df.metadata_lines),
                 "hunks_included": len(kept_hunks),
                 "hunks_total": len(df.hunks),
                 "hunks": kept_hunks,
@@ -553,6 +622,7 @@ def pack_diff(
         )
 
     rendered = "\n\n".join(rendered_parts)
+    used_tokens = estimate_tokens(rendered)
     pack_doc: dict[str, Any] = {
         "format": DIFF_PACK_FORMAT,
         "token_budget": token_budget,
@@ -685,6 +755,13 @@ def deduplicate_findings(
             or not hmac.compare_digest(expected_sha, _store_digest(prior_store))
         ):
             raise DiffPackError("prior_store SHA-256 integrity check failed")
+        prior_round = prior_store.get("current_round")
+        if type(prior_round) is not int or not 1 <= prior_round <= 100:
+            raise DiffPackError("prior_store current_round must be an integer in [1, 100]")
+        if current_round <= prior_round:
+            raise DiffPackError(
+                f"current_round ({current_round}) must advance strictly beyond prior_store round ({prior_round})"
+            )
         raw_entries = prior_store.get("entries")
         if not isinstance(raw_entries, Mapping) or len(raw_entries) > MAX_FINDINGS:
             raise DiffPackError("prior_store missing bounded 'entries' mapping")
@@ -693,10 +770,11 @@ def deduplicate_findings(
                 raise DiffPackError("prior_store contains malformed entry")
             if (
                 not isinstance(entry.get("rounds_seen"), list)
-                or not all(type(x) is int for x in entry["rounds_seen"])
+                or not all(type(x) is int and 1 <= x <= prior_round for x in entry["rounds_seen"])
                 or not isinstance(entry.get("tools"), list)
                 or not all(isinstance(x, str) for x in entry["tools"])
                 or any(type(entry.get(k)) is not int for k in ("line_start", "line_end", "first_round", "last_round"))
+                or not 1 <= int(entry["first_round"]) <= int(entry["last_round"]) <= prior_round
             ):
                 raise DiffPackError("prior_store contains malformed entry field types")
             records[fp] = {
@@ -850,6 +928,8 @@ def save_finding_store(path: Path, store: Mapping[str, Any], *, overwrite: bool 
     ):
         raise DiffPackError("refusing to save finding store with invalid digest")
     payload = json.dumps(store, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+    if len(payload.encode("utf-8")) > MAX_STORE_BYTES:
+        raise DiffPackError(f"serialized finding store exceeds byte cap ({MAX_STORE_BYTES})")
     try:
         eval_diff.write_text_private(path, payload, overwrite=overwrite)
     except eval_diff.EvalDiffError as exc:

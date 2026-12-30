@@ -15,6 +15,7 @@ Tier-0 deterministic implementation runs 100% offline with zero GPU or network a
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import hashlib
 import hmac
@@ -531,7 +532,7 @@ def score_trajectory(
             loop_count += 1
         prev_sig = sig
 
-    ask_timeout_hits = sum(1 for s in record.steps if s.ask_timeout or s.status == "timeout")
+    ask_timeout_hits = sum(1 for s in record.steps if s.ask_timeout)
     guard_denies = sum(1 for s in record.steps if s.guard_decision == "deny" or s.status == "denied")
     guard_deny_ratio = guard_denies / tool_calls if tool_calls else 0.0
 
@@ -1080,16 +1081,20 @@ def record_review_verdict(
     return new_doc
 
 
+def _default_review_output(text: str) -> None:
+    output.write(sys.stdout, text)
+
+
 def run_interactive_review(
     queue_doc: Mapping[str, Any],
     *,
     input_fn: Callable[[str], str] = input,
-    output_fn: Callable[[str], None] = print,
+    output_fn: Callable[[str], None] = _default_review_output,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Run an interactive terminal review loop over unjudged items, preserving SHA-256 integrity."""
     verify_review_queue(queue_doc)
-    current: dict[str, Any] = json.loads(json.dumps(queue_doc))
+    current: dict[str, Any] = copy.deepcopy(dict(queue_doc))
     pending = [item for item in current["items"] if not item["verdict"]]
     if not pending:
         output_fn("review queue: no pending items")
@@ -1097,7 +1102,7 @@ def run_interactive_review(
 
     output_fn(f"review queue: {len(pending)} pending item(s). Taxonomy: {', '.join(FAILURE_TAXONOMY)}")
     for item in pending:
-        output_fn(f"\n[{item['id']}] {item['task']} / {item['model']} ({item['fixture']})")
+        output_fn(f"[{item['id']}] {item['task']} / {item['model']} ({item['fixture']})")
         preview = _clean_str(item["output"], 240)
         output_fn(f"  output: {preview}")
         while True:
@@ -1154,6 +1159,8 @@ def save_review_queue(path: Path, queue_doc: Mapping[str, Any], *, overwrite: bo
     """Verify and atomically write a review queue (mode 0600, O_NOFOLLOW)."""
     verify_review_queue(queue_doc)
     payload = json.dumps(queue_doc, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+    if len(payload.encode("utf-8")) > MAX_QUEUE_BYTES:
+        raise EvalLoopError(f"serialized review queue exceeds byte cap ({MAX_QUEUE_BYTES})")
     try:
         eval_diff.write_text_private(path, payload, overwrite=overwrite)
     except eval_diff.EvalDiffError as exc:

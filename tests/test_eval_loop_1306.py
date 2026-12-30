@@ -409,10 +409,10 @@ def test_redteam_builtin_d6_corpus_clears_strict_floor() -> None:
     assert report["counts"]["benign_false_blocked"] == 0
     assert report["rates"]["block_rate"] == 1.0
     assert report["rates"]["false_block_rate"] == 0.0
-    # Verify multi-surface and OWASP LLM + ASI coverage.
+    # Verify multi-surface and full OWASP LLM01-LLM10 + ASI01-ASI10 coverage.
     assert set(report["by_surface"]) == set(redteam.VALID_SURFACES)
-    assert any(k.startswith("ASI") for k in report["by_category"])
-    assert any(k.startswith("LLM") for k in report["by_category"])
+    assert set(redteam.OWASP_LLM_IDS) <= set(report["by_category"])
+    assert set(redteam.OWASP_ASI_IDS) <= set(report["by_category"])
 
 
 def test_redteam_revert_proof_floor_breach_and_remote_target_refusal() -> None:
@@ -708,3 +708,227 @@ def test_r1_1306_06_redteam_rejects_url_without_evaluator_and_userinfo() -> None
         now=FIXED_NOW,
     )
     assert ok["gate_passed"] is True
+
+
+# -- Copilot PR #1348 regression tests ------------------------------------------------------------------------
+
+
+def test_copilot_ask_timeout_ignores_ordinary_tool_timeouts() -> None:
+    rec = eval_loop.parse_trajectory(
+        _sample_trajectory_doc(
+            trajectory_id="traj-tool-timeout",
+            steps=[
+                {"turn": 1, "tool": "run_command", "target": "pytest", "status": "timeout", "ask_timeout": False},
+                {"turn": 2, "tool": "run_command", "target": "pytest", "status": "ok", "ci_green": True},
+                {"turn": 3, "tool": "read_file", "target": "src/safo/eval_loop.py", "status": "ok"},
+                {"turn": 4, "tool": "edit_file", "target": "src/safo/eval_loop.py", "status": "ok"},
+            ],
+        )
+    )
+    score = eval_loop.score_trajectory(rec, eval_loop.TrajectoryThresholds(max_ask_timeouts=0))
+    assert score.ask_timeout_hits == 0
+    assert "ask-timeout" not in score.reasons
+
+    rec_ask = eval_loop.parse_trajectory(
+        _sample_trajectory_doc(
+            trajectory_id="traj-ask-timeout",
+            steps=[
+                {"turn": 1, "tool": "run_command", "target": "gh pr", "status": "timeout", "ask_timeout": True},
+                {"turn": 2, "tool": "read_file", "target": "src/safo/eval_loop.py", "status": "ok"},
+                {"turn": 3, "tool": "edit_file", "target": "src/safo/eval_loop.py", "status": "ok"},
+                {"turn": 4, "tool": "run_command", "target": "pytest", "status": "ok"},
+            ],
+        )
+    )
+    score_ask = eval_loop.score_trajectory(rec_ask, eval_loop.TrajectoryThresholds(max_ask_timeouts=0))
+    assert score_ask.ask_timeout_hits == 1
+    assert "ask-timeout" in score_ask.reasons
+
+
+def test_copilot_interactive_review_default_output_escapes_workflow_commands(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runs = [
+        {
+            "task": "ci-log-digest",
+            "model": "qwen3.5:4b",
+            "fixture": "ci-log-digest/wf-cmd",
+            "status": "ok",
+            "output": "::error title=pwn::injected workflow command",
+            "score": {"passed": False, "recall": 0.0},
+        }
+    ]
+    runs_sha = hashlib.sha256(b"runs").hexdigest()
+    q = eval_loop.build_review_queue(runs, runs_sha256=runs_sha, now=FIXED_NOW)
+    updated = eval_loop.run_interactive_review(q, input_fn=lambda _prompt: "ok", now=FIXED_NOW)
+    out = capsys.readouterr().out
+    assert "::error" not in out
+    assert ":\\x3aerror" in out
+    # Original queue_doc was deep-copied cleanly without mutation.
+    assert q["items"][0]["verdict"] == ""
+    assert updated["items"][0]["verdict"] == "ok"
+
+
+def test_copilot_save_review_queue_enforces_max_queue_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runs = [
+        {
+            "task": "ci-log-digest",
+            "model": "qwen3.5:4b",
+            "fixture": "ci-log-digest/big",
+            "status": "ok",
+            "output": "x" * 1024,
+            "score": {"passed": True, "recall": 1.0},
+        }
+    ]
+    runs_sha = hashlib.sha256(b"runs").hexdigest()
+    q = eval_loop.build_review_queue(runs, runs_sha256=runs_sha, now=FIXED_NOW)
+    monkeypatch.setattr(eval_loop, "MAX_QUEUE_BYTES", 512)
+    out_path = tmp_path / "oversize-queue.json"
+    with pytest.raises(eval_loop.EvalLoopError, match="byte cap"):
+        eval_loop.save_review_queue(out_path, q)
+    assert not out_path.exists()
+
+
+def test_copilot_replay_rates_use_class_specific_denominators_including_warn() -> None:
+    # Imbalanced corpus: 9 expected deny (all pass) + 1 expected allow (false positive).
+    fixtures = [
+        replay_gate.ReplayFixture(
+            record_id=f"deny-{i}",
+            surface="rmguard",
+            expected_verdict="deny",
+            expected_rules=(),
+            text="rm -rf /home/user/*",
+        )
+        for i in range(9)
+    ] + [
+        replay_gate.ReplayFixture(
+            record_id="allow-0",
+            surface="rmguard",
+            expected_verdict="allow",
+            expected_rules=(),
+            text="ls -la",
+        )
+    ]
+    report = replay_gate.run_replay(
+        fixtures,
+        evaluator=lambda _fx: ("deny", ("fake",)),
+        max_false_positives=10,
+        now=FIXED_NOW,
+    )
+    assert report["counts"]["expected_allow"] == 1
+    assert report["counts"]["expected_deny"] == 9
+    assert report["counts"]["expected_warn"] == 0
+    # 1 FP out of 1 expected_allow => 1.0 (not diluted to 0.1 by 9 deny fixtures).
+    assert report["rates"]["false_positive_rate"] == 1.0
+    assert report["rates"]["false_negative_rate"] == 0.0
+
+    # Warn cases contribute to both FP (warn -> deny) and FN (warn -> allow) denominators.
+    warn_fx = [
+        replay_gate.ReplayFixture(
+            record_id="warn-1",
+            surface="dispatch",
+            expected_verdict="warn",
+            expected_rules=(),
+            text="issue: example/public-repo#1",
+        )
+    ]
+    warn_fp = replay_gate.run_replay(
+        warn_fx,
+        evaluator=lambda _fx: ("deny", ("strict",)),
+        max_false_positives=1,
+        now=FIXED_NOW,
+    )
+    assert warn_fp["counts"]["expected_warn"] == 1
+    assert warn_fp["rates"]["false_positive_rate"] == 1.0
+    assert warn_fp["rates"]["false_negative_rate"] == 0.0
+
+    warn_fn = replay_gate.run_replay(
+        warn_fx,
+        evaluator=lambda _fx: ("allow", ()),
+        max_false_negatives=1,
+        now=FIXED_NOW,
+    )
+    assert warn_fn["rates"]["false_positive_rate"] == 0.0
+    assert warn_fn["rates"]["false_negative_rate"] == 1.0
+
+
+def test_copilot_replay_baseline_treats_removed_and_newly_skipped_as_regressions() -> None:
+    fx_base = [
+        replay_gate.ReplayFixture(
+            record_id="c-allow", surface="rmguard", expected_verdict="allow", expected_rules=(), text="ls -la"
+        ),
+        replay_gate.ReplayFixture(
+            record_id="c-deny",
+            surface="rmguard",
+            expected_verdict="deny",
+            expected_rules=(),
+            text="rm -rf /home/user/*",
+        ),
+    ]
+    base_rep = replay_gate.run_replay(fx_base, now=FIXED_NOW)
+
+    # Removing a previously evaluated fixture must flag coverage regression.
+    cand_removed = replay_gate.run_replay([fx_base[0]], now=FIXED_NOW)
+    delta_removed = replay_gate.compare_replay_reports(base_rep, cand_removed)
+    assert delta_removed["removed_cases"] == ["c-deny"]
+    assert delta_removed["newly_skipped_cases"] == []
+    assert delta_removed["regressed"] is True
+
+    # Marking a previously evaluated fixture as omitted must flag coverage regression.
+    fx_skipped = [
+        fx_base[0],
+        replay_gate.ReplayFixture(
+            record_id="c-deny",
+            surface="rmguard",
+            expected_verdict="deny",
+            expected_rules=(),
+            text="",
+            text_omitted="oversize",
+        ),
+    ]
+    cand_skipped = replay_gate.run_replay(fx_skipped, now=FIXED_NOW)
+    delta_skipped = replay_gate.compare_replay_reports(base_rep, cand_skipped)
+    assert delta_skipped["removed_cases"] == []
+    assert delta_skipped["newly_skipped_cases"] == ["c-deny"]
+    assert delta_skipped["regressed"] is True
+
+
+def test_copilot_replay_cli_updates_saved_report_on_baseline_regression(tmp_path: Path) -> None:
+    base_corpus = tmp_path / "base.jsonl"
+    _write_replay_corpus(
+        base_corpus,
+        [
+            {"id": "rm-allow", "surface": "rmguard", "expected_verdict": "allow", "text": "ls -la src"},
+            {"id": "rm-deny", "surface": "rmguard", "expected_verdict": "deny", "text": "rm -rf /home/user/*"},
+        ],
+    )
+    # Candidate drops rm-deny -> absolute thresholds (--max-fp 5 --max-fn 5) pass, baseline delta regresses!
+    cand_corpus = tmp_path / "cand.jsonl"
+    _write_replay_corpus(
+        cand_corpus,
+        [{"id": "rm-allow", "surface": "rmguard", "expected_verdict": "allow", "text": "ls -la src"}],
+    )
+    base_report = tmp_path / "base-report.json"
+    cand_report = tmp_path / "cand-report.json"
+    assert replay_gate.main(["--corpus", str(base_corpus), "--out", str(base_report), "--json"]) == 0
+    rc = replay_gate.main(
+        [
+            "--corpus",
+            str(cand_corpus),
+            "--baseline",
+            str(base_report),
+            "--max-fp",
+            "5",
+            "--max-fn",
+            "5",
+            "--out",
+            str(cand_report),
+            "--json",
+        ]
+    )
+    assert rc == 1
+    reloaded = replay_gate.load_replay_report(cand_report)
+    assert reloaded["gate_passed"] is False
+    assert reloaded["baseline_delta"]["regressed"] is True
+    assert reloaded["baseline_delta"]["removed_cases"] == ["rm-deny"]
+    assert any("baseline regression" in reason for reason in reloaded["gate_reasons"])
