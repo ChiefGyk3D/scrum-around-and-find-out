@@ -512,12 +512,14 @@ class RepoAddAction:
     agents_path: str
     board_path: str
     backup_dir: str = ""
+    agents_local_path: str = ""
     allow_reclassify: bool = False
     previous_data_class: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "action": "repo_add",
+            "agents_local_path": self.agents_local_path,
             "agents_path": self.agents_path,
             "allow_reclassify": self.allow_reclassify,
             "area": self.area,
@@ -1380,7 +1382,11 @@ def _plan_under_fds(
     valid_app_id = validate_gate_app_id(gate_app_id)
     valid_area = validate_area(area)
     resolved_backup = _resolved_backup_dir(agents_path, backup_dir)
-    effective_local = agents_local_path if agents_local_path is not None else (agents_path.parent / "agents.local.yaml")
+    if agents_local_path is not None:
+        _check_safe_path_object(agents_local_path, "agents.local.yaml path")
+        effective_local = agents_local_path
+    else:
+        effective_local = agents_path.parent / "agents.local.yaml"
 
     agents_snap = _read_confined_file(agents_dir_fd, agents_path.name, "agents.yaml")
     board_snap = _read_confined_file(board_dir_fd, board_path.name, "board.yaml")
@@ -1468,6 +1474,7 @@ def _plan_under_fds(
         agents_path=str(agents_path),
         board_path=str(board_path),
         backup_dir=str(resolved_backup),
+        agents_local_path=str(effective_local),
         allow_reclassify=allow_reclassify,
         previous_data_class=previous_data_class,
     )
@@ -1628,6 +1635,8 @@ def recover_pending_transaction(
             action, _, _ = inspected
 
             verified = authorize(action)
+            if not isinstance(verified, VerifiedApproval):
+                raise ApprovalError("owner authorization callback did not return a VerifiedApproval")
             if not hmac.compare_digest(verified.action_digest, action.digest()):
                 raise ApprovalError("parameter-mismatch: recovery approval does not match pending transaction digests")
 

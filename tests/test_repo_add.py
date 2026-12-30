@@ -1771,6 +1771,154 @@ def test_agents_local_override_enforces_merged_invariants_and_honors_env(tmp_pat
         )
 
 
+def test_agents_local_path_is_bound_in_action_digest_and_rejects_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Daybreak delta #1: switching --agents-local after approval must fail closed with parameter-mismatch."""
+    cfg, agents_path, board_path = _setup_config_dir(tmp_path)
+    state_dir = tmp_path / "approvals"
+    dir_a = tmp_path / "local-a"
+    dir_b = tmp_path / "local-b"
+    dir_a.mkdir(mode=0o700)
+    dir_b.mkdir(mode=0o700)
+    dir_a.chmod(0o700)
+    dir_b.chmod(0o700)
+    local_a = dir_a / "agents.local.yaml"
+    local_b = dir_b / "agents.local.yaml"
+    local_a.write_text("repos:\n  acme/other-a:\n    stage: production\n    data_class: private\n", encoding="utf-8")
+    local_b.write_text("repos:\n  acme/other-b:\n    stage: development\n    data_class: public\n", encoding="utf-8")
+    local_a.chmod(0o600)
+    local_b.chmod(0o600)
+
+    trust_cfg = _fake_trust(tmp_path)
+    _mock_hardware_verify(monkeypatch)
+    fake_sig = "-----BEGIN SSH SIGNATURE-----\nFAKE-HW-SIG\n-----END SSH SIGNATURE-----\n"
+
+    from safo.modes import repo as repo_mode
+
+    monkeypatch.setattr(repo_mode, "_trust_cfg", lambda: trust_cfg)
+
+    plan_a = repo_add.plan_repo_add(
+        agents_path,
+        board_path,
+        repo="acme/local-bound",
+        data_class="public",
+        stage="development",
+        area="Core",
+        agents_local_path=local_a,
+    )
+    assert plan_a.action.agents_local_path == str(local_a)
+    token, payload = repo_add.build_receipt_payload(plan_a.action, now=FIXED_NOW, ttl_seconds=120)
+    repo_add.ApprovalReceiptStore(state_dir).put_signed_receipt(payload, fake_sig, trust_cfg=trust_cfg, now=FIXED_NOW)
+
+    # Consuming receipt with a DIFFERENT --agents-local file fails closed with parameter-mismatch
+    out_bad = io.StringIO()
+    err_bad = io.StringIO()
+    code_bad = cli.main(
+        [
+            "repo",
+            "add",
+            "acme/local-bound",
+            "--data-class",
+            "public",
+            "--stage",
+            "development",
+            "--area",
+            "Core",
+            "--config-dir",
+            str(cfg),
+            "--agents-local",
+            str(local_b),
+            "--approval-state-dir",
+            str(state_dir),
+            "--approval-token",
+            token,
+            "--non-interactive",
+        ],
+        env={"HOME": str(tmp_path)},
+        out=out_bad,
+        err=err_bad,
+        now=FIXED_NOW,
+    )
+    assert code_bad == 2
+    assert "parameter-mismatch" in err_bad.getvalue()
+    assert agentsfile.load_agents(agents_path).repo_setting("acme/local-bound").listed is False
+
+    # Consuming the same receipt with the EXACT approved --agents-local succeeds
+    out_ok = io.StringIO()
+    err_ok = io.StringIO()
+    code_ok = cli.main(
+        [
+            "repo",
+            "add",
+            "acme/local-bound",
+            "--data-class",
+            "public",
+            "--stage",
+            "development",
+            "--area",
+            "Core",
+            "--config-dir",
+            str(cfg),
+            "--agents-local",
+            str(local_a),
+            "--approval-state-dir",
+            str(state_dir),
+            "--approval-token",
+            token,
+            "--non-interactive",
+        ],
+        env={"HOME": str(tmp_path)},
+        out=out_ok,
+        err=err_ok,
+        now=FIXED_NOW,
+    )
+    assert code_ok == 0, err_ok.getvalue()
+    assert agentsfile.load_agents(agents_path).repo_setting("acme/local-bound").listed is True
+
+
+def test_recover_rejects_non_verified_approval_return_value(tmp_path: Path) -> None:
+    """Daybreak minor hardening: recover_pending_transaction enforces VerifiedApproval return type."""
+    import hashlib
+
+    cfg, agents_path, board_path = _setup_config_dir(tmp_path)
+    agents_orig = agents_path.read_bytes()
+    board_orig = board_path.read_bytes()
+    bdir = cfg / "backups"
+    bdir.mkdir(mode=0o700)
+    bdir.chmod(0o700)
+    a_bak = bdir / "agents.yaml.type.bak"
+    b_bak = bdir / "board.yaml.type.bak"
+    a_bak.write_bytes(agents_orig)
+    b_bak.write_bytes(board_orig)
+    a_bak.chmod(0o600)
+    b_bak.chmod(0o600)
+
+    txn = cfg / repo_add.TXN_JOURNAL_NAME
+    txn.write_text(
+        geminisign.canonical(
+            {
+                "agents_backup": str(a_bak),
+                "agents_path": str(agents_path),
+                "agents_sha256": hashlib.sha256(agents_orig).hexdigest(),
+                "board_backup": str(b_bak),
+                "board_path": str(board_path),
+                "board_sha256": hashlib.sha256(board_orig).hexdigest(),
+                "version": 1,
+            }
+        ),
+        encoding="ascii",
+    )
+    txn.chmod(0o600)
+
+    def _bad_return(_action: repo_add.RepoRecoverAction) -> Any:
+        return {"action_digest": _action.digest()}
+
+    with pytest.raises(repo_add.ApprovalError, match="did not return a VerifiedApproval"):
+        repo_add.recover_pending_transaction(agents_path, board_path, authorize=_bad_return)
+    assert txn.exists()
+
+
 def test_repo_add_files_contain_no_em_dashes_or_personal_literals() -> None:
     em_dash = "\N{EM DASH}"
     user_home = re.compile(r"/home/[a-z0-9._-]+", re.IGNORECASE)

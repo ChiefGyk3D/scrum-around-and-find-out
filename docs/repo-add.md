@@ -43,7 +43,7 @@ Flags:
 - `--gate-app-id ID`: optional positive integer GitHub App ID pinning the gate check (for example `15368` for GitHub Actions).
 - `--area NAME`: optional `default_area` option name in `board.yaml` (validated against the board's `Area` field options).
 - `--config-dir PATH`: directory containing `agents.yaml` and `board.yaml` (default: `$XDG_CONFIG_HOME/safo` or `~/.config/safo`).
-- `--agents PATH` / `--agents-local PATH` / `--board PATH`: explicit overrides for `agents.yaml`, `agents.local.yaml`, or `board.yaml`.
+- `--agents PATH` / `--agents-local PATH` / `--board PATH`: explicit overrides for `agents.yaml`, `agents.local.yaml`, or `board.yaml` (all resolved paths are bound into the approval digest).
 - `--backup-dir PATH`: private `0700` directory for `0600` backups (bound into the approval digest; default: `<config-dir>/backups`).
 - `--allow-reclassify`: explicitly permit a `data_class` downgrade (still requires owner hardware-key or broker approval bound to `allow_reclassify: true` and the exact `previous_data_class`).
 - `--dry-run`: validate both candidate YAML documents (including merged `agents.local.yaml`), enforce downgrade guards, and print comment-stripped `diff -u` without modifying disk.
@@ -85,9 +85,9 @@ to the exact journal and backup SHA-256 digests, re-verifies them under lock bef
    case-variant slugs) is refused unless `--allow-reclassify` is set and explicitly approved.
 2. **Exact-parameter, single-use binding:** Both `approvalbroker` requests and hardware-key receipts bind the SHA-256
    digest of the canonical JSON action (`repo`, `data_class`, `stage`, `gate`, `gate_app_id`, `area`, `agents_path`,
-   `board_path`, `backup_dir`, `allow_reclassify`, and `previous_data_class`) plus a bounded TTL (`<= 900s`) and
-   single-use nonce. Replayed, expired, or parameter-tampered tokens are rejected fail-closed. No bare PTY `"y"`
-   confirmation can bypass hardware-key or broker authorization.
+   `agents_local_path`, `board_path`, `backup_dir`, `allow_reclassify`, and `previous_data_class`) plus a bounded TTL
+   (`<= 900s`) and single-use nonce. Replayed, expired, or parameter-tampered tokens are rejected fail-closed. No bare
+   PTY `"y"` confirmation can bypass hardware-key or broker authorization.
 3. **Filesystem confinement, crash-recovery journal, and atomic rollback:** Symlinks, hardlinks (`st_nlink != 1`),
    FIFOs, non-regular files, and group- or world-writable config directories or files are refused via `dir_fd` +
    `O_NOFOLLOW` + `fstat`. Because POSIX cannot atomically rename two distinct files in one syscall, `safo repo add`

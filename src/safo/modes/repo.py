@@ -282,9 +282,11 @@ def _authorize_inband_hardware_key(
     if plan.action.gate_app_id is not None:
         ctx.say(f"  gate_app:   {plan.action.gate_app_id}")
     if plan.action.area is not None:
-        ctx.say(f"  area:       {plan.action.area}")
-    ctx.say(f"  backup_dir: {plan.action.backup_dir}")
-    ctx.say(f"  digest:     {plan.action.digest()[:16]}")
+        ctx.say(f"  area:         {plan.action.area}")
+    if plan.action.agents_local_path:
+        ctx.say(f"  agents_local: {plan.action.agents_local_path}")
+    ctx.say(f"  backup_dir:   {plan.action.backup_dir}")
+    ctx.say(f"  digest:       {plan.action.digest()[:16]}")
     if plan.is_downgrade:
         ctx.say(f"WARNING: data_class downgrade requested ({plan.previous_data_class} -> {plan.action.data_class})")
     if plan.combined_diff:
@@ -350,6 +352,10 @@ def _owner_command_for_args(
     state_dir: Path,
 ) -> str:
     config_dir_arg = Path(args.config_dir).expanduser() if args.config_dir else None
+    default_local = agents_path.parent / "agents.local.yaml"
+    explicit_local = (
+        agents_local_path if (getattr(args, "agents_local", "") or agents_local_path != default_local) else None
+    )
     return repo_add.format_owner_command(
         repo=args.repo,
         data_class=args.data_class,
@@ -359,7 +365,7 @@ def _owner_command_for_args(
         area=args.area,
         config_dir=config_dir_arg,
         agents_path=agents_path if args.agents else None,
-        agents_local_path=agents_local_path if getattr(args, "agents_local", "") else None,
+        agents_local_path=explicit_local,
         board_path=board_path if _board_arg(args) else None,
         backup_dir=backup_dir,
         approval_state_dir=state_dir if args.approval_state_dir else None,
@@ -528,10 +534,12 @@ def _run_approve(ctx: LocalContext, args: argparse.Namespace) -> int:
     if plan.action.gate_app_id is not None:
         ctx.say(f"  gate_app:   {plan.action.gate_app_id}")
     if plan.action.area is not None:
-        ctx.say(f"  area:       {plan.action.area}")
-    ctx.say(f"  backup_dir: {plan.action.backup_dir}")
-    ctx.say(f"  ttl:        {ttl}s")
-    ctx.say(f"  digest:     {plan.action.digest()[:16]}")
+        ctx.say(f"  area:         {plan.action.area}")
+    if plan.action.agents_local_path:
+        ctx.say(f"  agents_local: {plan.action.agents_local_path}")
+    ctx.say(f"  backup_dir:   {plan.action.backup_dir}")
+    ctx.say(f"  ttl:          {ttl}s")
+    ctx.say(f"  digest:       {plan.action.digest()[:16]}")
     if plan.is_downgrade:
         ctx.say(f"WARNING: data_class downgrade requested ({plan.previous_data_class} -> {plan.action.data_class})")
     for line in plan.combined_diff.splitlines():
