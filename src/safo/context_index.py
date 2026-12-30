@@ -51,7 +51,7 @@ from safo.dlp_policy import (
     confine_repo_path,
 )
 from safo.errors import ConfigError, SafoError
-from safo.stdout_dlp import BUILTIN_ALLOW_TERMS, scan_for_secrets
+from safo.stdout_dlp import BUILTIN_ALLOW_TERMS, StreamRedactor, scan_for_secrets
 
 SCHEMA_VERSION = 1
 EXIT_OK = 0
@@ -476,9 +476,11 @@ def _write_readonly_file(dir_fd: int, filename: str, data: bytes, file_mode: int
 
 
 _INVISIBLE_CATS: frozenset[str] = frozenset({"Cf", "Mn", "Me"})
-_KV_KEY_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{3,64}")
+_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential)"
+)
 _KV_VALUE_TOKEN_RE = re.compile(r"[A-Za-z0-9+/_.=~!@#$%^&*-]{12,}")
-_MAX_KEY_CONTEXT = 64
+_ISSUES_SCAN_BATCH_CHARS = 65_536
 
 
 def _clean_kv_text(text: str) -> str:
@@ -489,27 +491,24 @@ def _clean_kv_text(text: str) -> str:
     ).strip()
 
 
-def _walk_json_strings(node: Any, key_context: tuple[str, ...] = ()) -> Iterable[str]:
+def _walk_json_strings(node: Any, secret_key_context: bool = False) -> Iterable[str]:
     if isinstance(node, str):
         yield node
-        if key_context:
+        if secret_key_context:
             cleaned = _clean_kv_text(node)
-            value_tokens = tuple(dict.fromkeys(_KV_VALUE_TOKEN_RE.findall(cleaned)))
-            for clean_k in key_context:
-                for tok in value_tokens:
-                    yield f"{clean_k}={tok}"
+            for tok in dict.fromkeys(_KV_VALUE_TOKEN_RE.findall(cleaned)):
+                yield f"secret={tok}"
     elif isinstance(node, dict):
         for k, v in node.items():
-            next_ctx = key_context
+            next_secret_ctx = secret_key_context
             if isinstance(k, str):
                 yield k
-                added = [tok for tok in _KV_KEY_TOKEN_RE.findall(_clean_kv_text(k)) if tok not in next_ctx]
-                if added:
-                    next_ctx = (*next_ctx, *added)[:_MAX_KEY_CONTEXT]
-            yield from _walk_json_strings(v, next_ctx)
+                if not next_secret_ctx and _SECRET_KEY_RE.search(_clean_kv_text(k)):
+                    next_secret_ctx = True
+            yield from _walk_json_strings(v, next_secret_ctx)
     elif isinstance(node, list):
         for item in node:
-            yield from _walk_json_strings(item, key_context)
+            yield from _walk_json_strings(item, secret_key_context)
 
 
 def _load_issues_cache(
@@ -557,16 +556,29 @@ def _load_issues_cache(
         if not isinstance(item, dict):
             raise ContextIndexError(f"issues-json[{idx}] must be a JSON object")
         classes: set[str] = set()
-        walked_text = "\n".join(_walk_json_strings(item))
-        if walked_text:
-            summary = scan_for_secrets(
-                walked_text,
-                deny_terms=deny_terms,
-                allow_terms=allow_terms,
-                redact_private=redact_private,
-            )
-            if summary.redacted:
-                classes.update(summary.classes)
+        redactor = StreamRedactor(
+            deny_terms=deny_terms,
+            allow_terms=allow_terms,
+            redact_private=redact_private,
+        )
+        batch: list[str] = []
+        batch_chars = 0
+        for piece in _walk_json_strings(item):
+            if not piece:
+                continue
+            batch.append(piece)
+            batch_chars += len(piece) + 1
+            if batch_chars >= _ISSUES_SCAN_BATCH_CHARS:
+                redactor.feed("\n".join(batch) + "\n")
+                batch.clear()
+                batch_chars = 0
+        if batch:
+            redactor.feed("\n".join(batch))
+            batch.clear()
+        redactor.flush()
+        walked_summary = redactor.summary()
+        if walked_summary.redacted:
+            classes.update(walked_summary.classes)
         serialized_summary = scan_for_secrets(
             json.dumps(item, ensure_ascii=False),
             deny_terms=deny_terms,

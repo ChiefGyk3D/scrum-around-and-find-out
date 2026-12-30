@@ -422,3 +422,74 @@ def test_trailing_invisible_char_on_split_token_and_long_jwt_over_700_chars() ->
     assert out_jwt == "start [REDACTED:jwt] end\n"
     assert "eyJ" not in out_jwt and ("A" * 50) not in out_jwt and ("C" * 50) not in out_jwt
     assert sum_jwt.total == 1
+
+
+def test_oversized_jwt_first_segment_over_4096_fails_closed_with_bounded_memory() -> None:
+    # R1-long-jwt: first JWT segment exceeding MAX_ANCHOR_LOOKBACK (4096) fed in small or large chunks
+    # must fail closed as [REDACTED:jwt] and drain remaining _CONT_JWT chars without leaking prefix or suffix.
+    huge_jwt = "ey" + "J" + ("A" * 4500) + ".ey" + "J" + ("B" * 32) + "." + ("C" * 32)
+    payload = f"lead {huge_jwt} tail\n"
+
+    for chunk_size in (19, 64, 512, 5000):
+        redactor = stdout_dlp.StreamRedactor(overlap_chars=64)
+        pieces: list[str] = []
+        max_buf = 0
+        for i in range(0, len(payload), chunk_size):
+            pieces.append(redactor.feed(payload[i : i + chunk_size]))
+            max_buf = max(max_buf, len(redactor._buf))
+        pieces.append(redactor.flush())
+        out = "".join(pieces)
+        assert out == "lead [REDACTED:jwt] tail\n"
+        assert "eyJ" not in out and ("A" * 20) not in out and ("B" * 10) not in out and ("C" * 10) not in out
+        assert dict(redactor.summary().counts) == {"jwt": 1}
+        if chunk_size <= 64:
+            assert max_buf <= stdout_dlp.MAX_ANCHOR_LOOKBACK + 128
+
+    # Short non-JWT eyJ text must still pass through unredacted (no false positive).
+    benign = "lead eyJshortnonjwt tail\n"
+    benign_out, benign_sum = _stream_in_chunks(benign, 7, overlap_chars=64)
+    assert benign_out == benign
+    assert benign_sum.total == 0
+
+
+def test_invalid_deny_term_length_fails_closed_without_echo(tmp_path: Path) -> None:
+    # R1-deny-length: non-empty deny terms shorter than 3 or longer than MAX_DENY_TERM_LEN must raise ConfigError
+    # without echoing the raw term, while empty/blank strings remain ignored.
+    short_term = "q9"
+    long_term = "Z" * (stdout_dlp.MAX_DENY_TERM_LEN + 1)
+
+    with pytest.raises(ConfigError) as short_exc:
+        stdout_dlp.StreamRedactor(deny_terms=[short_term])
+    assert short_term not in str(short_exc.value)
+
+    with pytest.raises(ConfigError) as long_exc:
+        stdout_dlp.StreamRedactor(deny_terms=[long_term])
+    assert "ZZZ" not in str(long_exc.value)
+
+    # Empty/blank strings are still skipped cleanly.
+    ok_redactor = stdout_dlp.StreamRedactor(deny_terms=["", "   ", "ValidTerm"])
+    out = ok_redactor.feed("hit ValidTerm ok") + ok_redactor.flush()
+    assert out == "hit [REDACTED:private-term] ok"
+
+    # SAFO_DRAFT_DENY and SAFO_DRAFT_DENY_FILE fail closed on out-of-range term lengths too.
+    with pytest.raises(ConfigError) as env_short:
+        stdout_dlp.load_private_terms_from_env({"SAFO_DRAFT_DENY": f"ValidTerm,{short_term}"})
+    assert short_term not in str(env_short.value)
+
+    with pytest.raises(ConfigError) as env_long:
+        stdout_dlp.load_private_terms_from_env({"SAFO_DRAFT_DENY": long_term})
+    assert "ZZZ" not in str(env_long.value)
+
+    short_file = tmp_path / "short_deny.txt"
+    short_file.write_text(f"# comment\n{short_term}\n", encoding="utf-8")
+    short_file.chmod(0o600)
+    with pytest.raises(ConfigError) as file_short:
+        stdout_dlp.load_private_terms_from_env({"SAFO_DRAFT_DENY_FILE": str(short_file)})
+    assert short_term not in str(file_short.value)
+
+    long_file = tmp_path / "long_deny.txt"
+    long_file.write_text(f"{long_term}\n", encoding="utf-8")
+    long_file.chmod(0o600)
+    with pytest.raises(ConfigError) as file_long:
+        stdout_dlp.load_private_terms_from_env({"SAFO_DRAFT_DENY_FILE": str(long_file)})
+    assert "ZZZ" not in str(file_long.value)

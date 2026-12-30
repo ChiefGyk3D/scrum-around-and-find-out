@@ -149,14 +149,44 @@ def _continuation_predicate(matched_text: str, cls: str) -> Callable[[str], bool
     return lambda ch: _matches_charset(ch, _CONT_OPAQUE)
 
 
+# Linear-time trailing JWT-charset run detector used for open partial `eyJ` anchors.
+_JWT_TAIL_RUN = re.compile(r"[A-Za-z0-9_.-]+$")
+
+
+def _find_open_jwt_tail(buf: str) -> tuple[int, int] | None:
+    """If `buf` ends with a contiguous JWT-charset run containing an `eyJ` boundary, return `(raw_start, norm_len)`."""
+    if not buf:
+        return None
+    last = buf[-1]
+    if ord(last) < 128 and last not in _CONT_JWT:
+        return None
+    norm_buf, idx_map = _normalize_with_map(buf)
+    if not norm_buf or not idx_map:
+        return None
+    m = _JWT_TAIL_RUN.search(norm_buf)
+    if m is None:
+        return None
+    run = m.group(0)
+    if run.startswith("eyJ"):
+        rel = 0
+    else:
+        dot_pos = run.find(".eyJ")
+        if dot_pos < 0:
+            return None
+        rel = dot_pos + 1
+    norm_start = m.start() + rel
+    if norm_start >= len(idx_map):
+        return None
+    return idx_map[norm_start], len(norm_buf) - norm_start
+
+
 # Partial open-anchor patterns at the tail of a streaming buffer: if any matches the end of the normalized
 # lookback window, we pull the emit cut before its start so multi-anchor secrets longer than `overlap_chars`
-# (e.g. a 600-char JWT or a long URL-cred or PEM header when overlap_chars=64) never flush their prefix early.
+# (e.g. a long URL-cred or PEM header when overlap_chars=64) never flush their prefix early.
+# Partial JWTs are handled in linear time by `_find_open_jwt_tail` and fail closed above `MAX_ANCHOR_LOOKBACK`.
 _PARTIAL_TAIL_ANCHORS: tuple[re.Pattern[str], ...] = (
     # Partial PEM header (opening dashes + optional BEGIN ... up to 110 chars without newline)
     re.compile(r"(?i)(?<!-)-{3,10}[ \t]{0,5}(?:[A-Z0-9 -]{0,100})?$"),
-    # Partial JWT (eyJ + up to 2 dots, bounded at 4000 chars)
-    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_.-]{0,4000}$"),
     # Partial URL with credentials before '@'
     re.compile(r"(?i)\b(?:https?|ftp|ssh|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?)://[^\s/@]{0,220}$"),
     # Partial known token prefixes
@@ -391,8 +421,10 @@ def _compile_deny_patterns(deny_terms: Sequence[str]) -> tuple[re.Pattern[str], 
         if not isinstance(raw, str):
             raise ConfigError("private deny terms must be strings")
         term = unicodedata.normalize("NFKC", raw.strip())
-        if not term or len(term) < 3 or len(term) > MAX_DENY_TERM_LEN:
+        if not term:
             continue
+        if len(term) < 3 or len(term) > MAX_DENY_TERM_LEN:
+            raise ConfigError(f"private deny term length must be between 3 and {MAX_DENY_TERM_LEN} characters")
         key = term.casefold()
         if key in seen:
             continue
@@ -452,9 +484,12 @@ def load_private_terms_from_env(env: Mapping[str, str] | None = None) -> tuple[s
     raw_inline = source.get("SAFO_DRAFT_DENY", "").strip()
     if raw_inline:
         for part in raw_inline.split(","):
-            cleaned = part.strip()
-            if len(cleaned) >= 3:
-                terms.append(cleaned)
+            cleaned = unicodedata.normalize("NFKC", part.strip())
+            if not cleaned:
+                continue
+            if len(cleaned) < 3 or len(cleaned) > MAX_DENY_TERM_LEN:
+                raise ConfigError(f"SAFO_DRAFT_DENY term length must be between 3 and {MAX_DENY_TERM_LEN} characters")
+            terms.append(cleaned)
     deny_file = source.get("SAFO_DRAFT_DENY_FILE", "").strip()
     if deny_file:
         if "\x00" in deny_file or ".." in Path(deny_file).parts:
@@ -496,8 +531,16 @@ def load_private_terms_from_env(env: Mapping[str, str] | None = None) -> tuple[s
             raise ConfigError("SAFO_DRAFT_DENY_FILE must be valid UTF-8") from None
         for line in text.splitlines():
             stripped = line.split(" #", 1)[0].strip()
-            if stripped and not stripped.startswith("#") and len(stripped) >= 3:
-                terms.append(stripped)
+            if not stripped or stripped.startswith("#"):
+                continue
+            cleaned = unicodedata.normalize("NFKC", stripped)
+            if not cleaned:
+                continue
+            if len(cleaned) < 3 or len(cleaned) > MAX_DENY_TERM_LEN:
+                raise ConfigError(
+                    f"SAFO_DRAFT_DENY_FILE term length must be between 3 and {MAX_DENY_TERM_LEN} characters"
+                )
+            terms.append(cleaned)
     if len(terms) > MAX_DENY_TERMS:
         raise ConfigError(f"configured private deny terms exceed maximum ({MAX_DENY_TERMS})")
     return tuple(terms)
@@ -708,14 +751,16 @@ class StreamRedactor:
                 return idx_map[norm_match.start()], idx_map[norm_match.end() - 1] + 1
         return None
 
-    def _open_anchor_hold_start(self, cut: int) -> int:
+    def _open_anchor_hold_start(self, cut: int, jwt_tail: tuple[int, int] | None = None) -> int:
         """Pull `cut` back if a partial multi-anchor secret (PEM, JWT, URL cred, token) is still open at tail."""
+        earliest = cut
+        if jwt_tail is not None and jwt_tail[1] <= MAX_ANCHOR_LOOKBACK and jwt_tail[0] < earliest:
+            earliest = jwt_tail[0]
         lookback_raw = _visible_cut_index(self._buf, max(self.overlap_chars, MAX_ANCHOR_LOOKBACK))
         tail = self._buf[lookback_raw:]
         norm_tail, idx_map = _normalize_with_map(tail)
         if not norm_tail or not idx_map:
-            return cut
-        earliest = cut
+            return earliest
         for pattern in _PARTIAL_TAIL_ANCHORS:
             m = pattern.search(norm_tail)
             if m is not None and 0 <= m.start() < len(idx_map):
@@ -777,15 +822,35 @@ class StreamRedactor:
                     self._buf = ""
                 break
 
+            jwt_tail = _find_open_jwt_tail(self._buf)
+            precomputed_spans: list[_Span] | None = None
+            if jwt_tail is not None and jwt_tail[1] > MAX_ANCHOR_LOOKBACK:
+                raw_jwt_start = jwt_tail[0]
+                precomputed_spans = self._detect_spans(self._buf)
+                covered = any(
+                    sp.start <= raw_jwt_start and _reaches_span_end(self._buf, sp.end, len(self._buf))
+                    for sp in precomputed_spans
+                )
+                if not covered:
+                    before = self._buf[:raw_jwt_start]
+                    if before:
+                        before_spans = self._detect_spans(before)
+                        out_parts.append(self._apply_spans(before, before_spans))
+                    self._bump("jwt")
+                    out_parts.append(placeholder_for("jwt"))
+                    self._buf = ""
+                    self._draining_token_pred = _continuation_predicate("eyJ", "jwt")
+                    break
+
             cut = _visible_cut_index(self._buf, self.overlap_chars)
             if cut <= 0:
                 break
 
-            cut = self._open_anchor_hold_start(cut)
+            cut = self._open_anchor_hold_start(cut, jwt_tail=jwt_tail)
             if cut <= 0:
                 break
 
-            spans = self._detect_spans(self._buf)
+            spans = precomputed_spans if precomputed_spans is not None else self._detect_spans(self._buf)
             emit_spans: list[_Span] = []
             enter_drain: Callable[[str], bool] | None = None
             for sp in spans:

@@ -512,3 +512,39 @@ def test_issues_json_key_value_secret_pair_skipped_by_dlp(tmp_path: Path) -> Non
     skipped_paths = {item["path"]: item["classes"] for item in manifest["skipped_dlp"]}
     for idx in range(1, 9):
         assert "assignment" in skipped_paths[f"issues_cache[{idx}]"]
+
+
+def test_issues_json_deep_nonsecret_keys_do_not_evict_password_or_amplify_memory(tmp_path: Path) -> None:
+    repo = _make_sample_repo(tmp_path)
+    secret_val = "A1b2C3d4" + "E5f6G7h8"
+
+    # 1. residual-1305-R4-1b: 70 non-secret ancestor key tokens in an outer key (shallow JSON depth,
+    # valid for safo.bounded.loads) must NOT evict an inner `password` key.
+    outer_70_key = " ".join(f"outer_key_{i:02d}" for i in range(70))
+    deep_secret: dict[str, object] = {outer_70_key: {"password": {"value": secret_val}}}
+
+    # 2. R1-issues-expansion: 70 distinct outer key tokens + 100 distinct >=12-char value tokens must stay O(N),
+    # never emitting a 64 * 100 Cartesian product.
+    many_tokens = " ".join(f"tokvalue{i:04d}XYZ" for i in range(100))
+    nested_nonsecret: dict[str, object] = {outer_70_key: {"body": many_tokens}}
+    nonsecret_walked = list(context_index._walk_json_strings(nested_nonsecret))
+    assert len(nonsecret_walked) == 3  # 2 keys + 1 raw body, zero synthetic pairs
+
+    nested_under_secret: dict[str, object] = {outer_70_key: {"secret": {"body": many_tokens}}}
+    secret_walked = list(context_index._walk_json_strings(nested_under_secret))
+    # 3 keys + 1 raw body + 100 single synthetic secret=<tok> entries (never 64 * 100 = 6400)
+    assert len(secret_walked) == 104
+
+    issues = tmp_path / "issues_deep.json"
+    issues.write_text(
+        json.dumps([{"number": 1, "title": "Clean issue"}, deep_secret]),
+        encoding="utf-8",
+    )
+    bundle = tmp_path / "b_issues_deep"
+    rep = context_index.build_bundle(repo, bundle, swarm_id="sw-deep", issues_json=issues)
+    assert rep.issues_count == 1
+    manifest_text = (bundle / "manifest.json").read_text(encoding="utf-8")
+    assert secret_val not in manifest_text
+    manifest = json.loads(manifest_text)
+    skipped_paths = {item["path"]: item["classes"] for item in manifest["skipped_dlp"]}
+    assert "assignment" in skipped_paths["issues_cache[1]"]
