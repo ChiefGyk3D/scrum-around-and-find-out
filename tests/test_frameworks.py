@@ -417,6 +417,10 @@ def test_policy_surfaces(path: str) -> None:
         assert AGENTIC in req
 
 
+def test_agentic_guard_boundary_does_not_match_unrelated_substring() -> None:
+    assert AGENTIC not in required_frameworks(["src/lifeguardian.py"])
+
+
 @pytest.mark.parametrize(
     "path",
     [

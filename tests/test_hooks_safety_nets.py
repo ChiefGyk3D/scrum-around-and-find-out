@@ -495,3 +495,187 @@ def test_safo_guard_persists_denial_before_emitting_stdout(tmp_path: Path) -> No
     rc = guard_mode.run_guard(ctx, argparse.Namespace(agents=str(agents), agents_local=""))
     assert rc == 0
     assert tripped_at_emit and tripped_at_emit[0] is True
+
+
+def test_r2_obfuscated_breaker_reset_denied_linear_time_and_counts_in_streak(tmp_path: Path) -> None:
+    import time
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    agents = agents_file(tmp_path / "agents.yaml")
+    set_mode(home, "block")
+    sid = "sess-r2-obf"
+    set_probe(home, reachable=True, agents=agents, session=sid)
+
+    # Obfuscated breaker-reset attempts are all denied AND count toward the denial streak (R2-01 + R2-07).
+    for cmd in (
+        "sa${x}fo hooks breaker-reset --session s",
+        "safo hooks breaker${y}-reset",
+        "python3 -c 'import safo.denialbreaker as d; d.reset(p, s)'",
+    ):
+        ev = json.dumps(
+            {"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Bash", "tool_input": {"command": cmd}}
+        )
+        code, out, _ = _run_guard(home, agents, ev)
+        assert code == 0
+        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    db_folder = denialbreaker.state_folder({"HOME": str(home)})
+    assert db_folder is not None
+    assert denialbreaker.check(db_folder, sid, denialbreaker.Config(mode="enforce"), now=1000.0).tripped
+
+    # Adversarial whitespace input scales strictly linearly (R2-08: zero regex backtracking).
+    adversarial = "safo" + (" " * 10_000) + "hooks breaker-resett"
+    started = time.monotonic()
+    guard_mode.refuse_breaker_reset({"tool_name": "Bash", "tool_input": {"command": adversarial}})
+    assert time.monotonic() - started < 0.2
+
+
+def test_r2_enforce_uncreatable_xdg_state_parent_fails_closed(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    agents = agents_file(tmp_path / "agents.yaml")
+    set_mode(home, "block")
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("file")
+    bad_xdg = str(blocker / "nonexistent-sub")
+
+    ev = json.dumps(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": "sess-bad-xdg",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo ok"},
+        }
+    )
+    code, out, _ = _run_guard(home, agents, ev, env={"SAFO_DENIAL_BREAKER": "enforce", "XDG_STATE_HOME": bad_xdg})
+    assert code == 0
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    agy_ev = json.dumps(
+        {
+            "conversationId": "44444444-4444-4444-8444-444444444444",
+            "rootConversationId": "44444444-4444-4444-8444-444444444444",
+            "cwd": "/workspace/demo",
+            "hookEventName": "PreToolUse",
+            "modelName": "gemini-4-hydrogen-low",
+            "toolCall": {"name": "read_file", "args": {"Path": "/workspace/demo/a.py"}},
+        }
+    )
+    agy_out = io.StringIO()
+    rc = agyhook.main(
+        ["--event", "pre-tool", "--silent-allow", "--", "safo-guard"],
+        stdin=io.StringIO(agy_ev),
+        stdout=agy_out,
+        stderr=io.StringIO(),
+        env={"HOME": str(home), "XDG_STATE_HOME": bad_xdg, "SAFO_DENIAL_BREAKER": "enforce"},
+    )
+    assert rc == 0
+    assert json.loads(agy_out.getvalue())["decision"] == "deny"
+
+
+def test_r2_agyhook_bounded_db_timeout_and_readonly_allow_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    sid = "55555555-5555-4555-8555-555555555555"
+    ro_payload = json.dumps(
+        {
+            "conversationId": sid,
+            "rootConversationId": sid,
+            "cwd": "/workspace/demo",
+            "hookEventName": "PreToolUse",
+            "modelName": "gemini-4-hydrogen-low",
+            "toolCall": {"name": "read_file", "args": {"Path": "/workspace/demo/a.py"}},
+        }
+    )
+    env = {"HOME": str(home), "XDG_STATE_HOME": str(home / ".local/state")}
+
+    # Two denials followed by an allowed read-only tool call must reset the streak (R2-06).
+    db_folder = denialbreaker.state_folder(env)
+    assert db_folder is not None
+    cfg = denialbreaker.Config(mode="enforce")
+    denialbreaker.record(db_folder, sid, "deny", cfg, now=1000.0)
+    denialbreaker.record(db_folder, sid, "deny", cfg, now=1000.0)
+
+    out = io.StringIO()
+    rc = agyhook.main(
+        ["--event", "pre-tool", "--silent-allow", "--", "safo-guard"],
+        stdin=io.StringIO(ro_payload),
+        stdout=out,
+        stderr=io.StringIO(),
+        env={**env, "SAFO_DENIAL_BREAKER": "enforce"},
+    )
+    assert rc == 0 and json.loads(out.getvalue()) == {"decision": "allow"}
+    # One more denial must NOT trip because the read-only allow reset streak to 0.
+    denialbreaker.record(db_folder, sid, "deny", cfg, now=1000.0)
+    assert not denialbreaker.check(db_folder, sid, cfg, now=1000.0).tripped
+
+    # A stalled denialbreaker.check is bounded and fails closed in enforce mode (R2-02).
+    gate_ev = threading.Event()
+    monkeypatch.setattr(denialbreaker, "LOCK_SECONDS", 0.05)
+    monkeypatch.setattr(
+        denialbreaker, "check", lambda *a, **kw: (gate_ev.wait(5.0), denialbreaker.Verdict(False, False))[1]
+    )
+    out_timeout = io.StringIO()
+    try:
+        rc = agyhook.main(
+            ["--event", "pre-tool", "--timeout", "1", "--silent-allow", "--", "safo-guard"],
+            stdin=io.StringIO(ro_payload),
+            stdout=out_timeout,
+            stderr=io.StringIO(),
+            env={**env, "SAFO_DENIAL_BREAKER": "enforce"},
+        )
+        assert rc == 0
+        assert json.loads(out_timeout.getvalue())["decision"] == "deny"
+    finally:
+        gate_ev.set()
+
+
+def test_r2_pre_emit_record_retries_on_diag_and_suppresses_after_on_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as dt
+    import threading
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    env = {"HOME": str(home), "PATH": ""}
+    record = safo_hooks.log_record("2026-12-29T12:00:00", "deny", "block", None, False, "healthy", "")
+    data = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny"}}
+
+    # Case 1 (R2-04): non-empty diagnostic on pre-emit triggers exactly one retry in after().
+    calls: list[str] = []
+
+    def flaky_record(folder: Path, sid: str, dec: str, cfg: denialbreaker.Config, now: float, own: bool = False) -> str:
+        calls.append(dec)
+        return "state-unavailable" if len(calls) == 1 else ""
+
+    monkeypatch.setattr(denialbreaker, "record", flaky_record)
+    ctx = LocalContext(io.StringIO(), env, dt.datetime(2026, 12, 29, 12, 0, 0, tzinfo=dt.UTC))
+    run = guard_mode.Run(breaker_session="sess-retry")
+    guard_mode.emit_then_persist(ctx, run, data, guardlog.state_dir(env), record)
+    assert calls == ["deny", "deny"]
+
+    # Case 2 (R2-05): worker timeout sets run.overran=True so after() never starts a duplicate write.
+    release = threading.Event()
+    timeout_calls: list[str] = []
+
+    def slow_record(folder: Path, sid: str, dec: str, cfg: denialbreaker.Config, now: float, own: bool = False) -> str:
+        timeout_calls.append(dec)
+        release.wait(2.0)
+        return ""
+
+    monkeypatch.setattr(denialbreaker, "LOCK_SECONDS", 0.05)
+    monkeypatch.setattr(denialbreaker, "record", slow_record)
+    ctx2 = LocalContext(io.StringIO(), env, dt.datetime(2026, 12, 29, 12, 0, 0, tzinfo=dt.UTC))
+    run2 = guard_mode.Run(breaker_session="sess-timeout")
+    try:
+        guard_mode.emit_then_persist(ctx2, run2, data, guardlog.state_dir(env), record)
+        assert run2.overran is True
+        assert timeout_calls == ["deny"]
+    finally:
+        release.set()

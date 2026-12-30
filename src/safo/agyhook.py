@@ -23,14 +23,15 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
-from safo import bounded, denialbreaker, output, trust
+from safo import bounded, denialbreaker, guardlog, output, trust
 from safo.envelope import SESSION_ID, string, validated
 from safo.envelope_adapters import antigravity
 from safo.errors import ConfigError
@@ -1367,6 +1368,33 @@ def _requested_event(opts: list[str]) -> EventMode | None:
     return None
 
 
+def _run_bounded_db[T](work: Callable[[], T], timeout: float) -> tuple[bool, T | None]:
+    """Run denialbreaker I/O in a daemon thread capped by timeout so a stalled mount cannot hang the shim."""
+    if timeout <= 0:
+        return False, None
+    box: list[tuple[T | None, BaseException | None]] = []
+
+    def target() -> None:
+        try:
+            box.append((work(), None))
+        except BaseException as exc:
+            box.append((None, exc))
+
+    worker = threading.Thread(target=target, daemon=True, name="safo-agy-db")
+    worker.start()
+    worker.join(max(0.0, timeout))
+    if worker.is_alive() or not box:
+        return False, None
+    val, err = box[0]
+    if err is not None:
+        return False, None
+    return True, val
+
+
+def _db_budget(deadline: float) -> float:
+    return min(denialbreaker.LOCK_SECONDS, max(0.0, deadline - time.monotonic()))
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -1425,7 +1453,7 @@ def main(
             db_folder = denialbreaker.state_folder(proc_env)
             sid = translated.get("session_id") if isinstance(translated, dict) else None
             if db_folder is not None and isinstance(sid, str) and sid:
-                denialbreaker.reset(db_folder, sid)
+                _run_bounded_db(lambda: denialbreaker.reset(db_folder, sid), _db_budget(deadline))
             emit_json(out_stream, {})
             return 0
         pool_guard = event == "pre-tool" and Path(options.guard_argv[0]).name == "safo-pool-guard"
@@ -1467,33 +1495,71 @@ def main(
                     return 0
             else:
                 db_session = raw_sid
-                db_verdict = denialbreaker.check(db_folder, db_session, db_cfg, now=time.time())
-                if (
-                    db_verdict.refuse
-                    or db_verdict.diagnostic == "state-corrupt"
-                    or (enforce and db_verdict.diagnostic in ("session-invalid", "state-unavailable"))
-                ):
-                    reason = db_verdict.message or denialbreaker.TRIP_MESSAGE
-                    if db_verdict.diagnostic == "state-corrupt":
-                        reason = f"{reason} (state-corrupt)"
-                    elif enforce and db_verdict.diagnostic in ("session-invalid", "state-unavailable"):
-                        reason = (
-                            f"Denial circuit breaker: cannot verify state in enforce mode "
-                            f"({db_verdict.diagnostic}); call refused."
+                folder_ref = db_folder
+                session_ref = db_session
+                cfg_ref = db_cfg
+
+                def _check_db() -> denialbreaker.Verdict:
+                    if enforce:
+                        try:
+                            guardlog.ensure_dir(folder_ref)
+                        except (OSError, PermissionError, ValueError):
+                            return denialbreaker.Verdict(False, False, diagnostic="state-unavailable")
+                        if not os.access(folder_ref, os.W_OK | os.X_OK):
+                            return denialbreaker.Verdict(False, False, diagnostic="state-unavailable")
+                    return denialbreaker.check(folder_ref, session_ref, cfg_ref, now=time.time())
+
+                done_db, checked_db = _run_bounded_db(_check_db, _db_budget(deadline))
+                if not done_db or checked_db is None:
+                    if enforce:
+                        emit_json(
+                            out_stream,
+                            {
+                                "decision": "deny",
+                                "reason": sanitize_reason(
+                                    "Denial circuit breaker: state check timed out in enforce mode; call refused."
+                                ),
+                            },
                         )
-                    emit_json(out_stream, {"decision": "deny", "reason": sanitize_reason(reason)})
-                    return 0
-                if db_verdict.tripped:
-                    denialbreaker.log_soak(
-                        db_folder,
-                        db_session,
-                        "would-trip",
-                        db_cfg,
-                        now=time.time(),
-                        diagnostic=db_verdict.diagnostic,
-                    )
+                        return 0
+                else:
+                    db_verdict = checked_db
+                    if (
+                        db_verdict.refuse
+                        or db_verdict.diagnostic == "state-corrupt"
+                        or (enforce and db_verdict.diagnostic in ("session-invalid", "state-unavailable"))
+                    ):
+                        reason = db_verdict.message or denialbreaker.TRIP_MESSAGE
+                        if db_verdict.diagnostic == "state-corrupt":
+                            reason = f"{reason} (state-corrupt)"
+                        elif enforce and db_verdict.diagnostic in ("session-invalid", "state-unavailable"):
+                            reason = (
+                                f"Denial circuit breaker: cannot verify state in enforce mode "
+                                f"({db_verdict.diagnostic}); call refused."
+                            )
+                        emit_json(out_stream, {"decision": "deny", "reason": sanitize_reason(reason)})
+                        return 0
+                    if db_verdict.tripped:
+                        diag_ref = db_verdict.diagnostic
+                        _run_bounded_db(
+                            lambda: denialbreaker.log_soak(
+                                folder_ref,
+                                session_ref,
+                                "would-trip",
+                                cfg_ref,
+                                now=time.time(),
+                                diagnostic=diag_ref,
+                            ),
+                            _db_budget(deadline),
+                        )
         if translated is None:
             response: dict[str, Any] = {"decision": "allow"}
+            if event == "pre-tool" and db_folder is not None and db_cfg is not None and db_session is not None:
+                ro_folder, ro_session, ro_cfg = db_folder, db_session, db_cfg
+                _run_bounded_db(
+                    lambda: denialbreaker.record(ro_folder, ro_session, "allow", ro_cfg, now=time.time(), own=False),
+                    _db_budget(deadline),
+                )
         else:
             guard_argv = _validate_guard_argv(event, options.guard_argv, proc_env)
             guard_stdin = json.dumps(translated, ensure_ascii=True).encode("utf-8")
@@ -1521,12 +1587,23 @@ def main(
                     and db_session is not None
                     and requested_name != "safo-guard"
                 ):
+                    rec_folder, rec_session, rec_cfg = db_folder, db_session, db_cfg
                     if response.get("decision") == "deny" and not str(response.get("reason", "")).startswith(
                         "safo-agy-hook fail-closed:"
                     ):
-                        denialbreaker.record(db_folder, db_session, "deny", db_cfg, now=time.time(), own=False)
+                        _run_bounded_db(
+                            lambda: denialbreaker.record(
+                                rec_folder, rec_session, "deny", rec_cfg, now=time.time(), own=False
+                            ),
+                            _db_budget(deadline),
+                        )
                     elif response.get("decision") == "allow":
-                        denialbreaker.record(db_folder, db_session, "allow", db_cfg, now=time.time(), own=False)
+                        _run_bounded_db(
+                            lambda: denialbreaker.record(
+                                rec_folder, rec_session, "allow", rec_cfg, now=time.time(), own=False
+                            ),
+                            _db_budget(deadline),
+                        )
             elif event == "session-start":
                 response = translate_session_start_result(result)
             else:

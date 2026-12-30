@@ -642,7 +642,7 @@ def diagnostic(
 
 
 def _record_denial_breaker_bounded(ctx: LocalContext, run: Run, decision: str, *, before_emit: bool = False) -> bool:
-    """Persist one denialbreaker outcome under a tight bound. Returns True when recorded."""
+    """Persist one denialbreaker outcome under a tight bound. Returns True only when recorded with diag == ''."""
     if not run.breaker_session or run.breaker_own or decision not in denialbreaker.DECISIONS:
         return False
     db_folder = denialbreaker.state_folder(ctx.env)
@@ -651,20 +651,20 @@ def _record_denial_breaker_bounded(ctx: LocalContext, run: Run, decision: str, *
     db_cfg = denialbreaker.parse_config(ctx.env)
     now_ts = ctx.now.timestamp()
 
-    def write() -> None:
-        denialbreaker.record(db_folder, run.breaker_session, decision, db_cfg, now_ts, own=False)
+    def write() -> str:
+        return denialbreaker.record(db_folder, run.breaker_session, decision, db_cfg, now_ts, own=False)
 
     if before_emit:
         budget = min(io_budget(run), denialbreaker.LOCK_SECONDS)
         if budget <= 0:
             return False
         with contextlib.suppress(Exception):
-            done, _ = run_bounded(write, budget, run, overrun=False)
-            return done
+            # overrun=True ensures a timed-out pre-emit worker suppresses post-emit after() (no duplicate write race).
+            done, diag = run_bounded(write, budget, run, overrun=True)
+            return bool(done and diag == "")
         return False
     with contextlib.suppress(Exception):
-        write()
-        return True
+        return write() == ""
     return False
 
 
@@ -1764,26 +1764,36 @@ def apply_exemptions(
         )
 
 
-_BREAKER_RESET_CMD = re.compile(
-    r"(?:(?:^|[;&|(\s])(?:[^\s;&|]*[/])?(?:safo|python[0-9.]*)(?:\s+[^\r\n;&|]*)?\s+hooks\s+breaker-reset\b"
-    r"|\bdenialbreaker\s*\.\s*reset\s*\()"
-)
+_SHELL_PARAM_BRACE = re.compile(r"\$\{[^{}]*\}")
+_SHELL_PARAM_PLAIN = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
+_SHELL_QUOTES = str.maketrans("", "", "'\"\\")
+
+
+def _normalize_shell_for_breaker_reset(command: str) -> str:
+    """Linear O(n) de-obfuscation removing quotes, backslashes, and parameter expansions."""
+    text = _SHELL_PARAM_BRACE.sub("", command)
+    text = _SHELL_PARAM_PLAIN.sub("", text)
+    return text.translate(_SHELL_QUOTES).lower()
 
 
 def refuse_breaker_reset(payload: Mapping[str, Any]) -> None:
-    """Refuse agent Bash calls attempting to reset the denial circuit breaker."""
+    """Refuse agent Bash calls attempting to reset the denial circuit breaker (strictly O(n))."""
     if payload.get("tool_name") != BASH_TOOL:
         return
     tool_input = payload.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if not isinstance(command, str) or not command:
         return
-    stripped = command.replace("'", "").replace('"', "").replace("\\", "")
-    if _BREAKER_RESET_CMD.search(command) or _BREAKER_RESET_CMD.search(stripped):
-        raise GeminiEventDeny(
-            BREAKER_RESET_DENIAL,
-            "rule denial-breaker: agents cannot reset the denial circuit breaker; wait for a human message",
-        )
+    for view in (command.lower(), _normalize_shell_for_breaker_reset(command)):
+        if (
+            ("breaker-reset" in view and ("hooks" in view or "safo" in view or "python" in view or "cli" in view))
+            or ("breaker_reset" in view and ("hooks" in view or "safo" in view or "python" in view))
+            or ("denialbreaker" in view and "reset" in view)
+        ):
+            raise GeminiEventDeny(
+                BREAKER_RESET_DENIAL,
+                "rule denial-breaker: agents cannot reset the denial circuit breaker; wait for a human message",
+            )
 
 
 def _emit_breaker_denial(ctx: LocalContext, run: Run, reason: str) -> bool:
@@ -1800,7 +1810,7 @@ def _check_denial_breaker(ctx: LocalContext, run: Run, payload: Mapping[str, Any
     """Evaluate the denial circuit breaker before running rules. Returns True when the call is refused.
 
     Report mode never refuses normal denial streaks (logs soak only); enforce mode fails closed on missing/invalid
-    session_id, unavailable state, or tripped sessions; corrupt or symlinked state files always fail closed.
+    session_id, unavailable/uncreatable state, or tripped sessions; corrupt or symlinked state files always fail closed.
     """
     db_cfg = denialbreaker.parse_config(ctx.env)
     enforce = db_cfg.mode == "enforce"
@@ -1824,7 +1834,18 @@ def _check_denial_breaker(ctx: LocalContext, run: Run, payload: Mapping[str, Any
         return False
     run.breaker_session = raw_sid
     now_ts = ctx.now.timestamp()
-    done, checked = run_bounded(lambda: denialbreaker.check(db_folder, raw_sid, db_cfg, now_ts), io_budget(run), run)
+
+    def _check_state() -> denialbreaker.Verdict:
+        if enforce:
+            try:
+                guardlog.ensure_dir(db_folder)
+            except (OSError, PermissionError, ValueError):
+                return denialbreaker.Verdict(False, False, diagnostic="state-unavailable")
+            if not os.access(db_folder, os.W_OK | os.X_OK):
+                return denialbreaker.Verdict(False, False, diagnostic="state-unavailable")
+        return denialbreaker.check(db_folder, raw_sid, db_cfg, now_ts)
+
+    done, checked = run_bounded(_check_state, io_budget(run), run)
     if not done or checked is None:
         if enforce:
             return _emit_breaker_denial(
@@ -1896,6 +1917,9 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         raise ValueError("missing tool name")
     tool = payload["tool_name"]
     run.parsed_non_agent = bool(tool) and tool not in AGENT_TOOLS and tool != "SwarmModel"
+    raw_sid = payload.get("session_id")
+    if isinstance(raw_sid, str) and raw_sid.strip():
+        run.breaker_session = raw_sid
     refuse_exemption_write(ctx, payload)
     refuse_breaker_reset(payload)
     if tool in (BASH_TOOL, *AGENT_TOOLS, "SwarmModel") and _check_denial_breaker(ctx, run, payload):

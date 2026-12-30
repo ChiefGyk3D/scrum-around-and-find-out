@@ -95,8 +95,9 @@ _AI = re.compile(
 )
 _AGENTIC = re.compile(
     r"agent|subagent|hook|agyhook|mcp|orchestrat|swarm|dispatch|skill|harness|memory|memstore|"
-    r"codexrun|agyrun|clauderun|poolguard|denialbreaker|approvalbroker|review[_-]?gate|run_workflow|"
-    r"guardlog|guardcapture|framework|guard|tool[_-]?call|tool[_-]?use|brief|prompt|(?:^|[^a-z])(?:mem|llm)(?:[^a-z]|$)"
+    r"codexrun|agyrun|clauderun|poolguard|rmguard|detachguard|netguard|denialbreaker|approvalbroker|"
+    r"review[_-]?gate|run_workflow|guardlog|guardcapture|framework|tool[_-]?call|tool[_-]?use|"
+    r"brief|prompt|(?:^|[^a-z])(?:guard|mem|llm)(?:[^a-z]|$)"
 )
 _WEB = re.compile(
     r"html|jinja|jsx|tsx|vue|svelte|api|routes?(?:[^a-z]|$)|(?:^|[^a-z])views?|http|graphql|auth|session|"
