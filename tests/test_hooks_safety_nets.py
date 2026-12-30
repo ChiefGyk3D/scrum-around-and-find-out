@@ -525,10 +525,15 @@ def test_r2_obfuscated_breaker_reset_denied_linear_time_and_counts_in_streak(tmp
     assert denialbreaker.check(db_folder, sid, denialbreaker.Config(mode="enforce"), now=1000.0).tripped
 
     # Adversarial whitespace input scales strictly linearly (R2-08: zero regex backtracking).
-    adversarial = "safo" + (" " * 10_000) + "hooks breaker-resett"
+    adversarial_miss = "safo" + (" " * 10_000) + "hooks breaker-rese"
     started = time.monotonic()
-    guard_mode.refuse_breaker_reset({"tool_name": "Bash", "tool_input": {"command": adversarial}})
+    guard_mode.refuse_breaker_reset({"tool_name": "Bash", "tool_input": {"command": adversarial_miss}})
     assert time.monotonic() - started < 0.2
+    adversarial_hit = "safo" + (" " * 10_000) + "hooks breaker-reset"
+    started_hit = time.monotonic()
+    with pytest.raises(guard_mode.GeminiEventDeny):
+        guard_mode.refuse_breaker_reset({"tool_name": "Bash", "tool_input": {"command": adversarial_hit}})
+    assert time.monotonic() - started_hit < 0.2
 
 
 def test_r2_enforce_uncreatable_xdg_state_parent_fails_closed(tmp_path: Path) -> None:
