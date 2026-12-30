@@ -12,7 +12,9 @@ rollback on error, and cryptographic or OS-boundary owner authorization.
 - **Integrity:** Confines directory and file opens with `dir_fd`, `O_NOFOLLOW`, `O_NONBLOCK`, and `st_nlink == 1`;
   validates both updated YAML files against SAFO's real loaders (`agentsfile.parse_agents` and `schema.parse_board`)
   before committing; writes a `0600` crash-recovery journal (`.repo-add.txn`) before the first `os.replace`; and rolls
-  back both files automatically on any write error, directory `fsync` error, post-commit read-back error, or prior crash.
+  back both files automatically on any write error, directory `fsync` error, or post-commit read-back error. If a prior
+  crash leaves `.repo-add.txn` on disk, subsequent `safo repo add` / `plan` runs fail closed without mutating disk until
+  the owner runs authorized `safo repo recover`.
 - **Availability:** Locks config directories with a bounded `flock` wait, leaves existing entries untouched on
   validation failure or no-op re-runs, and prints a copy-paste one-line command when run without authorization.
 - **Hardening level chosen:** Cryptographic or OS-boundary owner authorization for every write: root-owned
@@ -84,9 +86,11 @@ and `--approval-state-dir` flags).
    FIFOs, non-regular files, and group- or world-writable config directories or files are refused via `dir_fd` +
    `O_NOFOLLOW` + `fstat`. Because POSIX cannot atomically rename two distinct files in one syscall, `safo repo add`
    writes `0600` backups of both files and persists a `0600` crash-recovery journal (`.repo-add.txn`) before the first
-   `os.replace`, unlinking it only after both files and post-commit loader read-back succeed. Any write error,
-   directory `fsync` failure, or prior mid-commit crash (`SIGKILL`) triggers automatic rollback of both files from
-   their digest-verified `0600` backups.
+   `os.replace`, clearing the journal only after both files and post-commit loader read-back succeed (so journal
+   cleanup errors never roll back an already-verified commit). Any write error, directory `fsync` failure, or read-back
+   failure during commit automatically rolls back both files; if a prior crash (`SIGKILL`) leaves `.repo-add.txn`
+   behind, `safo repo add` fails closed without mutating disk until the owner runs authorized `safo repo recover` to
+   restore both files from their digest-verified `0600` backups.
 4. **Idempotency:** Re-running with unchanged values performs no writes and creates no backups, while preserving
    existing `area_rules`, `method`, and DLP path policies (`private_paths`, `sensitive_paths`, `public_paths`).
 

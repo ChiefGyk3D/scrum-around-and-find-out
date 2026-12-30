@@ -154,6 +154,44 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="emit machine-readable JSON receipt metadata",
     )
 
+    recover_p = sub.add_parser(
+        "recover",
+        help="owner-authorized rollback of an incomplete .repo-add.txn transaction from verified 0600 backups",
+    )
+    recover_p.add_argument(
+        "--config-dir",
+        default="",
+        help="directory containing agents.yaml and board.yaml (default: $XDG_CONFIG_HOME/safo or ~/.config/safo)",
+    )
+    recover_p.add_argument("--agents", default="", help="explicit path to agents.yaml")
+    recover_p.add_argument("--board", dest="repo_board", default="", help="explicit path to board.yaml")
+    recover_p.add_argument(
+        "--approval-state-dir",
+        default="",
+        help="private 0700 directory for single-use approval receipts",
+    )
+    recover_p.add_argument(
+        "--approval-ttl",
+        type=int,
+        default=repo_add.DEFAULT_APPROVAL_TTL_SECONDS,
+        help=f"approval TTL in seconds (1 to {repo_add.MAX_APPROVAL_TTL_SECONDS})",
+    )
+    recover_p.add_argument(
+        "--use-broker",
+        action="store_true",
+        help="request live owner confirmation over the root-owned approvalbroker socket",
+    )
+    recover_p.add_argument("--key", default=None, help="signing hardware key file (default: scan enrolled keys)")
+    rgui = recover_p.add_mutually_exclusive_group()
+    rgui.add_argument("--gui", action="store_true", help="force the askpass dialog")
+    rgui.add_argument("--no-gui", action="store_true", help="require terminal signing prompts")
+    recover_p.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="never prompt at a terminal; require --use-broker",
+    )
+    recover_p.add_argument("--json", action="store_true", help="emit machine-readable JSON result")
+
 
 def _interactive_stream(ctx: LocalContext) -> Any | None:
     if repo_add.is_agent_session(ctx.env):
@@ -499,9 +537,92 @@ def _run_approve(ctx: LocalContext, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _run_recover(ctx: LocalContext, args: argparse.Namespace) -> int:
+    """Owner-authorized recovery of a pending .repo-add.txn crash-recovery journal."""
+    agents_path, board_path = repo_add.resolve_config_paths(
+        ctx.env,
+        config_dir=args.config_dir or None,
+        agents_file=args.agents or None,
+        board_file=_board_arg(args) or None,
+    )
+    dir_fd = repo_add._open_confined_dir(agents_path.parent, require_private=False)
+    try:
+        has_txn = repo_add._has_txn_journal(dir_fd)
+    finally:
+        os.close(dir_fd)
+    if not has_txn:
+        if args.json:
+            ctx.say(json.dumps({"recovered": False, "status": "clean"}, sort_keys=True, separators=(",", ":")))
+        else:
+            ctx.say("repo recover: no pending .repo-add.txn journal; nothing to recover")
+        return EXIT_OK
+
+    ttl = repo_add.validate_ttl(args.approval_ttl)
+    state_dir = _state_dir(ctx, args)
+    trust_cfg = _trust_cfg()
+    recover_action = repo_add.RepoAddAction(
+        repo="safo/repo-recover",
+        data_class="sensitive",
+        stage="production",
+        gate="recover",
+        gate_app_id=None,
+        area=None,
+        agents_path=str(agents_path),
+        board_path=str(board_path),
+    )
+
+    if args.use_broker:
+        repo_add.authorize_via_broker(
+            recover_action,
+            state_dir=state_dir,
+            now=ctx.now,
+            ttl_seconds=ttl,
+            socket_path=broker_client.DEFAULT_SOCKET,
+            expected_uid=0,
+        )
+    elif not args.non_interactive:
+        stream = _interactive_stream(ctx)
+        if stream is None:
+            raise repo_add.ApprovalError(
+                "owner authorization required to recover .repo-add.txn "
+                "(run `safo repo recover` at your terminal with an enrolled hardware key, or pass --use-broker)"
+            )
+        ctx.say(f"Recover incomplete transaction ({repo_add.TXN_JOURNAL_NAME}) for:")
+        ctx.say(f"  agents: {agents_path}")
+        ctx.say(f"  board:  {board_path}")
+        ctx.say("Type y to sign recovery with your enrolled hardware security key:")
+        if stream.readline().strip().lower() != "y":
+            raise repo_add.ApprovalError("recovery declined; nothing was modified")
+        token, payload = repo_add.build_receipt_payload(recover_action, now=ctx.now, ttl_seconds=ttl)
+        signature = _sign_with_hardware_key(ctx, args, payload, "repo-recover", ttl, trust_cfg)
+        store = repo_add.ApprovalReceiptStore(state_dir)
+        store.put_signed_receipt(payload, signature, trust_cfg=trust_cfg, now=ctx.now)
+        store.verify_and_consume_token(token, recover_action, trust_cfg=trust_cfg, now=ctx.now)
+    else:
+        raise repo_add.ApprovalError(
+            "owner authorization required to recover .repo-add.txn "
+            "(run `safo repo recover` at your terminal with an enrolled hardware key, or pass --use-broker)"
+        )
+
+    recovered = repo_add.recover_pending_transaction(agents_path, board_path)
+    if args.json:
+        ctx.say(
+            json.dumps(
+                {"recovered": recovered, "status": "recovered" if recovered else "clean"},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+    else:
+        ctx.say("repo recover: rolled back both files from verified 0600 backups and cleared .repo-add.txn")
+    return EXIT_OK
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if args.action == "approve":
         return _run_approve(ctx, args)
+    if args.action == "recover":
+        return _run_recover(ctx, args)
     return _run_add(ctx, args)
 
 

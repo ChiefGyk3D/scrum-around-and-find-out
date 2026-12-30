@@ -1512,7 +1512,7 @@ def plan_repo_add(
         if _has_txn_journal(agents_dir_fd):
             raise ConfigError(
                 f"incomplete previous repo-add transaction detected ({TXN_JOURNAL_NAME}); "
-                "recover or re-run safo repo add to automatically roll back from verified backups"
+                "run owner-authorized `safo repo recover` before making further changes"
             )
         return _plan_under_fds(
             agents_dir_fd,
@@ -1566,10 +1566,11 @@ def apply_repo_add(
 ) -> RepoAddResult:
     """Atomically back up, validate, commit, and verify both agents.yaml and board.yaml.
 
-    Writes a 0600 crash-recovery journal (.repo-add.txn) before replacing either target so a
-    mid-commit crash (SIGKILL) is automatically rolled back from verified backups on the next run.
-    If either write, directory fsync, or post-commit read-back verification fails, both files are
-    automatically rolled back to their exact original bytes.
+    Writes a 0600 crash-recovery journal (.repo-add.txn) before replacing either target. If a
+    previous .repo-add.txn is present, fails closed without mutating disk so unauthorized callers
+    cannot alter config files; use owner-authorized `recover_pending_transaction` (`safo repo
+    recover`) to restore verified 0600 backups. If a write, directory fsync, or post-commit
+    read-back fails during commit, both files are rolled back to their exact original bytes.
     """
     clock = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
     same_dir = agents_path.parent == board_path.parent
@@ -1586,8 +1587,12 @@ def apply_repo_add(
                 for _, fd in ordered:
                     stack.enter_context(_lock_dir_fd(fd))
 
-            # Recover any incomplete previous commit from verified backups before planning.
-            _recover_txn_under_fds(agents_dir_fd, board_dir_fd, agents_path, board_path)
+            # Fail closed on any pending crash-recovery journal before planning or mutating anything.
+            if _has_txn_journal(agents_dir_fd):
+                raise ConfigError(
+                    f"incomplete previous repo-add transaction detected ({TXN_JOURNAL_NAME}); "
+                    "run owner-authorized `safo repo recover` before making further changes"
+                )
 
             plan = _plan_under_fds(
                 agents_dir_fd,
@@ -1709,8 +1714,6 @@ def apply_repo_add(
                     or not any(item.full_name.lower() == repo.lower() for item in rb_board.repositories)
                 ):
                     raise ConfigError("post-commit read-back verification failed")
-                _clear_txn_journal(agents_dir_fd)
-                txn_written = False
             except BaseException as exc:
                 rollback_errors: list[str] = []
                 if agents_committed:
@@ -1742,6 +1745,18 @@ def apply_repo_add(
                 if board_tmp is not None:
                     with contextlib.suppress(OSError):
                         os.unlink(board_tmp, dir_fd=board_dir_fd)
+
+            # Both targets are committed, fsynced, and read-back verified. Clear the journal
+            # outside the rollback try block so a cleanup fsync error never rolls back a
+            # consistent, verified commit.
+            if txn_written:
+                try:
+                    _clear_txn_journal(agents_dir_fd)
+                except OSError as cleanup_exc:
+                    raise ConfigError(
+                        f"both files committed and verified, but clearing {TXN_JOURNAL_NAME} failed "
+                        f"({cleanup_exc}); both config files are intact on disk"
+                    ) from None
 
             return RepoAddResult(
                 changed=True,

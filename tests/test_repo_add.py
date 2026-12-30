@@ -1243,39 +1243,170 @@ def test_crash_recovery_journal_rolls_back_simulated_mid_commit_crash(tmp_path: 
     assert agents_path.read_bytes() == agents_orig
     assert board_path.read_bytes() == board_orig
 
-    # Subsequent apply_repo_add also automatically recovers if a crash journal is present
-    txn.write_text(
-        geminisign.canonical(
-            {
-                "agents_backup": str(a_bak),
-                "agents_path": str(agents_path),
-                "agents_sha256": hashlib.sha256(agents_orig).hexdigest(),
-                "board_backup": str(b_bak),
-                "board_path": str(board_path),
-                "board_sha256": hashlib.sha256(board_orig).hexdigest(),
-                "version": 1,
-            }
-        ),
-        encoding="ascii",
-    )
+
+def test_unauthorized_apply_with_pending_txn_fails_closed_without_mutating_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-01: unauthorized apply_repo_add must never recover/mutate files or unlink .repo-add.txn."""
+    import hashlib
+
+    cfg, agents_path, board_path = _setup_config_dir(tmp_path)
+    state_dir = tmp_path / "approvals"
+    trust_cfg = _fake_trust(tmp_path)
+    _mock_hardware_verify(monkeypatch)
+    fake_sig = "-----BEGIN SSH SIGNATURE-----\nFAKE-HW-SIG\n-----END SSH SIGNATURE-----\n"
+
+    agents_orig = agents_path.read_bytes()
+    board_orig = board_path.read_bytes()
+    bdir = cfg / "backups"
+    bdir.mkdir(mode=0o700)
+    bdir.chmod(0o700)
+    a_bak = bdir / "agents.yaml.crash2.bak"
+    b_bak = bdir / "board.yaml.crash2.bak"
+    a_bak.write_bytes(agents_orig)
+    b_bak.write_bytes(board_orig)
+    a_bak.chmod(0o600)
+    b_bak.chmod(0o600)
+
+    txn = cfg / repo_add.TXN_JOURNAL_NAME
+    txn_bytes = geminisign.canonical(
+        {
+            "agents_backup": str(a_bak),
+            "agents_path": str(agents_path),
+            "agents_sha256": hashlib.sha256(agents_orig).hexdigest(),
+            "board_backup": str(b_bak),
+            "board_path": str(board_path),
+            "board_sha256": hashlib.sha256(board_orig).hexdigest(),
+            "version": 1,
+        }
+    ).encode("ascii")
+    txn.write_bytes(txn_bytes)
     txn.chmod(0o600)
-    agents_path.write_bytes(agents_orig + b"\n# partial-crash-mutation-2\n")
+
+    mutated_agents = agents_orig + b"\n# partial-crash-mutation-2\n"
+    agents_path.write_bytes(mutated_agents)
     agents_path.chmod(0o600)
 
-    res = repo_add.apply_repo_add(
-        agents_path,
-        board_path,
-        repo="acme/after-crash",
-        data_class="public",
-        stage="development",
-        area="Core",
+    def _deny(_plan: repo_add.RepoAddPlan) -> repo_add.VerifiedApproval:
+        raise repo_add.ApprovalError("unauthorized caller")
+
+    with pytest.raises(ConfigError, match="incomplete previous repo-add transaction"):
+        repo_add.apply_repo_add(
+            agents_path,
+            board_path,
+            repo="acme/unauth-after-crash",
+            data_class="public",
+            stage="development",
+            area="Core",
+            now=FIXED_NOW,
+            authorize=_deny,
+        )
+
+    # Disk must be completely untouched: neither config file nor .repo-add.txn changed
+    assert txn.exists()
+    assert txn.read_bytes() == txn_bytes
+    assert agents_path.read_bytes() == mutated_agents
+    assert board_path.read_bytes() == board_orig
+
+    # Non-interactive `safo repo recover` without broker is refused and leaves disk untouched
+    out_unauth = io.StringIO()
+    err_unauth = io.StringIO()
+    code_unauth = cli.main(
+        [
+            "repo",
+            "recover",
+            "--config-dir",
+            str(cfg),
+            "--approval-state-dir",
+            str(state_dir),
+            "--non-interactive",
+        ],
+        env={"HOME": str(tmp_path)},
+        out=out_unauth,
+        err=err_unauth,
         now=FIXED_NOW,
-        authorize=_approval_for,
     )
-    assert res.changed is True
+    assert code_unauth == 2
+    assert txn.exists()
+    assert agents_path.read_bytes() == mutated_agents
+
+    # Owner-authorized `safo repo recover` restores verified backups and clears .repo-add.txn
+    from safo.modes import approve as approve_mode
+    from safo.modes import repo as repo_mode
+
+    class _FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(repo_add, "is_agent_session", lambda _env: False)
+    monkeypatch.setattr(approve_mode, "_terminal_available", lambda: True)
+    monkeypatch.setattr(repo_mode, "_trust_cfg", lambda: trust_cfg)
+    monkeypatch.setattr(repo_mode, "_sign_with_hardware_key", lambda *_a, **_kw: fake_sig)
+
+    out_rec = _FakeTTY()
+    err_rec = io.StringIO()
+    code_rec = cli.main(
+        [
+            "repo",
+            "recover",
+            "--config-dir",
+            str(cfg),
+            "--approval-state-dir",
+            str(state_dir),
+        ],
+        env={"HOME": str(tmp_path)},
+        out=out_rec,
+        err=err_rec,
+        stdin=_FakeTTY("y\n"),
+        now=FIXED_NOW,
+    )
+    assert code_rec == 0, err_rec.getvalue()
     assert not txn.exists()
-    assert b"partial-crash-mutation-2" not in agents_path.read_bytes()
-    assert agentsfile.load_agents(agents_path).repo_setting("acme/after-crash").listed is True
+    assert agents_path.read_bytes() == agents_orig
+    assert board_path.read_bytes() == board_orig
+
+
+def test_journal_cleanup_fsync_failure_never_rolls_back_verified_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-02: an os.fsync error while clearing .repo-add.txn after verified commit must NOT roll back."""
+    _, agents_path, board_path = _setup_config_dir(tmp_path)
+
+    real_unlink = os.unlink
+    real_fsync = os.fsync
+    armed = {"fail_next_dir_fsync": False, "fired": False}
+
+    def _spy_unlink(path: Any, **kwargs: Any) -> None:
+        real_unlink(path, **kwargs)
+        if path == repo_add.TXN_JOURNAL_NAME and not armed["fired"]:
+            armed["fail_next_dir_fsync"] = True
+
+    def _faulty_fsync(fd: int) -> None:
+        if armed["fail_next_dir_fsync"] and stat.S_ISDIR(os.fstat(fd).st_mode):
+            armed["fail_next_dir_fsync"] = False
+            armed["fired"] = True
+            raise OSError("simulated dir fsync failure after journal unlink")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "unlink", _spy_unlink)
+    monkeypatch.setattr(os, "fsync", _faulty_fsync)
+
+    with pytest.raises(ConfigError, match="both files committed and verified"):
+        repo_add.apply_repo_add(
+            agents_path,
+            board_path,
+            repo="acme/cleanup-fsync",
+            data_class="public",
+            stage="development",
+            area="Core",
+            now=FIXED_NOW,
+            authorize=_approval_for,
+        )
+
+    assert armed["fired"] is True
+    # Both committed files MUST remain intact (no rollback after journal deletion)
+    assert agentsfile.load_agents(agents_path).repo_setting("acme/cleanup-fsync").listed is True
+    assert any(r.full_name == "acme/cleanup-fsync" for r in schema.load_board(board_path).repositories)
 
 
 def test_yaml_comments_never_leak_in_diff_output(tmp_path: Path) -> None:
