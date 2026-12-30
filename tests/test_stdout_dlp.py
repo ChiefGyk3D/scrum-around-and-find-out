@@ -306,7 +306,7 @@ def test_bearer_and_basic_alphabetic_tokens_redacted_without_digit_requirement()
     assert "YWJjZGVm" not in redacted
     assert "Basic info" in redacted
     assert "Bearer of news" in redacted
-    assert redacted.count("[REDACTED:secret]") == 2
+    assert redacted.count("[REDACTED:bearer]") == 2
     assert summary.total == 2
 
     streamed, s_sum = _stream_in_chunks(sample, 5, overlap_chars=64)
@@ -314,6 +314,7 @@ def test_bearer_and_basic_alphabetic_tokens_redacted_without_digit_requirement()
     assert "YWJjZGVm" not in streamed
     assert "Basic info" in streamed
     assert "Bearer of news" in streamed
+    assert streamed.count("[REDACTED:bearer]") == 2
     assert s_sum.total == 2
 
 
@@ -321,8 +322,10 @@ def test_oversized_token_past_max_token_hold_drains_suffix_without_echo() -> Non
     # Build oversized (> MAX_TOKEN_HOLD=1024) tokens at runtime so zero static token literals appear.
     long_ghp = "ghp" + "_" + ("A" * 1600) + "TailSecretZ9"
     long_bearer = "Bearer " + ("Q" * 1600) + "OpaqueEndMarker"
+    long_basic = "Basic " + ("Y" * 1600) + "=="
     payload_ghp = f"lead {long_ghp}. ok\n"
     payload_bearer = f"lead {long_bearer} done\n"
+    payload_basic = f"lead {long_basic}. end\n"
 
     for chunk_size in (7, 64, 300):
         out_ghp, sum_ghp = _stream_in_chunks(payload_ghp, chunk_size, overlap_chars=64)
@@ -331,6 +334,11 @@ def test_oversized_token_past_max_token_hold_drains_suffix_without_echo() -> Non
         assert sum_ghp.total == 1
 
         out_bearer, sum_bearer = _stream_in_chunks(payload_bearer, chunk_size, overlap_chars=64)
-        assert out_bearer == "lead [REDACTED:secret] done\n"
+        assert out_bearer == "lead [REDACTED:bearer] done\n"
         assert "QQQQ" not in out_bearer and "OpaqueEndMarker" not in out_bearer
         assert sum_bearer.total == 1
+
+        out_basic, sum_basic = _stream_in_chunks(payload_basic, chunk_size, overlap_chars=64)
+        assert out_basic == "lead [REDACTED:bearer]. end\n"
+        assert "YYYY" not in out_basic
+        assert sum_basic.total == 1

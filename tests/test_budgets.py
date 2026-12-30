@@ -572,7 +572,7 @@ def test_reset_count_cap_refuses_overwrite_and_reset_without_corrupting_state(tm
     state_file = sdir / budgets._state_filename("task", "cap-1")
     raw_state = json.loads(state_file.read_text(encoding="utf-8"))
     raw_state["reset_count"] = budgets.MAX_RESET_COUNT
-    raw_state["state_sha256"] = budgets._state_digest(raw_state)
+    raw_state["state_sha256"] = budgets._compute_state_sha256(raw_state)
     state_file.write_text(budgets._canonical_json(raw_state) + "\n", encoding="utf-8")
     state_file.chmod(0o600)
 

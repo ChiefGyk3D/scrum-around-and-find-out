@@ -105,15 +105,17 @@ _CONT_ASSIGN: frozenset[str] = _CONT_ALNUM | frozenset("+/_.=~!@#$%^&*-")
 
 def _continuation_predicate(matched_text: str, cls: str) -> Callable[[str], bool]:
     """Return a predicate matching continuation characters for an oversized token hitting MAX_TOKEN_HOLD."""
-    if cls != "secret":
-        return lambda ch: ch in _CONT_OPAQUE or _is_invisible(ch)
     norm, _ = _normalize_with_map(matched_text)
     lower = norm.lower()
-    if lower.startswith("authorization"):
+    if cls == "auth-header" or lower.startswith("authorization"):
         return lambda ch: (not ch.isspace() and ch not in "'\"`") or _is_invisible(ch)
     if lower.startswith("basic"):
         return lambda ch: ch in _CONT_BASE64 or _is_invisible(ch)
-    if lower.startswith("bearer"):
+    if cls == "bearer" or lower.startswith("bearer"):
+        return lambda ch: ch in _CONT_OPAQUE or _is_invisible(ch)
+    if cls == "jwt" or norm.startswith("eyJ"):
+        return lambda ch: ch in _CONT_JWT or _is_invisible(ch)
+    if cls != "secret":
         return lambda ch: ch in _CONT_OPAQUE or _is_invisible(ch)
     if norm.startswith(
         ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_", "dp.", "sk_live_", "sk_test_", "rk_live_", "rk_test_")
@@ -125,8 +127,6 @@ def _continuation_predicate(matched_text: str, cls: str) -> Callable[[str], bool
         return lambda ch: ch in _CONT_ALNUM_UNDER_DASH or _is_invisible(ch)
     if norm.startswith(("xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-")):
         return lambda ch: ch in _CONT_ALNUM_DASH or _is_invisible(ch)
-    if norm.startswith("eyJ"):
-        return lambda ch: ch in _CONT_JWT or _is_invisible(ch)
     return lambda ch: ch in _CONT_ASSIGN or _is_invisible(ch)
 
 
