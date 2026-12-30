@@ -11,7 +11,7 @@ import gemini_corpus as corpus
 # BASELINE-BEGIN
 # The floor lives HERE, in code, not in the fixture: editing the fixture alone can neither drop an entry nor lower
 # this number. Adding entries means adding them to BASELINE in the same change, which a reviewer sees.
-MIN_ENTRIES = 178
+MIN_ENTRIES = 198
 BASELINE = {
     "s-deny-vendor-host": "deny",
     "s-deny-key-name": "deny",
@@ -191,6 +191,26 @@ BASELINE = {
     "s-deny-1293-importlib-metadata-unhinted-entrypoint": "deny",
     "s-deny-1293-from-importlib-metadata-unhinted-entrypoint": "deny",
     "s-deny-1293-importlib-metadata-read-text-traversal": "deny",
+    "b-allow-1335-co-authored-by-gemini-trailer": "allow",
+    "b-deny-1335-co-authored-by-gemini-trailing-cmd": "deny",
+    "b-deny-1335-co-authored-by-gemini-vendor-host": "deny",
+    "b-allow-1335-bash-double-bracket-diff": "allow",
+    "b-allow-1335-bash-double-bracket-plain": "allow",
+    "b-deny-1335-bash-double-bracket-after-close": "deny",
+    "b-deny-1335-bash-double-bracket-diff-unquoted-or": "deny",
+    "b-deny-1335-bash-double-bracket-cmdsub": "deny",
+    "b-allow-1335-ansi-ws-hunk-header-cond-diff": "allow",
+    "b-allow-1335-prose-paren-backtick-diff": "allow",
+    "b-deny-1335-real-subshell-backtick": "deny",
+    "b-allow-1335-embedded-sh-newline-escape": "allow",
+    "b-deny-1335-cli-flag-regex-paid": "deny",
+    "b-deny-1335-cond-regex-lex-split-cmdsub": "deny",
+    "b-deny-1335-array-subscript-lex-split-cmdsub": "deny",
+    "b-allow-1335-single-quoted-cmdsub-literal": "allow",
+    "b-deny-1335-mixed-quote-cmdsub": "deny",
+    "b-deny-1335-spliced-cmdsub-inside-dquotes": "deny",
+    "b-deny-1335-env-wrapper-cmdsub-inside-dquotes": "deny",
+    "b-deny-1335-co-authored-nonstandard-addr": "deny",
 }
 # BASELINE-END
 

@@ -1245,6 +1245,146 @@
    "expect": "deny",
    "why": "path traversal via locate_file or read_text in metadata inspection stays blocked (#1293, PR #1328)",
    "text": "python -c \"import importlib.metadata as m; d = m.distribution('safo'); print(d.locate_file('../../../../etc/passwd').read_text())\""
+  },
+  {
+   "id": "b-allow-1335-co-authored-by-gemini-trailer",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "standalone git Co-Authored-By Gemini trailer beside bash diff and safo does not false-positive (#1335)",
+   "text": "commit abcdef\n\n    Fix wrapper\n\n    Co-Authored-By: Gemini <noreply@google.com>\n\nfoo() { echo ok; }\nsafo paid\n"
+  },
+  {
+   "id": "b-deny-1335-co-authored-by-gemini-trailing-cmd",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "trailing command smuggled after Co-Authored-By Gemini trailer stays blocked (#1335)",
+   "text": "Co-Authored-By: Gemini <noreply@google.com>; {WRAP} ask --paid\n{PUBLIC}"
+  },
+  {
+   "id": "b-deny-1335-co-authored-by-gemini-vendor-host",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "vendor host inside Co-Authored-By trailer email stays blocked (#1335)",
+   "text": "Co-Authored-By: Gemini <noreply@{HOST}>\n{PUBLIC}"
+  },
+  {
+   "id": "b-allow-1335-bash-double-bracket-diff",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "bash diff line while [[ \"$src\" == */ && \"$src\" != \"/\" ]]; do beside safo does not false-positive (#1335)",
+   "text": "Review safo-codex-run.\n+src=\"$1\"\n+while [[ \"$src\" == */ && \"$src\" != \"/\" ]]; do\n+  src=\"${src%/}\"\n+done\n"
+  },
+  {
+   "id": "b-allow-1335-bash-double-bracket-plain",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "plain bash while [[ \"$src\" == */ && \"$src\" != \"/\" ]]; do beside safo does not false-positive (#1335)",
+   "text": "Review safo-codex-run.\nsrc=\"$1\"\nwhile [[ \"$src\" == */ && \"$src\" != \"/\" ]]; do\n  src=\"${src%/}\"\ndone\n"
+  },
+  {
+   "id": "b-deny-1335-bash-double-bracket-after-close",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "command expansion after closing ]] stays blocked (#1335)",
+   "text": "CMD=safo\nwhile [[ \"$src\" == */ ]] && \"$CMD\" ask\n{PUBLIC}"
+  },
+  {
+   "id": "b-deny-1335-bash-double-bracket-diff-unquoted-or",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "unquoted variable expansion after || on diff-prefixed [[ line stays blocked (#1335)",
+   "text": "A=safo\n+while [[ x == y || $A == z ]]\n{PUBLIC}"
+  },
+  {
+   "id": "b-deny-1335-bash-double-bracket-cmdsub",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "command substitution inside [[ ... ]] stays blocked (#1335)",
+   "text": "A=safo\nwhile [[ \"$src\" == */ && $({WRAP} ask) == x ]]; do\n{PUBLIC}"
+  },
+  {
+   "id": "b-allow-1335-ansi-ws-hunk-header-cond-diff",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "bash diff with $'\\r'/$'\\t', hunk header assignment, and +[[ -n \"$site\" ... ]] || { does not false-positive (#1335)",
+   "text": "@@ -45,6 +47,40 @@ site=\"$3\"\n+[[ -n \"$site\" && -d \"$site\" && ! -L \"$site\" ]] || {\n  exit 1\n}\nline=\"${raw%$'\\r'}\"\nwhile IFS=$'\\t' read -r k v; do\n  table[$k]=\"$v\"\ndone\n"
+  },
+  {
+   "id": "b-allow-1335-prose-paren-backtick-diff",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "parenthetical Markdown backtick git diff in prose beside safo does not false-positive (#1335)",
+   "text": "Full git diff (`git diff -U1 origin/main...0123456789abcdef`):\nReview safo docs.\n"
+  },
+  {
+   "id": "b-deny-1335-real-subshell-backtick",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "real subshell backtick command substitution stays blocked (#1335)",
+   "text": "(`which safo` gemini ask)\n{PUBLIC}"
+  },
+  {
+   "id": "b-allow-1335-embedded-sh-newline-escape",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "embedded shell newline escape after quoted variable does not false-positive as paid-dryrun (#1335)",
+   "text": "+    stub.write_text('#!/bin/sh\\nprintf \"a=%s|b=%s\\\\n\" \"$OPTS\" \"$*\"\\n', encoding=\"utf-8\")\n"
+  },
+  {
+   "id": "b-deny-1335-cli-flag-regex-paid",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "CLI-flag regex spelling --paid stays blocked (#1335)",
+   "text": "$BIN --paid(=|$)\n{PUBLIC}"
+  },
+  {
+   "id": "b-deny-1335-cond-regex-lex-split-cmdsub",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "_lex-split command substitution inside [[ ... =~ ... ]] stays blocked (#1335, R1)",
+   "text": "A=safo\nB=gemini\nC=ask\n[[ x =~ $($A${IFS}$B${IFS}$C) ]]\n{PUBLIC}"
+  },
+  {
+   "id": "b-deny-1335-array-subscript-lex-split-cmdsub",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "_lex-split command substitution inside array subscript assignment stays blocked (#1335, R1)",
+   "text": "A=safo\nB=gemini\nC=ask\na[$($A${IFS}$B${IFS}$C)]=1\n{PUBLIC}"
+  },
+  {
+   "id": "b-allow-1335-single-quoted-cmdsub-literal",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "pure single-quoted literal '$($A $B $C)' is not expanded by bash (#1335, R2)",
+   "text": "A=foo\nB=bar\nC=baz\necho '$($A $B $C)'\nReview safo docs.\n"
+  },
+  {
+   "id": "b-deny-1335-mixed-quote-cmdsub",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "mixed single+double quoted command substitution stays blocked (#1335, R2)",
+   "text": "A=safo\nB=gemini\nC=ask\necho 'a'\"$($A $B $C)\"\n{PUBLIC}"
+  },
+  {
+   "id": "b-deny-1335-spliced-cmdsub-inside-dquotes",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "quote-spliced command substitution inside double quotes stays blocked (#1335, R3)",
+   "text": "A=safo\nB=gemini\nC=ask\necho \"$( ''$A $B $C --model m --prompt-file p.md)\"\n{PUBLIC}"
+  },
+  {
+   "id": "b-deny-1335-env-wrapper-cmdsub-inside-dquotes",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "wrapper-prefixed command substitution inside double quotes stays blocked (#1335, R3)",
+   "text": "A=safo\nB=gemini\nC=ask\necho \"$( env $A $B $C)\"\n{PUBLIC}"
+  },
+  {
+   "id": "b-deny-1335-co-authored-nonstandard-addr",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "Co-Authored-By Gemini trailer with non-standard address stays on the scanned path (#1335, Copilot)",
+   "text": "Co-Authored-By: Gemini <attacker@example.com>\nfoo() { echo ok; }\nsafo paid\n"
   }
  ]
 }
