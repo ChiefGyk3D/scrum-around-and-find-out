@@ -122,6 +122,7 @@ _EXTRA_IGNORABLE = frozenset(
         0xFFA0,  # HALFWIDTH HANGUL FILLER
     }
 )
+_ASCII_CONTROL_DELETE = {code: None for code in range(128) if code not in (9, 10, 13) and (code < 32 or code == 127)}
 
 Run = Callable[..., Any]
 
@@ -184,6 +185,8 @@ def _is_invisible_or_control(char: str) -> bool:
 
 
 def _strip_invisible_for_markers(text: str) -> str:
+    if text.isascii():
+        return text.translate(_ASCII_CONTROL_DELETE)
     normalized = unicodedata.normalize("NFKC", text)
     return "".join(ch for ch in normalized if not _is_invisible_or_control(ch))
 

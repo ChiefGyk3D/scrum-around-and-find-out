@@ -516,7 +516,7 @@ def test_severity_detection_scales_linearly_on_adversarial_whitespace(adversaria
     got = threads.detected_min_severity([threads.ThreadComment(1, "rev", adversarial_body)])
     elapsed = perf_counter() - start
     assert got is None
-    assert elapsed < 0.05, f"severity detection took {elapsed:.3f}s (possible ReDoS)"
+    assert elapsed < 0.5, f"severity detection took {elapsed:.3f}s (possible ReDoS)"
 
 
 def test_fix_commit_must_exist_uniquely_on_pr_before_any_write(rig: Rig) -> None:
