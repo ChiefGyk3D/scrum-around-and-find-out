@@ -747,8 +747,8 @@ def test_r3_agyhook_reserves_record_budget_and_fails_closed_on_record_failure(
                         "permissionDecisionReason": "blocked by rm-guard",
                     }
                 }
-            ),
-            stderr="",
+            ).encode("utf-8"),
+            stderr=b"",
         )
 
     monkeypatch.setattr(agyhook, "run_guard", fake_run_guard)
