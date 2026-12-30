@@ -300,6 +300,7 @@ replaced are gone.
 - [Limits](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Limits)
 - [Board](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Board)
 - [Board-yaml](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Board-yaml)
+- [Repository onboarding](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Repo-add): `safo repo add` and `safo repo approve`, atomic owner-authorized registration in `agents.yaml` and `board.yaml` ([`docs/repo-add.md`](docs/repo-add.md))
 - [Agents-status](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Agents-status)
 - [Activity](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Activity)
 - [Lessons](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Lessons)
