@@ -141,6 +141,7 @@ RULE_IDS = (
     "research-lead",
     "gemini-paid",
     "gemini-material",
+    "denial-breaker",
 )
 DIAGNOSTICS = (
     "detached-parse",
@@ -165,6 +166,7 @@ DIAGNOSTICS = (
     "exempted",  # an owner-signed exemption allowed the rules it names (#1084); the row's rules are what was left
     "exemption-ignored",  # an exemptions file or entry was invalid, unsigned or expired and applied nothing (#1084)
     "exemption-write",  # a tool call that would change the exemptions file was denied (#1084)
+    "denial-breaker",  # the denial circuit breaker tripped or saw corrupt state (#1022)
 )
 CHECK_MS_CAP = 600_000  # a recorded check duration above this is not a measurement
 HEALTH = ("healthy", "degraded", "stale", "unknown")
@@ -324,7 +326,7 @@ def valid_record(row: Any) -> bool:
         or row.get("method") != "key"
     ):
         return False
-    if "method" in row and row["method"] not in ("key", "token"):
+    if "method" in row and row["method"] not in ("key", "token", "broker"):
         return False
     if "class" in row and (
         not isinstance(row["class"], str) or (row["class"] not in pace._ROUTES and not may_use_cyber_tier(row["class"]))

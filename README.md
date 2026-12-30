@@ -103,6 +103,7 @@ Checked 2026-12-28 against `main` at e37ce4a1.
 | `revert-proof` (automated revert-proof verifier that reverts only production files in an isolated throwaway worktree, proves tests fail without the fix, and cleans up unconditionally; see [`docs/revert-proof.md`](docs/revert-proof.md)) | Built for #1304; unreleased (after v0.2.0) |
 | `tools` and `registry` (unified tool-version pins, out-of-band 7-day post-cooldown release cache `safo tools check`, strictly offline advisory `safo tools advisory`, post-upgrade CLI flag contract verifier `safo tools verify`, and 0600 manifest SHA-256 verifier `safo registry verify`; see [`docs/tools.md`](docs/tools.md)) | Built for #1311; unreleased (after v0.2.0) |
 | `trace`, `query`, `digest`, windowed `hooks status`, and `safo-eval diff` (local-first hierarchical trace trees, read-only ephemeral SQLite queries over JSONL ledgers, deterministic Tier-0 anomaly and rule-attribution digests, immutable benchmark snapshots and side-by-side diffs, and uniform `--json`; see [`docs/observability.md`](docs/observability.md)) | Built for #1307; unreleased (after v0.2.0) |
+| `budgets` and `context-index` (standalone Tier-0 per-task/swarm budget circuit breakers with atomic 0600 SHA-256 state, streaming stdout/artifact DLP redactor, and read-only SHA-256 shared context index bundles; see [`docs/budgets-dlp-context-index.md`](docs/budgets-dlp-context-index.md)) | Built for #1305; unreleased (after v0.2.0) |
 | Approval broker design for complete-brief gated model approval | Proposed for #993; not implemented |
 
 <!-- status:end -->
@@ -152,6 +153,8 @@ shipped milestones, active work, and upcoming Wave 1-3 ecosystem tracks live in
 | `write-surface` | Lists which client write tools (Claude, Codex, Antigravity) map to one path, old, new shape and which are reported unsupported; `--check CLIENT TOOL --input JSON` tests one call. See [`docs/write-surface.md`](docs/write-surface.md) |
 | `kvm-stage` | Enables, disables, or verifies a toggleable KVM staging directory under a libvirt images root (`enable`, `disable`, `status`) with fail-closed `lstat` checks, atomic 0600 state, and a SessionStart reminder when enabled |
 | `agy-sync` | Checks, previews (`--dry-run`), or applies (`--apply`) missing tracked-repo work-dir allowlist entries in Antigravity settings with 0600 backups without changing deny or prompt rules |
+| `budgets` | Per-task and per-swarm budget circuit breakers (`init`, `record`, `check`, `status`, `reset`) with atomic `0600` SHA-256 state for OWASP ASI08/ASI10; see [`docs/budgets-dlp-context-index.md`](docs/budgets-dlp-context-index.md) |
+| `context-index` | Per-swarm read-only SHA-256 shared context bundle builder, verifier, and symbol reader (`build`, `verify`, `show`) with DLP filtering; see [`docs/budgets-dlp-context-index.md`](docs/budgets-dlp-context-index.md) |
 | `tools` | Out-of-band 7-day release cooldown checker (`check`), strictly offline startup advisory (`advisory`), and live `--version`/`--help` CLI contract verifier (`verify`); see [`docs/tools.md`](docs/tools.md) |
 | `registry` | Verifies installed skills, hooks, plugins, MCP definitions, and binaries against `0600` manifest SHA-256 pins (`verify`); see [`docs/tools.md`](docs/tools.md) |
 | `trace` | Stitches local JSONL ledgers (`hooks`, `codex-runs`, `agy-runs`, `claude-runs`, `outcomes`, `egress`) into a deterministic hierarchical execution tree (`--since`, `--issue`, `--session`, `--json`); see [`docs/observability.md`](docs/observability.md) |
@@ -159,7 +162,7 @@ shipped milestones, active work, and upcoming Wave 1-3 ecosystem tracks live in
 | `digest` | Deterministic Tier-0 anomaly and friction digest (`--anomalies`, `--since`, `--json`) detecting client lockouts, rule denial spikes, retry loops, pace overrides, rework spikes, and context bloat with rule attribution; see [`docs/observability.md`](docs/observability.md) |
 | `doctor` | Is each prerequisite present, missing or too old? Python, git and gh are required; the other tools, plugins and skill packs are reported. Read-only: it runs only `<tool> --version`. See [`docs/prerequisites.md`](docs/prerequisites.md) |
 
-The Action runs the modes that talk to the board. The local modes (`ready`, `usage`, `spend`, `spend-post`, `route`, `outcome`, `local`, `hooks`, `profiles`, `handoff`, `protection`, `doctor`, `routing-selftest`, `write-surface`, `kvm-stage`, `agy-sync`, `merge-queue`, `revert-proof`, `tools`, `registry`, `trace`, `query`, `digest`) read
+The Action runs the modes that talk to the board. The local modes (`ready`, `usage`, `spend`, `spend-post`, `route`, `outcome`, `local`, `hooks`, `profiles`, `handoff`, `protection`, `doctor`, `routing-selftest`, `write-surface`, `kvm-stage`, `agy-sync`, `merge-queue`, `revert-proof`, `budgets`, `context-index`, `tools`, `registry`, `trace`, `query`, `digest`) read
 files on a person's machine, or `protection` the repository's settings, and are not allowed in the Action.
 
 ## Standalone commands
@@ -322,6 +325,7 @@ replaced are gone.
 - [safo merge](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Merge): the lead's head-pinned merge for development repos, the per-repo stage setting and the exit code of each refusal
 - [safo merge-queue](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Merge-queue): sequential multi-PR merge-queue orchestrator with five-gate verification and exact head-pinned handoff commands ([`docs/merge-queue.md`](docs/merge-queue.md))
 - [safo revert-proof](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Revert-proof): automated revert-proof verification in an isolated throwaway git worktree ([`docs/revert-proof.md`](docs/revert-proof.md))
+- [Swarm budgets, stdout DLP, and context index](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Budgets-dlp-context-index): `safo budgets`, streaming stdout/artifact DLP redaction, and `safo context-index` ([`docs/budgets-dlp-context-index.md`](docs/budgets-dlp-context-index.md))
 - [Ratebudget](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Ratebudget): `ghw`, `safo-ratebudget` and `safo-card`, the shared GitHub API budget
 - [Write surface](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Write-surface): `safo write-surface` lists the client write tools SAFO can read as one path, old, new shape and the ones reported unsupported.
 - [Cards](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Cards): `safo-cards`, Kind, Epic and Effort from a table at issue creation

@@ -13,13 +13,13 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from safo import bounded, output, shellunits, trust
+from safo import bounded, frameworks, output, shellunits, trust
 from safo.agyhook import read_bounded_stdin
 from safo.errors import SafoError
 from safo.gitconfig import base_git_env, remote_url_is_repo
@@ -78,8 +78,11 @@ def _eligible(report: Data) -> None:
         or any(type(n) is not int or n < 0 for n in counts.values())
         or counts["Critical"]
         or counts["High"]
+        or (report.get("stop_rule") == "S1" and counts["Medium"])
     ):
-        raise Refusal("Review requires S1 or S2, complete coverage and zero open Critical or High findings.")
+        raise Refusal(
+            "Review requires S1 (zero Critical, High or Medium) or S2 (zero Critical or High) and complete coverage."
+        )
 
 
 def _is_empty_table_row(cells: list[str]) -> bool:
@@ -92,8 +95,21 @@ def _is_empty_table_row(cells: list[str]) -> bool:
     )
 
 
-def parse_daybreak_report(text: str, *, state: Data | None = None) -> Data:
+def _required_frameworks_for_state(state: Data) -> tuple[str, ...]:
+    changed = state.get("changed_files")
+    if not isinstance(changed, list) or not changed or state.get("docs_only") is True:
+        return ()
+    try:
+        return frameworks.required_frameworks(changed)
+    except frameworks.FrameworkError:
+        raise Refusal("Cannot classify changed paths for framework coverage.") from None
+
+
+def parse_daybreak_report(
+    text: str, *, state: Data | None = None, required_frameworks: Sequence[str] | None = None
+) -> Data:
     bound = False
+    has_frameworks = False
     counts = dict.fromkeys(SEVERITIES, 0)
     fields: dict[str, str] = {}
     header: list[str] = []
@@ -110,6 +126,13 @@ def parse_daybreak_report(text: str, *, state: Data | None = None) -> Data:
             if state is not None and binding[2] != state[key]:
                 raise Refusal("Review binding does not match the current commit or tree.")
             bound = True
+            continue
+        if raw.startswith("FRAMEWORKS_COVERED:"):
+            if has_frameworks or (header and not separated):
+                raise Refusal("Malformed or repeated FRAMEWORKS_COVERED line.")
+            has_frameworks = True
+            if separated:
+                table_ended = True
             continue
         line = raw.strip().replace("**", "").replace("`", "")
         if not line:
@@ -175,6 +198,22 @@ def parse_daybreak_report(text: str, *, state: Data | None = None) -> Data:
         "not_covered": "" if missing in ("", "none", "none.", "[]") else missing,
     }
     _eligible(report)
+    req: tuple[str, ...] | None = None
+    if required_frameworks is not None:
+        req = tuple(required_frameworks)
+    elif state is not None:
+        state_req = _required_frameworks_for_state(state)
+        if state_req:
+            req = state_req
+    if req is not None:
+        verdict = frameworks.validate_framework_coverage(text, req)
+        if not verdict.ok:
+            raise Refusal(f"Framework coverage check failed: {verdict.errors[0]}")
+        report["required_frameworks"] = list(req)
+    elif has_frameworks:
+        verdict = frameworks.validate_framework_coverage(text, ("CIA",))
+        if not verdict.ok:
+            raise Refusal(f"Framework coverage check failed: {verdict.errors[0]}")
     return report
 
 
@@ -515,6 +554,21 @@ def record_receipt(
     return receipt
 
 
+def framework_prompt(worktree_path: Path | str, *, base_ref: str | None = None) -> Data:
+    """Compute required security frameworks and the Daybreak prompt block for the current diff."""
+    state = inspect_worktree(worktree_path, base_ref)
+    if state["docs_only"]:
+        return {"docs_only": True, "required_frameworks": [], "prompt": ""}
+    req = _required_frameworks_for_state(state)
+    if not req:
+        return {"docs_only": False, "required_frameworks": [], "prompt": ""}
+    try:
+        prompt_block = frameworks.format_framework_prompt(state["changed_files"])
+    except frameworks.FrameworkError:
+        raise Refusal("Cannot build framework prompt for changed paths.") from None
+    return {"docs_only": False, "required_frameworks": list(req), "prompt": prompt_block}
+
+
 def check_worktree(
     worktree_path: Path | str,
     *,
@@ -527,12 +581,14 @@ def check_worktree(
     state = inspect_worktree(worktree_path, base_ref, head_ref=head_ref, repo=repo)
     if state["docs_only"]:
         return {"cleared": True, "reason": "Documentation only.", "tree_hash": state["tree_hash"]}
+    expected_frameworks = list(_required_frameworks_for_state(state))
     with _directory(_receipts(receipts_dir), receipts=True) as directory:
         receipt = bounded.loads(_read(state["tree_hash"] + ".json", LIMIT, directory, receipt=True)[0], LIMIT)
     if (
         not isinstance(receipt, dict)
         or any(receipt.get(k) != v for k, v in state.items())
         or receipt.get("docs_only") is not False
+        or (expected_frameworks and receipt.get("required_frameworks") != expected_frameworks)
     ):
         raise Refusal("Receipt does not match the current commit and diff.")
     _eligible(receipt)
@@ -819,7 +875,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="safo-review-gate", description=__doc__)
     modes = parser.add_subparsers(dest="mode")
     modes.add_parser("hook", help="read a Bash PreToolUse event (default)")
-    for name in ("check", "record"):
+    for name in ("check", "record", "prompt"):
         sub = modes.add_parser(name)
         sub.add_argument("--worktree", type=Path, required=True)
         sub.add_argument("--base", help="Explicit PR base branch")
@@ -831,14 +887,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.mode == "record":
             receipt = record_receipt(args.worktree, args.report, base_ref=args.base)
-            result = {"recorded": True, "tree_hash": receipt["tree_hash"], "stop_rule": receipt["stop_rule"]}
+            result = {
+                "recorded": True,
+                "tree_hash": receipt["tree_hash"],
+                "stop_rule": receipt["stop_rule"],
+                "required_frameworks": receipt.get("required_frameworks", []),
+            }
         elif args.mode == "check":
             result = check_worktree(args.worktree, base_ref=args.base)
+        elif args.mode == "prompt":
+            result = framework_prompt(args.worktree, base_ref=args.base)
         else:
             raw = read_bounded_stdin(sys.stdin, deadline=time.monotonic() + 5)
             result = evaluate_hook_event(bounded.loads(raw))
     except ERRORS as error:
-        if args.mode in ("record", "check"):
+        if args.mode in ("record", "check", "prompt"):
             result = {"cleared": False, "reason": _reason(error)}
             code = 2
         else:

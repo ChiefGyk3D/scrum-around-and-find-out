@@ -36,6 +36,7 @@ from typing import Any, Literal
 
 from safo import dlp_policy, gemini, geminisign, keyapproval, pace, paceroute, tracking
 from safo.agentsfile import DATA_CLASSES, REPO_SLUG, Agent, AgentsFile, Endpoint, Hooks
+from safo.approvalbroker import client as approvalbroker_client
 from safo.bounded import loads
 from safo.cyber_tier import may_use_cyber_tier, names_cyber_tier
 from safo.errors import ConfigError
@@ -102,6 +103,7 @@ ISSUE_UNVERIFIED = "issue-unverified"  # the item could not be looked up
 LEAD_WAITS = "lead-waits"  # a lead session's foreground Bash call waits (gh run watch, a polling loop, a long sleep)
 RESEARCH_ROUTE = "research-route"  # a research brief goes to an agent type that cannot search (warn only)
 RESEARCH_LADDER = "research-ladder"  # a research brief names no `research:` ladder (warn only)
+DENIAL_BREAKER = "denial-breaker"  # the denial circuit breaker refused the tool call (#1022)
 RULES = (
     NO_MODEL,
     UNKNOWN_MODEL,
@@ -886,12 +888,12 @@ def approval_policy() -> tuple[str, frozenset[str]]:
             or set(data) != {"version", "method_floor", "gated_models"}
             or type(data["version"]) is not int
             or data["version"] != 1
-            or data["method_floor"] != "key"
+            or data["method_floor"] not in ("key", "broker")
             or not isinstance(data["gated_models"], list)
             or any(not isinstance(x, str) or not x.strip() for x in data["gated_models"])
         ):
             raise ValueError
-        return "key", frozenset(x.strip().lower() for x in data["gated_models"])
+        return str(data["method_floor"]), frozenset(x.strip().lower() for x in data["gated_models"])
     except geminisign.MissingTrustFile:
         return "none", frozenset()
     except (OSError, ValueError, UnicodeError, gemini.RefusedError):
@@ -919,6 +921,47 @@ def enrolled_key_count() -> int | None:
 def effective_method(hooks: Hooks, roster_state: int | None) -> str:
     """Resolve an explicit method or select the enrollment-sensitive default."""
     return hooks.approval_method or ("key" if roster_state is None or roster_state > 0 else "token")
+
+
+APPROVAL_BROKER_SOCKET = Path(approvalbroker_client.DEFAULT_SOCKET)
+_BROKER_ISSUE = re.compile(r"^[ \t]*issue:[ \t]*([^\r\n]{1,200})", re.IGNORECASE | re.MULTILINE)
+
+
+def _broker_client_name(client: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9._-]", "-", client.strip().lower()).lstrip("._-")
+    return (cleaned or "safo-hook")[:64]
+
+
+def _request_broker_approval(
+    model: str,
+    prompt: str,
+    *,
+    client: str = "claude-code",
+    deadline: float | None = None,
+) -> approvalbroker_client.BrokerDecision:
+    """Query the root-owned #996 approval broker socket; always fail closed on refusal or error."""
+    timeout = approvalbroker_client.DEFAULT_TIMEOUT_SECONDS
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.2:
+            return approvalbroker_client.BrokerDecision(False, "unavailable", "timeout", "deadline-exhausted")
+        timeout = min(timeout, remaining)
+    issue_match = _BROKER_ISSUE.search(prompt)
+    issue = issue_match.group(1).strip()[:200] if issue_match else ""
+    try:
+        return approvalbroker_client.request_approval(
+            model=model,
+            route="model-dispatch",
+            prompt=prompt,
+            client=_broker_client_name(client),
+            issue=issue,
+            task="dispatch-approval",
+            socket_path=APPROVAL_BROKER_SOCKET,
+            timeout=timeout,
+            expected_uid=0,
+        )
+    except Exception:
+        return approvalbroker_client.BrokerDecision(False, "unavailable", "unavailable", "broker-error")
 
 
 def _consume_key_approval(model: str, brief_digest: str, *, deadline: float | None = None) -> tuple[str | None, bool]:
@@ -1025,7 +1068,7 @@ def gate_outcome(potential: bool, method: str, policy_state: str, approval: str,
         return True, "approval-unavailable"
     if approval == method:
         return False, ""
-    if method == "key" or mode == "block":
+    if method in ("key", "broker") or mode == "block":
         return True, "approval-required"
     return False, ""
 
@@ -1290,9 +1333,9 @@ def check_dispatch(
             return denial
     policy_state = "invalid" if floor == "invalid" else ("absent" if floor == "none" else "valid")
     potential = potentially_gated(tool_input, doc, (floor, policy_models), client)
-    downgrade_blocked = floor == "key" and method == "token"
+    downgrade_blocked = (floor == "broker" and method in ("token", "key")) or (floor == "key" and method == "token")
     if downgrade_blocked:
-        method = "key"
+        method = floor
     weaker_than_enrolled = method == "token" and count is not None and count > 0
     lowered = prompt.lower()
     # Match the original prompt with ASCII case folding. Unicode lowercasing can hide lookalikes.
@@ -1598,7 +1641,23 @@ def check_dispatch(
         skip_rules=frozenset({paceroute.PACE_ROUTE}) if pace_route_error else frozenset(),
     )
     gated = any(a.approval_required for a in agents) or raw.lower() in policy_models
-    if gated and method == "key" and policy_state != "invalid":
+    if gated and method == "broker" and policy_state != "invalid":
+        if not rules:
+            broker_decision = _request_broker_approval(raw.lower(), prompt, client=client, deadline=deadline)
+            if broker_decision.approved:
+                approval_method = "broker"
+            else:
+                rules.insert(0, APPROVAL)
+                if broker_decision.status == "refused":
+                    reasons.append(f"Approval broker refused the gated request ({broker_decision.code}).")
+                else:
+                    reasons.append(
+                        f"Approval broker is unavailable ({broker_decision.code}); gated dispatch denied (fail closed)."
+                    )
+        else:
+            rules.insert(0, APPROVAL)
+            reasons.append("Approval broker authorization is required.")
+    elif gated and method == "key" and policy_state != "invalid":
         brief_digest = keyapproval.digest(raw.lower(), prompt)
         signer = None
         if not rules and method == "key":
@@ -1659,10 +1718,11 @@ def check_dispatch(
     if warn_reason == "approval-unavailable":
         rules.append("approval-unavailable")
         reasons.append("approval policy is unavailable or invalid; approval is required")
-    elif method == "key" and warn_reason == "approval-required":
+    elif method in ("key", "broker") and warn_reason == "approval-required":
         rules.append("approval-required")
         if APPROVAL not in rules:
-            reasons.append("a model that may be gated needs an explicit model and a key approval")
+            what = "an approval broker decision" if method == "broker" else "a key approval"
+            reasons.append(f"a model that may be gated needs an explicit model and {what}")
     if (
         block_deny
         and method == "token"
@@ -1688,7 +1748,7 @@ def check_dispatch(
         weaker_than_enrolled,
         warn_reason == "approval-unavailable",
         replay_refused,
-        method == "key" and warn_reason == "approval-required",
+        method in ("key", "broker") and warn_reason == "approval-required",
         warn_deny,
         block_deny,
         True,

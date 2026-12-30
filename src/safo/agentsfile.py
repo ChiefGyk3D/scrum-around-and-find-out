@@ -535,8 +535,8 @@ def _hooks(r: Reader, value: object) -> Hooks:
     if len(token) < 8 or token != token.strip() or any(c.isspace() for c in token):
         raise r.fail("hooks.approval_token", "expected at least 8 characters with no whitespace")
     method = r.string(m["approval_method"], "hooks.approval_method") if "approval_method" in m else None
-    if method not in (None, "key", "token"):
-        raise r.fail("hooks.approval_method", "expected key or token")
+    if method not in (None, "key", "token", "broker"):
+        raise r.fail("hooks.approval_method", "expected key, token, or broker")
     key_file = m.get("approval_key_file", default.approval_key_file)
     if type(key_file) is not str or (key_file and (not key_file.startswith("/") or "\x00" in key_file)):
         raise r.fail("hooks.approval_key_file", "expected an absolute path")

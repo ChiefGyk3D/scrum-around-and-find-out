@@ -121,6 +121,7 @@
 - [Security findings](security-findings.md)
 - [Privacy check](privacy.md)
 - [Brief scan](brief-scan.md)
+- [Swarm budgets, DLP, and context index](budgets-dlp-context-index.md)
 - [Instruction scan](instruction-scan.md)
 - [Pre-clone check](precheck.md)
 - [Tools and registry](tools.md)

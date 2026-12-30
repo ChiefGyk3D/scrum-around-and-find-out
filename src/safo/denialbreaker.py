@@ -3,8 +3,9 @@
 (default 10 of 50), in one session, the next tool call is refused with a fixed message: stop and report to the owner.
 A human message resets it.
 
-Design and CIA reasoning: docs/design/denial-circuit-breaker.md. NOT wired into any hook; report-only unless the
-mode is set to `enforce`. State is one small file per session, mode 0600, in a 0700 directory; it holds counts and
+Design and CIA reasoning: docs/design/denial-circuit-breaker.md. Wired into `safo-guard` and `safo-agy-hook`;
+report-only soak by default unless `SAFO_DENIAL_BREAKER=enforce` is set (corrupt/symlinked state always fails closed).
+State is one small file per session, mode 0600, in a 0700 directory; it holds counts and
 booleans only, never command text, a rule name or the session id (a SHA-256 prefix names the file).
 
 Failure rules: state that exists but is not trustworthy (bad JSON, wrong shape, too large, a symlink) is corrupt and
@@ -15,6 +16,7 @@ owner's work. Neither is ever silent: both come back as `Verdict.diagnostic`.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -26,10 +28,13 @@ from pathlib import Path
 from typing import Any
 
 from safo.bounded import loads
-from safo.guardlog import bounded_read, file_lock, trusted_dir, write_text
+from safo.guardlog import bounded_read, ensure_dir, file_lock, state_dir, trusted_dir, write_text
 
 MODES = ("report", "enforce")
 DEFAULT_MODE = "report"
+SOAK_LOG = "soak.jsonl"
+MAX_SOAK_BYTES = 262_144
+SOAK_EVENTS = frozenset({"would-trip", "state-corrupt"})
 DEFAULT_STREAK = 3
 DEFAULT_WINDOW = 50
 DEFAULT_WINDOW_DENIALS = 10
@@ -85,12 +90,82 @@ def parse_config(env: Mapping[str, str]) -> Config:
     return Config(mode, streak, window, wd)
 
 
+def explicit_mode(env: Mapping[str, str]) -> str | None:
+    """Return 'enforce' or 'report' when SAFO_DENIAL_BREAKER is explicitly set to a valid mode, else None."""
+    raw = env.get(_ENV, "").strip().lower()
+    return raw if raw in MODES else None
+
+
+def state_folder(env: Mapping[str, str]) -> Path | None:
+    """`$XDG_STATE_HOME/safo/denial-breaker`, else `~/.local/state/safo/denial-breaker`; None when unavailable."""
+    hooks_dir = state_dir(env)
+    return hooks_dir.parent / "denial-breaker" if hooks_dir is not None else None
+
+
+def log_soak(folder: Path, session: str, event: str, cfg: Config, now: float, diagnostic: str = "") -> str:
+    """Append one bounded, enum-only soak observation (never command text or raw session id). Never raises."""
+    if not _session_ok(session):
+        return "session-invalid"
+    if event not in SOAK_EVENTS:
+        return "event-unknown"
+    safe_diag = diagnostic if diagnostic in ("", "state-corrupt", "state-unavailable", "state-capacity") else ""
+    row = {
+        "ts": int(now),
+        "session_hash": hashlib.sha256(session.encode()).hexdigest()[:16],
+        "event": event,
+        "mode": cfg.mode,
+        "diagnostic": safe_diag,
+    }
+    line = (json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+    try:
+        with file_lock(folder / ".lock", timeout=LOCK_SECONDS):
+            dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                dir_info = os.fstat(dfd)
+                if dir_info.st_uid != os.geteuid() or dir_info.st_mode & 0o022:
+                    return "state-unavailable"
+                fd = os.open(
+                    SOAK_LOG,
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=dfd,
+                )
+                try:
+                    info = os.fstat(fd)
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != os.geteuid()
+                        or info.st_nlink != 1
+                        or info.st_mode & 0o022
+                    ):
+                        return "state-unavailable"
+                    if info.st_size + len(line) > MAX_SOAK_BYTES:
+                        return "soak-full"
+                    view = memoryview(line)
+                    while view:
+                        written = os.write(fd, view)
+                        if written <= 0:
+                            return "state-unavailable"
+                        view = view[written:]
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(dfd)
+    except (OSError, TimeoutError, ValueError, PermissionError):
+        return "state-unavailable"
+    return ""
+
+
 def _session_ok(session: str) -> bool:
     return bool(session.strip()) and len(session) <= MAX_SESSION_CHARS and all(32 <= ord(c) < 127 for c in session)
 
 
 def _path(folder: Path, session: str) -> Path:
     return folder / (hashlib.sha256(session.encode()).hexdigest()[:32] + ".json")
+
+
+def _trip_path(folder: Path, session: str) -> Path:
+    return folder / (hashlib.sha256(session.encode()).hexdigest()[:32] + ".trip")
 
 
 def _fresh() -> dict[str, Any]:
@@ -177,10 +252,15 @@ def _prune(folder: Path, now: float, keep: Path) -> None:
 
 
 def _tripped_count(folder: Path) -> int:
-    files = _state_files(folder)
-    if len(files) < MAX_TRIPPED:
-        return len(files)  # cannot reach the ceiling: no need to read them
-    return sum(1 for _, item in files if _is_tripped(item))
+    json_files = _state_files(folder)
+    trip_stems = {item.stem for item in folder.glob("*.trip")}
+    if len(json_files) + len(trip_stems) < MAX_TRIPPED:
+        return len(json_files) + len(trip_stems)  # cannot reach the ceiling: no need to read them
+    tripped_stems = set(trip_stems)
+    for _, item in json_files:
+        if item.stem not in tripped_stems and _is_tripped(item):
+            tripped_stems.add(item.stem)
+    return len(tripped_stems)
 
 
 def _quarantine(folder: Path, path: Path) -> None:
@@ -245,19 +325,123 @@ def record(folder: Path, session: str, decision: str, cfg: Config, now: float, o
     return ""
 
 
+def trip_fail_closed(folder: Path, session: str) -> bool:
+    """Atomically create a separate 0-byte `<hash>.trip` latch without waiting on `.lock`.
+
+    Concurrent `<hash>.json` writes under `.lock` never touch `.trip`, so a fail-closed trip cannot be overwritten.
+    Returns True only when the latch is confirmed on disk (or a non-regular/symlink object at `.trip` already fails
+    closed as state-corrupt); False on any I/O failure (e.g. ENOSPC, permissions, MAX_TRIPPED cap). Never raises.
+    """
+    if not _session_ok(session):
+        return False
+    name = hashlib.sha256(session.encode()).hexdigest()[:32] + ".trip"
+    try:
+        ensure_dir(folder)
+        if not trusted_dir(folder):
+            return False
+        # Dedicated .trip.lock serializes MAX_TRIPPED checks and .trip creation without contending with .lock.
+        with file_lock(folder / ".trip.lock", timeout=0.15):
+            dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                dinfo = os.fstat(dfd)
+                if dinfo.st_uid != os.geteuid() or dinfo.st_mode & 0o022:
+                    return False
+                try:
+                    existing = os.lstat(name, dir_fd=dfd)
+                except FileNotFoundError:
+                    existing = None
+                if existing is not None:
+                    if not stat.S_ISREG(existing.st_mode):
+                        return True  # non-regular/symlink at .trip already fails closed as state-corrupt
+                    if existing.st_uid != os.geteuid() or existing.st_nlink != 1 or existing.st_mode & 0o022:
+                        return False
+                    os.fsync(dfd)
+                    return True
+                if _tripped_count(folder) >= MAX_TRIPPED:
+                    return False  # preserve MAX_TRIPPED disk cap
+                flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                try:
+                    fd = os.open(name, flags, 0o600, dir_fd=dfd)
+                except FileExistsError:
+                    try:
+                        raced = os.lstat(name, dir_fd=dfd)
+                    except OSError:
+                        return False
+                    if not stat.S_ISREG(raced.st_mode):
+                        return True  # FIFO/symlink/dir raced in -> check() fails closed as state-corrupt
+                    if raced.st_uid != os.geteuid() or raced.st_nlink != 1 or raced.st_mode & 0o022:
+                        return False
+                    os.fsync(dfd)
+                    return True
+                except OSError as exc:
+                    # ELOOP/ENXIO: symlink or FIFO raced in -> check() fails closed as state-corrupt.
+                    return getattr(exc, "errno", None) in (errno.ELOOP, errno.ENXIO)
+                try:
+                    info = os.fstat(fd)
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != os.geteuid()
+                        or info.st_nlink != 1
+                        or info.st_mode & 0o022
+                    ):
+                        return False
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.fsync(dfd)
+                return True
+            finally:
+                os.close(dfd)
+    except (OSError, TimeoutError, ValueError, PermissionError):
+        return False
+
+
 def check(folder: Path, session: str, cfg: Config, now: float) -> Verdict:
     """Whether the next tool call is refused. Never raises."""
     if not _session_ok(session):
         return Verdict(False, False, diagnostic="session-invalid")
     try:
-        if folder.exists() and not trusted_dir(folder):
-            return Verdict(False, False, diagnostic="state-unavailable")
-        if folder.exists() and not os.access(folder, os.W_OK | os.X_OK):
-            return Verdict(False, False, diagnostic="state-unavailable")  # a reset could not clear a trip here
-        state = _load(_path(folder, session))
+        try:
+            finfo = os.lstat(folder)
+        except FileNotFoundError:
+            finfo = None
+        if finfo is not None:
+            if not stat.S_ISDIR(finfo.st_mode):
+                return Verdict(True, cfg.mode == "enforce", TRIP_MESSAGE, "state-corrupt")
+            if not trusted_dir(folder):
+                return Verdict(False, False, diagnostic="state-unavailable")
+            if not os.access(folder, os.W_OK | os.X_OK):
+                return Verdict(False, False, diagnostic="state-unavailable")  # a reset could not clear a trip here
+            trip = _trip_path(folder, session)
+            try:
+                tinfo = trip.lstat()
+            except FileNotFoundError:
+                tinfo = None
+            if tinfo is not None:
+                if (
+                    not stat.S_ISREG(tinfo.st_mode)
+                    or tinfo.st_uid != os.geteuid()
+                    or tinfo.st_nlink != 1
+                    or tinfo.st_mode & 0o022
+                ):
+                    return Verdict(True, cfg.mode == "enforce", TRIP_MESSAGE, "state-corrupt")
+                return Verdict(True, cfg.mode == "enforce", TRIP_MESSAGE)
+            vfs = os.statvfs(folder)
+            if vfs.f_bavail == 0 or (vfs.f_files > 0 and vfs.f_favail == 0):
+                return Verdict(False, False, diagnostic="state-unavailable")
+            if cfg.mode == "enforce":
+                with file_lock(folder / ".lock", timeout=LOCK_SECONDS):
+                    path = _path(folder, session)
+                    if not path.exists() and not path.is_symlink() and _tripped_count(folder) >= MAX_TRIPPED:
+                        return Verdict(True, True, TRIP_MESSAGE, "state-capacity")
+                    state = _load(path)
+            else:
+                state = _load(_path(folder, session))
+        else:
+            state = _load(_path(folder, session))
     except CorruptState:
         return Verdict(True, cfg.mode == "enforce", TRIP_MESSAGE, "state-corrupt")
-    except (OSError, ValueError):
+    except (OSError, TimeoutError, ValueError, PermissionError):
         return Verdict(False, False, diagnostic="state-unavailable")
     if state["tripped"]:
         return Verdict(True, cfg.mode == "enforce", TRIP_MESSAGE)
@@ -266,13 +450,30 @@ def check(folder: Path, session: str, cfg: Config, now: float) -> Verdict:
 
 def reset(folder: Path, session: str) -> str:
     """A human message: clear this session's state. A session with no state file stays without one; an existing file
-    (tripped, corrupt or clean) or a non-regular object is replaced by a fresh state. Returns "" or a diagnostic."""
+    (tripped, corrupt or clean), `.trip` latch, or non-regular object is cleared. Returns "" or a diagnostic."""
     if not _session_ok(session):
         return "session-invalid"
-    if not folder.exists():
-        return ""  # nothing was ever recorded: clean already, and a message must not create state
     try:
-        with file_lock(folder / ".lock", timeout=LOCK_SECONDS):
+        finfo = os.lstat(folder)
+    except FileNotFoundError:
+        return ""  # nothing was ever recorded: clean already, and a message must not create state
+    except OSError:
+        return "state-unavailable"
+    if not stat.S_ISDIR(finfo.st_mode):
+        return "state-unavailable"
+    try:
+        # Lock order across module: .lock -> .trip.lock (acyclic; linearizes reset against trip_fail_closed).
+        with file_lock(folder / ".lock", timeout=LOCK_SECONDS), file_lock(folder / ".trip.lock", timeout=LOCK_SECONDS):
+            trip = _trip_path(folder, session)
+            try:
+                tinfo = trip.lstat()
+            except FileNotFoundError:
+                tinfo = None
+            if tinfo is not None:
+                if stat.S_ISREG(tinfo.st_mode):
+                    trip.unlink()
+                else:
+                    _quarantine(folder, trip)
             path = _path(folder, session)
             try:
                 info = path.lstat()
@@ -327,4 +528,20 @@ def replay(rows: list[object], cfg: Config) -> Replay:
     return Replay(seen, streak_trips, window_trips, unknown)
 
 
-__all__ = ["TRIP_MESSAGE", "Config", "Replay", "Verdict", "check", "parse_config", "record", "replay", "reset"]
+__all__ = [
+    "MAX_SOAK_BYTES",
+    "SOAK_LOG",
+    "TRIP_MESSAGE",
+    "Config",
+    "Replay",
+    "Verdict",
+    "check",
+    "explicit_mode",
+    "log_soak",
+    "parse_config",
+    "record",
+    "replay",
+    "reset",
+    "state_folder",
+    "trip_fail_closed",
+]
