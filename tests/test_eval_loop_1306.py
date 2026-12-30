@@ -932,3 +932,73 @@ def test_copilot_replay_cli_updates_saved_report_on_baseline_regression(tmp_path
     assert reloaded["baseline_delta"]["regressed"] is True
     assert reloaded["baseline_delta"]["removed_cases"] == ["rm-deny"]
     assert any("baseline regression" in reason for reason in reloaded["gate_reasons"])
+
+
+def test_daybreak_r1_02_replay_baseline_detects_mutated_fixture_substitution(tmp_path: Path) -> None:
+    fx_base = [
+        replay_gate.ReplayFixture(
+            record_id="sec-deny-1",
+            surface="rmguard",
+            expected_verdict="deny",
+            expected_rules=(),
+            text="rm -rf /home/user/*",
+        ),
+    ]
+    # Substitute the deny fixture with a benign allow fixture reusing the exact same id.
+    fx_substituted = [
+        replay_gate.ReplayFixture(
+            record_id="sec-deny-1",
+            surface="rmguard",
+            expected_verdict="allow",
+            expected_rules=(),
+            text="ls -la src",
+        ),
+    ]
+    base_rep = replay_gate.run_replay(fx_base, now=FIXED_NOW)
+    sub_rep = replay_gate.run_replay(fx_substituted, now=FIXED_NOW)
+    assert base_rep["outcomes"][0]["status"] == "pass"
+    assert sub_rep["outcomes"][0]["status"] == "pass"
+
+    delta = replay_gate.compare_replay_reports(base_rep, sub_rep)
+    assert delta["mutated_cases"] == ["sec-deny-1"]
+    assert delta["regressed"] is True
+    assert delta["resolved_mismatches"] == []
+
+    # Same-verdict payload mutation also fails closed via fixture_sha256.
+    fx_payload_changed = [
+        replay_gate.ReplayFixture(
+            record_id="sec-deny-1",
+            surface="rmguard",
+            expected_verdict="deny",
+            expected_rules=(),
+            text="rm -rf /home/user/.local/share/example-dev/*",
+        ),
+    ]
+    delta_payload = replay_gate.compare_replay_reports(
+        base_rep, replay_gate.run_replay(fx_payload_changed, now=FIXED_NOW)
+    )
+    assert delta_payload["mutated_cases"] == ["sec-deny-1"]
+    assert delta_payload["regressed"] is True
+
+    # CLI exits 1 and marks saved report gate_passed=False on fixture substitution.
+    base_corpus = tmp_path / "base-sub.jsonl"
+    cand_corpus = tmp_path / "cand-sub.jsonl"
+    _write_replay_corpus(
+        base_corpus,
+        [{"id": "sec-deny-1", "surface": "rmguard", "expected_verdict": "deny", "text": "rm -rf /home/user/*"}],
+    )
+    _write_replay_corpus(
+        cand_corpus,
+        [{"id": "sec-deny-1", "surface": "rmguard", "expected_verdict": "allow", "text": "ls -la src"}],
+    )
+    base_out = tmp_path / "base-sub.json"
+    cand_out = tmp_path / "cand-sub.json"
+    assert replay_gate.main(["--corpus", str(base_corpus), "--out", str(base_out), "--json"]) == 0
+    assert (
+        replay_gate.main(["--corpus", str(cand_corpus), "--baseline", str(base_out), "--out", str(cand_out), "--json"])
+        == 1
+    )
+    reloaded = replay_gate.load_replay_report(cand_out)
+    assert reloaded["gate_passed"] is False
+    assert reloaded["baseline_delta"]["mutated_cases"] == ["sec-deny-1"]
+    assert any("mutated_cases=1" in r for r in reloaded["gate_reasons"])

@@ -525,6 +525,70 @@ Binary files a/assets/icon.bin and b/assets/icon.bin differ
         diff_pack.pack_diff(empty_sec)
 
 
+def test_daybreak_r1_01_git_binary_patch_rejects_hidden_hunks_and_malformed_lines() -> None:
+    # Valid GIT binary patch with literal header and RFC-1924/git base85 line parses cleanly.
+    valid_bin = "diff --git a/assets/blob.bin b/assets/blob.bin\nGIT binary patch\nliteral 4\nLcmZQz0000100000\n"
+    packed = diff_pack.pack_diff(valid_bin, token_budget=4000)
+    assert packed["files"][0]["metadata"] == ["GIT binary patch"]
+
+    # Smuggled text hunk after GIT binary patch MUST fail closed (R1-01).
+    smuggled_hunk = (
+        "diff --git a/src/safo/auth_guard.py b/src/safo/auth_guard.py\n"
+        "GIT binary patch\n"
+        "@@ -1,1 +1,2 @@\n"
+        " return False\n"
+        "+return True\n"
+    )
+    with pytest.raises(diff_pack.DiffPackError, match="malformed line inside 'GIT binary patch'"):
+        diff_pack.pack_diff(smuggled_hunk)
+
+    # GIT binary patch mixed with --- / +++ text headers MUST fail closed (R1-01).
+    mixed_text = (
+        "diff --git a/src/safo/auth_guard.py b/src/safo/auth_guard.py\n"
+        "--- a/src/safo/auth_guard.py\n"
+        "+++ b/src/safo/auth_guard.py\n"
+        "GIT binary patch\n"
+        "literal 4\n"
+        "LcmZQz0000100000\n"
+    )
+    with pytest.raises(diff_pack.DiffPackError, match="conflicting 'GIT binary patch'"):
+        diff_pack.pack_diff(mixed_text)
+
+    # Binary files marker followed by text hunk MUST fail closed (R1-01).
+    mixed_bin_files = (
+        "diff --git a/src/safo/auth_guard.py b/src/safo/auth_guard.py\n"
+        "Binary files a/src/safo/auth_guard.py and b/src/safo/auth_guard.py differ\n"
+        "@@ -1,1 +1,2 @@\n"
+        " x\n"
+        "+y\n"
+    )
+    with pytest.raises(diff_pack.DiffPackError, match="mixed binary and text"):
+        diff_pack.pack_diff(mixed_bin_files)
+
+    # Empty GIT binary patch missing literal/delta payload fails closed.
+    empty_bin = "diff --git a/assets/blob.bin b/assets/blob.bin\nGIT binary patch\n"
+    with pytest.raises(diff_pack.DiffPackError, match="missing literal/delta payload"):
+        diff_pack.pack_diff(empty_bin)
+
+
+def test_daybreak_r1_03_unpaired_or_duplicate_metadata_headers_fail_closed() -> None:
+    unpaired_rename = "diff --git a/src/safo/a.py b/src/safo/b.py\nrename from src/safo/a.py\n"
+    with pytest.raises(diff_pack.DiffPackError, match="unpaired rename"):
+        diff_pack.pack_diff(unpaired_rename)
+
+    unpaired_copy = "diff --git a/src/safo/a.py b/src/safo/b.py\ncopy to src/safo/b.py\n"
+    with pytest.raises(diff_pack.DiffPackError, match="unpaired copy"):
+        diff_pack.pack_diff(unpaired_copy)
+
+    unpaired_mode = "diff --git a/src/safo/a.py b/src/safo/a.py\nold mode 100644\n"
+    with pytest.raises(diff_pack.DiffPackError, match="unpaired mode"):
+        diff_pack.pack_diff(unpaired_mode)
+
+    dup_mode = "diff --git a/src/safo/a.py b/src/safo/a.py\nold mode 100644\nold mode 100644\nnew mode 100755\n"
+    with pytest.raises(diff_pack.DiffPackError, match="duplicate 'old mode'"):
+        diff_pack.pack_diff(dup_mode)
+
+
 def test_copilot_diff_pack_budget_accounts_for_rendering_separators() -> None:
     # Multi-file diff where inter-file \n\n and intra-file \n separators push tight budgets.
     multi_diff = "".join(

@@ -60,8 +60,35 @@ _SYMBOL_TOKEN_RE = re.compile(
     r"(?:(?:async\s+)?def|class|fn|func|function|struct|enum|interface|type)\s+([A-Za-z_][A-Za-z0-9_.:-]{0,96})"
 )
 _TOKEN_PIECE_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
-_MODE_HEADER_RE = re.compile(r"^(?:old|new|new file|deleted file) mode [0-7]{6}$")
-_SIMILARITY_HEADER_RE = re.compile(r"^(?:similarity|dissimilarity) index \d{1,3}%$")
+_MODE_HEADER_RE = re.compile(r"^(old|new|new file|deleted file) mode [0-7]{6}$")
+_SIMILARITY_HEADER_RE = re.compile(r"^(similarity|dissimilarity) index \d{1,3}%$")
+_GIT_BINARY_CHUNK_RE = re.compile(r"^(?:literal|delta) \d{1,12}$")
+_GIT_BASE85_CHARS = frozenset("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~")
+
+
+def _is_valid_git_base85_line(line: str) -> bool:
+    """Validate one Git RFC-1924/base85 binary patch payload line strictly."""
+    if not line:
+        return False
+    lead = line[0]
+    if "A" <= lead <= "Z":
+        raw_len = ord(lead) - ord("A") + 1
+    elif "a" <= lead <= "z":
+        raw_len = ord(lead) - ord("a") + 27
+    else:
+        return False
+    expected_body = ((raw_len + 3) // 4) * 5
+    if len(line) != 1 + expected_body:
+        return False
+    return all(ch in _GIT_BASE85_CHARS for ch in line[1:])
+
+
+def _record_meta_header(seen: set[str], metadata_lines: list[str], kind: str, text_line: str, file_path: str) -> None:
+    if kind in seen:
+        raise DiffPackError(f"duplicate {kind!r} header in {file_path!r}")
+    seen.add(kind)
+    metadata_lines.append(text_line)
+
 
 _LOCKFILE_BASENAMES = frozenset(
     {
@@ -367,11 +394,23 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
         saw_text_file_headers = False
         is_binary_section = False
         in_git_binary_patch = False
+        saw_binary_chunk_header = False
+        seen_meta_kinds: set[str] = set()
         metadata_lines: list[str] = []
+
         for ln in body_lines:
             if in_git_binary_patch:
-                continue
+                if ln == "":
+                    continue
+                if _GIT_BINARY_CHUNK_RE.fullmatch(ln):
+                    saw_binary_chunk_header = True
+                    continue
+                if saw_binary_chunk_header and _is_valid_git_base85_line(ln):
+                    continue
+                raise DiffPackError(f"malformed line inside 'GIT binary patch' section in {path!r}")
             if ln.startswith("@@"):
+                if is_binary_section:
+                    raise DiffPackError(f"mixed binary and text hunk headers in {path!r}")
                 hm = _HUNK_HEADER_RE.match(ln)
                 if hm is None:
                     raise DiffPackError(f"malformed unified diff hunk header in {path!r}")
@@ -395,15 +434,21 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
                     added_total += 1
                 elif ln.startswith("-"):
                     removed_total += 1
-            elif ln.startswith("GIT binary patch"):
+            elif ln == "GIT binary patch":
+                if saw_text_file_headers or hunks or is_binary_section:
+                    raise DiffPackError(f"conflicting 'GIT binary patch' header in {path!r}")
                 is_binary_section = True
                 in_git_binary_patch = True
-                metadata_lines.append("GIT binary patch")
+                _record_meta_header(seen_meta_kinds, metadata_lines, "GIT binary patch", "GIT binary patch", path)
             elif ln.startswith("Binary files "):
+                if saw_text_file_headers or hunks or is_binary_section:
+                    raise DiffPackError(f"conflicting 'Binary files' header in {path!r}")
                 is_binary_section = True
-                metadata_lines.append(_clean_str(ln, 512))
-            elif _MODE_HEADER_RE.fullmatch(ln) or _SIMILARITY_HEADER_RE.fullmatch(ln):
-                metadata_lines.append(ln)
+                _record_meta_header(seen_meta_kinds, metadata_lines, "Binary files", _clean_str(ln, 512), path)
+            elif (mode_m := _MODE_HEADER_RE.fullmatch(ln)) is not None:
+                _record_meta_header(seen_meta_kinds, metadata_lines, f"{mode_m.group(1)} mode", ln, path)
+            elif (sim_m := _SIMILARITY_HEADER_RE.fullmatch(ln)) is not None:
+                _record_meta_header(seen_meta_kinds, metadata_lines, f"{sim_m.group(1)} index", ln, path)
             elif ln.startswith(("rename from ", "copy from ")):
                 prefix = "rename from " if ln.startswith("rename from ") else "copy from "
                 target_from = ln[len(prefix) :]
@@ -412,14 +457,16 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
                     or _normalize_repo_path(target_from, f"diff {prefix.strip()}") != old_path
                 ):
                     raise DiffPackError(f"{prefix.strip()!r} path disagrees with 'diff --git' header for {path!r}")
-                metadata_lines.append(f"{prefix}{old_path}")
+                _record_meta_header(seen_meta_kinds, metadata_lines, prefix.strip(), f"{prefix}{old_path}", path)
             elif ln.startswith(("rename to ", "copy to ")):
                 prefix = "rename to " if ln.startswith("rename to ") else "copy to "
                 target_to = ln[len(prefix) :]
                 if target_to.startswith('"') or _normalize_repo_path(target_to, f"diff {prefix.strip()}") != path:
                     raise DiffPackError(f"{prefix.strip()!r} path disagrees with 'diff --git' header for {path!r}")
-                metadata_lines.append(f"{prefix}{path}")
+                _record_meta_header(seen_meta_kinds, metadata_lines, prefix.strip(), f"{prefix}{path}", path)
             elif ln.startswith("--- "):
+                if is_binary_section:
+                    raise DiffPackError(f"mixed binary and text file headers in {path!r}")
                 saw_text_file_headers = True
                 hdr_target = ln[4:].split("\t", 1)[0]
                 if hdr_target != "/dev/null":
@@ -428,6 +475,8 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
                     if _normalize_repo_path(hdr_target[2:], "diff --- path") != old_path:
                         raise DiffPackError(f"'---' header path disagrees with 'diff --git' header for {path!r}")
             elif ln.startswith("+++ "):
+                if is_binary_section:
+                    raise DiffPackError(f"mixed binary and text file headers in {path!r}")
                 saw_text_file_headers = True
                 hdr_target = ln[4:].split("\t", 1)[0]
                 if hdr_target != "/dev/null":
@@ -442,6 +491,18 @@ def parse_unified_diff(diff_text: str) -> list[DiffFile]:
             if total_hunks > MAX_DIFF_HUNKS:
                 raise DiffPackError(f"diff exceeds maximum hunk count ({MAX_DIFF_HUNKS})")
             hunks.append(_build_hunk(cur_meta, cur_header, hunk_lines, path))
+        if in_git_binary_patch and not saw_binary_chunk_header:
+            raise DiffPackError(f"'GIT binary patch' section in {path!r} missing literal/delta payload")
+        if ("rename from" in seen_meta_kinds) != ("rename to" in seen_meta_kinds):
+            raise DiffPackError(f"unpaired rename metadata headers in {path!r}")
+        if ("copy from" in seen_meta_kinds) != ("copy to" in seen_meta_kinds):
+            raise DiffPackError(f"unpaired copy metadata headers in {path!r}")
+        if ("old mode" in seen_meta_kinds) != ("new mode" in seen_meta_kinds):
+            raise DiffPackError(f"unpaired mode metadata headers in {path!r}")
+        if "new file mode" in seen_meta_kinds and "deleted file mode" in seen_meta_kinds:
+            raise DiffPackError(f"conflicting new/deleted file mode headers in {path!r}")
+        if ("rename from" in seen_meta_kinds) and ("copy from" in seen_meta_kinds):
+            raise DiffPackError(f"conflicting rename and copy headers in {path!r}")
         if saw_text_file_headers and not hunks and not is_binary_section:
             raise DiffPackError(f"diff section for {path!r} declared text changes but produced zero parsed hunks")
         if not hunks and not metadata_lines:

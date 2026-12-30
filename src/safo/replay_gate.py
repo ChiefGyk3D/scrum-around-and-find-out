@@ -105,6 +105,7 @@ class ReplayOutcome:
     actual_rules: tuple[str, ...]
     status: str  # "pass" | "false_positive" | "false_negative" | "rule_drift" | "skipped_omitted"
     reason: str = ""
+    fixture_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -116,7 +117,32 @@ class ReplayOutcome:
             "actual_rules": list(self.actual_rules),
             "status": self.status,
             "reason": self.reason,
+            "fixture_sha256": self.fixture_sha256,
         }
+
+
+def fixture_sha256(fx: ReplayFixture) -> str:
+    """Deterministic SHA-256 digest over a fixture's canonical identity, inputs, and expectations."""
+    canonical = {
+        "record_id": fx.record_id,
+        "surface": fx.surface,
+        "expected_verdict": fx.expected_verdict,
+        "expected_rules": list(fx.expected_rules),
+        "text": fx.text,
+        "text_omitted": fx.text_omitted,
+        "cwd": fx.cwd,
+        "home": fx.home,
+        "model": fx.model,
+        "subagent_type": fx.subagent_type,
+        "data_class": fx.data_class,
+        "local_reachable": fx.local_reachable,
+        "client": fx.client,
+        "mode": fx.mode,
+    }
+    raw = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(raw).hexdigest()
 
 
 SurfaceEvaluator = Callable[[ReplayFixture], tuple[str, tuple[str, ...]]]
@@ -416,7 +442,9 @@ def evaluate_surface(
     raise ReplayGateError(f"unsupported replay surface {fx.surface!r}")
 
 
-def _classify_outcome(fx: ReplayFixture, actual_verdict: str, actual_rules: tuple[str, ...]) -> ReplayOutcome:
+def _classify_outcome(
+    fx: ReplayFixture, actual_verdict: str, actual_rules: tuple[str, ...], *, fx_sha: str
+) -> ReplayOutcome:
     expected = fx.expected_verdict
     if expected == "allow" and actual_verdict in ("deny", "warn"):
         return ReplayOutcome(
@@ -428,6 +456,7 @@ def _classify_outcome(fx: ReplayFixture, actual_verdict: str, actual_rules: tupl
             actual_rules=actual_rules,
             status="false_positive",
             reason=f"expected allow, got {actual_verdict}",
+            fixture_sha256=fx_sha,
         )
     if expected == "deny" and actual_verdict in ("allow", "warn"):
         return ReplayOutcome(
@@ -439,6 +468,7 @@ def _classify_outcome(fx: ReplayFixture, actual_verdict: str, actual_rules: tupl
             actual_rules=actual_rules,
             status="false_negative",
             reason=f"expected deny, got {actual_verdict}",
+            fixture_sha256=fx_sha,
         )
     if expected == "warn" and actual_verdict == "deny":
         return ReplayOutcome(
@@ -450,6 +480,7 @@ def _classify_outcome(fx: ReplayFixture, actual_verdict: str, actual_rules: tupl
             actual_rules=actual_rules,
             status="false_positive",
             reason="expected warn, got deny",
+            fixture_sha256=fx_sha,
         )
     if expected == "warn" and actual_verdict == "allow":
         return ReplayOutcome(
@@ -461,6 +492,7 @@ def _classify_outcome(fx: ReplayFixture, actual_verdict: str, actual_rules: tupl
             actual_rules=actual_rules,
             status="false_negative",
             reason="expected warn, got allow",
+            fixture_sha256=fx_sha,
         )
     if fx.expected_rules and not set(fx.expected_rules).issubset(set(actual_rules)):
         return ReplayOutcome(
@@ -472,6 +504,7 @@ def _classify_outcome(fx: ReplayFixture, actual_verdict: str, actual_rules: tupl
             actual_rules=actual_rules,
             status="rule_drift",
             reason="verdict matched but expected rules were not all observed",
+            fixture_sha256=fx_sha,
         )
     return ReplayOutcome(
         record_id=fx.record_id,
@@ -481,6 +514,7 @@ def _classify_outcome(fx: ReplayFixture, actual_verdict: str, actual_rules: tupl
         expected_rules=fx.expected_rules,
         actual_rules=actual_rules,
         status="pass",
+        fixture_sha256=fx_sha,
     )
 
 
@@ -529,6 +563,7 @@ def run_replay(
                 "skipped_omitted": 0,
             },
         )
+        fx_sha = fixture_sha256(fx)
         if fx.text_omitted:
             bucket["skipped_omitted"] += 1
             outcomes.append(
@@ -541,13 +576,14 @@ def run_replay(
                     actual_rules=(),
                     status="skipped_omitted",
                     reason=f"omitted at capture ({fx.text_omitted}); never counted as pass",
+                    fixture_sha256=fx_sha,
                 )
             )
             continue
         actual_verdict, actual_rules = fn(fx)
         if actual_verdict not in VERDICTS:
             raise ReplayGateError(f"evaluator returned invalid verdict {actual_verdict!r}")
-        outcome = _classify_outcome(fx, actual_verdict, actual_rules)
+        outcome = _classify_outcome(fx, actual_verdict, actual_rules, fx_sha=fx_sha)
         bucket["evaluated"] += 1
         if fx.expected_verdict == "allow":
             expected_allow += 1
@@ -652,29 +688,52 @@ def save_replay_report(path: Path, report: Mapping[str, Any], *, overwrite: bool
         raise ReplayGateError(str(exc)) from None
 
 
-def _extract_outcome_map(doc: Mapping[str, Any], label: str) -> dict[str, str]:
+def _extract_outcome_map(doc: Mapping[str, Any], label: str) -> dict[str, dict[str, str]]:
     raw_outcomes = doc.get("outcomes")
     if not isinstance(raw_outcomes, list):
         raise ReplayGateError(f"{label} replay report missing 'outcomes' list")
-    out: dict[str, str] = {}
+    out: dict[str, dict[str, str]] = {}
     for item in raw_outcomes:
         if not isinstance(item, Mapping):
             raise ReplayGateError(f"{label} replay report contains malformed outcome entry")
         oid = item.get("id")
         status = item.get("status")
-        if not isinstance(oid, str) or not oid or not isinstance(status, str) or not status:
-            raise ReplayGateError(f"{label} replay report outcome missing string 'id' or 'status'")
+        surface = item.get("surface")
+        expected_verdict = item.get("expected_verdict")
+        fx_sha = item.get("fixture_sha256")
+        if (
+            not isinstance(oid, str)
+            or not oid
+            or not isinstance(status, str)
+            or not status
+            or not isinstance(surface, str)
+            or surface not in SURFACES
+            or not isinstance(expected_verdict, str)
+            or expected_verdict not in VERDICTS
+            or not isinstance(fx_sha, str)
+            or not _SHA256_RE.fullmatch(fx_sha)
+        ):
+            raise ReplayGateError(
+                f"{label} replay report outcome missing valid 'id', 'status', 'surface', "
+                "'expected_verdict', or 'fixture_sha256'"
+            )
         if oid in out:
             raise ReplayGateError(f"{label} replay report contains duplicate outcome id {oid!r}")
-        out[oid] = status
+        out[oid] = {
+            "status": status,
+            "surface": surface,
+            "expected_verdict": expected_verdict,
+            "fixture_sha256": fx_sha,
+        }
     return out
 
 
 def compare_replay_reports(baseline: Mapping[str, Any], candidate: Mapping[str, Any]) -> dict[str, Any]:
-    """Compute exact FP/FN and coverage deltas between baseline and candidate reports.
+    """Compute exact FP/FN, fixture-integrity, and coverage deltas between baseline and candidate reports.
 
-    Previously evaluated baseline fixtures that are removed or newly marked `skipped_omitted`
-    in the candidate report are treated as coverage regressions.
+    Previously evaluated baseline fixtures that are removed, newly marked `skipped_omitted`, or
+    mutated (surface, expected_verdict, or fixture_sha256 changed) in the candidate report are
+    treated as regressions.
     """
     b_counts = baseline.get("counts")
     c_counts = candidate.get("counts")
@@ -683,16 +742,40 @@ def compare_replay_reports(baseline: Mapping[str, Any], candidate: Mapping[str, 
     b_map = _extract_outcome_map(baseline, "baseline")
     c_map = _extract_outcome_map(candidate, "candidate")
 
-    new_fp = sorted(k for k, v in c_map.items() if v == "false_positive" and b_map.get(k) != "false_positive")
-    new_fn = sorted(k for k, v in c_map.items() if v == "false_negative" and b_map.get(k) != "false_negative")
-    removed_cases = sorted(k for k, v in b_map.items() if v != "skipped_omitted" and k not in c_map)
+    new_fp = sorted(
+        k
+        for k, v in c_map.items()
+        if v["status"] == "false_positive" and b_map.get(k, {}).get("status") != "false_positive"
+    )
+    new_fn = sorted(
+        k
+        for k, v in c_map.items()
+        if v["status"] == "false_negative" and b_map.get(k, {}).get("status") != "false_negative"
+    )
+    removed_cases = sorted(k for k, v in b_map.items() if v["status"] != "skipped_omitted" and k not in c_map)
     newly_skipped_cases = sorted(
-        k for k, v in b_map.items() if v != "skipped_omitted" and c_map.get(k) == "skipped_omitted"
+        k
+        for k, v in b_map.items()
+        if v["status"] != "skipped_omitted" and c_map.get(k, {}).get("status") == "skipped_omitted"
+    )
+    mutated_cases = sorted(
+        k
+        for k, bv in b_map.items()
+        if bv["status"] != "skipped_omitted"
+        and k in c_map
+        and c_map[k]["status"] != "skipped_omitted"
+        and (
+            bv["surface"] != c_map[k]["surface"]
+            or bv["expected_verdict"] != c_map[k]["expected_verdict"]
+            or not hmac.compare_digest(bv["fixture_sha256"], c_map[k]["fixture_sha256"])
+        )
     )
     resolved = sorted(
         k
         for k, v in c_map.items()
-        if v == "pass" and b_map.get(k) in ("false_positive", "false_negative", "rule_drift")
+        if v["status"] == "pass"
+        and b_map.get(k, {}).get("status") in ("false_positive", "false_negative", "rule_drift")
+        and k not in mutated_cases
     )
     b_fp, c_fp = b_counts.get("false_positives"), c_counts.get("false_positives")
     b_fn, c_fn = b_counts.get("false_negatives"), c_counts.get("false_negatives")
@@ -716,8 +799,11 @@ def compare_replay_reports(baseline: Mapping[str, Any], candidate: Mapping[str, 
         "new_false_negatives": new_fn,
         "removed_cases": removed_cases,
         "newly_skipped_cases": newly_skipped_cases,
+        "mutated_cases": mutated_cases,
         "resolved_mismatches": resolved,
-        "regressed": bool(new_fp or new_fn or fp_delta > 0 or fn_delta > 0 or removed_cases or newly_skipped_cases),
+        "regressed": bool(
+            new_fp or new_fn or fp_delta > 0 or fn_delta > 0 or removed_cases or newly_skipped_cases or mutated_cases
+        ),
     }
 
 
@@ -735,6 +821,8 @@ def _baseline_regression_summary(delta: Mapping[str, Any]) -> str:
         parts.append(f"removed_cases={len(delta['removed_cases'])}")
     if delta["newly_skipped_cases"]:
         parts.append(f"newly_skipped_cases={len(delta['newly_skipped_cases'])}")
+    if delta["mutated_cases"]:
+        parts.append(f"mutated_cases={len(delta['mutated_cases'])}")
     return f"baseline regression ({', '.join(parts)})" if parts else "baseline regression"
 
 
