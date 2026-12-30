@@ -1544,7 +1544,10 @@ def test_1338_framework_prompt_and_codexrun_contract(repo: Path) -> None:
     original = codexrun.Prompt(raw, "0" * 64)
     framed = codexrun.append_review_gate_contract(original, head)
     assert framed.data.startswith(raw)
-    assert f"Line 1: Reviewed-Commit: {head}".encode() in framed.data
+    assert f"\nReviewed-Commit: {head}\n".encode() in framed.data
+    assert b"\nFRAMEWORKS_COVERED: " in framed.data
+    assert b"Line 1: Reviewed-Commit:" not in framed.data
+    assert b"Line 2 " not in framed.data
     assert b"Verdict: CLEAR" in framed.data
     assert framed.sha256 != original.sha256
     assert codexrun.append_review_gate_contract(framed, head) == framed
