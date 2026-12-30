@@ -2383,3 +2383,44 @@ exit 0
     assert code == heavy.EXIT_REFUSED
     assert "packaging metadata in worktree changed during the run" in err
     assert not ran_marker.exists()
+
+    # Also verify default preflight (no --no-preflight) aborts before run_preflight transfers the live worktree.
+    (inside / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n',
+        encoding="utf-8",
+    )
+    preflight_marker = tmp_path / "preflight-ran"
+    mutator_pf = tmp_path / "mutating-pf-ra-remote"
+    mutator_pf.write_text(
+        f"""#!/bin/sh
+if printf '%s\\n' "$@" | grep -qx safo-probe; then
+  touch "{preflight_marker}"
+  exit 0
+fi
+for a in "$@"; do
+  if [ "$a" = "--probe" ]; then
+    echo "backend=laptop state=ready"
+    exit 0
+  fi
+  if [ "$a" = "--plan" ]; then
+    echo "PLAN ok"
+    printf '[tool.safo.suite]\\nrequired_tools = ["ssh-keygen"]\\n' > "{inside}/pyproject.toml"
+    exit 0
+  fi
+done
+touch "{ran_marker}"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    mutator_pf.chmod(0o700)
+    cfg_pf = write_config(
+        home,
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        f"  limits: {{no_deps: false}}\n  ra_remote:\n    command: {mutator_pf}\n",
+    )
+    code_pf, _, err_pf = suite(capsys, "--with-uncommitted", str(inside), "--", "pytest", config=cfg_pf)
+    assert code_pf == heavy.EXIT_REFUSED
+    assert "packaging metadata in worktree changed during the run" in err_pf
+    assert not preflight_marker.exists()
+    assert not ran_marker.exists()

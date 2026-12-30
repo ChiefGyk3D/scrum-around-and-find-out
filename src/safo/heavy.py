@@ -2598,6 +2598,8 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
                 )
                 return EXIT_PREREQ if checked is None else checked
             if not adapter.local and cfg.preflight and not args.no_preflight:
+                if args.with_uncommitted and (need_editable_check or need_preflight_tools):
+                    _verify_checkout_pyproject_unchanged(checkout, pyproject_info)
                 stopped = run_preflight(
                     adapter, job, env, stream_out, log_path, check=False, required_tools=required_tools
                 )
