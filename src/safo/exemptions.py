@@ -1389,14 +1389,18 @@ def _find_exec_subcommands(args: list[tuple[str, bool]]) -> list[list[tuple[str,
 
 
 _SAFE_PYTHON_MODULES = frozenset({"py_compile", "json.tool", "compileall"})
-_SAFE_RUNNER_TOOLS = frozenset({"pytest", "ruff", "mypy", "pyright", "flake8", "black", "isort"})
+_SAFE_RUNNER_TOOLS = frozenset({"ruff", "pyright"})
 _PY_SAFE_BOOL_FLAGS = frozenset("IPBEOqSsu")
 _SHELL_SYNTAX_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 _ANY_DIR_CHANGE_WORD = re.compile(r"(?<![\w.-])(?:cd|pushd|popd)(?![\w-])")
 _ENV_CHDIR_FLAG = re.compile(r"(?:^|\s)(?:-C|--chdir(?:=|\s))")
 _PY_ENV_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])PYTHON[A-Za-z0-9_]*(?![A-Za-z0-9_])")
 _LD_ENV_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])LD_[A-Za-z0-9_]*(?![A-Za-z0-9_])")
-# Official container-image build-metadata env vars that CPython's runtime never reads.
+_PATH_ENV_ASSIGN_RE = re.compile(r"(?<![A-Za-z0-9_])PATH=")
+_STDLIB_SHADOW_NAMES = sys.stdlib_module_names | frozenset({"sitecustomize", "usercustomize"})
+_UNTRUSTED_PATH_TMP_ROOTS = ("/tmp", "/var/tmp")  # noqa: S108 - static denylist for PATH verification only
+_UNTRUSTED_PATH_TMP_PREFIXES = tuple(root + "/" for root in _UNTRUSTED_PATH_TMP_ROOTS)
+# Strictly value-validated non-executing ambient PYTHON* vars (CI/container defaults and image metadata).
 _AMBIENT_PYTHON_SAFE_ENV: dict[str, re.Pattern[str]] = {
     "PYTHONDONTWRITEBYTECODE": re.compile(r"^[01]$"),
     "PYTHONUNBUFFERED": re.compile(r"^[01]$"),
@@ -1406,24 +1410,95 @@ _AMBIENT_PYTHON_SAFE_ENV: dict[str, re.Pattern[str]] = {
 }
 
 
-def _has_cwd_module_shadow(cwd: str | None, top_modules: set[str]) -> bool:
-    """True (fail closed) when `cwd` is missing/unreadable or contains a file/dir/extension shadowing any module in
-    `top_modules`."""
-    if not top_modules:
+def _safe_ambient_path(cmd: str, *, cwd: str | None = None) -> bool:
+    """True only when `cmd` is a bare command name (no `/`), ambient `PATH` holds only absolute non-tmp/non-cwd
+    directories owned by root or current user and not world-writable, and any resolved binary is likewise trusted."""
+    if not cmd or "/" in cmd or "\x00" in cmd or cmd in (".", ".."):
         return False
+    raw_path = os.environ.get("PATH")
+    if not raw_path:
+        return False
+    allowed_uids = {0, os.geteuid()}
+    cwd_real: str | None = None
+    if isinstance(cwd, str) and cwd and "\x00" not in cwd and os.path.isabs(cwd):
+        try:
+            cwd_real = os.path.realpath(cwd)
+        except OSError:
+            return False
+    for entry in raw_path.split(os.pathsep):
+        if not entry or "\x00" in entry or not os.path.isabs(entry) or ".." in entry.split("/"):
+            return False
+        try:
+            resolved = os.path.realpath(entry)
+        except OSError:
+            return False
+        if (
+            resolved in _UNTRUSTED_PATH_TMP_ROOTS
+            or resolved.startswith(_UNTRUSTED_PATH_TMP_PREFIXES)
+            or (cwd_real is not None and (resolved == cwd_real or resolved.startswith(cwd_real.rstrip("/") + "/")))
+        ):
+            return False
+        try:
+            st = os.stat(resolved)
+        except FileNotFoundError:
+            parent = os.path.dirname(resolved)
+            while parent and parent != os.sep and not os.path.exists(parent):
+                parent = os.path.dirname(parent)
+            try:
+                pst = os.stat(parent or os.sep)
+            except OSError:
+                return False
+            if pst.st_uid not in allowed_uids or (pst.st_mode & 0o002):
+                return False
+            continue
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in allowed_uids or (st.st_mode & 0o002):
+            return False
+        candidate = os.path.join(resolved, cmd)
+        try:
+            cst = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        try:
+            bin_real = os.path.realpath(candidate)
+            bst = os.stat(bin_real)
+        except OSError:
+            return False
+        if (
+            bin_real in _UNTRUSTED_PATH_TMP_ROOTS
+            or bin_real.startswith(_UNTRUSTED_PATH_TMP_PREFIXES)
+            or (cwd_real is not None and (bin_real == cwd_real or bin_real.startswith(cwd_real.rstrip("/") + "/")))
+            or not stat.S_ISREG(bst.st_mode)
+            or bst.st_uid not in allowed_uids
+            or (bst.st_mode & 0o002)
+            or not (bst.st_mode & 0o111)
+        ):
+            return False
+        return not (stat.S_ISLNK(cst.st_mode) and cst.st_uid not in allowed_uids)
+    return True
+
+
+def _has_cwd_module_shadow(cwd: str | None, top_modules: set[str]) -> bool:
+    """True (fail closed) when `cwd` is missing/unreadable or contains a file/dir/extension shadowing any stdlib
+    module (direct or transitive), `sitecustomize`/`usercustomize`, or any name in `top_modules`."""
     if not isinstance(cwd, str) or not cwd or "\x00" in cwd or not os.path.isabs(cwd):
         return True
+    targets = _STDLIB_SHADOW_NAMES | top_modules
     try:
         with os.scandir(cwd) as entries:
-            names = {entry.name for entry in entries}
+            for entry in entries:
+                name = entry.name
+                if name in targets:
+                    return True
+                if name.endswith((".py", ".pyc", ".pyo")) and name.rsplit(".", 1)[0] in targets:
+                    return True
+                if name.endswith(".so") and name.split(".", 1)[0] in targets:
+                    return True
     except OSError:
         return True
-    for mod in top_modules:
-        if mod in names or f"{mod}.py" in names or f"{mod}.pyc" in names or f"{mod}.pyo" in names:
-            return True
-        prefix = f"{mod}."
-        if any(name.startswith(prefix) and name.endswith(".so") for name in names):
-            return True
     return False
 
 
@@ -1441,12 +1516,18 @@ def _ambient_python_env_unsafe() -> bool:
 
 
 def _python_env_unsafe(raw_command: str, *, isolated: bool) -> bool:
-    """True when any `LD_*` env var (always), any `PYTHON*` env var (unless `-I`), or an `env` wrapper (unless `-I`)
-    is present in `os.environ`, raw/dequoted command text, or parsed unquoted shell tokens."""
+    """True when any `LD_*` env var (always), any `PATH=` override (always), any `PYTHON*` env var (unless `-I`),
+    or an `env` wrapper (unless `-I`) is present in `os.environ`, raw/dequoted command text, or parsed unquoted
+    shell tokens."""
     if any(k.startswith("LD_") and v for k, v in os.environ.items()):
         return True
     loose = _loose_command(raw_command)
-    if _LD_ENV_NAME_RE.search(raw_command) is not None or _LD_ENV_NAME_RE.search(loose) is not None:
+    if (
+        _LD_ENV_NAME_RE.search(raw_command) is not None
+        or _LD_ENV_NAME_RE.search(loose) is not None
+        or _PATH_ENV_ASSIGN_RE.search(raw_command) is not None
+        or _PATH_ENV_ASSIGN_RE.search(loose) is not None
+    ):
         return True
     if not isolated:
         if _ambient_python_env_unsafe():
@@ -1458,7 +1539,7 @@ def _python_env_unsafe(raw_command: str, *, isolated: bool) -> bool:
         return True
     for stmt in commands:
         for word, _ in stmt:
-            if _LD_ENV_NAME_RE.search(word) is not None:
+            if _LD_ENV_NAME_RE.search(word) is not None or _PATH_ENV_ASSIGN_RE.search(word) is not None:
                 return True
             if not isolated and (_PY_ENV_NAME_RE.search(word) is not None or os.path.basename(word) == "env"):
                 return True
@@ -1676,7 +1757,11 @@ def _command_mutates_exemptions(
     if base == "safo":
         return _has_exempt_mutation_args(args)
     if _PYTHON_BIN.fullmatch(base):
-        if _python_safe_module_args(args, raw_command=raw_command, cwd=cwd):
+        if (
+            cmd_word == base
+            and _safe_ambient_path(base, cwd=cwd)
+            and _python_safe_module_args(args, raw_command=raw_command, cwd=cwd)
+        ):
             return False
         if any(dyn for _, dyn in args):
             return True
@@ -1712,7 +1797,11 @@ def _command_mutates_exemptions(
             if not first_dyn and not first_w.startswith("-"):
                 first_base = os.path.basename(first_w)
                 if (
-                    first_base in _SAFE_RUNNER_TOOLS
+                    cmd_word == base
+                    and first_w == first_base
+                    and first_base in _SAFE_RUNNER_TOOLS
+                    and _safe_ambient_path(base, cwd=cwd)
+                    and _safe_ambient_path(first_base, cwd=cwd)
                     and not _python_env_unsafe(raw_command, isolated=False)
                     and not any(
                         os.path.basename(w) in ("safo", "exempt")
@@ -2026,7 +2115,7 @@ _WRITE_VERB = re.compile(
 # command it is refused whatever else the command says (a known nuisance for `python3 -c 'import safo.exemptions'`).
 _INTERPRETER_CODE = re.compile(
     r"(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh)"
-    r"(?:\s+-(?:[WX](?:[ \t]+\S+|\S*)|[^WX\s]\S*))*\s+(?:-\w*[ce]\b|--eval|--command)"
+    r"(?:\s+-(?:[WX](?:[ \t]+[^-\s]\S*|\S+)?|[^WX\s]\S*))*\s+(?:-\w*[ce]\b|--eval|--command)"
 )
 _CONCAT = re.compile(r"[\s\"'\\+,(){}\[\]!^`]")
 _FD_REDIRECT = re.compile(r"(?<![0-9])[0-9]*>&[0-9-]+|(?<![0-9&])[0-9&]*>>?\s*/dev/null")
@@ -2831,7 +2920,7 @@ def _is_readonly_python_exempt_cmd(
         if cmd_dyn:
             return False
         base = os.path.basename(cmd_w)
-        if not _PYTHON_BIN.fullmatch(base):
+        if cmd_w != base or not _PYTHON_BIN.fullmatch(base) or not _safe_ambient_path(base, cwd=cwd):
             return False
         args = stmt[idx + 1 :]
         code_str: str | None = None
@@ -2879,7 +2968,7 @@ def _is_readonly_python_exempt_cmd(
         top_modules = _is_readonly_python_ast_for_exemptions(code_str)
         if top_modules is None:
             return False
-        if not (isolated or safe_path) and top_modules:
+        if not (isolated or safe_path):
             if _command_has_dir_change(command):
                 return False
             if _has_cwd_module_shadow(cwd, top_modules):
@@ -3021,8 +3110,10 @@ def _find_dot_safe(raw_command: str | None, args_text: str, words: set[str], *, 
                 if sub_base in _FIND_SAFE_EXEC_CMDS:
                     if any(sdyn and sw != "{}" for sw, sdyn in sub[1:]):
                         return False
-                elif _PYTHON_BIN.fullmatch(sub_base):
-                    if not _python_safe_module_args(sub[1:], raw_command=raw_command, cwd=cwd):
+                elif sub[0][0] == sub_base and _PYTHON_BIN.fullmatch(sub_base):
+                    if not _safe_ambient_path(sub_base, cwd=cwd) or not _python_safe_module_args(
+                        sub[1:], raw_command=raw_command, cwd=cwd
+                    ):
                         return False
                 else:
                     return False

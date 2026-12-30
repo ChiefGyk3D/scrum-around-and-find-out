@@ -269,6 +269,11 @@ _MORE_SAFE_FLAGS = re.compile(r"^-[dfpclsu]+$")
 _PY_SAFE_BOOL_FLAGS = frozenset("IPBEOqSsu")
 _PY_RISK_ENV = re.compile(r"(?<![A-Za-z0-9_])PYTHON[A-Za-z0-9_]*(?![A-Za-z0-9_])")
 _LD_RISK_ENV = re.compile(r"(?<![A-Za-z0-9_])LD_[A-Za-z0-9_]*(?![A-Za-z0-9_])")
+_PATH_RISK_ENV = re.compile(r"(?<![A-Za-z0-9_])PATH=")
+_BARE_PYTHON_CMD = re.compile(r"^(?:python|pypy)[0-9.]*$")
+_STDLIB_SHADOW_NAMES = sys.stdlib_module_names | frozenset({"sitecustomize", "usercustomize"})
+_UNTRUSTED_PATH_TMP_ROOTS = (TMP, "/var/tmp")  # noqa: S108 - static denylist for PATH verification only
+_UNTRUSTED_PATH_TMP_PREFIXES = tuple(root + "/" for root in _UNTRUSTED_PATH_TMP_ROOTS)
 # Strictly value-validated non-executing ambient PYTHON* vars (CI/container defaults and image metadata).
 _AMBIENT_PYTHON_SAFE_ENV: dict[str, re.Pattern[str]] = {
     "PYTHONDONTWRITEBYTECODE": re.compile(r"^[01]$"),
@@ -966,24 +971,97 @@ def _ambient_python_env_unsafe() -> bool:
     return False
 
 
-def _has_cwd_module_shadow(cwd: str | None, top_modules: set[str]) -> bool:
-    """True (fail closed) when `cwd` is missing/unreadable or contains a file/dir/extension shadowing any imported
-    stdlib module."""
-    if not top_modules:
+def _safe_python_path_env(zones: Zones, cwd: str | None, cmd: str) -> bool:
+    """True only when `cmd` is a bare Python command name, ambient `PATH` holds only absolute non-tmp/non-zone/
+    non-cwd directories owned by root or current user and not world-writable, and any resolved binary is trusted."""
+    if not cmd or _BARE_PYTHON_CMD.fullmatch(cmd) is None:
         return False
+    raw_path = os.environ.get("PATH")
+    if not raw_path:
+        return False
+    allowed_uids = {0, os.geteuid()}
+    cwd_real: str | None = None
+    if isinstance(cwd, str) and cwd and "\0" not in cwd and os.path.isabs(cwd):
+        try:
+            cwd_real = os.path.realpath(cwd)
+        except OSError:
+            return False
+    for entry in raw_path.split(os.pathsep):
+        if not entry or "\0" in entry or not os.path.isabs(entry) or ".." in entry.split("/"):
+            return False
+        try:
+            resolved = os.path.realpath(entry)
+        except OSError:
+            return False
+        if (
+            resolved in _UNTRUSTED_PATH_TMP_ROOTS
+            or resolved.startswith(_UNTRUSTED_PATH_TMP_PREFIXES)
+            or zones.roots(resolved) is not None
+            or (cwd_real is not None and (resolved == cwd_real or resolved.startswith(cwd_real.rstrip("/") + "/")))
+        ):
+            return False
+        try:
+            st = os.stat(resolved)
+        except FileNotFoundError:
+            parent = os.path.dirname(resolved)
+            while parent and parent != os.sep and not os.path.exists(parent):
+                parent = os.path.dirname(parent)
+            try:
+                pst = os.stat(parent or os.sep)
+            except OSError:
+                return False
+            if pst.st_uid not in allowed_uids or (pst.st_mode & 0o002):
+                return False
+            continue
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in allowed_uids or (st.st_mode & 0o002):
+            return False
+        candidate = os.path.join(resolved, cmd)
+        try:
+            cst = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        try:
+            bin_real = os.path.realpath(candidate)
+            bst = os.stat(bin_real)
+        except OSError:
+            return False
+        if (
+            bin_real in _UNTRUSTED_PATH_TMP_ROOTS
+            or bin_real.startswith(_UNTRUSTED_PATH_TMP_PREFIXES)
+            or zones.roots(bin_real) is not None
+            or (cwd_real is not None and (bin_real == cwd_real or bin_real.startswith(cwd_real.rstrip("/") + "/")))
+            or not stat.S_ISREG(bst.st_mode)
+            or bst.st_uid not in allowed_uids
+            or (bst.st_mode & 0o002)
+            or not (bst.st_mode & 0o111)
+        ):
+            return False
+        return not (stat.S_ISLNK(cst.st_mode) and cst.st_uid not in allowed_uids)
+    return True
+
+
+def _has_cwd_module_shadow(cwd: str | None, top_modules: set[str]) -> bool:
+    """True (fail closed) when `cwd` is missing/unreadable or contains a file/dir/extension shadowing any stdlib
+    module (direct or transitive), `sitecustomize`/`usercustomize`, or any name in `top_modules`."""
     if not isinstance(cwd, str) or not cwd or "\x00" in cwd or not os.path.isabs(cwd):
         return True
+    targets = _STDLIB_SHADOW_NAMES | top_modules
     try:
         with os.scandir(cwd) as entries:
-            names = {entry.name for entry in entries}
+            for entry in entries:
+                name = entry.name
+                if name in targets:
+                    return True
+                if name.endswith((".py", ".pyc", ".pyo")) and name.rsplit(".", 1)[0] in targets:
+                    return True
+                if name.endswith(".so") and name.split(".", 1)[0] in targets:
+                    return True
     except OSError:
         return True
-    for mod in top_modules:
-        if mod in names or f"{mod}.py" in names or f"{mod}.pyc" in names or f"{mod}.pyo" in names:
-            return True
-        prefix = f"{mod}."
-        if any(name.startswith(prefix) and name.endswith(".so") for name in names):
-            return True
     return False
 
 
@@ -2088,7 +2166,9 @@ class Checker:
         self.git_env = False  # the text sets GIT_DIR, GIT_WORK_TREE or GIT_CONFIG*
         self.exec_env = False  # the text names a program-running git variable (GIT_SSH_COMMAND, GIT_EXEC_PATH, ...)
         self.py_env = False  # the text names a PYTHON* variable
-        self.ld_env = False  # the text names LD_PRELOAD or LD_LIBRARY_PATH
+        self.ld_env = False  # the text names a LD_* variable
+        self.path_env = False  # the text sets PATH=
+        self.current_head = ""  # raw command word currently being dispatched by simple()
         self.created: set[str] = set()  # targets an earlier command of this line wrote (so they exist by now)
         self.unknown_write = False  # an earlier command wrote somewhere that could not be resolved
         self.moved = False  # the command being checked changed the shell's directory
@@ -2428,6 +2508,7 @@ class Checker:
             return self.find(args)
         if name in DELETERS:
             return self.delete(args, extra_dynamic=False)
+        self.current_head = head.text
         base = name.rstrip("0123456789.")
         if base in ("python", "pypy", "python-config"):
             base = "python"
@@ -4139,6 +4220,9 @@ class Checker:
             py_flags_ok
             and self.cwd is not None
             and (self.zones.roots(self.cwd) is None or self.agent_folder(self.cwd) is not None)
+            and not self.path_env
+            and not any(a.text.startswith("PATH=") for a in self.assigns)
+            and _safe_python_path_env(self.zones, self.cwd, self.current_head)
             and not self.ld_env
             and not any(k.startswith("LD_") and v for k, v in os.environ.items())
             and (isolated or (not self.py_env and not _ambient_python_env_unsafe()))
@@ -4155,10 +4239,7 @@ class Checker:
                     break
                 top_modules.update(mods)
             if all_safe and (
-                isolated
-                or safe_path
-                or not top_modules
-                or (not self.cwd_shifted and not _has_cwd_module_shadow(self.cwd, top_modules))
+                isolated or safe_path or (not self.cwd_shifted and not _has_cwd_module_shadow(self.cwd, top_modules))
             ):
                 return None
         if self.cwd is not None and self.zones.roots(self.cwd) is not None:
@@ -4568,6 +4649,7 @@ def check(command: str, home: str, cwd: str | None) -> Finding | None:
     checker.exec_env = bool(_GIT_RISK_ENV.search(_QUOTES.sub("", command)) or _GIT_RISK_ENV.search(command))
     checker.py_env = bool(_PY_RISK_ENV.search(_QUOTES.sub("", command)) or _PY_RISK_ENV.search(command))
     checker.ld_env = bool(_LD_RISK_ENV.search(_QUOTES.sub("", command)) or _LD_RISK_ENV.search(command))
+    checker.path_env = bool(_PATH_RISK_ENV.search(_QUOTES.sub("", command)) or _PATH_RISK_ENV.search(command))
     try:
         return checker.scan(command)
     except UnknownCommand:

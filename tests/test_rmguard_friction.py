@@ -1321,8 +1321,9 @@ def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(
     ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for k in list(os.environ):
-        if k.startswith("PYTHON") or k in ("LD_PRELOAD", "LD_LIBRARY_PATH"):
+        if k.startswith(("PYTHON", "LD_")):
             monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
     # Read-only stdlib python3 -c allowed inside clean agent worktree and outside shared zones
     for cmd in (
         "python3 -c \"import json; print(len(json.load(open('data.json'))))\"",
@@ -1379,6 +1380,19 @@ def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(
         )
         is None
     )
+
+    # Copilot 5094706224 + 5094706265: non-bare python3, PATH= override, and transitive CWD shadow (re.py) refused
+    assert rmguard.check("/tmp/python3 -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    assert rmguard.check("./python3 -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    assert rmguard.check("PATH=/tmp/evil python3 -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    assert rmguard.check("P''ATH=/tmp/evil python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    monkeypatch.setenv("PATH", "/tmp:/usr/bin:/bin")
+    assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    (ws.folder / "re.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
+    assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None
+    assert rmguard.check("python3 -I -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is None
+    (ws.folder / "re.py").unlink()
 
     # Shared non-agent dev root stays fail-closed
     assert rmguard.check("python3 -c 'print(1)'", ws.home, str(ws.dev)) is not None

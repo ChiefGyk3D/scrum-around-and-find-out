@@ -2360,13 +2360,17 @@ def test_1339_ex02_readonly_python_c_allowed(tmp_path: Path, monkeypatch: pytest
         "python3 -c 'import safo; x = safo.exemptions; x.pin(None, 1)'",
         "python3 -c 'from safo.exemptions import save; save()'",
         "python3 -c 'import safo.modes.exempt; safo.modes.exempt.main()'",
-        # R1-04 + R2-04 + R3-01 + R3-02: PYTHON*/LD_* overrides (incl. quote-spliced) and env-wrapped python3 -c refused
+        # R1-04 + R2-04 + R3-01 + R3-02 + Copilot: PYTHON*/LD_*/PATH overrides, non-bare python3, and env refused
         'PYTHONPATH=/tmp/evil python3 -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
         "P''YTHONPATH=/tmp/evil python3 -c 'import json; print(json.loads(\"{\\\"exempt\\\": 1}\"))'",
         'PYTHONWARNINGS=ignore::evil.Warning python3 -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
         'LD_PRELOAD=/tmp/evil.so python3 -I -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
         "LD_''PRELOAD=/tmp/evil.so python3 -I -c 'import json; print(json.loads(\"{\\\"exempt\\\": 1}\"))'",
         'LD_AUDIT=/tmp/evil.so python3 -I -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
+        "PATH=/tmp/evil python3 -c 'print(\"exempt\")'",
+        "P''ATH=/tmp/evil python3 -I -c 'print(\"exempt\")'",
+        "/tmp/python3 -c 'print(\"exempt\")'",
+        "./python3 -c 'print(\"exempt\")'",
         "env -''C /tmp/shadow python3 -c 'import json; print(json.loads(\"{\\\"exempt\\\": 1}\"))'",
         'env python3 -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'',
         # R2-01: non-call attribute reference and non-constant re.sub callback refused
@@ -2397,8 +2401,9 @@ def test_1339_ex02_unsafe_python_c_still_refused(tmp_path: Path, command: str) -
 
 def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for k in list(os.environ):
-        if k.startswith("PYTHON") or k in ("LD_PRELOAD", "LD_LIBRARY_PATH"):
+        if k.startswith(("PYTHON", "LD_")):
             monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
     clean_dir = tmp_path / "clean"
     clean_dir.mkdir()
 
@@ -2411,10 +2416,38 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, mo
     for command in (
         "find src/safo -name '*.py' -exec python3 -m py_compile {} +",
         "git diff --name-only | grep safo | xargs python3 -m py_compile",
-        'uv run pytest tests/test_exemptions_1084.py -k "$FILTER"',
+        'uv run ruff check tests/test_exemptions_1084.py --select "$RULES"',
         "git add tests/test_exemptions_1084.py && bash -n scripts/check.sh",
     ):
         assert exemptions.writes_exemptions(call_in(command, str(clean_dir)), HOME) is False, command
+
+    # Transitive stdlib CWD shadow (re.py) blocks python3 -c 'import json' and py_compile without -I/-P
+    (clean_dir / "re.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
+    assert (
+        exemptions.writes_exemptions(
+            call_in('python3 -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'', str(clean_dir)), HOME
+        )
+        is True
+    )
+    assert (
+        exemptions.writes_exemptions(
+            call_in('python3 -I -c \'import json; print(json.loads("{\\"exempt\\": 1}"))\'', str(clean_dir)), HOME
+        )
+        is False
+    )
+    assert (
+        exemptions.writes_exemptions(
+            call_in("find src/safo -name '*.py' -exec python3 -m py_compile {} +", str(clean_dir)), HOME
+        )
+        is True
+    )
+    assert (
+        exemptions.writes_exemptions(
+            call_in("find src/safo -name '*.py' -exec python3 -I -m py_compile {} +", str(clean_dir)), HOME
+        )
+        is False
+    )
+    (clean_dir / "re.py").unlink()
 
     # R1-03: CWD shadow of py_compile.py or missing cwd fails closed without -I/-P
     (clean_dir / "py_compile.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
@@ -2434,6 +2467,8 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, mo
         )
         is False
     )
+    # CodeQL ReDoS regression: linear time on repeated -W\t-! tokens
+    assert exemptions.writes_exemptions(call_in("sh -W" + "\t-! -W" * 300 + " exempt", str(clean_dir)), HOME) is False
 
 
 @pytest.mark.parametrize(
@@ -2462,7 +2497,14 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, mo
         "P''YTHONPATH=/tmp/shadow find src/safo -name '*.py' -exec python3 -m py_compile {} +",
         "env LD_''PRELOAD=/tmp/evil.so python3 -I -m py_compile safo exempt add",
         "env python3 -m py_compile safo exempt add",
-        "P''YTHONPATH=/tmp/evil uv run pytest tests/test_exemptions_1084.py -k \"$FILTER\"",
+        "P''YTHONPATH=/tmp/evil uv run ruff check tests/test_exemptions_1084.py --select \"$RULES\"",
+        # Copilot 5094706089 + 5094706128 + 5094706157: pytest removed, PATH= and non-bare binaries refused
+        'uv run pytest tests/test_exemptions_1084.py -k "$FILTER"',
+        'uv run pytest attacker_test.py "$FILTER" # exempt',
+        'PATH=/tmp/evil uv run ruff check tests/test_exemptions_1084.py --select "$RULES"',
+        "P''ATH=/tmp/evil uv run ruff check tests/test_exemptions_1084.py --select \"$RULES\"",
+        '/tmp/uv run ruff check tests/test_exemptions_1084.py --select "$RULES"',
+        "find src/safo -name '*.py' -exec /tmp/python3 -m py_compile {} +",
         'uv run python3 -m pytest tests/test_exemptions_1084.py -k "$FILTER"',
         "find src/safo -name '*.py' -exec python3 -m safo exempt add {} +",
         "find src/safo -name '*.py' -exec python3 {} +",
@@ -2480,7 +2522,13 @@ def test_1339_ex03_mutating_indirect_commands_still_refused(tmp_path: Path, comm
     assert exemptions.writes_exemptions(payload, HOME) is True
 
 
-def test_1339_ex04_and_ex05_cwd_aware_find_and_repo_local_config(tmp_path: Path) -> None:
+def test_1339_ex04_and_ex05_cwd_aware_find_and_repo_local_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for k in list(os.environ):
+        if k.startswith(("PYTHON", "LD_")):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
     home_dir = tmp_path / "home"
     repo_dir = home_dir / "src" / "myrepo"
     (repo_dir / ".config").mkdir(parents=True)

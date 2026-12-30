@@ -90,7 +90,7 @@ def test_replay_counts_and_blocks_over_the_fixture(
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     for name in list(os.environ):
-        if name.startswith("GIT_") or name in {"EDITOR", "VISUAL", "PAGER", "SSH_ASKPASS"}:
+        if name.startswith(("GIT_", "PYTHON", "LD_")) or name in {"EDITOR", "VISUAL", "PAGER", "SSH_ASKPASS"}:
             monkeypatch.delenv(name)
     monkeypatch.setenv("GIT_PAGER", "cat")
     monkeypatch.setenv("PAGER", "cat")
