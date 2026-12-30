@@ -94,7 +94,10 @@ COMMIT_OID_RE = re.compile(r"[0-9a-f]{40}")
 # Explicit structured severity markers in review comments; possessive quantifiers keep matching strictly O(n).
 _SEV_LABEL_RE = re.compile(r"(?im)(?:^|[\s(\[*_])severity[ \t]*+[:=][ \t*_`\[]*+(?P<sev>critical|high|medium|low)\b")
 _SEV_BRACKET_RE = re.compile(
-    r"(?i)\[[ \t]*+(?P<sev>critical|high|medium|low)(?:[ \t]*+(?:\||:|/|severity\b)[^\]\n]{0,80})?[ \t]*+\]"
+    r"(?i)\[[ \t]*+(?P<sev>critical|high|medium|low)(?:[ \t]*+(?:\||:|/|severity\b)[^\]\n]*+)?[ \t]*+\]"
+)
+_SEV_BRACKET_INNER_RE = re.compile(
+    r"(?i)\[[ \t]*+(?P<sev>critical|high|medium|low)(?:[ \t]*+(?:\||:|/|severity\b)[^\[\]\n]*+)?[ \t]*+\]"
 )
 _SEV_BOLD_RE = re.compile(
     r"(?im)(?:^|[ \t(>])(\*\*|__|\*)(?P<sev>critical|high|medium|low)"
@@ -241,7 +244,7 @@ def detected_min_severity(comments: Sequence[ThreadComment]) -> str | None:
     best_rank = -1
     for item in comments:
         clean = _strip_invisible_for_markers(item.body)
-        for pattern in (_SEV_LABEL_RE, _SEV_BRACKET_RE, _SEV_BOLD_RE):
+        for pattern in (_SEV_LABEL_RE, _SEV_BOLD_RE):
             for match in pattern.finditer(clean):
                 sev = match.group("sev").lower()
                 rank = SEVERITY_RANK[sev]
@@ -249,6 +252,16 @@ def detected_min_severity(comments: Sequence[ThreadComment]) -> str | None:
                     best = sev
                     best_rank = rank
         for line in clean.splitlines():
+            last_rb = line.rfind("]")
+            if last_rb >= 0:
+                clipped = line[: last_rb + 1]
+                for pattern in (_SEV_BRACKET_RE, _SEV_BRACKET_INNER_RE):
+                    for match in pattern.finditer(clipped):
+                        sev = match.group("sev").lower()
+                        rank = SEVERITY_RANK[sev]
+                        if rank > best_rank:
+                            best = sev
+                            best_rank = rank
             sev = _leading_line_severity(line)
             if sev is not None and SEVERITY_RANK[sev] > best_rank:
                 best = sev

@@ -454,6 +454,10 @@ def test_digest_mismatch_or_edited_or_follow_up_comment_refuses_all_writes(rig: 
         ("Looks like a small typo.", [(12, "sec", "[Critical] Actually this skips auth.")], "critical", "low"),
         # Invisible zero-width characters inside severity label cannot hide the marker!
         ("Se\u200bverity: Cr\u200bitical\nFix now.", [], "critical", "low"),
+        # Long bracket annotations (>80 chars) and unclosed earlier brackets cannot mask severity (#1330).
+        ("[Critical | " + "a" * 90 + "] Long bracket annotation must still enforce floor.", [], "critical", "low"),
+        ("[Critical | missing `[` in parser " + "x" * 90 + "] Still enforces critical.", [], "critical", "low"),
+        ("[Low | unclosed bracket before [Critical] real finding.", [], "critical", "low"),
     ],
 )
 def test_severity_downgrade_below_detected_thread_marker_is_blocked(
@@ -498,6 +502,10 @@ def test_ordinary_prose_words_do_not_trigger_false_severity_floor(rig: Rig) -> N
         "[High" + " " * 10_000 + "x",
         "**High" + " " * 10_000 + "x",
         "High" + " *" * 5_000 + "x",
+        "[Critical | " + "x" * 10_000,
+        "[Critical | " * 5_000,
+        "]" + "[Critical | " * 5_000,
+        "[High" + " " * 10_000 + "x]",
     ],
 )
 def test_severity_detection_scales_linearly_on_adversarial_whitespace(adversarial_body: str) -> None:
