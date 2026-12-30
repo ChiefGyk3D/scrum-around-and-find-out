@@ -1,0 +1,339 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Fail-closed Unix-domain socket client for the #996 approval broker."""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+import pwd
+import re
+import socket
+import stat
+import struct
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from safo import bounded
+from safo.approvalbroker import canonical, transport
+
+DEFAULT_SOCKET = "/run/safo-approval-broker.sock"
+DEFAULT_PEER_USER = "safo-approval-broker"
+DEFAULT_TIMEOUT_SECONDS = 5.0
+MAX_TIMEOUT_SECONDS = 15.0
+MAX_REPLY_BYTES = 4096
+DEFAULT_TTL_SECONDS = 300
+DEFAULT_OUTPUT_MAX_TOKENS = 4096
+PARTIAL_GATE_NOTICE = (
+    "PARTIAL GATE: approval broker mediates only configured brokered routes; "
+    "host subscription sessions remain out of scope."
+)
+
+_REPLY_CODE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}", re.ASCII)
+_VALID_STATUSES = frozenset({"approved", "refused", "error"})
+
+
+@dataclass(frozen=True)
+class BrokerDecision:
+    """Fixed-code decision from the approval broker; never holds prompt text or secrets."""
+
+    approved: bool
+    status: str
+    code: str
+    diagnostic: str = ""
+
+
+def _utc_stamp(when: dt.datetime) -> str:
+    return when.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def build_request(
+    *,
+    model: str,
+    route: str,
+    prompt: str,
+    client: str,
+    issue: str = "",
+    task: str = "dispatch-approval",
+    system: str = "",
+    output_max_tokens: int = DEFAULT_OUTPUT_MAX_TOKENS,
+    temperature_milli: int = 0,
+    top_p_milli: int = 1000,
+    now: dt.datetime | None = None,
+    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+) -> bytes:
+    """Build, canonicalize (RFC 8785 JCS integer profile), and locally validate a v1 BrokerRequest."""
+    created_dt = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC).replace(microsecond=0)
+    if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= canonical.MAX_EXPIRY_SECONDS:
+        raise canonical.Refusal("schema")
+    expires_dt = created_dt + dt.timedelta(seconds=ttl_seconds)
+    payload: dict[str, Any] = {
+        "attachments": [],
+        "caller": {
+            "client": client,
+            "issue": issue,
+            "task": task,
+        },
+        "created": _utc_stamp(created_dt),
+        "expires": _utc_stamp(expires_dt),
+        "messages": [{"content": prompt, "role": "user"}],
+        "model": model,
+        "output_max_tokens": output_max_tokens,
+        "route": route,
+        "sampling": {
+            "temperature_milli": temperature_milli,
+            "top_p_milli": top_p_milli,
+        },
+        "system": system,
+        "tools": [],
+        "version": canonical.SCHEMA_VERSION,
+    }
+    encoded = canonical._encode(payload).encode("utf-8")
+    # Self-validate through the exact server parser so malformed/non-NFC/oversize requests never leave the client.
+    canonical.parse_request(encoded)
+    return encoded
+
+
+def _verify_socket_path(socket_path: str | Path, *, expected_uid: int | None = 0) -> str:
+    raw = os.fspath(socket_path)
+    if not raw or "\x00" in raw or not raw.startswith("/"):
+        raise ValueError("socket-invalid")
+    path = Path(raw)
+    if any(part == ".." for part in path.parts):
+        raise ValueError("socket-invalid")
+    if expected_uid == 0:
+        for ancestor in path.parents:
+            try:
+                anc_info = os.lstat(ancestor)
+            except OSError as exc:
+                raise PermissionError("socket-untrusted") from exc
+            if not stat.S_ISDIR(anc_info.st_mode) or anc_info.st_uid != 0 or (anc_info.st_mode & 0o022):
+                raise PermissionError("socket-untrusted")
+    parent = path.parent
+    try:
+        parent_info = os.lstat(parent)
+    except OSError as exc:
+        raise FileNotFoundError("socket-missing") from exc
+    if not stat.S_ISDIR(parent_info.st_mode):
+        raise PermissionError("socket-untrusted")
+    if expected_uid is not None:
+        if parent_info.st_uid not in (0, expected_uid):
+            raise PermissionError("socket-untrusted")
+        if expected_uid == 0 and (parent_info.st_mode & stat.S_IWOTH):
+            raise PermissionError("socket-untrusted")
+    elif parent_info.st_mode & stat.S_IWOTH and not parent_info.st_mode & stat.S_ISVTX:
+        raise PermissionError("socket-untrusted")
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise PermissionError("socket-untrusted") from exc
+    if not stat.S_ISSOCK(info.st_mode):
+        raise PermissionError("socket-untrusted")
+    if info.st_mode & stat.S_IWOTH:
+        raise PermissionError("socket-untrusted")
+    if expected_uid is not None and info.st_uid != expected_uid:
+        raise PermissionError("socket-untrusted")
+    return raw
+
+
+def socket_available(socket_path: str | Path = DEFAULT_SOCKET, *, expected_uid: int | None = 0) -> bool:
+    """True when the socket exists and passes ownership and permission checks."""
+    try:
+        _verify_socket_path(socket_path, expected_uid=expected_uid)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _parse_reply(raw: bytes) -> BrokerDecision:
+    if not raw or len(raw) > MAX_REPLY_BYTES or not raw.endswith(b"\n"):
+        return BrokerDecision(False, "unavailable", "bad-reply", "reply-framing")
+    line = raw[:-1]
+    if b"\n" in line or b"\r" in line:
+        return BrokerDecision(False, "unavailable", "bad-reply", "reply-multiline")
+    try:
+        parsed = bounded.loads(line, MAX_REPLY_BYTES)
+    except (ValueError, UnicodeError):
+        return BrokerDecision(False, "unavailable", "bad-reply", "reply-json")
+    if not isinstance(parsed, dict) or set(parsed.keys()) != {"status", "code"}:
+        return BrokerDecision(False, "unavailable", "bad-reply", "reply-shape")
+    status = parsed.get("status")
+    code = parsed.get("code")
+    if (
+        not isinstance(status, str)
+        or status not in _VALID_STATUSES
+        or not isinstance(code, str)
+        or _REPLY_CODE.fullmatch(code) is None
+    ):
+        return BrokerDecision(False, "unavailable", "bad-reply", "reply-values")
+    approved = status == "approved" and code == "ok"
+    return BrokerDecision(approved, status, code, "" if approved else f"broker-{status}")
+
+
+class StreamSocket(Protocol):
+    def settimeout(self, value: float | None) -> None: ...
+    def send(self, data: memoryview) -> int: ...
+    def recv(self, size: int) -> bytes: ...
+
+
+def send_request_on_socket(
+    sock: StreamSocket,
+    body: bytes,
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> BrokerDecision:
+    """Send one canonical request frame and read one bounded reply line within a single deadline."""
+    try:
+        canonical.parse_request(body)
+    except canonical.Refusal as exc:
+        return BrokerDecision(False, "refused", exc.code, "request-invalid")
+    if timeout <= 0 or timeout > MAX_TIMEOUT_SECONDS:
+        timeout = min(MAX_TIMEOUT_SECONDS, max(0.5, DEFAULT_TIMEOUT_SECONDS))
+    end = clock() + timeout
+    frame = struct.pack(">I", len(body)) + body
+    view = memoryview(frame)
+    try:
+        while view:
+            left = end - clock()
+            if left <= 0:
+                return BrokerDecision(False, "unavailable", "timeout", "send-timeout")
+            sock.settimeout(left)
+            sent = sock.send(view)
+            if sent <= 0:
+                return BrokerDecision(False, "unavailable", "unavailable", "socket-closed")
+            view = view[sent:]
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            left = end - clock()
+            if left <= 0:
+                return BrokerDecision(False, "unavailable", "timeout", "recv-timeout")
+            sock.settimeout(left)
+            chunk = sock.recv(min(4096, (MAX_REPLY_BYTES + 1) - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_REPLY_BYTES:
+                return BrokerDecision(False, "unavailable", "bad-reply", "reply-oversize")
+    except TimeoutError:
+        return BrokerDecision(False, "unavailable", "timeout", "socket-timeout")
+    except OSError:
+        return BrokerDecision(False, "unavailable", "unavailable", "socket-error")
+    return _parse_reply(b"".join(chunks))
+
+
+def _resolve_peer_uids(
+    expected_uid: int | None,
+    expected_peer_uid: int | None,
+    expected_peer_user: str | None,
+) -> frozenset[int] | None:
+    """Resolve accepted SO_PEERCRED UIDs independently from the root-owned socket path owner.
+
+    In production the systemd socket unit is owned by root (expected_uid=0) while the broker daemon runs
+    unprivileged as DEFAULT_PEER_USER (`safo-approval-broker`). Returns None only when UID checks are disabled.
+    """
+    if expected_peer_uid is not None:
+        return frozenset({expected_peer_uid})
+    if expected_uid is None:
+        return None
+    if expected_uid != 0:
+        return frozenset({expected_uid})
+    if not expected_peer_user:
+        return frozenset()
+    try:
+        return frozenset({pwd.getpwnam(expected_peer_user).pw_uid})
+    except KeyError:
+        return frozenset()
+
+
+def request_approval(
+    *,
+    model: str,
+    route: str,
+    prompt: str,
+    client: str,
+    issue: str = "",
+    task: str = "dispatch-approval",
+    system: str = "",
+    socket_path: str | Path = DEFAULT_SOCKET,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    expected_uid: int | None = 0,
+    expected_peer_uid: int | None = None,
+    expected_peer_user: str | None = DEFAULT_PEER_USER,
+    now: dt.datetime | None = None,
+    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> BrokerDecision:
+    """Validate, submit, and evaluate one approval broker request. Always fails closed on any error."""
+    try:
+        body = build_request(
+            model=model,
+            route=route,
+            prompt=prompt,
+            client=client,
+            issue=issue,
+            task=task,
+            system=system,
+            now=now,
+            ttl_seconds=ttl_seconds,
+        )
+    except canonical.Refusal as exc:
+        return BrokerDecision(False, "refused", exc.code, "request-invalid")
+    except Exception:
+        return BrokerDecision(False, "unavailable", "request-error", "request-error")
+
+    try:
+        verified_path = _verify_socket_path(socket_path, expected_uid=expected_uid)
+    except FileNotFoundError:
+        return BrokerDecision(False, "unavailable", "unavailable", "socket-missing")
+    except (PermissionError, ValueError, OSError):
+        return BrokerDecision(False, "unavailable", "socket-untrusted", "socket-untrusted")
+
+    bounded_timeout = min(MAX_TIMEOUT_SECONDS, max(0.2, timeout))
+    end = clock() + bounded_timeout
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError:
+        return BrokerDecision(False, "unavailable", "unavailable", "socket-create-failed")
+    try:
+        left = end - clock()
+        if left <= 0:
+            return BrokerDecision(False, "unavailable", "timeout", "connect-timeout")
+        sock.settimeout(left)
+        sock.connect(verified_path)
+        allowed_peer_uids = _resolve_peer_uids(expected_uid, expected_peer_uid, expected_peer_user)
+        if allowed_peer_uids is not None:
+            _, peer_uid, _ = transport.peer_credentials(sock)
+            if peer_uid not in allowed_peer_uids:
+                return BrokerDecision(False, "unavailable", "socket-untrusted", "peer-uid-mismatch")
+        remaining = end - clock()
+        if remaining <= 0:
+            return BrokerDecision(False, "unavailable", "timeout", "connect-timeout")
+        return send_request_on_socket(sock, body, timeout=remaining, clock=clock)
+    except TimeoutError:
+        return BrokerDecision(False, "unavailable", "timeout", "socket-timeout")
+    except OSError:
+        return BrokerDecision(False, "unavailable", "unavailable", "socket-connect-failed")
+    finally:
+        sock.close()
+
+
+__all__ = [
+    "DEFAULT_PEER_USER",
+    "DEFAULT_SOCKET",
+    "DEFAULT_TIMEOUT_SECONDS",
+    "MAX_REPLY_BYTES",
+    "PARTIAL_GATE_NOTICE",
+    "BrokerDecision",
+    "build_request",
+    "request_approval",
+    "send_request_on_socket",
+    "socket_available",
+]

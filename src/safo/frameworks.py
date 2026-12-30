@@ -11,7 +11,29 @@ from dataclasses import dataclass
 
 from safo.bounded import MAX_BYTES
 
-FRAMEWORKS = ("CIA", "STRIDE", "MITRE_ATTACK", "MITRE_ATLAS", "OWASP_LLM", "OWASP_WEB_API", "OWASP_CICD")
+FRAMEWORKS = (
+    "CIA",
+    "STRIDE",
+    "MITRE_ATTACK",
+    "MITRE_ATLAS",
+    "OWASP_LLM",
+    "OWASP_AGENTIC",
+    "OWASP_WEB_API",
+    "OWASP_CICD",
+)
+
+OWASP_AGENTIC_RISKS: dict[str, str] = {
+    "ASI01": "Agent Goal Hijack",
+    "ASI02": "Tool Misuse and Exploitation",
+    "ASI03": "Identity and Privilege Abuse",
+    "ASI04": "Agentic Supply Chain Vulnerabilities",
+    "ASI05": "Unexpected Code Execution",
+    "ASI06": "Memory and Context Poisoning",
+    "ASI07": "Insecure Inter-Agent Communication",
+    "ASI08": "Cascading Failures",
+    "ASI09": "Human-Agent Trust Exploitation",
+    "ASI10": "Rogue and Unbounded Agency",
+}
 
 
 class FrameworkError(ValueError):
@@ -71,6 +93,12 @@ _AI = re.compile(
     r"codex|agyrun|claude|agyhook|poolguard|brief|prompt|llm|ollama|mcp|memory|agent|skill|gemini|"
     r"model|harness|memstore|(?:^|[^a-z])(?:ai|mem|pace)(?:[^a-z]|$)"
 )
+_AGENTIC = re.compile(
+    r"agent|subagent|hook|agyhook|mcp|orchestrat|swarm|dispatch|skill|harness|memory|memstore|"
+    r"codexrun|agyrun|clauderun|poolguard|rmguard|detachguard|netguard|denialbreaker|approvalbroker|"
+    r"review[_-]?gate|run_workflow|guardlog|guardcapture|framework|tool[_-]?call|tool[_-]?use|"
+    r"brief|prompt|(?:^|[^a-z])(?:guard|mem|llm)(?:[^a-z]|$)"
+)
 _WEB = re.compile(
     r"html|jinja|jsx|tsx|vue|svelte|api|routes?(?:[^a-z]|$)|(?:^|[^a-z])views?|http|graphql|auth|session|"
     r"web|site|hugo|nginx|caddy|"
@@ -114,6 +142,8 @@ def required_frameworks(paths: Sequence[str], *, enabled: Sequence[str] | None =
             found.add("MITRE_ATTACK")
         if _AI.search(name):
             found.update(("MITRE_ATLAS", "OWASP_LLM"))
+        if _AGENTIC.search(name):
+            found.add("OWASP_AGENTIC")
         if _WEB.search(name):
             found.add("OWASP_WEB_API")
         if _CICD.search(name):
@@ -128,10 +158,11 @@ _IDS = {
     "MITRE_ATTACK": r"T\d{4}(?:\.\d{3})?",
     "MITRE_ATLAS": r"AML\.T\d{4}(?:\.\d{3})?",
     "OWASP_LLM": r"LLM(?:0[1-9]|10)",
+    "OWASP_AGENTIC": r"ASI(?:0[1-9]|10)",
     "OWASP_WEB_API": r"(?:A(?:0[1-9]|10):2021|API(?:[1-9]|10):2023)",
     "OWASP_CICD": r"CICD-SEC-(?:[1-9]|10)",
 }
-_CANDIDATE = re.compile(r"(?i)(?<!\w)(?:AML[.:-]|CICD-SEC|(?:LLM|API|A|T)(?=[.:-]?\d))[\w.:-]*")
+_CANDIDATE = re.compile(r"(?i)(?<!\w)(?:AML[.:-]|CICD-SEC|(?:LLM|ASI|API|A|T)(?=[.:-]?\d))[\w.:-]*")
 _CIA = {"CIA", "Confidentiality", "Integrity", "Availability"}
 _STRIDE = {
     *(f"STRIDE-{letter}" for letter in "STRIDE"),

@@ -227,10 +227,23 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-def bind_report(repo: Path, label: str = "Reviewed-Commit") -> Path:
+def bind_report(repo: Path, label: str = "Reviewed-Commit", *, frameworks_line: str | None = None) -> Path:
+    from safo import frameworks
+
     ref = "HEAD^{tree}" if label.endswith("Tree") else "HEAD"
     report = repo.parent / "report"
-    report.write_text(f"{label}: {git(repo, 'rev-parse', ref)}\n" + CLEAN)
+    if frameworks_line is None:
+        try:
+            state = gate.inspect_worktree(repo)
+            changed = state["changed_files"]
+            req = frameworks.required_frameworks(changed) if changed and not state["docs_only"] else ("CIA",)
+        except (ValueError, OSError):
+            req = ("CIA",)
+        frameworks_line = "FRAMEWORKS_COVERED: " + ", ".join(req)
+    prefix = f"{label}: {git(repo, 'rev-parse', ref)}\n"
+    if frameworks_line:
+        prefix += frameworks_line + "\n"
+    report.write_text(prefix + CLEAN)
     ledger = repo.parent / "ledger"
     if ledger.exists():
         row = bounded.loads(ledger.read_bytes())
@@ -1115,7 +1128,9 @@ def test_unset_origin_head_reports_base_branch_message(repo: Path, tmp_path: Pat
 def test_empty_table_sentinels_and_placeholder_rows(repo: Path, middle: str) -> None:
     commit(repo, "app.py")
     head = git(repo, "rev-parse", "HEAD")
-    report_text = f"Reviewed-Commit: {head}\n\n" + TABLE + middle + "\n" + END.replace("none", "None")
+    report_text = (
+        f"Reviewed-Commit: {head}\nFRAMEWORKS_COVERED: CIA\n\n" + TABLE + middle + "\n" + END.replace("none", "None")
+    )
     parsed = gate.parse_daybreak_report(report_text, state={"head_sha": head, "tree_hash": "0" * 40})
     assert parsed["stop_rule"] == "S1"
     assert sum(parsed["open_findings"].values()) == 0
@@ -1165,3 +1180,88 @@ def test_empty_table_sentinels_and_placeholder_rows(repo: Path, middle: str) -> 
 def test_prose_and_sentinel_bypasses_refused(report: str) -> None:
     with pytest.raises(gate.Refusal):
         gate.parse_daybreak_report(report)
+
+
+def test_stage2_missing_frameworks_covered_is_refused(repo: Path) -> None:
+    commit(repo, "app.py")
+    report = bind_report(repo, frameworks_line="")
+    with pytest.raises(gate.Refusal, match="Framework coverage check failed"):
+        gate.record_receipt(repo, report)
+    assert decision(repo) == "deny"
+
+
+def test_stage2_agentic_diff_requires_owasp_agentic_and_valid_asi_ids(repo: Path) -> None:
+    commit(repo, "src/safo/hooks.py")
+    head = git(repo, "rev-parse", "HEAD")
+    ledger = repo.parent / "ledger"
+    row = bounded.loads(ledger.read_bytes())
+    row["reviewed_commit"] = head
+    ledger.write_text(json.dumps(row))
+    report = repo.parent / "report"
+
+    # Missing OWASP_AGENTIC in FRAMEWORKS_COVERED is refused on hook/agent diffs.
+    report.write_text(f"Reviewed-Commit: {head}\nFRAMEWORKS_COVERED: CIA, STRIDE, MITRE_ATTACK\n" + CLEAN)
+    with pytest.raises(gate.Refusal, match="OWASP_AGENTIC"):
+        gate.record_receipt(repo, report)
+
+    # Finding row missing an ASI ID is refused.
+    report.write_text(
+        f"Reviewed-Commit: {head}\n"
+        "FRAMEWORKS_COVERED: CIA, STRIDE, MITRE_ATTACK, OWASP_AGENTIC\n"
+        "| id | severity | CIA | STRIDE | MITRE_ATTACK | OWASP_AGENTIC | status | finding |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| f1 | Low | Integrity | Tampering | T1195.002 | missing | open | Untrusted hook input |\n" + END
+    )
+    with pytest.raises(gate.Refusal, match="OWASP_AGENTIC"):
+        gate.record_receipt(repo, report)
+
+    # Malformed ASI99 citation is refused.
+    report.write_text(
+        f"Reviewed-Commit: {head}\n"
+        "FRAMEWORKS_COVERED: CIA, STRIDE, MITRE_ATTACK, OWASP_AGENTIC\n"
+        "| id | severity | CIA | STRIDE | MITRE_ATTACK | OWASP_AGENTIC | status | finding |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| f1 | Low | Integrity | Tampering | T1195.002 | ASI99 | open | Untrusted hook input |\n" + END
+    )
+    with pytest.raises(gate.Refusal, match="malformed"):
+        gate.record_receipt(repo, report)
+
+    # Valid OWASP_AGENTIC citation (ASI02) succeeds and records required_frameworks.
+    report.write_text(
+        f"Reviewed-Commit: {head}\n"
+        "FRAMEWORKS_COVERED: CIA, STRIDE, MITRE_ATTACK, OWASP_AGENTIC\n"
+        "| id | severity | CIA | STRIDE | MITRE_ATTACK | OWASP_AGENTIC | status | finding |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| f1 | Low | Integrity | Tampering | T1195.002 | ASI02 | open | Untrusted hook input bypasses tool check |\n"
+        + END
+    )
+    receipt = gate.record_receipt(repo, report)
+    assert "OWASP_AGENTIC" in receipt["required_frameworks"]
+    assert decision(repo) == "allow"
+
+    # Tampering with required_frameworks in the saved receipt is rejected.
+    receipt_path = repo.parent / "receipts" / (receipt["tree_hash"] + ".json")
+    tampered = bounded.loads(receipt_path.read_bytes())
+    tampered["required_frameworks"] = ["CIA"]
+    receipt_path.write_text(json.dumps(tampered))
+    assert decision(repo) == "deny"
+
+
+def test_stage2_prompt_cli_emits_required_frameworks_including_owasp_agentic(repo: Path) -> None:
+    commit(repo, "mcp/server.py")
+    result = cli("prompt", "--worktree", str(repo))
+    assert result.returncode == 0
+    data = bounded.loads(result.stdout)
+    assert data["docs_only"] is False
+    assert "OWASP_AGENTIC" in data["required_frameworks"]
+    assert "ASI(?:0[1-9]|10)" in data["prompt"]
+
+
+def test_s1_refuses_open_medium_while_fixed_medium_and_s2_pass() -> None:
+    open_med = TABLE.replace("disposition", "status") + "| f1 | Medium | open |\n" + END
+    with pytest.raises(gate.Refusal):
+        gate.parse_daybreak_report(open_med)
+    fixed_med = TABLE.replace("disposition", "status") + "| f1 | Medium | fixed |\n" + END
+    assert gate.parse_daybreak_report(fixed_med)["open_findings"]["Medium"] == 0
+    s2_med = open_med.replace("Stop rule: S1", "Stop rule: S2")
+    assert gate.parse_daybreak_report(s2_med)["open_findings"]["Medium"] == 1

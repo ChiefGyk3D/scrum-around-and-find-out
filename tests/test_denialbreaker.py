@@ -441,3 +441,35 @@ def test_replay_reports_and_skips_unknown_decisions() -> None:
     log = rows(["deny", "deny", "denied", "deny"])  # the typo must not end the streak
     result = db.replay(log, db.parse_config({}))
     assert result.unknown == 1 and result.decisions == 3 and result.streak_trips == 1
+
+
+def test_state_folder_and_explicit_mode(tmp_path: Path) -> None:
+    xdg = tmp_path / "xdg-state"
+    assert db.state_folder({"XDG_STATE_HOME": str(xdg)}) == xdg / "safo" / "denial-breaker"
+    assert db.state_folder({"HOME": str(tmp_path)}) == tmp_path / ".local" / "state" / "safo" / "denial-breaker"
+    assert db.state_folder({}) is None
+    assert db.explicit_mode({}) is None
+    assert db.explicit_mode({"SAFO_DENIAL_BREAKER": "report"}) == "report"
+    assert db.explicit_mode({"SAFO_DENIAL_BREAKER": "ENFORCE"}) == "enforce"
+    assert db.explicit_mode({"SAFO_DENIAL_BREAKER": "off"}) is None
+
+
+def test_log_soak_records_bounded_enum_only_and_refuses_symlinks(folder: Path, tmp_path: Path) -> None:
+    cfg = Config(mode="report")
+    assert db.log_soak(folder, SESSION, "would-trip", cfg, now=1234.0) == ""
+    soak = folder / db.SOAK_LOG
+    assert stat.S_IMODE(soak.stat().st_mode) == 0o600
+    rows_out = [json.loads(line) for line in soak.read_text().splitlines()]
+    assert len(rows_out) == 1
+    assert rows_out[0]["event"] == "would-trip"
+    assert rows_out[0]["mode"] == "report"
+    assert SESSION not in soak.read_text()
+    assert db.log_soak(folder, SESSION, "bad-event", cfg, now=1234.0) == "event-unknown"
+    assert db.log_soak(folder, "", "would-trip", cfg, now=1234.0) == "session-invalid"
+    # Symlinked soak log is refused and never followed.
+    target = tmp_path / "outside.jsonl"
+    target.write_text("")
+    soak.unlink()
+    soak.symlink_to(target)
+    assert db.log_soak(folder, SESSION, "would-trip", cfg, now=1234.0) == "state-unavailable"
+    assert target.read_text() == ""

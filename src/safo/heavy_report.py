@@ -15,10 +15,13 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 
-# Found by grepping the tests and src for subprocess calls and `which(...)`; whether each test skips when a tool is
-# absent was not checked one by one, so the optional ones are reported, not enforced.
-REQUIRED_TOOLS = ("git", "ssh-keygen", "bash", "sh", "python3")
-OPTIONAL_TOOLS = ("gh", "node", "curl", "jq", "rsync", "unshare", "nft", "systemd-analyze", "docker")
+# Core tools every Python/shell test suite needs on the target. Tooling that individual repositories
+# may skip or only use optionally (such as ssh-keygen since SAFO #720) stays optional unless
+# explicitly required via config, CLI (--require-tool), or [tool.safo.suite].required_tools.
+REQUIRED_TOOLS = ("git", "bash", "sh", "python3")
+OPTIONAL_TOOLS = ("ssh-keygen", "gh", "node", "curl", "jq", "rsync", "unshare", "nft", "systemd-analyze", "docker")
+TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+MAX_EXTRA_REQUIRED_TOOLS = 32
 PROBE_PREFIX = "safo-probe"
 # A constant script; the tool names are positional arguments, never part of the script text.
 PROBE_SCRIPT = (

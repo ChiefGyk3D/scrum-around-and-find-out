@@ -82,6 +82,8 @@ DOCUMENT_KEYS = {
     "user.name",
     "user.email",
     "llama.cpp",  # upstream inference engine name in docs/local-llm.md and docs/untrusted-model-paths.md
+    "setup.cfg",  # Python packaging metadata filename documented in docs/heavy-offload.md
+    "tool.safo.suite",  # pyproject.toml table documented in docs/heavy-offload.md
 }
 FILE_SUFFIXES = {
     "md",

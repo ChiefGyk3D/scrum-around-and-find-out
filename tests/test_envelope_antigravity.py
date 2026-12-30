@@ -670,9 +670,11 @@ def test_run_workflow_rejects_indirect_dispatch_and_dynamic_arguments(script: st
         'job = {"model": "gemini-2.5-flash"}; parallel([job | overrides])',
         "parallel([(job := {})])",
         "parallel([{k: v for k, v in pairs}])",
-        "parallel([job for job in jobs])",
         "parallel({job for job in jobs})",
-        "parallel(job for job in jobs)",
+        'parallel([x for job["model"] in models])',
+        'parallel(x for job["model"] in models)',
+        'job |= {"model": "gemini-2.5-flash"}',
+        "jobs[0] += 1",
         'parallel([{"model": f"gemini-2.5-flash"}])',
         'parallel([dict([("model", target)])])',
     ],
@@ -946,3 +948,77 @@ def test_bounded_text_rejects_overlong_before_strip_or_encode() -> None:
     assert antigravity._bounded_text(oversized) is False
     assert action(pre_tool_fixture("send_message", {"Recipient": ROOT_ID, "Message": oversized})).kind == "unknown"
     assert action(pre_tool_fixture("schedule", {"DurationSeconds": 10, "Prompt": oversized})).kind == "unknown"
+
+
+# -- SAFO#1339 AG-02: idiomatic run_workflow AST constructs and model="inherit" ---------------------------------------
+
+
+def test_1339_ag02_workflow_allows_idiomatic_constructs_and_inherit() -> None:
+    host = "gemini-2.5-flash"
+    scripts = (
+        (
+            'results = parallel([agent(prompt=f"Audit {f}", model="inherit") for f in ["a.py", "b.py"]])\n'
+            "print(len(results))"
+        ),
+        'results = parallel(agent(prompt=f"Check {i}", model="inherit") for i in range(3))\nprint(len(results))',
+        (
+            "def make_job(target):\n"
+            '    return agent(prompt=target.strip(), model="inherit")\n'
+            "jobs = []\n"
+            "count = 0\n"
+            'for idx, name in enumerate(["a.py", "b.py"]):\n'
+            '    if name.startswith("b"):\n'
+            "        continue\n"
+            "    jobs.append(make_job(name))\n"
+            "    count += 1\n"
+            "    if count >= 2:\n"
+            "        break\n"
+            'phase("stage1", parallel(jobs))\n'
+            'print(len(jobs), ", ".join(["ok"]))\n'
+        ),
+        'jobs = []\njobs.extend([{"model": "inherit", "prompt": "x"}])\nparallel(jobs)',
+        'spec = dict(Model="Inherit", prompt="audit")\nparallel([spec])',
+    )
+    for script in scripts:
+        act = action(pre_tool_fixture("run_workflow", {"Description": WORKFLOW_BRIEF, "Script": script}), host)
+        assert act.kind == "dispatch", script
+        assert act.extra_models == (host,), script
+
+
+def test_1339_ag02_workflow_inherit_and_new_constructs_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo import hooks
+
+    # model="inherit" fails closed when host_model is missing, unknown, symbolic, non-Gemini, or policy-gated.
+    inherit_script = 'parallel([agent(prompt=f"Audit {f}", model="inherit") for f in ["a.py"]])'
+    for bad_host in (None, "", "opus", "flash", "pro", "unknown-model", "gpt-6-sol"):
+        assert action(pre_tool_fixture("run_workflow", {"Script": inherit_script}), bad_host).kind == "unknown", (
+            bad_host
+        )
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset({"gemini-2.5-pro"})))
+    assert action(pre_tool_fixture("run_workflow", {"Script": inherit_script}), "gemini-2.5-pro").kind == "unknown"
+    assert action(pre_tool_fixture("run_workflow", {"Script": inherit_script}), "gemini-2.5-flash").kind == "dispatch"
+
+    # Hostile bypasses using new AST constructs stay strictly blocked.
+    hostile_scripts = (
+        'def helper(m):\n    return agent(prompt="x", model=m)\nhelper("gemini-2.5-flash")',
+        'def helper():\n    return agent(prompt="x", model="opus")\nhelper()',
+        "@dec\ndef helper():\n    return 1\nhelper()",
+        "def helper(*args):\n    return args\nhelper(1)",
+        'def helper(**kw):\n    return kw\nhelper(model="gemini-2.5-flash")',
+        "def len(x):\n    return x\nlen([1])",
+        "def phase(x):\n    return x\nphase(1)",
+        "def helper():\n    return 1\nalias = helper\nalias()",
+        "def helper(x):\n    return x\nhelper(agent)",
+        "len = other\nlen([1])",
+        "f = phase",
+        'd = {}\nd.update({"model": "opus"})',
+        'd = {}\nd.setdefault("mo" + "del", "opus")',
+        '"{0.__class__}".format(1)',
+        'parallel([agent(prompt="x", model=m) for m in ["gemini-2.5-flash"]])',
+        'parallel([agent(prompt="x", model="op" + "us") for _ in range(1)])',
+        'job = {}\njob |= {"model": "gemini-2.5-flash"}',
+        'jobs = []\njobs.append(agent(prompt="x", model=target))',
+        "jobs = []\njobs.append(*args)",
+    )
+    for bad in hostile_scripts:
+        assert action(pre_tool_fixture("run_workflow", {"Script": bad}), "gemini-2.5-flash").kind == "unknown", bad

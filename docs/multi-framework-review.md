@@ -7,6 +7,7 @@ CIA applies to every change. The reviewer checks what the change could disclose,
 | STRIDE | Trust boundaries, framework and policy code, RBAC, ABAC, ACLs, authentication, cryptography, privilege controls, firewalls, guards, hooks, key UX, approvals, YubiKey, IPC, MCP, containers, APIs, routes, middleware, audit, security policy, exemptions and sandboxes |
 | MITRE_ATTACK | All STRIDE and OWASP_CICD surfaces, host execution, subprocesses, environments, containers including Docker and Podman, credentials, secrets, hooks, persistence, GitHub workflows and actions, audit and detection |
 | MITRE_ATLAS and OWASP_LLM | AI and agent harnesses, model routers, prompts, briefs, MCP wrappers and servers, memory, agents and skills |
+| OWASP_AGENTIC | Agentic orchestration, subagents, swarms, hooks, MCP servers and wrappers, tool dispatch, review gates, denial circuit breakers, approval brokers, memory stores, skills and prompt/brief harnesses |
 | OWASP_WEB_API | Web and static sites, templates, HTTP, GraphQL, API routes and views, authentication and sessions |
 | OWASP_CICD | GitHub Actions, GitLab CI, CircleCI, Azure Pipelines, Jenkins, Bitbucket Pipelines, Buildkite, Travis CI, build and container files, dependency manifests and lockfiles, Dependabot, release and deployment scripts |
 
@@ -16,7 +17,10 @@ Use complete repository-relative paths with forward slashes. Empty inputs, trave
 
 ## Gate integration
 
-Stage 1 of #1164 (PR #1170) provides the path classifier, receipt validator and prompt builder in `src/safo/frameworks.py`. Stage 1 does not enforce coverage at runtime. Stage 2 of #1164 tracks wiring these functions into the `safo-review-gate` runtime hook after the module lands on `main`. The gate should compute requirements from the trusted diff and configuration, inject the prompt block into Daybreak, and validate the returned report against those same requirements. A report cannot choose its own requirements.
+Stage 1 of #1164 (PR #1170) provides the path classifier, receipt validator and prompt builder in `src/safo/frameworks.py`. Stage 2 (#1303) wires these functions directly into `safo-review-gate`:
+
+- `safo-review-gate prompt --worktree PATH [--base BRANCH]` computes the required frameworks from the trusted git diff and returns the Daybreak `FRAMEWORKS:` prompt block (including `OWASP_AGENTIC` on agent, hook, MCP, and orchestration diffs).
+- `safo-review-gate record` and `safo-review-gate check` (plus the PreToolUse hook) recompute `required_frameworks(changed_files)` from the trusted worktree diff, validate the Daybreak report via `validate_framework_coverage(report_text, required)`, persist `required_frameworks` in the checksummed receipt, and fail closed on any missing or malformed framework coverage. A report cannot choose its own requirements.
 
 Import the three functions below from the `frameworks` module in the `safo` package.
 
@@ -29,18 +33,18 @@ if not verdict:
     raise ValueError("Framework coverage check failed")
 ```
 
-Stop on classification errors, a missing report, or a failed verdict. The verdict’s `errors` tuple lists the reasons for failure. Check reviewer identity, reviewed revision, and finding disposition separately. The validator checks syntax and presence. The reviewer verifies exclusion reasons and the relevance of each citation.
+Stop on classification errors, a missing report, or a failed verdict. The verdict's `errors` tuple lists the reasons for failure. Check reviewer identity, reviewed revision, and finding disposition separately. The validator checks syntax and presence. The reviewer verifies exclusion reasons and the relevance of each citation.
 
 ## Receipt
 
-For a change to `mcp/server.py`, the first prompt line is `FRAMEWORKS: CIA, STRIDE, MITRE_ATTACK, MITRE_ATLAS, OWASP_LLM`. A corresponding report could contain the following table.
+For a change to `mcp/server.py`, the first prompt line is `FRAMEWORKS: CIA, STRIDE, MITRE_ATTACK, MITRE_ATLAS, OWASP_LLM, OWASP_AGENTIC`. A corresponding report could contain the following table.
 
 ```text
-FRAMEWORKS_COVERED: CIA, STRIDE, MITRE_ATTACK, MITRE_ATLAS, OWASP_LLM
+FRAMEWORKS_COVERED: CIA, STRIDE, MITRE_ATTACK, MITRE_ATLAS, OWASP_LLM, OWASP_AGENTIC
 
-| Severity | CIA | STRIDE | MITRE_ATTACK | MITRE_ATLAS | OWASP_LLM | Finding |
-| --- | --- | --- | --- | --- | --- | --- |
-| High | Integrity | Tampering | T1195.002 | AML.T0010 | LLM03 | A compromised model dependency changes tool instructions |
+| Severity | CIA | STRIDE | MITRE_ATTACK | MITRE_ATLAS | OWASP_LLM | OWASP_AGENTIC | Finding |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| High | Integrity | Tampering | T1195.002 | AML.T0010 | LLM03 | ASI04 | A compromised model dependency changes tool instructions |
 ```
 
 Supply exactly one top-level declaration, even for a clean review. The case-sensitive marker `FRAMEWORKS_COVERED:` must start in column 1. The prompt’s `FRAMEWORKS:` marker cannot establish coverage.
@@ -66,6 +70,24 @@ The validator checks case-sensitive canonical IDs offline. Each `#` represents o
 | MITRE ATT&CK | `T####` or `T####.###` |
 | MITRE ATLAS | `AML.T####` or `AML.T####.###` |
 | OWASP LLM | `LLM01` through `LLM10` |
+| OWASP Agentic | `ASI01` through `ASI10` |
 | OWASP Web | `A01:2021` through `A10:2021` |
 | OWASP API | `API1:2023` through `API10:2023` |
 | OWASP CI/CD | `CICD-SEC-1` through `CICD-SEC-10` |
+
+## OWASP Agentic Top 10 (ASI01-ASI10) and Threat Dragon mapping
+
+Use this mapping when authoring OWASP Threat Dragon v2 models (`docs/threat-model/safo.threat-dragon.json`, `docs/threat-models/*.json`) and tagging Daybreak findings for agentic diffs.
+
+| ID | Risk | Primary STRIDE / Threat Dragon category | Primary CIA impact | Typical SAFO surface |
+| --- | --- | --- | --- | --- |
+| `ASI01` | Agent Goal Hijack | Tampering, Elevation of Privilege | Integrity | Untrusted issues, PRs, comments, and prompts (`briefscan.py`, `instrscan.py`) |
+| `ASI02` | Tool Misuse and Exploitation | Elevation of Privilege, Tampering | Integrity, Availability | PreToolUse hooks, shell guards, MCP wrappers (`hooks.py`, `agyhook.py`, `rmguard.py`, `mcp_confine.py`) |
+| `ASI03` | Identity and Privilege Abuse | Spoofing, Elevation of Privilege | Confidentiality, Integrity | Root-owned approval policy, hardware keys, `approvalbroker`, `SO_PEERCRED` checks |
+| `ASI04` | Agentic Supply Chain Vulnerabilities | Tampering | Integrity | Skills, plugins, MCP servers, GYST pins, dependency locks (`tools_registry.py`) |
+| `ASI05` | Unexpected Code Execution | Elevation of Privilege, Tampering | Integrity, Confidentiality | Runner wrappers, subprocess execution, Podman isolation (`codexrun.py`, `agyrun.py`, `podman.py`) |
+| `ASI06` | Memory and Context Poisoning | Tampering, Information Disclosure | Integrity, Confidentiality | Persistent memory stores, session bindings, context rot (`mem.py`, `contextrot.py`) |
+| `ASI07` | Insecure Inter-Agent Communication | Spoofing, Tampering | Integrity, Confidentiality | Swarm boards, subagent dispatch, coordination screening (`agyhook.py`, `poolguard.py`) |
+| `ASI08` | Cascading Failures | Denial of Service | Availability | Denial circuit breaker, rate budgets, runaway retry loops (`denialbreaker.py`, `ratebudget.py`) |
+| `ASI09` | Human-Agent Trust Exploitation | Spoofing, Repudiation | Integrity, Confidentiality | Review receipts, approval prompts, terminal display (`review_gate.py`, `approvalbroker/canonical.py`) |
+| `ASI10` | Rogue and Unbounded Agency | Elevation of Privilege, Denial of Service | Integrity, Availability | Unbounded background waits, unapproved model switches, guard bypass attempts (`leadwait.py`, `detachguard.py`) |
