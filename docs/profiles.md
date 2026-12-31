@@ -254,11 +254,12 @@ outside code fences. A template cannot hold front matter, a level-1 heading or g
 
 ## Migration
 
-An agent with no profile counts as unmeasured. A file that carries profiles must profile every agent that is not a human,
-with one exception, and the rule holds even in a file with no profile at all: the agents in `profile_migration`. The cohort (`claude-lead`, `claude-sonnet`, `claude-opus`) and the
-deadline (2026-12-31) are fixed in `src/safo/agentsfile.py`, not in the file. The list in `agents.yaml` can shrink to a
-subset of the cohort as agents get a profile their lessons support, and cannot grow or name another agent. After the
-deadline a non-empty list is a load error, so prune the list before 2027-01-01.
+Every nonhuman agent needs a profile. The shipped `agents.yaml` marks `claude-lead`, `claude-sonnet` and
+`claude-opus` as `unmeasured`. Their briefs describe their assignments without claiming measured performance.
+
+Older files could list those three agents in `profile_migration.agents` through 2026-12-31. Starting 2027-01-01,
+a nonempty list prevents the file from loading. Give each listed agent a profile in the base file, then remove
+`profile_migration`. Use an `unmeasured` profile with a brief when evidence is missing.
 
 ## Local files
 

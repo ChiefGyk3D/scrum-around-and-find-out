@@ -11,7 +11,8 @@ import pytest
 
 from evdata import LESSON_HEADINGS, lessons_text, rec, repo
 from localcli import cli
-from profiledata import LESSON, OTHER_LESSON, claim, doc, profile, put
+from profiledata import LESSON, OTHER_LESSON, claim, doc, migrating_doc, profile, put
+from safo import agentsfile
 from safo.errors import ConfigError
 from safo.evidence import VerifiedAgents, lesson_sections, load_verified_agents
 
@@ -180,10 +181,13 @@ def test_evidence_sources_validates_its_keys(tmp_path: Path) -> None:
             verified(repo(tmp_path, d))
 
 
-def test_an_agent_without_a_profile_is_migrating_only_while_it_is_listed(tmp_path: Path) -> None:
+def test_an_agent_without_a_profile_is_migrating_only_while_it_is_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import dataclasses
 
-    v = verified(repo(tmp_path))
+    monkeypatch.setattr(agentsfile, "_today", lambda: agentsfile.MIGRATION_UNTIL)
+    v = verified(repo(tmp_path, migrating_doc()))
     assert v.status_of("claude-lead") == "migrating"
     unlisted = dataclasses.replace(v, agents=dataclasses.replace(v.agents, profile_migration=()))
     assert unlisted.status_of("claude-lead") == "unmeasured"
@@ -221,7 +225,7 @@ def test_status_of_an_agent_follows_its_errors(tmp_path: Path) -> None:
     v = verified(repo(tmp_path, d))
     assert v.status_of("codex") == "unmeasured"
     assert v.status_of("claude-haiku") == "profiled"
-    assert v.status_of("claude-lead") == "migrating"
+    assert v.status_of("claude-lead") == "unmeasured"
     assert v.status_of("maintainer") == "none"
 
 

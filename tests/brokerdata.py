@@ -28,7 +28,7 @@ def prices_data() -> dict[str, Any]:
         "models": {
             "gemini-nano-banana-2.1": {
                 "kind": "image",
-                "valid_through": "2026-12-31",
+                "valid_through": "2099-12-31",
                 "input_per_mtok": "1.50",
                 "text_output_per_mtok": "7.50",
                 "image_output_per_mtok": "30.00",
@@ -44,7 +44,7 @@ def prices_data() -> dict[str, Any]:
             },
             "gemini-3.1-flash-lite-image": {
                 "kind": "image",
-                "valid_through": "2026-12-31",
+                "valid_through": "2099-12-31",
                 "input_per_mtok": "0.25",
                 "text_output_per_mtok": "1.50",
                 "image_output_per_mtok": "30.00",
@@ -59,7 +59,7 @@ def prices_data() -> dict[str, Any]:
             },
             "gemini-3.1-flash-image": {  # Nano Banana 2: worst case about 2.10 USD, under the 2.50 testing cap
                 "kind": "image",
-                "valid_through": "2026-12-31",
+                "valid_through": "2099-12-31",
                 "input_per_mtok": "0.50",
                 "text_output_per_mtok": "3.00",
                 "image_output_per_mtok": "30.00",
@@ -74,7 +74,7 @@ def prices_data() -> dict[str, Any]:
             },
             "gemini-3-pro-image": {  # Nano Banana Pro: 120.00 per million image tokens, 1120 tokens, 0.134 per image
                 "kind": "image",
-                "valid_through": "2026-12-31",
+                "valid_through": "2099-12-31",
                 "input_per_mtok": "2.00",
                 "text_output_per_mtok": "12.00",
                 "image_output_per_mtok": "120.00",
@@ -87,7 +87,7 @@ def prices_data() -> dict[str, Any]:
             },
             "gemini-3.6-flash": {
                 "kind": "text",
-                "valid_through": "2026-12-31",
+                "valid_through": "2099-12-31",
                 "input_per_mtok": "0.30",
                 "text_output_per_mtok": "2.50",
                 "output_token_limit": 65536,
@@ -97,7 +97,7 @@ def prices_data() -> dict[str, Any]:
             },
             "gemini-3.5-pro": {
                 "kind": "text",
-                "valid_through": "2026-12-31",
+                "valid_through": "2099-12-31",
                 "input_per_mtok": "1.25",
                 "text_output_per_mtok": "10.00",
                 "output_token_limit": 65536,
@@ -105,7 +105,7 @@ def prices_data() -> dict[str, Any]:
             },
             FLAT: {
                 "kind": "text",
-                "valid_through": "2026-12-31",
+                "valid_through": "2099-12-31",
                 "input_per_mtok": "1",
                 "text_output_per_mtok": "10",
                 "output_token_limit": FLAT_MAX,

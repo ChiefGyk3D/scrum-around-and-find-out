@@ -49,8 +49,9 @@ def doc() -> dict[str, Any]:
     d = copy.deepcopy(agents_dict())
     for agent in d["agents"].values():
         agent.pop("profile", None)
-    d.pop("profile_migration", None)
-    d["profile_migration"] = {"agents": list(COHORT)}
+    d["profile_migration"] = {"agents": []}
+    for name in COHORT:
+        d["agents"][name]["profile"] = {"status": "unmeasured", "brief": {"inline": "Follow the scoped brief."}}
     agents = d["agents"]
     agents["claude-haiku"]["profile"] = {
         "status": "profiled",
@@ -75,6 +76,15 @@ def doc() -> dict[str, Any]:
     agents["ollama"]["profile"] = {"status": "unmeasured", "brief": {"inline": "Answer in the format asked for."}}
     agents["rag"]["profile"] = {"status": "unmeasured", "brief": {"inline": "Return passages with their sources."}}
     agents["gemini"]["profile"] = {"status": "unmeasured", "brief": {"inline": "Cite each public source by URL."}}
+    return d
+
+
+def migrating_doc() -> dict[str, Any]:
+    """A legacy document for tests that explicitly set a date inside or beyond the migration period."""
+    d = doc()
+    d["profile_migration"]["agents"] = list(COHORT)
+    for name in COHORT:
+        del d["agents"][name]["profile"]
     return d
 
 

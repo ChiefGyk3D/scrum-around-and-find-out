@@ -228,7 +228,7 @@ def test_the_limit_is_two_dollars_exactly_and_a_micro_dollar_over_is_refused() -
     data = prices_data()
     data["models"]["unverified-edge"] = {
         "kind": "text",
-        "valid_through": "2026-12-31",
+        "valid_through": "2099-12-31",
         "input_per_mtok": "1",
         "text_output_per_mtok": "1",
         "output_token_limit": 1_999_936,
