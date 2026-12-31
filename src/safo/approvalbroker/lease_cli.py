@@ -5,7 +5,6 @@ import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 from typing import Any
 
@@ -98,6 +97,11 @@ def dispatch(ctx: LocalContext, args: argparse.Namespace) -> int | None:
         repo = ctx.repo_lookup(cwd) if ctx.repo_lookup else tracking.cwd_repo(ctx.run, ctx.env, cwd)
         if not repo or repo != args.issue.partition("#")[0]:
             raise ConfigError("dispatch requires the issue repository as the current checkout's origin")
+        from safo import heavy
+
+        return heavy.main(
+            ["--require-remote", "--lease-id", ident, "--issue", args.issue, "--", "python", "-m", "pytest", "-q"]
+        )
     elif supplied and (command != "list" or supplied != {"json"}):
         raise ConfigError(f"unexpected options for approve {command}")
 
@@ -134,28 +138,15 @@ def dispatch(ctx: LocalContext, args: argparse.Namespace) -> int | None:
                 cost_usd="0" if args.cost_usd is None else args.cost_usd,
             )
         else:
-            suite = command == "dispatch"
             result = client.authorize_brokered_action(
-                "remote-suite" if suite else args.scope[0],
+                args.scope[0],
                 args.issue,
-                "0" if suite or args.cost_usd is None else args.cost_usd,
+                "0" if args.cost_usd is None else args.cost_usd,
                 lease_id=ident,
             )
         if not isinstance(result, dict):
             raise LeaseError("invalid lease response")
         ctx.say(_summary(result))
-        if command == "dispatch":
-            ctx.out.flush()
-            try:
-                done = ctx.run(
-                    ["safo-suite", "--require-remote", "--", "python", "-m", "pytest", "-q"],
-                    env=ctx.env,
-                    timeout=7500,
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                raise ConfigError("suite launch failed or timed out after lease debit") from None
-            return int(done.returncode)
         return 0
     except LeaseError as exc:
         raise ConfigError(f"lease {command} refused ({exc})") from None

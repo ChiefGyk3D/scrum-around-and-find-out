@@ -20,9 +20,19 @@ Replace `ID` with the 32-character hexadecimal lease ID. The grant accepts repea
 
 ### Suite dispatch
 
-Run `dispatch` from the repository root. The CLI checks the current checkout's GitHub origin against the issue repository, then requests one `remote-suite` debit at zero dollars. Only after authorization does it run `safo-suite --require-remote -- python -m pytest -q` for the current checkout's HEAD. It accepts no custom command, scope, cost, runner options or test arguments. A disabled remote target, local target or older runner without this flag refuses the launch. A refused launch, timeout or failing test still uses the call. Check the broker ledger and runner state before retrying.
+Run `dispatch` from the repository root. It checks the checkout's GitHub origin and passes the lease ID and issue directly to the suite launcher in the same process. It requires a remote target and runs only `python -m pytest -q` for HEAD. It accepts no custom command, scope, cost, runner options or test arguments.
 
-The origin check catches checkout mistakes. The grant does not bind a commit or authenticate checkout contents. Use trusted source and runner configuration. This gate covers only `safo approve dispatch`. Direct suite launches, branch pushes, provider requests and host sessions remain outside this gate.
+To require leases for direct remote launches, set `heavy_work.require_broker_lease: true` in the trusted `~/.config/safo/heavy.yaml`. It defaults to false for existing installations. An alternate runner config cannot disable this requirement. Even with the default off, supplying a lease ID activates enforcement.
+
+```sh
+safo-suite --require-remote --lease-id ID --issue 'acme/demo#12' -- python -m pytest -q
+```
+
+Flags take precedence over `SAFO_LEASE_ID` and `SAFO_LEASE_ISSUE`, then `heavy_work.lease_id` and `heavy_work.lease_issue`. The launcher removes both variables from the runner environment. An optional `heavy_work.broker_socket` selects an absolute socket path with the same ownership and peer checks.
+
+For both entry points, `safo-suite` checks the selected worktree's origin against the issue and requests one zero-dollar `remote-suite` debit before the first runner call, including the automatic plan. Missing credentials or broker refusal return exit 2 without starting the runner. A later plan failure, timeout or test failure still uses the call. Check the ledger before retrying. A remote `--check` runs preflight and uses a call when gated. Local runs, `--plan-only` and read-only `--probe` do not launch a remote suite or debit a lease.
+
+The origin check catches checkout mistakes. The grant does not bind a commit or authenticate checkout contents. Use a trusted home directory, source and runner configuration. This gate does not cover standalone runner commands, branch pushes, provider requests or host sessions.
 
 ### Caller contract and storage
 

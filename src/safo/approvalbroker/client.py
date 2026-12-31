@@ -426,13 +426,13 @@ def _lease_result(raw: bytes, body: bytes, action: str, params: Record) -> Recor
     return result
 
 
-def lease_request(action: str, **params: Any) -> Record | list[Record]:
+def lease_request(action: str, *, socket_path: str | None = None, **params: Any) -> Record | list[Record]:
     """One fresh connection per request. Never retry an ambiguous debit or fall back locally."""
     try:
         request = {"version": 1, "action": action, "params": params, "nonce": secrets.token_hex(16)}
         body = canonical._encode(request).encode()
         canonical.parse_lease_request(body)
-        path = _lease_socket_path()
+        path = _lease_socket_path() if socket_path is None else _verify_socket_path(socket_path, expected_uid=0)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             end = time.monotonic() + DEFAULT_TIMEOUT_SECONDS
             sock.settimeout(DEFAULT_TIMEOUT_SECONDS)
@@ -450,12 +450,28 @@ def lease_request(action: str, **params: Any) -> Record | list[Record]:
         raise LeaseError("privileged lease broker required or invalid lease request") from None
 
 
-def authorize_brokered_action(scope: str, issue: str, estimated_cost_usd: str, *, lease_id: str) -> Record:
+def authorize_brokered_action(
+    scope: str, issue: str, estimated_cost_usd: str, *, lease_id: str, socket_path: str | None = None
+) -> Record:
     """Debit exactly once immediately before dispatch. The receipt is never an input credential."""
-    result = lease_request("lease_authorize", lease_id=lease_id, scope=scope, issue=issue, cost_usd=estimated_cost_usd)
+    options = {} if socket_path is None else {"socket_path": socket_path}
+    result = lease_request(
+        "lease_authorize", lease_id=lease_id, scope=scope, issue=issue, cost_usd=estimated_cost_usd, **options
+    )
     if not isinstance(result, dict):
         raise LeaseError("invalid broker authorization")
     return result
+
+
+@dataclass(frozen=True)
+class ApprovalBrokerClient:
+    """Lease client bound to the default broker or an explicitly selected trusted socket."""
+
+    socket_path: str | None = None
+
+    def authorize_brokered_action(self, scope: str, issue: str, estimated_cost_usd: str, *, lease_id: str) -> Record:
+        options = {} if self.socket_path is None else {"socket_path": self.socket_path}
+        return authorize_brokered_action(scope, issue, estimated_cost_usd, lease_id=lease_id, **options)
 
 
 __all__ = [
@@ -467,6 +483,7 @@ __all__ = [
     "REPO_ADD_CLIENT",
     "REPO_ADD_MODEL",
     "REPO_ADD_ROUTE",
+    "ApprovalBrokerClient",
     "BrokerDecision",
     "authorize_brokered_action",
     "build_request",

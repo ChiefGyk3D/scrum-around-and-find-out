@@ -19,11 +19,15 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from safo import cli
+import test_heavy
+from safo import cli, heavy, tracking
 from safo.approvalbroker import client, leases, server, transport
 from safo.approvalbroker.lease_signer import detect_capabilities
 from safo.approvalbroker.leases import LeaseError, LeaseStore
 from safo.context import LocalContext
+from test_heavy import fake as fake
+from test_heavy import home as home
+from test_heavy import repo as repo
 from test_key_ux import mapped_system_owners as mapped_system_owners
 
 SCOPE = "kimi-api-overflow"
@@ -373,22 +377,60 @@ def test_broker_forbidden_scope(broker: LeaseStore, scope: str) -> None:
     assert broker.list()[0]["calls_used"] == 0
 
 
+def suite_args(ident: str, issue: str) -> list[str]:
+    return ["--require-remote", "--lease-id", ident, "--issue", issue, "--", "python", "-m", "pytest", "-q"]
+
+
 def test_cli_dispatch(tmp_path: Path, broker: LeaseStore, monkeypatch: pytest.MonkeyPatch) -> None:
     ident = grant(broker, scope=["remote-suite"], max_calls=1)
     run = Mock()
-    run.return_value.returncode = 0
+    launch = Mock(return_value=0)
+    monkeypatch.setattr(heavy, "main", launch)
     monkeypatch.setattr(cli, "LocalContext", partial(LocalContext, run=run, repo_lookup=lambda cwd: "acme/demo"))
     approve(tmp_path, "dispatch", "--issue", ISSUE, expected=2)
-    approve(tmp_path, "dispatch", "0" * 32, "--issue", ISSUE, expected=2)
-    approve(tmp_path, "dispatch", ident, "--issue", "acme/demo#13", expected=2)
+    approve(tmp_path, "dispatch", ident, "--issue", "acme/other#12", expected=2)
+    launch.assert_not_called()
+    approve(tmp_path, "dispatch", ident, "--issue", ISSUE)
+    launch.assert_called_once_with(suite_args(ident, ISSUE))
     run.assert_not_called()
     assert broker.list()[0]["calls_used"] == 0
-    approve(tmp_path, "dispatch", ident, "--issue", ISSUE)
-    run.assert_called_once()
-    assert run.call_args.args[0] == ["safo-suite", "--require-remote", "--", "python", "-m", "pytest", "-q"]
+
+
+@pytest.fixture
+def suite_runner(home: Path, repo: Path, fake: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("SAFO_HEAVY_CONFIG", str(test_heavy.write_config(home, test_heavy.CONFIG)))
+    monkeypatch.setattr(tracking, "cwd_repo", lambda *args, **kwargs: "acme/demo")
+    return fake
+
+
+@pytest.mark.parametrize("entry", ["direct", "dispatch"])
+def test_suite_single_debit(tmp_path: Path, broker: LeaseStore, suite_runner: Path, entry: str) -> None:
+    ident = grant(broker, scope=["remote-suite"], max_calls=1)
+    if entry == "dispatch":
+        approve(tmp_path, "dispatch", ident, "--issue", ISSUE)
+    else:
+        assert heavy.main(suite_args(ident, ISSUE)) == 0
+    assert ["--plan" in call["argv"] for call in test_heavy.calls(suite_runner)] == [True, False]
     assert broker.list()[0]["calls_used"] == 1
-    approve(tmp_path, "dispatch", ident, "--issue", ISSUE, expected=2)
-    run.assert_called_once()
+    assert broker.ledger.read_text().count("lease.consume") == 1
+
+
+@pytest.mark.parametrize("reason", ["revoked", "exhausted", "wrong-issue", "unknown"])
+def test_direct_suite_refused(broker: LeaseStore, suite_runner: Path, reason: str) -> None:
+    ident = grant(broker, scope=["remote-suite"], max_calls=1)
+    if reason == "revoked":
+        client.lease_request("lease_revoke", lease_id=ident)
+    elif reason == "exhausted":
+        client.authorize_brokered_action("remote-suite", ISSUE, "0", lease_id=ident)
+    elif reason == "unknown":
+        ident = "0" * 32
+    issue = "acme/demo#13" if reason == "wrong-issue" else ISSUE
+    before = broker.list()
+    assert heavy.main(suite_args(ident, issue)) == 2
+    assert "lease.refuse" in broker.ledger.read_text()
+    assert broker.list() == before
+    assert test_heavy.all_calls(suite_runner) == []
 
 
 def test_cli_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broker: LeaseStore) -> None:
@@ -475,8 +517,6 @@ def test_firmware_matrix(tmp_path: Path, comment: str, generation: str, ctap23: 
 def test_leased_suite_requires_remote(
     disabled: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from safo import heavy
-
     cfg = heavy.HeavyConfig(enabled=False) if disabled else heavy.HeavyConfig(target="local")
     monkeypatch.setattr(heavy, "load_config", lambda path: cfg)
     assert heavy.main(["--require-remote", "--", "python", "-m", "pytest", "-q"]) == 2

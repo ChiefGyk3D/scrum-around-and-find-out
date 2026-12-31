@@ -9,6 +9,12 @@ heavy_work:
   # false: no offload at all. `safo-suite` then runs the command here (niced, one at a time) and never calls ra-remote.
   enabled: true
 
+  # Require one broker debit before each remote suite (see docs/approval-broker.md).
+  require_broker_lease: false
+  # broker_socket: /run/safo-approval-broker.sock
+  # lease_id: "REPLACE"
+  # lease_issue: "acme/demo#12"
+
   # runner-ra-remote  the CI runner, reached with the ra-remote tool (implemented)
   # local             this machine (implemented; the target the --local fallback uses)
   # Any other name is refused with a clear error until an adapter is registered for it (a cluster pool: see the docs).
