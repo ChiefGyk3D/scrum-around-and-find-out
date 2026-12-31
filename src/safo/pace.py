@@ -458,7 +458,16 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
         default=None,
         help="Kimi strict-0600 usage JSON cache (used only with --allow-kimi and --data-class public)",
     )
-    parser.add_argument("--balance", action="store_true", help="select the best pool across configured providers")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--report", action="store_true", help="summarize local router outcomes by tier and model")
+    actions.add_argument("--advise-lead", action="store_true", help="show advisory lead routing guidance")
+    parser.add_argument("--session-id", default="", help="session for --advise-lead")
+    actions.add_argument("--balance", action="store_true", help="select the best pool across configured providers")
+    parser.add_argument("--file-count", type=int, default=0)
+    parser.add_argument("--diff-lines", type=int, default=0)
+    parser.add_argument("--target-path", action="append", default=[])
+    parser.add_argument("--label", action="append", default=[])
+    parser.add_argument("--effort", choices=("XS", "S", "M", "L", "XL"), default="", help="scope for --balance")
     parser.add_argument("--task-class", default=None, help="task class for --balance")
     parser.add_argument("--author-family", default=None, help="author model family for cross-family review checks")
     parser.add_argument(
@@ -486,10 +495,45 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
     try:
         args = parser.parse_args(argv)
         json_output = args.json
+        if min(args.file_count, args.diff_lines) < 0:
+            parser.error("scope counts must be nonnegative")
+        if args.sync_agy and (args.report or args.advise_lead):
+            parser.error("--sync-agy can only be combined with --balance")
+        if args.report:
+            from safo import router_telemetry
+
+            try:
+                groups = router_telemetry.report()
+            except (ValueError, OSError):
+                output.write(sys.stdout, '{"error":"telemetry-unavailable"}' if args.json else "telemetry unavailable")
+                return 1
+            if args.json:
+                output.write(sys.stdout, json.dumps({"groups": groups}))
+            elif not groups:
+                output.write(sys.stdout, "No routing observations.")
+            else:
+                for group in groups:
+                    output.write(
+                        sys.stdout,
+                        " ".join(f"{key}={value if value is not None else '-'}" for key, value in group.items()),
+                    )
+            return 0
+        if args.advise_lead:
+            from safo import lead_advice
+
+            advice = lead_advice.advise_lead(args.session_id, args.task_class or "")
+            if advice:
+                output.write(sys.stdout, json.dumps({"advice": advice}) if args.json else advice)
+            return 0
         if args.sync_agy:
             from safo import agy_quota
 
-            return agy_quota.run_sync_cli(args, now=now)
+            if args.balance and not args.task_class:
+                parser.error("--balance requires --task-class")
+            status = agy_quota.run_sync_cli(args, now=now)
+            if status or not args.balance:
+                return status
+            args.agy_cache = args.agy_cache or agy_quota.default_cache_path()
         if args.balance:
             from safo import multipool
 

@@ -309,7 +309,7 @@ def test_swarm_model_switch_reaches_the_inner_guard_not_the_read_only_shortcut(t
         "seen = json.loads(sys.stdin.read())\n"
         'emit(json.dumps({"systemMessage": seen["tool_name"] + "/" + seen["tool_input"]["model"]}))',
     )
-    payload = pre_tool_payload("swarm", {"action": "model", "model": "gemini-2.5-flash"})
+    payload = pre_tool_payload("swarm", {"action": "model", "name": "worker", "model": "gemini-2.5-flash"})
     out = parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(payload)))
     assert out["reason"] == "SwarmModel/gemini-2.5-flash"
     bad = pre_tool_payload("swarm", {"action": "model", "name": "", "model": "gemini-2.5-flash"})
@@ -332,7 +332,7 @@ def test_swarm_model_switch_enforces_agents_yaml_only(tmp_path: Path, _private_h
     config.parent.parent.mkdir(mode=0o700)
     config.parent.mkdir(mode=0o700)
     config.touch(mode=0o600)
-    payload = json.dumps(pre_tool_payload("swarm", {"action": "model", "model": "gemini-2.5-pro"}))
+    payload = json.dumps(pre_tool_payload("swarm", {"action": "model", "name": "worker", "model": "gemini-2.5-pro"}))
     data = agents_dict()
     for required in (False, True):
         data["agents"]["claude-opus"].update(model="gemini-2.5-pro", approval_required=required)
@@ -1596,10 +1596,10 @@ def test_native_orchestration_tool_translation() -> None:
         ("swarm", {"action": "title", "title": "t"}),
     ):
         assert agyhook.translate_payload("pre-tool", pre_tool_payload(name, args), {}) is None, args
-    # A model switch is never the read-only shortcut: it reaches the guards, with or without a name.
+    # A model switch is never the read-only shortcut: it reaches the guards, with a named worker.
     for switch in (
         {"action": "model", "name": "w", "model": "gemini-2.5-pro"},
-        {"action": "model", "model": "gemini-2.5-flash"},
+        {"action": "model", "name": "worker", "model": "gemini-2.5-flash"},
     ):
         event = agyhook.translate_payload("pre-tool", pre_tool_payload("swarm", switch), {})
         assert event is not None and event["tool_name"] == "SwarmModel", switch
@@ -2575,3 +2575,133 @@ def test_real_session_start_probe_binds_repo_before_invoke_subagent(
 def test_session_start_does_not_infer_startup_for_invalid_or_child_identity(overrides: dict[str, str]) -> None:
     translated = agyhook.translate_payload("session-start", {**session_start_payload(), **overrides}, {})
     assert translated is not None and "source" not in translated
+
+
+@pytest.mark.parametrize("name", ["coordinator", " SELF ", "lead", None])
+def test_coordinator_switch_needs_owner_marker(name: str | None) -> None:
+    args = {"action": "model", "model": "gemini-4-neon-medium"}
+    if name is not None:
+        args["name"] = name
+    payload = pre_tool_payload("swarm", args)
+    with pytest.raises(agyhook.PayloadError, match="owner approval"):
+        agyhook.translate_payload("pre-tool", payload, {})
+    wrong = {"SAFO_OWNER_COORDINATOR_MODEL": f"{CHILD_ID}:gemini-4-neon-medium"}
+    with pytest.raises(agyhook.PayloadError, match="owner approval"):
+        agyhook.translate_payload("pre-tool", payload, wrong, pool_guard=True)
+    env = {"SAFO_OWNER_COORDINATOR_MODEL": f"{ROOT_ID}:gemini-4-neon-medium"}
+    event = agyhook.translate_payload("pre-tool", payload, env)
+    assert event and event["tool_name"] == "SwarmModel"
+
+
+def test_native_router_admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from safo import multipool, router, router_activity, router_guard, router_telemetry
+
+    monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
+    settings = router.settings(tmp_path)
+    monkeypatch.setattr(router, "settings", lambda: settings)
+    monkeypatch.setattr(router_telemetry, "record", lambda **kwargs: None)
+    sonnet = "claude-sonnet-5-5-medium"
+    invoke = pre_tool_payload("invoke_subagent", {"Model": sonnet, "Prompt": "Review PR #1", "TypeName": "reviewer"})
+    switch = pre_tool_payload("swarm", {"action": "model", "name": "worker", "model": sonnet})
+    add = pre_tool_payload("swarm", {"action": "add", "name": "worker", "model": sonnet, "brief": "Review"})
+
+    def usage(pct: float) -> dict[str, multipool.PoolReading]:
+        return {
+            "agy-sonnet-3p": multipool.PoolReading(
+                "agy-sonnet-3p",
+                "antigravity",
+                "anthropic",
+                "normal",
+                "test",
+                weekly=multipool.WindowUsage(pct, None, 604800, time.time()),
+                weekly_pace=0.5,
+                available=True,
+            )
+        }
+
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: usage(40))
+    for payload in (invoke, switch, add):
+        assert "weekly limit" in router_guard.admit(payload, {})
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: usage(25))
+    assert not router_guard.admit(invoke, {})
+    assert "concurrency" in router_guard.admit(add, {})
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: usage(24))
+    assert not router_guard.admit(add, {})
+    assert "concurrency" in router_guard.admit(switch, {})
+    assert router_activity.active_3p() == 2
+    router_activity.reserve(ROOT_ID, -1, lambda _: "")
+    assert router_activity.active_3p() == 1
+    invoke["toolCall"]["args"]["Prompt"] = "Review PR #1 and PR #2"
+    assert "fresh" in router_guard.admit(invoke, {})
+    add["toolCall"]["args"]["n"] = 2
+    assert "concurrency" in router_guard.admit(add, {})
+
+
+def test_router_proof_checked_after_guard_allow(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from safo import router, router_telemetry
+
+    settings = router.settings(tmp_path)
+    monkeypatch.setattr(router, "settings", lambda: settings)
+    monkeypatch.setattr(router_telemetry, "record", lambda **kwargs: None)
+    monkeypatch.setattr(agyhook, "_validate_guard_argv", lambda event, args, env: args)
+    monkeypatch.setattr(agyhook, "run_guard", lambda *a, **kw: agyhook.GuardResult(0, b"", b""))
+    payload = pre_tool_payload("invoke_subagent", {"Model": "gemini-4-neon-high", "Prompt": "owner-override"})
+    for env, decision in [({}, "deny"), ({"SAFO_ESCALATION_PROOF": "owner-override"}, "allow")]:
+        out = io.StringIO()
+        agyhook.main(
+            ["--event", "pre-tool", "--silent-allow", "--", "safo-guard"],
+            stdin=io.StringIO(json.dumps(payload)),
+            stdout=out,
+            env=env,
+        )
+        assert json.loads(out.getvalue())["decision"] == decision, out.getvalue()
+
+
+def test_lead_hint_is_advisory_and_deduplicated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from safo import lead_advice, multipool, router
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.delenv("SAFO_MODEL", raising=False)
+    settings = router.settings(tmp_path)
+    monkeypatch.setattr(router, "settings", lambda: settings)
+    reading = multipool.PoolReading(
+        "agy-gemini", "antigravity", "google", "normal", "", weekly_pace=0.7, available=True
+    )
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-gemini": reading})
+    assert not lead_advice.advise_lead(ROOT_ID)
+    monkeypatch.setenv("SAFO_MODEL", "gemini-4-hydrogen-medium")
+    assert "/model gemini-4-neon-medium" in lead_advice.advise_lead(ROOT_ID)
+    assert not lead_advice.advise_lead(ROOT_ID)
+    assert "/model gemini-pro-orchestrator-neon" in lead_advice.advise_lead(ROOT_ID, "architecture")
+    monkeypatch.setenv("SAFO_MODEL", "gemini-4-neon-high")
+    assert "/model gemini-4-neon-medium" in lead_advice.advise_lead(ROOT_ID, "mechanical")
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {})
+    assert not lead_advice.advise_lead(CHILD_ID)
+
+
+def test_router_models_reach_dispatch() -> None:
+    from safo import hooks, router
+
+    for task in ("docs", "small", "implementer", "architecture"):
+        assert hooks.antigravity_switch_model(router.route_task(task).model)
+    assert not hooks.antigravity_switch_model("gemini-helium-xhigh")
+
+
+def test_router_counts_launcher_activity(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from safo import router_activity
+
+    monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
+    monkeypatch.setattr(time, "time", lambda: 1700000000.0)
+    monkeypatch.setattr("safo.trust.read_trusted_regular_file", lambda path, *args, **kwargs: path.read_bytes())
+    path = tmp_path / "agy-runs.jsonl"
+    started = {"run": "a", "status": "started", "ts": "2023-11-14T22:13:20Z", "provider": "anthropic"}
+    other = dict(started, run="b", provider="google")
+    expired = dict(started, run="c", ts="2023-11-10T22:13:20Z")
+    rows = "".join(json.dumps(row) + "\n" for row in (started, other, expired))
+    path.write_text(rows)
+    path.chmod(0o600)
+    assert router_activity.active_3p() == 1
+    path.write_text(rows + json.dumps(dict(started, status="finished")) + "\n")
+    assert router_activity.active_3p() == 0
+    path.write_text("truncated")
+    assert router_activity.active_3p() == -1

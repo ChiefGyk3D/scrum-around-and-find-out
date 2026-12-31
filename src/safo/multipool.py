@@ -41,7 +41,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
-from safo import bounded, highwater, output, pace, poolguard, trust
+from safo import bounded, highwater, output, pace, poolguard, router, router_activity, trust
 from safo.cyber_tier import may_use_cyber_tier
 from safo.errors import ConfigError
 
@@ -108,7 +108,6 @@ POOL_FAMILIES: Mapping[str, str] = {name: spec.family for name, spec in POOL_SPE
 VALID_FAMILIES: frozenset[str] = frozenset(POOL_FAMILIES.values())
 VALID_DATA_CLASSES: frozenset[str] = frozenset({"public", "private", "internal", "sensitive"})
 NETWORK_CLASSES: frozenset[str] = frozenset({"implementer-network", "live-host", "web-read"})
-_NON_OPENAI_REVIEW_POOLS: tuple[str, ...] = ("agy-gemini", "agy-sonnet-3p")
 _GENERAL_POOL_ORDER: tuple[str, ...] = (
     *poolguard.WORKER_POOLS,
     "kimi",
@@ -1307,6 +1306,7 @@ def _pick_best_pool(
     skipped: dict[str, str],
     *,
     five_hour_hot_pct: float,
+    prefer_overflow: bool = False,
 ) -> tuple[str | None, tuple[str, ...]]:
     """Apply 3-tier 5h-headroom filtering (confirmed cool > unknown > hot), then pick lowest weekly pace ratio."""
     usable: list[tuple[str, PoolReading]] = []
@@ -1344,6 +1344,17 @@ def _pick_best_pool(
         active = tier2
 
     active.sort(key=lambda item: _rank_key(item[0], item[1], candidate_pools, five_hour_hot_pct=five_hour_hot_pct))
+    gemini = readings.get("agy-gemini")
+    if prefer_overflow and (
+        gemini is None
+        or not gemini.available
+        or gemini.mode in ("unknown", "lean", "hard", "lockdown")
+        or _is_5h_hot(gemini, 80.0)
+        or (gemini.weekly is not None and gemini.weekly.used_percent >= 80)
+    ):
+        # Reorder only within the best available 5h tier, after eligibility and freshness checks.
+        priorities = {"codex-general": 0, "kimi": 1, "agy-sonnet-3p": 2}
+        active.sort(key=lambda item: priorities.get(item[0], 3))
     ranked_names = tuple(pool for pool, _ in active)
     return ranked_names[0], ranked_names
 
@@ -1401,6 +1412,8 @@ def _select_pool(
     local_available: bool | None = None,
     five_hour_hot_pct: float = FIVE_HOUR_HOT_PCT,
     readiness: Mapping[str, poolguard.Readiness] | None = None,
+    router_config: Mapping[str, Any] | None = None,
+    active_3p: int = 0,
 ) -> BalanceDecision:
     """Select the best eligible pool for `task_class` honoring security, network, privacy, and 5h/weekly balance."""
     if type(task_class) is not str or task_class not in VALID_CLASSES:
@@ -1451,13 +1464,25 @@ def _select_pool(
         )
 
     def ready(pool: str) -> bool:
-        if readiness is None or pool not in poolguard.WORKER_POOLS:
-            return True
-        worker = readiness.get(pool, poolguard.UNKNOWN)
-        if worker.state == "ready":
-            return True
-        skipped[pool] = worker.reason
-        return False
+        if readiness is not None and pool in poolguard.WORKER_POOLS:
+            worker = readiness.get(pool, poolguard.UNKNOWN)
+            if worker.state != "ready":
+                skipped[pool] = worker.reason
+                return False
+        if (
+            pool == "agy-sonnet-3p"
+            and pool in readings
+            and readings[pool].available
+            and not _is_lockdown(readings[pool])
+        ):
+            if not _is_fresh_reading(readings[pool]):
+                skipped[pool] = "stale"
+                return False
+            denial = router.third_party_denial(readings[pool], active_3p, router_config or {})
+            if denial:
+                skipped[pool] = denial
+                return False
+        return True
 
     # Cyber tier: pinned to codex-cyber unless author_family == "openai" (cross-family adversarial independence).
     if is_cyber:
@@ -1505,32 +1530,14 @@ def _select_pool(
         skipped["codex-general"] = "same-author-family"
         skipped["llm-local"] = "not-eligible-for-security-review"
         skipped["kimi"] = "not-eligible-for-security-review"
-        independent_pools = tuple(
-            p for p in _NON_OPENAI_REVIEW_POOLS if POOL_SPECS[p].family != norm_author and ready(p)
-        )
-        chosen, ranked = _pick_best_pool(
-            independent_pools,
-            readings,
-            skipped,
-            five_hour_hot_pct=float(five_hour_hot_pct),
-        )
-        if chosen is None:
-            return BalanceDecision(
-                pool=None,
-                family=None,
-                task_class=task_class,
-                reason="no-independent-reviewer",
-                mode="unknown",
-                candidates=(),
-                skipped=tuple(sorted(skipped.items())),
-            )
+        skipped["agy-gemini"] = "cyber-tier-required"
+        skipped["agy-sonnet-3p"] = "cyber-tier-required"
         return BalanceDecision(
-            pool=chosen,
-            family=POOL_FAMILIES[chosen],
+            pool=None,
+            family=None,
             task_class=task_class,
-            reason="cross-family-security-review",
-            mode=readings[chosen].mode,
-            candidates=ranked,
+            reason="no-independent-cyber-reviewer",
+            mode="unknown",
             skipped=tuple(sorted(skipped.items())),
         )
 
@@ -1635,6 +1642,7 @@ def _select_pool(
             non_hard_cool,
             readings,
             skipped,
+            prefer_overflow=True,
             five_hour_hot_pct=float(five_hour_hot_pct),
         )
         if chosen_cloud is not None:
@@ -1662,6 +1670,7 @@ def _select_pool(
         eligible,
         readings,
         skipped,
+        prefer_overflow=not is_review,
         five_hour_hot_pct=float(five_hour_hot_pct),
     )
     if chosen is None:
@@ -1672,6 +1681,7 @@ def _select_pool(
             allow_subq is True
             and task_class == "mechanical"
             and data_class == "public"
+            and ("agy-sonnet-3p" in eligible or skipped.get("agy-sonnet-3p") == "disabled")
             and _ordinary_pools_exhausted(
                 eligible,
                 readings,
@@ -1787,13 +1797,29 @@ def run_client_cli(args: argparse.Namespace, *, now: float | None = None) -> int
     raise ValueError(f"unsupported client: {args.client!r}")
 
 
+def score_cli(args: argparse.Namespace, config: Mapping[str, Any]) -> router.Route:
+    from safo.envelope import positive_int
+
+    return router.route_task(
+        args.task_class,
+        round_number=positive_int(os.environ.get("SAFO_ATTEMPT")) or 1,
+        escalation_proof=os.environ.get("SAFO_ESCALATION_PROOF", ""),
+        effort=getattr(args, "effort", ""),
+        labels=getattr(args, "label", ()),
+        file_count=getattr(args, "file_count", 0),
+        diff_lines=getattr(args, "diff_lines", 0),
+        target_paths=getattr(args, "target_path", ()),
+        config=config,
+    )
+
+
 def run_balance_cli(args: argparse.Namespace, *, now: float | None = None) -> int:
     if not args.task_class:
         raise ValueError("--balance requires --task-class")
     clock = time.time() if now is None else now
-    if getattr(args, "client", None) == "antigravity":
-        from safo import agy_quota
+    from safo import agy_quota
 
+    if getattr(args, "client", None) == "antigravity" or args.task_class in agy_quota.ERGONOMIC_TASK_CLASSES:
         return agy_quota.run_antigravity_balance_cli(args, now=clock)
     readings = collect_pool_readings(
         claude_cache=args.cache,
@@ -1806,12 +1832,15 @@ def run_balance_cli(args: argparse.Namespace, *, now: float | None = None) -> in
         now=clock,
     )
     readiness = None
-    pinned = may_use_cyber_tier(args.task_class) and _parse_valid_family(args.author_family) != "openai"
+    pinned = may_use_cyber_tier(args.task_class)
     if not pinned and args.task_class not in ("merge-ci-wait", "text-local"):
         readiness = poolguard.pool_readiness(poolguard.account_home(), clock)
+    config = router.settings()
     decision = select_pool(
         args.task_class,
         readings,
+        router_config=config,
+        active_3p=router_activity.active_3p(),
         readiness=readiness,
         author_family=args.author_family,
         data_class=args.data_class,
@@ -1819,8 +1848,23 @@ def run_balance_cli(args: argparse.Namespace, *, now: float | None = None) -> in
         allow_subq=getattr(args, "allow_subq", False),
         local_available=bool(args.local_available),
     )
-    if args.json:
-        output.write(sys.stdout, _safe_json_dumps(decision.to_dict()))
-    else:
-        output.write(sys.stdout, format_balance_line(decision))
+    payload = decision.to_dict()
+    line = format_balance_line(decision)
+    if decision.pool and decision.pool != "llm-local":
+        from safo import codexrun
+
+        route = score_cli(args, config)
+        model = None
+        if decision.pool == "codex-general":
+            model = codexrun.GENERAL_MODEL
+        elif decision.pool == "kimi":
+            payload["lease_required"] = True
+            line += " lease_required=true"
+        elif decision.pool == "codex-cyber" or (decision.pool == "agy-gemini" and route.pool == "gemini"):
+            model = route.model
+        elif decision.pool == "agy-sonnet-3p" and route.pool == "gemini":
+            model = router.sonnet_model(route.tier)
+        payload.update(tier=route.tier, model=model, effort=route.effort, escalated=route.escalated)
+        line += f" tier={route.tier} model={model or '-'}"
+    output.write(sys.stdout, _safe_json_dumps(payload) if args.json else line)
     return 0

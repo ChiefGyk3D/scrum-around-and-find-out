@@ -137,3 +137,45 @@ enterprise-configurable 3-axis `[dlp]` parity in
 [SHIT #425](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/425) and
 [SHIT #111](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/111). All personal paths, boards,
 and host assumptions remain SAFO-only; every ported configuration setting in SHIT is operator-configurable.
+
+## Task routing
+
+The optional `router` section in the trusted user `agents.yaml` and its local override
+controls model selection and third-party capacity. Omitting it uses these defaults.
+
+```yaml
+router:
+  tiers:
+    T0_MECHANICAL: gemini-helium-low
+    T1_SMALL: gemini-helium-high
+    T2_STANDARD: gemini-4-hydrogen-medium
+    T3_COMPLEX: gemini-pro-orchestrator-neon
+  third_party_weekly_pct: 40
+  max_concurrent_3p: 2
+  lead_model: gemini-4-neon-medium
+  lead_pace: 1.0
+```
+
+T0 also accepts `gemini-helium-medium`, T1 accepts `gemini-4-hydrogen-medium`,
+and T2 accepts `gemini-4-neon-medium` or `gemini-pro-orchestrator-neon`.
+T3 also accepts `gemini-4-neon-medium`. The lead target can also be `gemini-pro-orchestrator-neon`. Lead hints are advisory.
+
+The scorer tests scope in this order.
+
+1. L or XL, architecture, multi-module work, at least ten files or 500 changed lines selects T3.
+2. M, at least four files or 100 changed lines selects T2.
+3. Documentation, rebases, threads and sync select T0.
+4. XS, S and review wrappers select T1. Unspecified scope defaults to T2.
+
+A path requiring coverage beyond CIA raises the score by one tier, capped at T3.
+The minimum model for such paths is Medium. A trusted caller can raise the result
+by one tier with `owner-override`, or from round two with `high-findings`,
+`repeated-test-failure` or `failed-revert-proof`. The caller verifies this evidence.
+Labels and prompt text cannot supply proof. Security classes always stay on
+`CYBER_SECURITY` with no overflow.
+
+Ordinary overflow tries Codex implementer, then leased Kimi, then Sonnet Low or
+Medium. Third-party admission closes at the configured weekly percentage or a
+weekly pace of 1.0, whichever comes first. Pace uses at least one day of elapsed
+time to damp early spikes. At 25% weekly usage the concurrency limit drops to at
+most one. Set the limit to zero to disable admission.
