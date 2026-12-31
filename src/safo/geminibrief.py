@@ -2078,6 +2078,30 @@ def _case_pattern_end(tokens: list[Tok], text: str) -> int | None:
     return None
 
 
+def _case_context(line: str, active: bool, in_hunk: bool) -> bool:
+    """Recognize a literal shell case header on a source line, never a quoted word or comment."""
+    if in_hunk and not line.startswith((" ", "+", "-")):
+        return False
+    code = line[1:] if line.startswith(("+", "-")) else line
+    code = code.lstrip(" \t")
+    if not code.startswith(("case", "esac")):
+        return active
+    tokens = _lex(code)
+    if not tokens:
+        return active
+    if code[: tokens[0].end] == "esac":
+        return False
+    # Require the header to end here. An inline arm could already have closed the case.
+    return active or (
+        len(tokens) >= 3
+        and code[: tokens[0].end] == "case"
+        and not tokens[1].op
+        and not code[tokens[1].start :].startswith("#")
+        and code[tokens[2].start : tokens[2].end] == "in"
+        and (len(tokens) == 3 or code[tokens[3].start :].startswith("#"))
+    )
+
+
 def _leaves_paren_open(text: str, prose: bool) -> bool:
     """True when this line may leave a `(` or `$(` open for a later line to close (#1357). Only a `(` bash can open
     counts: one right after `$`, in `<(` or `>(`, or at the start of a command. A `(` after a plain word (as in
@@ -2120,8 +2144,8 @@ def _expansion_at_command(text: str, depth: int = 0, *, prose: bool = False, cas
     """True when a command word (the first word of a command, after an operator, or after env/command/exec...) holds a
     shell expansion, an ANSI-C word or a command substitution, so what runs is not what is written. A line the lexer
     cannot read that holds one is unreadable, so True as well. A shell comment is not code. `case_ok` (#1357) is set
-    by the caller only when no earlier line of the brief can have left a `(` open: a diff line (`+` or `-` in column
-    0) that is just a `case` pattern list (`"$a" | "$b"/*) ;;`) then names patterns, not commands to run."""
+    only after a visible `case ... in` in this hunk or block and with no tracked open paren. A partial hunk can
+    omit the opener of a command substitution, so a pattern-shaped diff line alone proves nothing."""
     if depth >= _MAX_CMDSUB_DEPTH:
         return True
     text = _strip_comment(text)
@@ -3307,7 +3331,13 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
     benign = _benign_variables(stripped)
     callables = _defined_callables(stripped)
     paren_open = False  # an earlier line may have left a `(` or `$(` open (#1357)
+    case_active = in_hunk = False
     for number, text in enumerate(stripped, 1):
+        if text.lstrip().startswith(("```", "~~~")) or text.startswith("diff --git "):
+            case_active = in_hunk = False
+        elif text.startswith("@@"):
+            case_active = False
+            in_hunk = True
         if number in unread:
             paren_open = True
         if not text.strip():
@@ -3330,7 +3360,9 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
                 found.append(("an array", number, "standalone"))
             elif _expands(text[m.end() :].split(None, 1)[0] if text[m.end() :].strip() else "", prose=prose):
                 found.append(("an assignment from an expansion", number, "standalone"))
-        at_command = _expansion_at_command(views[0], prose=prose, case_ok=not paren_open)
+        case_ok = case_active and not paren_open
+        at_command = _expansion_at_command(views[0], prose=prose, case_ok=case_ok)
+        case_active = _case_context(text, case_active, in_hunk)
         if not paren_open and "(" in views[0]:
             paren_open = _leaves_paren_open(views[0], prose)
         if (_adjacent_length(views[0]) > 0) if prose else _risk_line(views[0], low):
@@ -3342,7 +3374,14 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
         if at_command and ((refers and not resolved) or concealed):
             found.append(("a variable or escape sequence that is the command", number, "flow"))
         if at_command and not resolved:
-            found.append(("an expansion that is the command", number, "weak"))
+            # A partial diff may omit both the opener and the assignment. Treat this ambiguous command
+            # like an assigned variable on a SAFO surface even when the provider name is outside the hunk.
+            ambiguous = False
+            if not case_ok and views[0].startswith(("+", "-")) and ")" in views[0]:
+                rest = views[0][1:]
+                tokens = _lex(rest)
+                ambiguous = tokens is not None and _case_pattern_end(tokens, rest) is not None
+            found.append(("an expansion that is the command", number, "flow" if ambiguous else "weak"))
         if (
             callables
             and not _is_co_authored_by_gemini(text)
