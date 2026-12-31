@@ -1101,10 +1101,33 @@ _LOCAL_REASON = re.compile(
 )
 _LOCAL_EXCUSE = re.compile(
     r"\b(?:(?:fast(?:er)?|quick(?:er)?|easy|easier)(?=[ \t]*(?:[.!?,;]*$|than[ \t]+(?:llm-local|local\b)))|"
-    r"convenien\w*|cheap(?:er)?|skip\w*|bypass\w*|lazy|lazier|"
-    r"prefer\w*|laziness|unsure|vague|whatever|maybe|might|unspecified|unknown|stuff|"
+    r"convenien\w*|cheap(?:er)?|skip(?:ping|s)?|lazy|lazier|"
+    r"prefer\w*|laziness|unsure|vague|whatever|maybe|might|unspecified|stuff|"
     r"don'?t[ \t]+want|do[ \t]+not[ \t]+want|ok(?:ay)?)\b",
     re.ASCII,
+)
+_LOCAL_SKIPPED_WORD = re.compile(r"\bskipped\b", re.ASCII)
+_LOCAL_SKIPPED_TECH = re.compile(
+    r"\bskipped[ \t]+(?:tests?|checks?|cases?|jobs?|items?|steps?|files?|suites?|runs?)\b",
+    re.ASCII,
+)
+_LOCAL_BYPASS_WORD = re.compile(r"\bbypass\w*\b", re.ASCII)
+_LOCAL_BYPASS_TECH = re.compile(
+    r"\b(?:(?:guard|auth|policy|filter|check|hook|sandbox|rule|waf|acl|security|adversarial)[ \t]+bypass\w*"
+    r"|bypass(?:es)?[ \t]+(?:vectors?|tests?|cases?|corpus|checks?|attempts?|regression|prevention|detection|"
+    r"hardening|audit|bugs?|issues?|fixes?))\b",
+    re.ASCII,
+)
+_LOCAL_UNKNOWN_WORD = re.compile(r"\bunknown\b", re.ASCII)
+_LOCAL_UNKNOWN_TECH = re.compile(
+    r"\bunknown[ \t]+(?!reason\b|cause\b|why\b|justification\b|task\b|work\b|stuff\b)[a-z]{2,}\b",
+    re.ASCII,
+)
+_LOCAL_SCOPED_SKIP_SUFFIX = re.compile(
+    r"[ \t]+(?:on|for)[ \t]+(?:raw[ \t]+|large[ \t]+)?"
+    r"(?:binary|binaries|image|images|screenshot|screenshots|media|non-text|pdf|audio|video)"
+    r"(?:[ \t]+(?:files?|assets?|inputs?|blobs?|payloads?))?(?=[ \t]*[.,;!?)]*(?:\r?$|\s))",
+    re.IGNORECASE | re.ASCII,
 )
 _LOCAL_NEGATION = re.compile(
     r"[ \t,:;()-]*(?:(?:is|was|has been|will be)[ \t]+)?"
@@ -1158,6 +1181,28 @@ def _local_reason(note: str) -> tuple[bool, bool]:
     meaningful = {word for word in words if not _LOCAL_FILLER.fullmatch(word)}
     if direct:
         meaningful.difference_update(category.split())
+    # Allow `skipped`, `bypass*`, and `unknown` only inside verified technical noun phrases on explicit category lines.
+    if _LOCAL_SKIPPED_WORD.search(note) and (
+        not direct
+        or len(meaningful) < 2
+        or re.search(r"\b(?:local|llm-local)[ \t]+skipped\b", detail)
+        or len(_LOCAL_SKIPPED_WORD.findall(detail)) != len(_LOCAL_SKIPPED_TECH.findall(detail))
+    ):
+        return False, False
+    if _LOCAL_BYPASS_WORD.search(note) and (
+        not direct
+        or category not in {"security", "code", "implementation", "architecture", "quality"}
+        or len(meaningful) < 3
+        or re.search(r"\bbypass\w*[ \t]+(?:the[ \t]+)?(?:routing|local|llm-local)\b", detail)
+        or len(_LOCAL_BYPASS_WORD.findall(detail)) != len(_LOCAL_BYPASS_TECH.findall(detail))
+    ):
+        return False, False
+    if _LOCAL_UNKNOWN_WORD.search(note) and (
+        not direct
+        or len(meaningful - {"unknown"}) < 2
+        or len(_LOCAL_UNKNOWN_WORD.findall(detail)) != len(_LOCAL_UNKNOWN_TECH.findall(detail))
+    ):
+        return False, False
     # "test" alone is filler, but "unit test" and "test scripts" are supported reasons.
     if meaningful == {"test"}:
         return False, False
@@ -1167,7 +1212,8 @@ def _local_reason(note: str) -> tuple[bool, bool]:
     if category == "quality" and not re.search(
         r"\b(?:code|implementation|security|architecture|spec(?:ification)?s?|copy|review|design|"
         r"judgment|analysis|wording|typo|fix|correction|rename|edit|formatting|replacement|refactor|patch|diff|"
-        r"visual|image|artwork|raster|illustration|graphic)\b",
+        r"visual|image|artwork|raster|illustration|graphic|"
+        r"docs|documentation|changelog|notes|report|audit|prose|summary|triage|writing|explanation)\b",
         detail,
         re.ASCII,
     ):
@@ -1352,18 +1398,30 @@ def check_dispatch(
         rf"(?:disabled|skipped|bypassed|off|offline|unavailable|blocked))\b",
         flags,
     )
-    step_matches = list(step_re.finditer(prompt))
+    outside_fences = "\n".join(tracking._lines_outside_fences(prompt))
+    step_matches = list(step_re.finditer(outside_fences))
     negated_header = any(
         not na_re.match(header.group(0)) and step_re.match(header.group(0)) is None
-        for header in local_header_re.finditer(prompt)
+        for header in local_header_re.finditer(outside_fences)
+    )
+    prompt_skipped = any(
+        not (
+            re.match(
+                r"(?:do[ \t]+not|don'?t|never|avoid)[ \t]+(?:use|run|call|using|running|calling)[ \t]+",
+                m.group(0),
+                flags,
+            )
+            and _LOCAL_SCOPED_SKIP_SUFFIX.match(outside_fences, m.end())
+        )
+        for m in prompt_skip_re.finditer(outside_fences)
     )
     local_step = (
         bool(step_matches)
         and all(not _step_negated(step[1]) for step in step_matches)
         and not negated_header
-        and prompt_skip_re.search(prompt) is None
+        and not prompt_skipped
     )
-    notes = na_re.findall(prompt)
+    notes = na_re.findall(outside_fences)
     note = notes[0].strip(" \t") if len(notes) == 1 else ""
     na, direct = _local_reason(note.lower()) if note.partition(":")[0].isascii() else (False, False)
     bound_repo = _canonical_repo(repo())

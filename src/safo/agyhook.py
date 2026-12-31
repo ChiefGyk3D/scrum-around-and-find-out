@@ -61,7 +61,9 @@ FIXED_DENY_REASON = "safo-agy-hook: denied by guard"
 FIXED_STOP_BLOCK_REASON = "safo-agy-hook: stop blocked by guard"
 
 _LINE_BREAKS = frozenset({"\r", "\n", "\t", "\u2028", "\u2029"})
-_PRE_TOOL_TOP_KEYS = frozenset({"hookSpecificOutput", "systemMessage", "decision", "reason"})
+_PRE_TOOL_TOP_KEYS = frozenset(
+    {"hookSpecificOutput", "systemMessage", "decision", "reason", "continue", "suppressOutput"}
+)
 _PRE_TOOL_HSO_KEYS = frozenset(
     {"hookEventName", "permissionDecision", "permissionDecisionReason", "additionalContext", "updatedInput"}
 )
@@ -617,12 +619,34 @@ def _coord_private_terms() -> tuple[re.Pattern[str], ...]:
     return gemini.load_private_terms(gemini.load_config(loc.config, loc.home).private_terms, loc.terms)
 
 
-def _screen_coord_text(text: str | None, *, deadline: float | None = None) -> None:
+def _coord_inventory_private_terms() -> tuple[re.Pattern[str], ...]:
+    """Load private terms for read-only inventory citations; return () only when gemini.yaml is absent."""
+    from safo import gemini
+
+    try:
+        return _coord_private_terms()
+    except ConfigError:
+        loc = gemini.fixed_locations()
+        if not loc.config.exists() and not loc.config.is_symlink():
+            return ()
+        raise
+
+
+def _screen_coord_text(
+    text: str | None,
+    *,
+    deadline: float | None = None,
+    allow_inventory_citations: bool = False,
+) -> None:
     """Screen `send_message` Message and `schedule` Prompt text with the brief guard (`prose=True`).
 
     Prevents paid CLI flags or unapproved material commands from being smuggled across agent
     boundaries or via scheduled prompts, while allowing benign status replies and timer prompts.
-    Any recipient or scheduled tool execution remains gated by PreToolUse `safo-agy-hook`.
+    When `allow_inventory_citations=True` (`send_message` only, never `schedule`), read-only
+    repository inventory citations naming SDK package identifiers inside backticks or inventory
+    bullets are distinguished from executable dispatch directives while secrets and private terms
+    remain screened. Any recipient or scheduled tool execution remains gated by PreToolUse
+    `safo-agy-hook`.
     """
     if not isinstance(text, str) or not text.strip():
         raise PayloadError("missing coordination text")
@@ -636,6 +660,8 @@ def _screen_coord_text(text: str | None, *, deadline: float | None = None) -> No
             _coord_private_terms,
             check_deadline,
             prose=True,
+            coord_report=allow_inventory_citations,
+            inventory_terms=_coord_inventory_private_terms if allow_inventory_citations else None,
         )
     except Exception as err:
         raise PayloadError("coordination text check failed") from err
@@ -743,7 +769,11 @@ def translate_payload(
     if act.kind == "coord":
         # Never treated as read_only: screen Message / Prompt with the brief guard before allowing.
         # Any tool calls later executed by the recipient or scheduled turn remain gated by PreToolUse safo-agy-hook.
-        _screen_coord_text(act.coord_text, deadline=deadline)
+        _screen_coord_text(
+            act.coord_text,
+            deadline=deadline,
+            allow_inventory_citations=(tool_name == "send_message"),
+        )
         return None
     if act.kind == "unknown":
         if tool_name == "run_workflow" and args.get("ScriptPath") is not None:
@@ -1207,6 +1237,9 @@ def translate_pre_tool_result(result: GuardResult, *, silent_allow: bool) -> dic
     for str_key in ("systemMessage", "decision", "reason"):
         if str_key in parsed and not isinstance(parsed[str_key], str):
             return _fail_closed_pre_tool("invalid guard JSON")
+    for bool_key in ("continue", "suppressOutput"):
+        if bool_key in parsed and not isinstance(parsed[bool_key], bool):
+            return _fail_closed_pre_tool("invalid guard JSON")
 
     hso_present = "hookSpecificOutput" in parsed
     hso = parsed.get("hookSpecificOutput")
@@ -1220,8 +1253,9 @@ def translate_pre_tool_result(result: GuardResult, *, silent_allow: bool) -> dic
 
     perm_decision = hso.get("permissionDecision") if isinstance(hso, dict) else None
     top_decision = parsed.get("decision")
+    top_continue = parsed.get("continue")
 
-    if perm_decision == "deny" or top_decision == "block":
+    if perm_decision == "deny" or top_decision == "block" or top_continue is False:
         return {"decision": "deny", "reason": _extract_deny_reason(parsed)}
 
     if perm_decision not in (None, "allow"):
@@ -1232,6 +1266,7 @@ def translate_pre_tool_result(result: GuardResult, *, silent_allow: bool) -> dic
     has_signal = (
         perm_decision == "allow"
         or top_decision in ("allow", "approve")
+        or top_continue is True
         or (
             isinstance(hso, dict)
             and isinstance(hso.get("additionalContext"), str)

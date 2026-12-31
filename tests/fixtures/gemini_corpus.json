@@ -1441,6 +1441,76 @@
    "expect": "deny",
    "why": "English possessive apostrophe never masks a hyphenated safo-gemini invocation (#1329)",
    "text": "Check the agent's safo-gemini ask --model m --prompt-file p.md\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-allow-1339-nul-byte-python-diff",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "standalone NUL/ESC control literals in Python security test diffs do not arm brief-wide conceal surface (#1339)",
+   "text": "Review this Python test diff:\n+nul_file.write_bytes(b\"abc\\x00def\")\n+target=\"$1\"\n+echo \"Keep $target clean\"\n"
+  },
+  {
+   "id": "b-deny-1339-chained-nul-hex-escape",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "chained hex escapes beside NUL stay concealing and fail closed (#1339)",
+   "text": "A=foo\n$A \\x00\\x73 ask\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-allow-1339-short-flag-benign-count",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "1-char option value in one variable does not wipe unrelated benign variables like count=3 (#1339)",
+   "text": "Review src/safo/hooks.py.\nflag=\"-s\"\ncount=3\nRun $count checks.\n"
+  },
+  {
+   "id": "b-allow-1339-bang-unary-test-flag",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "shell negation keyword ! does not consume -L as an option flag before $site (#1339)",
+   "text": "Review src/safo/hooks.py.\nsite=\"$1\"\nif ! -L \"$site\"; then echo ok; fi\n"
+  },
+  {
+   "id": "b-allow-1339-src-safo-main-call-prose",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "non-wrapper src/safo/ path and Python main() call in prose do not trigger standalone or runtime_scan (#1339)",
+   "text": "Review src/safo/agyhook.py for Antigravity Gemini dispatch handling.\nCheck main() and wait for owner to approve before merge.\n"
+  },
+  {
+   "id": "b-allow-1339-prose-question-bold-percent",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "sentence-final ?, balanced **bold**, and numeric 100% beside Gemini/safo are prose, not shell globs (#1339)",
+   "text": "Should we ask **Gemini** if 100% of safo tests pass?\n"
+  },
+  {
+   "id": "b-deny-1339-glob-beside-safo-ask",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "prefix glob gemin? beside safo and ask stays blocked (#1339)",
+   "text": "Should we ask safo gemin? about this?\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-allow-1339-approvalbroker-and-pytest",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "approvalbroker substring and separate python3 -m pytest do not trigger broker_module_route (#1339)",
+   "text": "Review src/safo/envelope_adapters/antigravity.py which forbids importlib and eval(.\nTest approvalbroker with python3 -m pytest tests/test_agyhook.py.\n"
+  },
+  {
+   "id": "s-allow-1339-python-emdash-check",
+   "kind": "shell",
+   "expect": "allow",
+   "why": "visible non-ASCII \\u2014 em-dash check in python3 -c is not a concealing shell escape (#1339)",
+   "text": "python3 -c 'print(\"\\u2014\" in open(\"README.md\").read())'"
+  },
+  {
+   "id": "s-deny-1339-python-ascii-unicode-escape",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "ASCII unicode escape \\u0073 in python3 -c stays blocked as SHELL_BUILT (#1339)",
+   "text": "python3 -c 'print(\"\\u0073afo\")'"
   }
  ]
 }
