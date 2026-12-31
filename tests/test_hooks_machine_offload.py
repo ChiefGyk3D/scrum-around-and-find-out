@@ -123,10 +123,13 @@ def test_session_message_with_local_runner_has_no_outage_prompt() -> None:
     assert "Heavy-work config: INVALID (x)" in noted and "\x1b" not in noted and "\n" not in noted
 
 
-def test_heavy_mode_notice_is_silent_unless_invalid(_private_home: Path) -> None:
+def test_heavy_mode_notice_explains_probe_only_overrides_and_invalid_config(_private_home: Path) -> None:
     assert safo_hooks.heavy_mode_notice(env_for(_private_home)) == ""
+    override = env_for(_private_home, SAFO_HEAVY_MODE="local")
+    assert "only silences runner probes" in safo_hooks.heavy_mode_notice(override)
     put_heavy(_private_home, LOCAL_DISABLED)
     assert safo_hooks.heavy_mode_notice(env_for(_private_home)) == ""
+    assert safo_hooks.heavy_mode_notice(override) == ""
     put_heavy(_private_home, "version: 1\nheavy_work:\n  enabled: SECRET-TEXT-NOT-A-BOOL\n")
     notice = safo_hooks.heavy_mode_notice(env_for(_private_home))
     assert notice.startswith("Heavy-work config: INVALID") and "NOT applied" in notice
@@ -134,17 +137,39 @@ def test_heavy_mode_notice_is_silent_unless_invalid(_private_home: Path) -> None
     assert "SECRET-TEXT-NOT-A-BOOL" not in notice
 
 
+@pytest.mark.parametrize("body", [LOCAL_DISABLED, LOCAL_TARGET])
+@pytest.mark.parametrize("override", [{}, {"SAFO_HEAVY_MODE": "local"}])
 def test_session_start_on_a_local_machine_does_not_prompt_for_a_runner_outage(
-    _private_home: Path, tmp_path: Path
+    _private_home: Path, tmp_path: Path, body: str, override: dict[str, str]
 ) -> None:
-    put_heavy(_private_home, LOCAL_DISABLED)
+    put_heavy(_private_home, body)
     script, marker = marker_script(tmp_path, 1)
     path = agents_file(tmp_path / "agents.yaml")
-    code, out, _ = hooks("probe", "--agents", str(path), home=_private_home, env={"SAFO_RUNNER_STATUS": script})
+    env = {"SAFO_RUNNER_STATUS": script, **override}
+    code, out, _ = hooks("probe", "--agents", str(path), home=_private_home, env=env)
     assert code == 0
     message = str(json.loads(out)["hookSpecificOutput"]["additionalContext"])
     assert "Runner: not probed" in message and "Runner: NOT SEEN" not in message
     assert "Heavy-work config" not in message and not marker.exists()
+    assert "safo-suite" in message and "--local" not in message
+
+
+@pytest.mark.parametrize("body", [None, REMOTE])
+def test_session_start_explains_how_to_run_local_suites_with_only_an_env_override(
+    _private_home: Path, tmp_path: Path, body: str | None
+) -> None:
+    if body is not None:
+        put_heavy(_private_home, body)
+    script, marker = marker_script(tmp_path, 1)
+    path = agents_file(tmp_path / "agents.yaml")
+    env = {"SAFO_RUNNER_STATUS": script, "SAFO_HEAVY_MODE": "local"}
+    code, out, _ = hooks("probe", "--agents", str(path), home=_private_home, env=env)
+    assert code == 0
+    message = str(json.loads(out)["hookSpecificOutput"]["additionalContext"])
+    assert "Runner: not probed" in message and "Runner: NOT SEEN" not in message and not marker.exists()
+    assert "SAFO_HEAVY_MODE=local only silences runner probes" in message
+    assert "safo-suite --local" in message and "locally with safo-suite." not in message
+    assert "heavy_work.enabled: false" in message and "heavy.yaml" in message
 
 
 def test_session_start_with_an_untrusted_heavy_yaml_fails_closed_and_visibly(

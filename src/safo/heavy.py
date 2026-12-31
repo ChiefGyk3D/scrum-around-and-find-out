@@ -446,6 +446,7 @@ class MachineOffload:
     detail: str = ""  # one sanitized line explaining an invalid mode; empty otherwise
     config: HeavyConfig | None = None  # the validated file settings; None when invalid
     unreadable: bool = False  # invalid only because the config could not be looked up (permission denied)
+    probe_only: bool = False  # local override without a local suite route in both trusted and active settings
 
     @property
     def local(self) -> bool:
@@ -528,7 +529,8 @@ def machine_offload(env: Mapping[str, str]) -> MachineOffload:
     except (SafoError, UnicodeError, ValueError, RecursionError) as err:
         return MachineOffload(MODE_INVALID, MODE_SOURCE_FILE, _mode_detail(str(err) or type(err).__name__))
     if override is not None:
-        return MachineOffload(override, MODE_SOURCE_ENV, config=cfg)
+        probe_only = override == MODE_LOCAL and not (routes_local(judged) and routes_local(cfg))
+        return MachineOffload(override, MODE_SOURCE_ENV, config=cfg, probe_only=probe_only)
     if routes_local(judged):
         return MachineOffload(MODE_LOCAL, MODE_SOURCE_FILE, config=cfg)
     return MachineOffload(MODE_REMOTE, MODE_SOURCE_DEFAULT, config=cfg)

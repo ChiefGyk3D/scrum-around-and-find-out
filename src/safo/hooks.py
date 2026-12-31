@@ -488,7 +488,7 @@ def latest_runner_job(env: Mapping[str, str]) -> str | None:
     return " ".join(parts)
 
 
-def runner_message(runner: str, backends: Sequence[str] = ()) -> str:
+def runner_message(runner: str, backends: Sequence[str] = (), *, local_suite: bool = True) -> str:
     suffix = f" Backends: {', '.join(backends)}." if backends else ""
     if runner == RUNNER_OK:
         if suffix:
@@ -499,19 +499,22 @@ def runner_message(runner: str, backends: Sequence[str] = ()) -> str:
     if runner == RUNNER_DOWN:
         return f"Runner: NOT SEEN (its status command failed or timed out).{suffix} " + NOT_SEEN_CHOICES
     if runner == RUNNER_LOCAL:
-        return (
-            "Runner: not probed (local heavy-work mode is configured on this machine); run heavy suites locally "
-            "with safo-suite; no outage notice and no approval needed."
-        )
+        if not local_suite:
+            return "Runner: not probed."
+        return "Runner: not probed (local heavy-work mode). Run heavy suites locally with safo-suite."
     return ""
 
 
 def heavy_mode_notice(env: Mapping[str, str]) -> str:
-    """A visible SessionStart line when the heavy-work config or SAFO_HEAVY_MODE cannot be trusted, else "". The mode is
-    then not local: the runner is probed as before (fail closed, never silently treated as disabled)."""
+    """Explain a probe-only override or an invalid heavy-work configuration at SessionStart."""
     from safo import heavy
 
     found = heavy.machine_offload(env)
+    if found.probe_only:
+        return (
+            "SAFO_HEAVY_MODE=local only silences runner probes. To run heavy suites locally, use safo-suite --local "
+            "or set heavy_work.enabled: false in the trusted heavy.yaml."
+        )
     if not found.invalid:
         return ""
     return (
@@ -568,7 +571,8 @@ def session_message(
             "Every Agent brief must name a configured local step or give the configured not-applicable marker "
             "and reason."
         )
-    extra = runner_message(runner, runner_backends)
+    # A probe-only override or failed mode check cannot justify recommending plain safo-suite.
+    extra = runner_message(runner, runner_backends, local_suite=not heavy_notice)
     from safo import routing_health
 
     try:
