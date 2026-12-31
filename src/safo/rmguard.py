@@ -85,6 +85,9 @@ MAX_SCAN_CHARS = 64 * 1024
 TIMEOUT_SECONDS = 3.0
 LEAD_FOLDER = (".local", "share", "reach-around-lead")
 MAX_LOGGED_CHARS = 500
+_FIND_OUTPUT_ACTIONS = {
+    action: f"`find {action}` that writes " for action in ("-fprint", "-fprint0", "-fls", "-fprintf")
+}
 # xargs and parallel run a command on input the line does not show, so they are handled apart, not skipped over.
 WRAPS = {name: opts for name, opts in WRAPPERS.items() if name not in ("xargs", "parallel")}
 WRAPS["builtin"] = frozenset()
@@ -4687,10 +4690,10 @@ class Checker:
                 m = end
             m += 1
         for k, a in enumerate(args):  # the output-file actions truncate an existing file
-            if a.text in ("-fprint", "-fprint0", "-fls", "-fprintf") and not a.quoted and k + 1 < len(args):
+            if a.text in _FIND_OUTPUT_ACTIONS and not a.quoted and k + 1 < len(args):
                 found = self.existing_shared(args[k + 1])
                 if found:
-                    return Finding("`find " + a.text + "` that writes " + found.reason, found.target, found.hint)
+                    return Finding(_FIND_OUTPUT_ACTIONS[a.text] + found.reason, found.target, found.hint)
                 self.note_written(args[k + 1])
         if not deleting:
             return None
@@ -4803,12 +4806,145 @@ def check(command: str, home: str, cwd: str | None) -> Finding | None:
 # -- the hook --------------------------------------------------------------------------------------------------------
 
 
+def _vocabulary(labels: set[str]) -> dict[str, str]:
+    """Look up canonical text so the formatter only renders strings owned by the guard."""
+    return {label: label for label in labels}
+
+
+# Findings are internal data. Only exact matches from this vocabulary can reach the hook,
+# including for compound reasons. Never copy a target, a partial match or an unknown name.
+_MESSAGE_CATEGORIES = _vocabulary(
+    {
+        "agent-root",
+        "command-dynamic",
+        "command-parse",
+        "command-size",
+        "git-arguments",
+        "git-context",
+        "git-credential-helper",
+        "git-cwd-cross-folder",
+        "git-cwd-indirect",
+        "git-cwd-parent",
+        "git-cwd-unresolved",
+        "git-global-override",
+        "git-redirect",
+        "shared-zone",
+    }
+)
+_PATH_REASONS = frozenset(
+    {
+        "a glob inside a shared dev directory",
+        "a path in a shared dev directory outside a per-agent folder",
+        "a target that cannot be resolved (an expansion, or a relative path after an unfollowed cd)",
+        "a target that cannot be resolved (an expansion, or a relative path)",
+        "removal of a shared dev directory or one of its parents",
+        "removal of an agent folder root",
+    }
+)
+_MESSAGE_REASONS = _vocabulary(
+    {
+        "PATH unsafe for git",
+        "`git -C` with a directory that could not be resolved",
+        "`tar -C` with a directory that could not be resolved",
+        "a command too large to check safely (over 65,536 characters)",
+        "a command too tangled to check (unterminated quote, nesting or a built command word)",
+        "a command word built from an expansion or a pattern, aimed at a shared dev directory",
+        "a git command whose work tree is set by the environment, aimed near a zone",
+        "a git program setting supplied through --config-env",
+        "a git worktree command outside the permitted new agent directory form",
+        "a program read from a process substitution, aimed at or near a shared dev directory",
+        "a script written earlier in the same command line, aimed at or near a shared dev directory",
+        "a sed script file in a shared dev directory",
+        "a sed script that executes commands or writes files in a shared dev directory",
+        "a shell that reads its program from a descriptor, aimed at or near a shared dev directory",
+        "a shell that reads its program from a pipeline, aimed at or near a shared dev directory",
+        "agent folder is not a real directory",
+        "agent folder path is indirect",
+        "agent folder unavailable",
+        "an awk program file aimed at a shared dev directory",
+        "an awk program that runs commands, aimed at a shared dev directory",
+        "an inline program run from a shared dev directory",
+        "an inline program that names a shared dev directory",
+        "credential.helper executable or search path untrusted",
+        "credential.helper forbidden in repository config",
+        "credential.helper not allowlisted",
+        "earlier write has an unresolved target",
+        "earlier write touches git configuration or metadata",
+        "earlier write touches git metadata",
+        "git -C contains a parent directory segment",
+        "git -C directory could not be resolved",
+        "git -C from a shared directory requires staying within the same agent folder",
+        "git HOME or XDG_CONFIG_HOME unverified",
+        "git URL rewrite in repository config",
+        "git command in a working directory that could not be followed",
+        "git config include cycle or repeated file",
+        "git config include depth exceeded",
+        "git config include not allowed in this file",
+        "git config include path unverified",
+        "git config unreadable or unsupported",
+        "git configuration for a program setting that cannot be read here",
+        "git configuration from the environment that cannot be read here",
+        "git configuration from the environment with a count that cannot be read",
+        "git configuration from the environment with too many entries to read",
+        "git configuration parameters that cannot be read here",
+        "git configuration paths unverified",
+        "git directory outside agent folder",
+        "git environment assignment not allowed",
+        "git environment executable untrusted",
+        "git environment override in command",
+        "git environment value not allowlisted",
+        "git filter or executable not allowlisted",
+        "git global option changes repository or configuration",
+        "git global option not recognized",
+        "git hooks directory or executable hook unsafe",
+        "git metadata is indirect or unsupported",
+        "git metadata layout unverified",
+        "git metadata unavailable",
+        "git pager environment not allowlisted",
+        "git pull URL rewrite untrusted",
+        "git pull argument separator not allowed",
+        "git pull branch remote unknown",
+        "git pull default remote unknown",
+        "git pull remote URL untrusted",
+        "git pull remote lacks URL",
+        "git pull remote unknown",
+        "git pull requires a remote name",
+        "git rebase resume requires a standalone command",
+        "git rebase state unverified",
+        "git recursive configuration not allowed",
+        "git repository or environment unverified",
+        "git repository path is indirect",
+        "git repository redirect from a shared folder",
+        "git strategy or arguments not allowlisted",
+        "git subcommand not allowlisted",
+        "git subcommand or arguments unverified",
+        "git working directory differs from its real path",
+        "git working directory is not a real directory",
+        "git working directory path is indirect",
+        "git working directory unavailable",
+        "input from xargs in or near a shared dev directory",
+        "input from xargs with a working directory that could not be followed",
+        "invalid git directory component",
+        "no .git directory or file within agent folder",
+        *(f"git config key {key} not allowed" for key in GIT_CONFIG_BAD_KEYS),
+        *(f"git config setting {section}.{key} not allowed" for section, key in GIT_CONFIG_BAD_PAIRS),
+        *_PATH_REASONS,
+        *(f"a redirection that truncates {reason}" for reason in _PATH_REASONS),
+        *(f"git command in {reason}" for reason in _PATH_REASONS),
+        *(f"`find` that deletes in or from a shared dev directory ({reason})" for reason in _PATH_REASONS),
+        *(f"`git {sub}` that writes {reason}" for sub in GIT_SAFE | {"branch"} for reason in _PATH_REASONS),
+        *(prefix + reason for prefix in _FIND_OUTPUT_ACTIONS.values() for reason in _PATH_REASONS),
+    }
+)
+
+
 def message(found: Finding) -> str:
-    # Target text can contain arbitrary secrets, even after replacing the home prefix.
-    prefix = f"safo rmguard: blocked, [category={found.hint or 'shared-zone'}] {found.reason}."
-    if found.hint.startswith("git-"):
+    category = _MESSAGE_CATEGORIES.get(found.hint, "shared-zone")
+    reason = _MESSAGE_REASONS.get(found.reason, "operation could not be verified")
+    prefix = f"safo rmguard: blocked, [category={category}] {reason}."
+    if category.startswith("git-"):
         return prefix
-    if found.hint == "agent-root":
+    if category == "agent-root":
         return (
             f"{prefix} Agent folder roots are removed by the owner in a batch. "
             "Delete only exact files or subfolders below your per-agent folder root."
