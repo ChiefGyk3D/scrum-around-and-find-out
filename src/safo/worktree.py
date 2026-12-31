@@ -62,12 +62,19 @@ def add(repo: str, project: str, name: str, branch: str) -> Path:
     agents = account_home() / ".local" / "share" / f"{project}-dev" / "agents"
     target = agents / name
     try:
-        if not trust.trusted_directory_chain(source / ".git") or source.lstat().st_uid != os.geteuid():
+        if not trust.trusted_directory_chain(source) or source.lstat().st_uid != os.geteuid():
             raise ConfigError("worktree requires a trusted, user-owned main checkout")
-        if (source / ".git").lstat().st_uid != os.geteuid():
-            raise ConfigError("worktree requires a user-owned Git directory")
-        if not stat.S_ISREG((source / ".git" / "HEAD").lstat().st_mode):
-            raise ConfigError("worktree requires a regular Git HEAD")
+        git_info = (source / ".git").lstat()
+        if git_info.st_uid != os.geteuid() or not trust.trusted_directory(git_info, allow_sticky_root=False):
+            raise ConfigError("worktree requires a trusted, user-owned Git directory")
+        head = (source / ".git" / "HEAD").lstat()
+        if (
+            not stat.S_ISREG(head.st_mode)
+            or head.st_uid != os.geteuid()
+            or head.st_mode & stat.S_IWOTH
+            or (head.st_mode & stat.S_IWGRP and not trust.private_group(head.st_gid))
+        ):
+            raise ConfigError("worktree requires a trusted, user-owned regular Git HEAD")
         with suppress(FileNotFoundError):
             metadata = (source / ".git" / "worktrees").lstat()
             if metadata.st_uid != os.geteuid() or not trust.trusted_directory(metadata, allow_sticky_root=False):

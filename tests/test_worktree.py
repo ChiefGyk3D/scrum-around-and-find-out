@@ -87,7 +87,53 @@ def modeled_repo(repo: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def unit_repo(modeled_repo: Path) -> Path:
     (modeled_repo / ".git").mkdir(mode=0o700)
     (modeled_repo / ".git/HEAD").write_text("ref: refs/heads/main")
+    (modeled_repo / ".git/HEAD").chmod(0o644)
     return modeled_repo
+
+
+@pytest.mark.parametrize(("location", "xbits"), [(".git", 0o111), (".git/HEAD", 0)])
+@pytest.mark.parametrize(
+    ("mode", "private", "allowed"),
+    [(0o644, False, True), (0o664, True, True), (0o664, False, False), (0o666, True, False)],
+)
+def test_git_source_permissions(
+    unit_repo: Path, monkeypatch: pytest.MonkeyPatch, location: str, xbits: int, mode: int, private: bool, allowed: bool
+) -> None:
+    (unit_repo / location).chmod(mode | xbits)
+    group = Mock(return_value=private)
+    monkeypatch.setattr(trust, "private_group", group)
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, os.fsencode(unit_repo) + b"\n"))
+    monkeypatch.setattr(safegit, "run", run)
+    if allowed:
+        target = worktree.add(str(unit_repo), "example", "job", "topic")
+        assert stat.S_IMODE(target.lstat().st_mode) == 0o700
+        assert run.call_count == 2
+    else:
+        with pytest.raises(ConfigError):
+            worktree.add(str(unit_repo), "example", "job", "topic")
+        run.assert_not_called()
+    if mode == 0o664:
+        group.assert_called_with(os.getegid())
+
+
+@pytest.mark.parametrize("location", [".git", ".git/HEAD"])
+def test_nonowner_before_git(unit_repo: Path, monkeypatch: pytest.MonkeyPatch, location: str) -> None:
+    lstat = Path.lstat
+
+    def metadata(path: Path) -> os.stat_result:
+        info = lstat(path)
+        if path == unit_repo / location:
+            fields = list(info)
+            fields[stat.ST_UID] = 0 if os.geteuid() else 1
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", metadata)
+    run = Mock()
+    monkeypatch.setattr(safegit, "run", run)
+    with pytest.raises(ConfigError):
+        worktree.add(str(unit_repo), "example", "job", "topic")
+    run.assert_not_called()
 
 
 @pytest.mark.parametrize("mask", [0, 2])
@@ -124,7 +170,9 @@ def test_invalid_argument_before_git(repo: Path, monkeypatch: pytest.MonkeyPatch
     run.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["existing", "unsafe", "link", "ancestor", "writable", "source", "gitdir", "missing"])
+@pytest.mark.parametrize(
+    "case", ["existing", "unsafe", "link", "ancestor", "writable", "source", "gitdir", "head", "head_dir", "missing"]
+)
 def test_invalid_path_before_git(unit_repo: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     repo = unit_repo
     run = Mock()
@@ -150,6 +198,13 @@ def test_invalid_path_before_git(unit_repo: Path, monkeypatch: pytest.MonkeyPatc
     elif case == "gitdir":
         (repo / ".git").rename(repo / "real")
         (repo / ".git").symlink_to(repo / "real")
+    elif case in ("head", "head_dir"):
+        head = repo / ".git/HEAD"
+        head.rename(repo / "real")
+        if case == "head":
+            head.symlink_to(repo / "real")
+        else:
+            head.mkdir(mode=0o700)
     else:
         repo = repo.parent
     with pytest.raises(ConfigError):
