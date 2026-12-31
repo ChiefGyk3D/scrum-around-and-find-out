@@ -2984,12 +2984,17 @@ def test_1343_custom_env_repo_paths_ancestors_braces_and_oversized_fallback(tmp_
         assert ref is not None, (cmd, cwd)
         assert ref.code == exemptions.DENIAL_CODE, (cmd, cwd)
 
-    # R2-F1-BRACE: Bash brace expansion matching custom path or its ancestor (absolute and relative) is denied.
+    # R2-F1-BRACE + R3-F1-BRACE-TRAVERSAL: Bash brace expansion (including parent traversal inside braces) is denied.
+    sibling = tmp_path / "srv" / "teams" / "sibling"
+    sibling.mkdir(parents=True)
     for cmd, cwd in (
         (f"rm {deep_cfg}/{{owner-board,notes}}.yml", None),
         (f"rm -rf {tmp_path / 'srv'}/{{teams,other}}/alpha", None),
         (f"cd {deep_cfg} && rm {{owner-board,notes}}.yml", None),
         ("rm {owner-board,notes}.yml", str(deep_cfg)),
+        ("rm -rf {../alpha,other}", str(sibling)),
+        ("rm -rf {../../srv/teams/alpha,other}", str(sibling)),
+        (f"rm -rf {sibling}/{{../alpha,other}}", None),
     ):
         payload = {"tool_name": "Bash", "tool_input": {"command": cmd}}
         if cwd is not None:

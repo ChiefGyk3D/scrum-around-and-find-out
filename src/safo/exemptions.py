@@ -4341,13 +4341,12 @@ def _command_writes_custom_repo_paths(
                 referenced = True
                 break
             if _GLOB.search(clean_tok):
+                if ".." in clean_tok:
+                    referenced = True
+                    break
                 eff_expanded = _brace_to_glob(expanded)
                 eff_rel = _brace_to_glob(clean_tok)
                 candidates = [eff_expanded]
-                if ".." in eff_expanded.split("/"):
-                    norm_glob = os.path.normpath(eff_expanded)
-                    if norm_glob != eff_expanded:
-                        candidates.append(norm_glob)
                 if not expanded.startswith(os.sep):
                     for bdir in check_dirs:
                         candidates.append(os.path.normpath(os.path.join(bdir, eff_rel)))
