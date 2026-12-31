@@ -139,6 +139,19 @@ MODEL_PATHS = (
         "Ollama generate and llama.cpp or llama-swap chat requests use no tools, bounded replies, and pinned endpoints",
     ),
     ModelPath(
+        "kimi-overflow",
+        "safo.kimi_transport",
+        "post",
+        "safo overflow kimi or safo-kimi-run",
+        "public or internal prompt from standard input",
+        "allow-listed paid Kimi model",
+        "redacted answer printed to standard output",
+        SAFE_PRIVILEGES,
+        "approved HTTPS endpoint without redirects",
+        "repository classification, outbound DLP, task budget and signed lease debit per attempt, "
+        "no tools, bounded replies and output redaction",
+    ),
+    ModelPath(
         "gemini-free",
         "safo.gemini",
         "_post",
