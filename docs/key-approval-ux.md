@@ -72,6 +72,14 @@ Signing and verification always require a security key and a signed user-presenc
 
 ## Hardware approval leases
 
+The [lease broker](approval-broker.md) must be available under a separate user ID.
+Only the interactive client needs access to the key. After signing, the client submits
+the grant to the broker, which verifies it and owns the usage ledger. Losing broker
+access blocks verification and consumption even when the key is connected.
+The broker rejects caller-owned stores for enforcement. It keeps counters, revocations
+and the audit checkpoint in its own private directory. The same-UID test option
+prints a warning and cannot authorize CLI dispatch.
+
 Lease grants use the [model approval roster](key-approval.md) and its revocation list.
 The signer uses the configured approval handle, including an explicit `SAFO_APPROVAL_KEY`,
 or scans `~/.ssh/safo-model-approval*.pub` in enrollment order when no handle is configured.
@@ -103,13 +111,13 @@ the `pre-5.8` compatibility label. Existing enrollments need no changes.
 
 ### Physical key rehearsal
 
-1. Use an isolated test account and test roster with a primary and a separate backup. Run
+1. Use an isolated test account, test broker and test roster with a primary and a separate backup. Run
    `safo approve doctor` and confirm both keys are enrolled. Keep production trust files untouched.
 2. Attach only the 5.7 key. In a terminal, grant a short lease for a test issue with a single call.
    Check the displayed scope, issue, budget, call limit and duration (`ttl`) before entering the PIN
    and touching the key.
    Check the recorded fingerprint and compatibility label against the test inventory.
-3. Disconnect the key. Verify the lease offline and consume it once. Check that a second use fails.
+3. Disconnect the key. Verify the lease through the broker and consume it once. Check that a second use fails.
    Repeat with a 5.8 or later key and with the older backup. An unannotated key should retain
    the compatibility label even when a newer device is connected.
 4. Cancel a fresh touch and confirm no grant appears. In the isolated roster, revoke a test key

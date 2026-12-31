@@ -1839,6 +1839,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="send the worktree's dirty files too (it must be under the dev folder)",
     )
     p.add_argument("--local", action="store_true", help="the one local fallback: run here, niced, one job at a time")
+    p.add_argument("--require-remote", action="store_true", help="refuse a local target or disabled offload")
     p.add_argument("--plan-only", action="store_true", help="print the plan and stop")
     p.add_argument("--timeout", type=int, help="seconds for the command (5..7200)")
     p.add_argument("--cpus", type=int, help="CPU limit (1..16)")
@@ -2470,6 +2471,8 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
         adapter: Adapter = LocalAdapter()
     else:
         adapter = make_adapter(cfg)
+    if adapter.local and args.require_remote:
+        refuse("--require-remote requires an enabled remote target")
     if adapter.local and args.backend is not None:
         refuse("--backend cannot be used when the selected target is local")
     if args.probe:

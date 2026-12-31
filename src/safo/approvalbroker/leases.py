@@ -6,9 +6,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pwd
 import re
 import secrets
 import stat
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -24,9 +26,20 @@ ALLOWED_LEASE_SCOPES = frozenset({"kimi-api-overflow", "branch-push", "remote-su
 FORBIDDEN_LEASE_SCOPES = frozenset({"merge", "guard-edit", "prd-secrets", "exemptions", "admin", "*"})
 _ID = re.compile("[0-9a-f]{32}")
 _ISSUE = re.compile(r"(?=[^/]{1,39}/)[A-Za-z0-9](?:-?[A-Za-z0-9])*/(?!\.{1,2}#)[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,17}")
-_SIGNED = {"lease_id", "scope", "issues", "created_at", "expires_at", "budget_usd_cap", "max_calls", "note_sha256"}
+_SIGNED = {
+    "subject_uid",
+    "lease_id",
+    "scope",
+    "issues",
+    "created_at",
+    "expires_at",
+    "budget_usd_cap",
+    "max_calls",
+    "note_sha256",
+}
 _FIELDS = _SIGNED | {"revoked_at", "budget_usd_spent", "calls_used", "signer_meta"}
 _META = {"canonical_digest", "signature", "key_fingerprint", "firmware_generation"}
+_BROKER_DIRECTORY = Path("/var/lib/safo-approval-broker")
 _LIMIT = 64 * 1024
 _MAX = 2**53 - 1
 Record = dict[str, Any]
@@ -81,9 +94,11 @@ def _issues(values: list[str]) -> list[str]:
     return sorted(set(values))
 
 
-def _validate(record: Record, lease_id: str, max_ttl: int) -> None:
+def _validate(record: Record, lease_id: str, max_ttl: int, subject_uid: int) -> None:
     if type(record) is not dict or record.keys() != _FIELDS or record["lease_id"] != lease_id:
         raise LeaseError("invalid lease schema")
+    if type(record["subject_uid"]) is not int or record["subject_uid"] != subject_uid:
+        raise LeaseError("lease subject UID mismatch")
     if record["scope"] != _scopes(record["scope"]) or record["issues"] != _issues(record["issues"]):
         raise LeaseError("invalid scope or issue list")
     note = record["note_sha256"]
@@ -103,9 +118,114 @@ def _validate(record: Record, lease_id: str, max_ttl: int) -> None:
         raise LeaseError("invalid lease call limit")
 
 
+def _check_metadata(record: Record) -> None:
+    meta = record["signer_meta"]
+    payload = _payload(record)
+    if (
+        type(meta) is not dict
+        or meta.keys() != _META
+        or any(type(value) is not str or not value.strip() for value in meta.values())
+        or meta["firmware_generation"] not in {"5.7", "5.8", "pre-5.8"}
+        or not geminisign.FINGERPRINT.fullmatch(meta["key_fingerprint"])
+        or meta["canonical_digest"] != hashlib.sha256(payload).hexdigest()
+    ):
+        raise LeaseError("invalid lease signature")
+
+
+def validate_record(record: Record) -> None:
+    """Validate the schema and digest of a broker reply for this caller."""
+    lease_id = record.get("lease_id") if type(record) is dict else None
+    if type(lease_id) is not str or not _ID.fullmatch(lease_id):
+        raise LeaseError("invalid lease ID")
+    _validate(record, lease_id, 43200, os.geteuid())
+    _check_metadata(record)
+
+
+def signed_grant(
+    signer: LeaseSigner,
+    scope: str | list[str],
+    issues: list[str],
+    ttl: str,
+    budget_usd: str,
+    max_calls: int,
+    note: str | None = None,
+    *,
+    max_ttl_seconds: int = 43200,
+) -> Record:
+    """Sign on the interactive client without opening or creating lease state."""
+    if type(max_ttl_seconds) is not int or not 0 < max_ttl_seconds <= _MAX:
+        raise LeaseError("invalid maximum lease TTL")
+    lease_id = secrets.token_hex(16)
+    if note is not None and (type(note) is not str or len(note) > 4096):
+        raise LeaseError("invalid lease note")
+    now = int(time.time())
+    record: Record = {
+        "lease_id": lease_id,
+        "subject_uid": os.geteuid(),
+        "scope": _scopes([scope] if isinstance(scope, str) else scope),
+        "issues": _issues(issues),
+        "created_at": now,
+        "expires_at": now + _seconds(ttl),
+        "revoked_at": None,
+        "budget_usd_cap": _usd(budget_usd),
+        "budget_usd_spent": 0,
+        "max_calls": max_calls,
+        "calls_used": 0,
+        "note_sha256": None if note is None else hashlib.sha256(note.encode()).hexdigest(),
+        "signer_meta": None,
+    }
+    _validate(record, lease_id, max_ttl_seconds, os.geteuid())
+    try:
+        record["signer_meta"] = signer.sign(_payload(record))
+    except (ValueError, OSError):
+        raise LeaseError("lease signing unavailable") from None
+    return record
+
+
+def _check_broker_directory(directory: Path, uid: int) -> None:
+    if directory != _BROKER_DIRECTORY or os.geteuid() != uid:
+        raise LeaseError("invalid broker storage identity")
+    try:
+        for parent in reversed(directory.parents):
+            info = parent.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise LeaseError("unsafe broker storage ancestor")
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+            raise LeaseError("expected private broker storage")
+    except OSError:
+        raise LeaseError("broker storage unavailable") from None
+
+
+def broker_store(peer_uid: int) -> LeaseStore:
+    """Server only. The caller supplies the kernel-authenticated socket peer UID."""
+    from safo.approvalbroker.client import DEFAULT_PEER_USER
+    from safo.approvalbroker.lease_signer import HardwareSigner
+
+    uid = os.geteuid()
+    if type(peer_uid) is not int or not 0 < peer_uid < 2**32 - 1 or peer_uid == uid:
+        raise LeaseError("lease store requires a separate broker UID")
+    try:
+        if uid != 0 and uid != pwd.getpwnam(DEFAULT_PEER_USER).pw_uid:
+            raise LeaseError("unexpected lease broker UID")
+    except (KeyError, OSError):
+        raise LeaseError("lease broker account unavailable") from None
+    _check_broker_directory(_BROKER_DIRECTORY, uid)
+    store = LeaseStore(_BROKER_DIRECTORY / str(peer_uid), HardwareSigner())
+    store._subject_uid = peer_uid
+    store._broker_uid = uid
+    return store
+
+
 class LeaseStore:
     def __init__(
-        self, directory: Path, signer: LeaseSigner, *, max_ttl_seconds: int = 43200, lock_timeout: float = 2.0
+        self,
+        directory: Path,
+        signer: LeaseSigner,
+        *,
+        max_ttl_seconds: int = 43200,
+        lock_timeout: float = 2.0,
+        allow_same_uid_for_tests: bool = False,
     ):
         if type(max_ttl_seconds) is not int or not 0 < max_ttl_seconds <= _MAX:
             raise LeaseError("invalid maximum lease TTL")
@@ -116,6 +236,20 @@ class LeaseStore:
         self.signer = signer
         self.max_ttl_seconds = max_ttl_seconds
         self.lock_timeout = lock_timeout
+        self._broker_uid: int | None = None
+        self._subject_uid = os.geteuid()
+        self._test_only = allow_same_uid_for_tests is True
+        if self._test_only:
+            print("WARNING: same-UID lease store enabled for tests only", file=sys.stderr)
+
+    def _require_access(self) -> None:
+        if self._test_only:
+            return
+        if self._broker_uid is None:
+            raise LeaseError("lease store requires a separate broker UID")
+        if self.directory != _BROKER_DIRECTORY / str(self._subject_uid):
+            raise LeaseError("invalid lease directory")
+        _check_broker_directory(_BROKER_DIRECTORY, self._broker_uid)
 
     def _audit(self, event: str, detail: Record) -> None:
         try:
@@ -125,6 +259,7 @@ class LeaseStore:
 
     @contextmanager
     def _operation(self, action: str, lease_id: str | None = None) -> Iterator[int]:
+        self._require_access()
         try:
             with key_ux._replay_directory(self.directory) as root:
                 if stat.S_IMODE(os.fstat(root).st_mode) != 0o700:
@@ -150,24 +285,15 @@ class LeaseStore:
             yield
 
     def _verify_signature(self, record: Record) -> None:
-        meta = record["signer_meta"]
-        payload = _payload(record)
-        if (
-            type(meta) is not dict
-            or meta.keys() != _META
-            or any(type(value) is not str or not value.strip() for value in meta.values())
-            or meta["firmware_generation"] not in {"5.7", "5.8", "pre-5.8"}
-            or not geminisign.FINGERPRINT.fullmatch(meta["key_fingerprint"])
-            or meta["canonical_digest"] != hashlib.sha256(payload).hexdigest()
-            or self.signer.verify(payload, meta.copy()) is not True
-        ):
+        _check_metadata(record)
+        if self.signer.verify(_payload(record), record["signer_meta"].copy()) is not True:
             raise LeaseError("invalid lease signature")
 
     def _read(self, root: int, lease_id: str) -> Record:
         with key_ux._private_fd(lease_id + ".json", os.O_RDONLY, root) as fd:
             raw = key_ux._read_fd(fd, _LIMIT)
         record: Record = bounded.loads(raw, _LIMIT)
-        _validate(record, lease_id, self.max_ttl_seconds)
+        _validate(record, lease_id, self.max_ttl_seconds, self._subject_uid)
         if raw != _canonical(record) + b"\n":
             raise LeaseError("invalid lease encoding")
         self._verify_signature(record)
@@ -216,29 +342,34 @@ class LeaseStore:
         max_calls: int,
         note: str | None = None,
     ) -> Record:
-        lease_id = secrets.token_hex(16)
+        self._require_access()
+        record = signed_grant(
+            self.signer, scope, issues, ttl, budget_usd, max_calls, note, max_ttl_seconds=self.max_ttl_seconds
+        )
+        return self.import_grant(record)
+
+    def import_grant(self, record: Record) -> Record:
+        """Accept a new signed grant once, never importing mutable state from the caller."""
+        lease_id = record.get("lease_id", "") if type(record) is dict else ""
         with self._operation("grant", lease_id) as root:
-            if note is not None and (type(note) is not str or len(note) > 4096):
-                raise LeaseError("invalid lease note")
-            now = int(time.time())
-            record: Record = {
-                "lease_id": lease_id,
-                "scope": _scopes([scope] if isinstance(scope, str) else scope),
-                "issues": _issues(issues),
-                "created_at": now,
-                "expires_at": now + _seconds(ttl),
-                "revoked_at": None,
-                "budget_usd_cap": _usd(budget_usd),
-                "budget_usd_spent": 0,
-                "max_calls": max_calls,
-                "calls_used": 0,
-                "note_sha256": None if note is None else hashlib.sha256(note.encode()).hexdigest(),
-                "signer_meta": None,
-            }
-            _validate(record, lease_id, self.max_ttl_seconds)
-            record["signer_meta"] = self.signer.sign(_payload(record))
+            _validate(record, lease_id, self.max_ttl_seconds, self._subject_uid)
+            if record["calls_used"] or record["budget_usd_spent"] or record["revoked_at"] is not None:
+                raise LeaseError("expected a pristine lease grant")
             self._verify_signature(record)
+            self._active(record)
             with self._lock(root, lease_id, new=True):
+                # The exclusive lock prevents concurrent grants. Preserve the audit
+                # history as a second check if the original files were removed.
+                if (
+                    self.ledger.exists()
+                    and audit_chain.latest_matching(
+                        self.ledger,
+                        lambda row: row["event"] == "lease.grant" and row["detail"].get("lease_id") == lease_id,
+                        lock_timeout=self.lock_timeout,
+                    )
+                    is not None
+                ):
+                    raise LeaseError("lease ID already granted")
                 self._active(record)
                 self._publish(root, record, "grant")
             return record
@@ -282,7 +413,7 @@ class LeaseStore:
             record = self._read(root, lease_id)
             if record["revoked_at"] is None:
                 record["revoked_at"] = int(time.time())
-                _validate(record, lease_id, self.max_ttl_seconds)
+                _validate(record, lease_id, self.max_ttl_seconds, self._subject_uid)
                 self._publish(root, record, "revoke")
             return record
 

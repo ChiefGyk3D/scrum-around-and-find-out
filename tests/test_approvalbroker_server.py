@@ -296,6 +296,8 @@ def test_activation_units() -> None:
         "CapabilityBoundingSet=",
         "AmbientCapabilities=",
         "UMask=0077",
+        "StateDirectory=safo-approval-broker",
+        "StateDirectoryMode=0700",
         "TimeoutStopSec=10",
         "Restart=on-failure",
         "ExecStart=/usr/bin/python3 -m safo.approvalbroker",
@@ -677,3 +679,36 @@ def test_busy_reply_is_complete_on_short_writes(monkeypatch: pytest.MonkeyPatch)
     broker.serve()
     assert conn.output == b'{"code":"busy","status":"refused"}\n'
     assert conn.closed
+
+
+def test_lease_broker_custody(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import pwd
+    import stat
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from safo.approvalbroker import leases
+
+    service_uid = 500
+    monkeypatch.setattr(os, "geteuid", lambda: service_uid)
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=service_uid))
+    root = leases._BROKER_DIRECTORY
+    owner, mode = service_uid, 0o700
+
+    def metadata(path: Path) -> SimpleNamespace:
+        assert path == root or path in root.parents
+        uid, perms = (owner, mode) if path == root else (0, 0o755)
+        return SimpleNamespace(st_uid=uid, st_mode=stat.S_IFDIR | perms)
+
+    monkeypatch.setattr(Path, "lstat", metadata)
+    with pytest.raises(leases.LeaseError, match="separate broker UID"):
+        leases.broker_store(service_uid)
+    assert leases.broker_store(1001).directory == root / "1001"
+    assert leases.broker_store(1002).directory == root / "1002"
+    owner = 1001
+    with pytest.raises(leases.LeaseError, match="private broker storage"):
+        leases.broker_store(1001)
+    owner, mode = service_uid, 0o750
+    with pytest.raises(leases.LeaseError, match="private broker storage"):
+        leases.broker_store(1001)

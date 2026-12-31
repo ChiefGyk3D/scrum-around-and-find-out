@@ -300,3 +300,43 @@ def _display(value: Any) -> str:
 def display_lines(request: dict[str, Any]) -> list[str]:
     """Render each top-level field as an unambiguous printable ASCII line."""
     return [_display(key) + ":" + _display(request[key]) for key in sorted(request, key=lambda k: k.encode("utf-16be"))]
+
+
+def parse_lease_request(data: bytes) -> dict[str, Any]:
+    """Separate, closed wire schema. No caller-supplied identity, storage or policy."""
+    return _lease_schema(_parse_value(data))
+
+
+def parse_client_request(data: bytes) -> dict[str, Any]:
+    """Accept either complete schema on the client lane, without changing model-only callers."""
+    value = _parse_value(data)
+    if isinstance(value, dict) and "action" in value:
+        return _lease_schema(value)
+    validate_schema(value)
+    return cast(dict[str, Any], value)
+
+
+def _lease_schema(value: Any) -> dict[str, Any]:
+    request = _object(value, {"action", "nonce", "params", "version"})
+    _range(request["version"], 1, 1)
+    _string(request["nonce"], 32, "[0-9a-f]{32}")
+    action = request["action"]
+    _string(action, 32)
+    params = request["params"]
+    if action == "lease_grant":
+        if not isinstance(_object(params, {"record"})["record"], dict):
+            raise Refusal("schema")
+    elif action == "lease_list":
+        _object(params, set())
+    elif action == "lease_revoke":
+        _object(params, {"lease_id"})
+    elif action in {"lease_verify", "lease_authorize", "lease_consume"}:
+        _object(params, {"lease_id", "scope", "issue", "cost_usd"})
+        _string(params["scope"], 64)
+        _string(params["issue"], MAX_ISSUE_CHARS)
+        _string(params["cost_usd"], 17)
+    else:
+        raise Refusal("schema")
+    if "lease_id" in params:
+        _string(params["lease_id"], 32, "[0-9a-f]{32}")
+    return request

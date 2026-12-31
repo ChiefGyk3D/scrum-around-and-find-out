@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bounded, refusal-only approval broker server."""
+"""Bounded, socket-activated approval broker server."""
 
+import hashlib
+import json
 import selectors
 import signal
 import socket
@@ -12,8 +14,10 @@ from collections.abc import Callable, Mapping
 from typing import TextIO, cast
 
 from safo import output
-from safo.approvalbroker.canonical import Refusal, parse_request
+from safo.approvalbroker.canonical import Refusal, parse_client_request
+from safo.approvalbroker.leases import LeaseError, Record, broker_store
 from safo.approvalbroker.transport import (
+    MAX_FRAME_BYTES,
     FrameError,
     ListenError,
     adopt_listeners,
@@ -105,8 +109,36 @@ class AdmissionControl:
             return Reservation(self, lane, uid)
 
 
+def _lease_reply(request: Record, body: bytes, uid: int) -> dict[str, object]:
+    action, params = request["action"], request["params"]
+    store = broker_store(uid)
+    result: object
+    if action == "lease_grant":
+        result = store.import_grant(params["record"])
+    elif action == "lease_list":
+        result = store.list()
+    elif action == "lease_revoke":
+        result = store.revoke(params["lease_id"])
+    elif action == "lease_verify":
+        result = store.verify(**params)
+    elif action in {"lease_authorize", "lease_consume"}:
+        result = store.consume_lease(**params)
+    else:
+        raise Refusal("schema")
+    # Bind the response to this connection's fresh challenge and exact parameters.
+    reply: dict[str, object] = {
+        "status": "approved",
+        "code": "ok",
+        "request_sha256": hashlib.sha256(body).hexdigest(),
+        "result": result,
+    }
+    if len(json.dumps(reply, separators=(",", ":"))) + 1 > MAX_FRAME_BYTES:
+        raise Refusal("too_large")
+    return reply
+
+
 class Server:
-    """Serve one request per admitted connection without persisting it."""
+    """Serve one request per admitted connection."""
 
     def __init__(self, listeners: Mapping[str, socket.socket], *, log: TextIO = sys.stderr) -> None:
         self.listeners = listeners
@@ -125,9 +157,13 @@ class Server:
         try:
             body = read_socket_frame(conn)
             size = len(body)
-            if lane == "clients":
-                parse_request(body)
-            reply = {"status": "refused", "code": "not-implemented"}
+            request = parse_client_request(body) if lane == "clients" else {}
+            if "action" in request:
+                reply = _lease_reply(request, body, uid)
+            else:
+                reply = {"status": "refused", "code": "not-implemented"}
+        except LeaseError:
+            reply = {"status": "refused", "code": "lease-denied"}
         except (FrameError, Refusal) as exc:
             reply = {"status": "refused", "code": exc.code}
         except Exception as exc:

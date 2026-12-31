@@ -6,17 +6,24 @@ import hashlib
 import io
 import json
 import os
+import socket
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
-from threading import Barrier
+from tempfile import TemporaryDirectory
+from threading import Barrier, Thread
 from typing import Any
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from safo import cli
+from safo.approvalbroker import client, leases, server, transport
 from safo.approvalbroker.lease_signer import detect_capabilities
 from safo.approvalbroker.leases import LeaseError, LeaseStore
+from safo.context import LocalContext
 from test_key_ux import mapped_system_owners as mapped_system_owners
 
 SCOPE = "kimi-api-overflow"
@@ -41,7 +48,22 @@ class FakeSigner:
 
 @pytest.fixture
 def store(tmp_path: Path) -> LeaseStore:
-    return LeaseStore(tmp_path / "leases", FakeSigner())
+    return LeaseStore(tmp_path / "leases", FakeSigner(), allow_same_uid_for_tests=True)
+
+
+def test_default_store_denied(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "leases"
+    with pytest.raises(LeaseError, match="separate broker UID"):
+        LeaseStore(path, FakeSigner()).list()
+    assert not path.exists()
+    fixture = LeaseStore(path, FakeSigner(), allow_same_uid_for_tests=True)
+    ident = grant(fixture)
+    direct = LeaseStore(path, FakeSigner())
+    for operation in (direct.verify, direct.consume_lease):
+        with pytest.raises(LeaseError, match="separate broker UID"):
+            operation(ident, SCOPE, ISSUE)
+    assert fixture.list()[0]["calls_used"] == 0
+    assert "WARNING: same-UID lease store enabled for tests only" in capsys.readouterr().err
 
 
 def grant(store: LeaseStore, **options: Any) -> str:
@@ -178,7 +200,7 @@ def test_unsafe_file(store: LeaseStore, suffix: str, symlink: bool) -> None:
 
 def test_busy_lock_fails_closed(store: LeaseStore) -> None:
     ident = grant(store)
-    other = LeaseStore(store.directory, FakeSigner(), lock_timeout=0.02)
+    other = LeaseStore(store.directory, FakeSigner(), allow_same_uid_for_tests=True, lock_timeout=0.02)
     with (store.directory / f"{ident}.lock").open() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with pytest.raises(LeaseError):
@@ -191,7 +213,7 @@ def test_concurrent_last_call(store: LeaseStore) -> None:
     barrier = Barrier(4, timeout=5)
 
     def attempt(_: int) -> bool:
-        other = LeaseStore(store.directory, FakeSigner())
+        other = LeaseStore(store.directory, FakeSigner(), allow_same_uid_for_tests=True)
         barrier.wait()
         try:
             other.consume_lease(ident, SCOPE, ISSUE)
@@ -208,7 +230,7 @@ def test_concurrent_last_call(store: LeaseStore) -> None:
 
 def test_busy_ledger_fails_closed(store: LeaseStore) -> None:
     ident = grant(store)
-    other = LeaseStore(store.directory, FakeSigner(), lock_timeout=0.01)
+    other = LeaseStore(store.directory, FakeSigner(), allow_same_uid_for_tests=True, lock_timeout=0.01)
     fd = os.open(store.directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -250,14 +272,134 @@ GRANT = [
 ]
 
 
-def test_cli_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def memory_connection() -> MagicMock:
+    """Exercise both ends of the framed protocol without kernel socket access."""
+    request, response = io.BytesIO(), io.BytesIO()
+    peer = Mock()
+    peer.recv.side_effect = request.read
+    peer.send.side_effect = response.write
+
+    def receive(size: int) -> bytes:
+        if not peer.close.called:
+            request.seek(0)
+            server.Server({}, log=io.StringIO()).handle_connection(peer, "clients", os.geteuid())
+            response.seek(0)
+        return response.read(size)
+
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    connection.send.side_effect = request.write
+    connection.recv.side_effect = receive
+    return connection
+
+
+@pytest.fixture(params=["memory", "unix"])
+def broker_socket(
+    store: LeaseStore, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> Iterator[LeaseStore]:
+    monkeypatch.setattr(server, "broker_store", lambda uid: store)
+    monkeypatch.setattr(client, "_lease_socket_path", lambda: client.DEFAULT_SOCKET)
+    if request.param == "memory":
+        module = Mock()
+        module.socket.side_effect = lambda family, kind: memory_connection()
+        monkeypatch.setattr(client, "socket", module)
+        monkeypatch.setattr(transport, "peer_credentials", lambda sock: (os.getpid(), os.geteuid(), os.getegid()))
+        yield store
+        return
+
+    # Keep the socket address within the Unix path limit even for long pytest basetemps.
+    with TemporaryDirectory(dir="/tmp") as directory, socket.socket(socket.AF_UNIX) as listener:
+        path = str(Path(directory) / "broker.sock")
+        listener.bind(path)
+        listener.listen()
+        monkeypatch.setattr(server, "REQUESTS_PER_MINUTE", 100)
+        monkeypatch.setattr(client, "DEFAULT_SOCKET", path)
+        daemon = server.Server({"clients": listener}, log=io.StringIO())
+        thread = Thread(target=daemon.serve, daemon=True)
+        thread.start()
+        try:
+            yield store
+        finally:
+            daemon.stop()
+            thread.join(timeout=server.GRACE_SECONDS + 1)
+            assert not thread.is_alive()
+
+
+def test_same_uid_peer_refused(broker_socket: LeaseStore) -> None:
+    ident = grant(broker_socket)
+    assert not client._lease_peer_allowed(os.geteuid())
+    with pytest.raises(LeaseError, match="separate privileged lease broker"):
+        client.authorize_brokered_action(SCOPE, ISSUE, "0", lease_id=ident)
+    assert broker_socket.list()[0]["calls_used"] == 0
+    with pytest.raises(LeaseError, match="separate privileged lease broker"):
+        client.lease_request("lease_list")
+
+
+@pytest.fixture
+def broker(broker_socket: LeaseStore, monkeypatch: pytest.MonkeyPatch) -> LeaseStore:
+    monkeypatch.setattr(client, "_lease_peer_allowed", lambda uid: uid == os.geteuid())
+    return broker_socket
+
+
+@pytest.mark.parametrize("reason", ["budget", "calls", "revoked"])
+def test_broker_limits(broker: LeaseStore, reason: str) -> None:
+    record = leases.signed_grant(FakeSigner(), SCOPE, [ISSUE], "1h", "1.25", 1 if reason == "calls" else 2)
+    assert client.lease_request("lease_grant", record=record) == record
+    ident = record["lease_id"]
+    used = client.authorize_brokered_action(SCOPE, ISSUE, "1.25", lease_id=ident)
+    assert used["calls_used"] == 1 and used["budget_usd_spent"] == 1_250_000
+    if reason == "revoked":
+        client.lease_request("lease_revoke", lease_id=ident)
+    with pytest.raises(LeaseError):
+        client.lease_request("lease_grant", record=record)
+    with pytest.raises(LeaseError):
+        client.authorize_brokered_action(SCOPE, ISSUE, "0.000001" if reason == "budget" else "0", lease_id=ident)
+    current = broker.list()[0]
+    assert current["calls_used"] == 1 and current["budget_usd_spent"] == 1_250_000
+    assert (current["revoked_at"] is not None) == (reason == "revoked")
+
+
+@pytest.mark.parametrize("scope", sorted(leases.FORBIDDEN_LEASE_SCOPES))
+def test_broker_forbidden_scope(broker: LeaseStore, scope: str) -> None:
+    record = leases.signed_grant(FakeSigner(), SCOPE, [ISSUE], "1h", "1", 1)
+    forbidden = {**record, "scope": [scope]}
+    forbidden["signer_meta"] = FakeSigner().sign(leases._payload(forbidden))
+    with pytest.raises(LeaseError):
+        client.lease_request("lease_grant", record=forbidden)
+    assert broker.list() == []
+    client.lease_request("lease_grant", record=record)
+    with pytest.raises(LeaseError):
+        client.authorize_brokered_action(scope, ISSUE, "0", lease_id=record["lease_id"])
+    assert broker.list()[0]["calls_used"] == 0
+
+
+def test_cli_dispatch(tmp_path: Path, broker: LeaseStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    ident = grant(broker, scope=["remote-suite"], max_calls=1)
+    run = Mock()
+    run.return_value.returncode = 0
+    monkeypatch.setattr(cli, "LocalContext", partial(LocalContext, run=run, repo_lookup=lambda cwd: "acme/demo"))
+    approve(tmp_path, "dispatch", "--issue", ISSUE, expected=2)
+    approve(tmp_path, "dispatch", "0" * 32, "--issue", ISSUE, expected=2)
+    approve(tmp_path, "dispatch", ident, "--issue", "acme/demo#13", expected=2)
+    run.assert_not_called()
+    assert broker.list()[0]["calls_used"] == 0
+    approve(tmp_path, "dispatch", ident, "--issue", ISSUE)
+    run.assert_called_once()
+    assert run.call_args.args[0] == ["safo-suite", "--require-remote", "--", "python", "-m", "pytest", "-q"]
+    assert broker.list()[0]["calls_used"] == 1
+    approve(tmp_path, "dispatch", ident, "--issue", ISSUE, expected=2)
+    run.assert_called_once()
+
+
+def test_cli_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broker: LeaseStore) -> None:
     monkeypatch.setattr("safo.approvalbroker.lease_signer.HardwareSigner", FakeSigner)
     assert json.loads(approve(tmp_path, "list", "--json")) == []
     summary = approve(tmp_path, *GRANT)
     records = json.loads(approve(tmp_path, "list", "--json"))
     ident = records[0]["lease_id"]
     assert ident in summary and ISSUE in summary
-    assert (tmp_path / ".local/state/safo/leases" / f"{ident}.json").stat().st_mode & 0o777 == 0o600
+    assert not (tmp_path / ".local/state/safo/leases").exists()
+    assert (broker.directory / f"{ident}.json").stat().st_mode & 0o777 == 0o600
     assert ident in approve(tmp_path, "list")
     use = [ident, "--scope", SCOPE, "--issue", ISSUE, "--cost-usd", "1"]
     assert "calls=0/2" in approve(tmp_path, "verify", *use)
@@ -323,7 +465,19 @@ def test_ledger_failure_prevents_consumption(store: LeaseStore) -> None:
 def test_firmware_matrix(tmp_path: Path, comment: str, generation: str, ctap23: bool) -> None:
     capabilities = detect_capabilities(comment)
     assert capabilities.ctap23 is ctap23
-    store = LeaseStore(tmp_path / "leases", FakeSigner(capabilities.firmware_generation))
+    store = LeaseStore(tmp_path / "leases", FakeSigner(capabilities.firmware_generation), allow_same_uid_for_tests=True)
     ident = grant(store)
     assert store.verify(ident, SCOPE, ISSUE)["signer_meta"]["firmware_generation"] == generation
     assert store.consume_lease(ident, SCOPE, ISSUE)["signer_meta"]["firmware_generation"] == generation
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+def test_leased_suite_requires_remote(
+    disabled: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from safo import heavy
+
+    cfg = heavy.HeavyConfig(enabled=False) if disabled else heavy.HeavyConfig(target="local")
+    monkeypatch.setattr(heavy, "load_config", lambda path: cfg)
+    assert heavy.main(["--require-remote", "--", "python", "-m", "pytest", "-q"]) == 2
+    assert "requires an enabled remote target" in capsys.readouterr().err

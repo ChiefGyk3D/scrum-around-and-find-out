@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import os
 import pwd
 import re
+import secrets
 import socket
 import stat
 import struct
@@ -18,6 +20,7 @@ from typing import Any, Protocol
 
 from safo import bounded
 from safo.approvalbroker import canonical, transport
+from safo.approvalbroker.leases import LeaseError, Record, validate_record
 
 DEFAULT_SOCKET = "/run/safo-approval-broker.sock"
 DEFAULT_PEER_USER = "safo-approval-broker"
@@ -197,7 +200,13 @@ def send_request_on_socket(
         return BrokerDecision(False, "refused", exc.code, "request-invalid")
     if timeout <= 0 or timeout > MAX_TIMEOUT_SECONDS:
         timeout = min(MAX_TIMEOUT_SECONDS, max(0.5, DEFAULT_TIMEOUT_SECONDS))
-    end = clock() + timeout
+    raw = _exchange(sock, body, clock() + timeout, clock, MAX_REPLY_BYTES)
+    return raw if isinstance(raw, BrokerDecision) else _parse_reply(raw)
+
+
+def _exchange(
+    sock: StreamSocket, body: bytes, end: float, clock: Callable[[], float], limit: int
+) -> bytes | BrokerDecision:
     frame = struct.pack(">I", len(body)) + body
     view = memoryview(frame)
     try:
@@ -218,18 +227,18 @@ def send_request_on_socket(
             if left <= 0:
                 return BrokerDecision(False, "unavailable", "timeout", "recv-timeout")
             sock.settimeout(left)
-            chunk = sock.recv(min(4096, (MAX_REPLY_BYTES + 1) - total))
+            chunk = sock.recv(min(4096, (limit + 1) - total))
             if not chunk:
                 break
             chunks.append(chunk)
             total += len(chunk)
-            if total > MAX_REPLY_BYTES:
+            if total > limit:
                 return BrokerDecision(False, "unavailable", "bad-reply", "reply-oversize")
     except TimeoutError:
         return BrokerDecision(False, "unavailable", "timeout", "socket-timeout")
     except OSError:
         return BrokerDecision(False, "unavailable", "unavailable", "socket-error")
-    return _parse_reply(b"".join(chunks))
+    return b"".join(chunks)
 
 
 def _resolve_peer_uids(
@@ -366,6 +375,89 @@ def request_action_approval(
     )
 
 
+def _lease_socket_path() -> str:
+    return _verify_socket_path(DEFAULT_SOCKET, expected_uid=0)
+
+
+def _lease_peer_allowed(uid: int) -> bool:
+    # An activated socket can identify the root listener instead of the service.
+    if uid in {os.getuid(), os.geteuid()}:
+        return False
+    return uid == 0 or uid in (_resolve_peer_uids(0, None, DEFAULT_PEER_USER) or ())
+
+
+def _lease_result(raw: bytes, body: bytes, action: str, params: Record) -> Record | list[Record]:
+    if not raw.endswith(b"\n") or raw.count(b"\n") != 1 or b"\r" in raw:
+        raise LeaseError("invalid broker reply")
+    reply = bounded.loads(raw[:-1], transport.MAX_FRAME_BYTES)
+    if (
+        type(reply) is not dict
+        or reply.keys() != {"status", "code", "request_sha256", "result"}
+        or reply["status"] != "approved"
+        or reply["code"] != "ok"
+        or reply["request_sha256"] != hashlib.sha256(body).hexdigest()
+    ):
+        raise LeaseError("broker refused lease request or returned an invalid reply")
+    result = reply["result"]
+    if action == "lease_list":
+        if not isinstance(result, list):
+            raise LeaseError("invalid broker list")
+        for record in result:
+            validate_record(record)
+        return result
+    if not isinstance(result, dict):
+        raise LeaseError("invalid broker record")
+    validate_record(result)
+    if action == "lease_grant":
+        if result != params["record"]:
+            raise LeaseError("broker grant mismatch")
+    elif result["lease_id"] != params["lease_id"]:
+        raise LeaseError("broker lease ID mismatch")
+    elif action == "lease_revoke":
+        if result["revoked_at"] is None:
+            raise LeaseError("broker revocation missing")
+    elif (
+        result["revoked_at"] is not None
+        or params["scope"] not in result["scope"]
+        or params["issue"] not in result["issues"]
+        or (action != "lease_verify" and result["calls_used"] < 1)
+    ):
+        raise LeaseError("broker lease mismatch")
+    return result
+
+
+def lease_request(action: str, **params: Any) -> Record | list[Record]:
+    """One fresh connection per request. Never retry an ambiguous debit or fall back locally."""
+    try:
+        request = {"version": 1, "action": action, "params": params, "nonce": secrets.token_hex(16)}
+        body = canonical._encode(request).encode()
+        canonical.parse_lease_request(body)
+        path = _lease_socket_path()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            end = time.monotonic() + DEFAULT_TIMEOUT_SECONDS
+            sock.settimeout(DEFAULT_TIMEOUT_SECONDS)
+            sock.connect(path)
+            _, uid, _ = transport.peer_credentials(sock)
+            if not _lease_peer_allowed(uid):
+                raise LeaseError("a separate privileged lease broker is required")
+            raw = _exchange(sock, body, end, time.monotonic, transport.MAX_FRAME_BYTES)
+        if isinstance(raw, BrokerDecision):
+            raise LeaseError("lease broker unavailable or invalid reply")
+        return _lease_result(raw, body, action, params)
+    except LeaseError:
+        raise
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise LeaseError("privileged lease broker required or invalid lease request") from None
+
+
+def authorize_brokered_action(scope: str, issue: str, estimated_cost_usd: str, *, lease_id: str) -> Record:
+    """Debit exactly once immediately before dispatch. The receipt is never an input credential."""
+    result = lease_request("lease_authorize", lease_id=lease_id, scope=scope, issue=issue, cost_usd=estimated_cost_usd)
+    if not isinstance(result, dict):
+        raise LeaseError("invalid broker authorization")
+    return result
+
+
 __all__ = [
     "DEFAULT_PEER_USER",
     "DEFAULT_SOCKET",
@@ -376,7 +468,9 @@ __all__ = [
     "REPO_ADD_MODEL",
     "REPO_ADD_ROUTE",
     "BrokerDecision",
+    "authorize_brokered_action",
     "build_request",
+    "lease_request",
     "request_action_approval",
     "request_approval",
     "send_request_on_socket",
