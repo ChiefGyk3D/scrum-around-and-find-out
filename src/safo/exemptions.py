@@ -2148,19 +2148,28 @@ def protected_paths(env: Mapping[str, str]) -> tuple[list[Path], Path | None]:
 
 def _custom_repo_env_paths(env: Mapping[str, str]) -> tuple[list[Path], list[Path]]:
     """Return `(custom_board_paths, custom_agents_paths)` explicitly set via `SAFO_BOARD`, `SAFO_AGENTS`, or
-    `SAFO_AGENTS_LOCAL`."""
+    `SAFO_AGENTS_LOCAL`, expanding leading `~/` against `env['HOME']` and deriving the sibling `agents.local.yaml`
+    overlay when `SAFO_AGENTS` is set (matching `repo_add`)."""
     board_paths: list[Path] = []
     agents_paths: list[Path] = []
+    home = env.get("HOME", "")
     for env_key, dest in (
         ("SAFO_BOARD", board_paths),
         ("SAFO_AGENTS", agents_paths),
         ("SAFO_AGENTS_LOCAL", agents_paths),
     ):
         given = env.get(env_key, "")
-        if given and "\x00" not in given:
-            cand = Path(given)
-            if cand.is_absolute() and cand not in dest:
+        if not given or "\x00" in given:
+            continue
+        expanded = home.rstrip("/") + given[1:] if given.startswith("~/") and home and os.path.isabs(home) else given
+        cand = Path(expanded)
+        if cand.is_absolute():
+            if cand not in dest:
                 dest.append(cand)
+            if env_key == "SAFO_AGENTS":
+                sibling = cand.parent / "agents.local.yaml"
+                if sibling not in agents_paths:
+                    agents_paths.append(sibling)
     return board_paths, agents_paths
 
 

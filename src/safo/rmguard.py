@@ -3740,9 +3740,8 @@ class Checker:
 
     @classmethod
     def git_strategy_skip(cls, sub: str, rest: list[Word]) -> set[int] | None:
-        """For merge, pull, rebase and cherry-pick: only built-in strategies (any other name runs `git-merge-<name>`
-        from PATH) and plain strategy options. Returns the indexes of option values (not positional words), or None to
-        refuse."""
+        """For merge, pull, rebase and cherry-pick: only built-in strategies (other names run `git-merge-<name>` on
+        PATH) and plain strategy options. Returns indexes of option values (not positional words), or None to refuse."""
         skip: set[int] = set()
         if sub not in ("merge", "pull", "rebase", "cherry-pick"):
             return skip

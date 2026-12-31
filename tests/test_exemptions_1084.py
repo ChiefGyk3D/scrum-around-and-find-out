@@ -2957,6 +2957,22 @@ def test_1343_custom_env_repo_paths_enforced_for_bash_and_symlinks(tmp_path: Pat
     assert ref_sym is not None and ref_sym.code == exemptions.DENIAL_CODE
     assert ref_sym.reason == exemptions.FILE_WRITE_DENIAL
 
+    # Copilot #5104736308: tilde-prefixed SAFO_BOARD=~/... is expanded against HOME and protected.
+    tilde_env = {"HOME": str(tmp_path), "SAFO_BOARD": "~/custom/owner-board.yml"}
+    ref_tilde_bash = exemptions.write_refusal(call("Bash", command=f"printf x > {custom_board}"), tilde_env)
+    assert ref_tilde_bash is not None and ref_tilde_bash.code == exemptions.BOARD_DENIAL_CODE
+    ref_tilde_edit = exemptions.write_refusal(call("Write", file_path=str(custom_board), content="x"), tilde_env)
+    assert ref_tilde_edit is not None and ref_tilde_edit.code == exemptions.BOARD_DENIAL_CODE
+
+    # Copilot #5104736375: SAFO_AGENTS alone also protects derived sibling agents.local.yaml.
+    sibling_local = custom_dir / "agents.local.yaml"
+    sibling_local.write_text("version: 1\n", encoding="utf-8")
+    agents_only_env = {"HOME": str(tmp_path), "SAFO_AGENTS": str(custom_agents)}
+    ref_sib_bash = exemptions.write_refusal(call("Bash", command=f"printf x > {sibling_local}"), agents_only_env)
+    assert ref_sib_bash is not None and ref_sib_bash.code == exemptions.AGENTS_DENIAL_CODE
+    ref_sib_edit = exemptions.write_refusal(call("Write", file_path=str(sibling_local), content="x"), agents_only_env)
+    assert ref_sib_edit is not None and ref_sib_edit.code == exemptions.AGENTS_DENIAL_CODE
+
 
 def test_1343_custom_env_repo_paths_ancestors_braces_and_oversized_fallback(tmp_path: Path) -> None:
     # Nested custom repo config paths under a multi-level directory tree with NO exemptions/state files on disk.
