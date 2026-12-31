@@ -2956,3 +2956,54 @@ def test_1343_custom_env_repo_paths_enforced_for_bash_and_symlinks(tmp_path: Pat
     ref_sym = exemptions.write_refusal(call("Bash", command=f"printf x > {sym_board}"), sym_env)
     assert ref_sym is not None and ref_sym.code == exemptions.DENIAL_CODE
     assert ref_sym.reason == exemptions.FILE_WRITE_DENIAL
+
+
+def test_1343_custom_env_repo_paths_ancestors_braces_and_oversized_fallback(tmp_path: Path) -> None:
+    # Nested custom repo config paths under a multi-level directory tree with NO exemptions/state files on disk.
+    deep_cfg = tmp_path / "srv" / "teams" / "alpha" / "config"
+    deep_cfg.mkdir(parents=True)
+    board_file = deep_cfg / "owner-board.yml"
+    agents_file_path = deep_cfg / "owner-agents.yml"
+    board_file.write_text("version: 1\n", encoding="utf-8")
+    agents_file_path.write_text("version: 1\n", encoding="utf-8")
+    env = {"HOME": str(tmp_path), "SAFO_BOARD": str(board_file)}
+
+    # R2-F1-ANCESTOR: higher ancestor destruction (absolute, cd-relative, cwd-relative, parent traversal) is denied.
+    for cmd, cwd in (
+        (f"rm -rf {tmp_path / 'srv' / 'teams' / 'alpha'}", None),
+        (f"mv {tmp_path / 'srv' / 'teams'} {tmp_path / 'moved'}", None),
+        (f"cd {tmp_path / 'srv' / 'teams'} && rm -rf alpha", None),
+        ("rm -rf alpha", str(tmp_path / "srv" / "teams")),
+        ("rm -rf ..", str(deep_cfg)),
+        ("find . -delete", str(tmp_path / "srv" / "teams" / "alpha")),
+    ):
+        payload: dict[str, Any] = {"tool_name": "Bash", "tool_input": {"command": cmd}}
+        if cwd is not None:
+            payload["cwd"] = cwd
+        ref = exemptions.write_refusal(payload, env)
+        assert ref is not None, (cmd, cwd)
+        assert ref.code == exemptions.DENIAL_CODE, (cmd, cwd)
+
+    # R2-F1-BRACE: Bash brace expansion matching custom path or its ancestor (absolute and relative) is denied.
+    for cmd, cwd in (
+        (f"rm {deep_cfg}/{{owner-board,notes}}.yml", None),
+        (f"rm -rf {tmp_path / 'srv'}/{{teams,other}}/alpha", None),
+        (f"cd {deep_cfg} && rm {{owner-board,notes}}.yml", None),
+        ("rm {owner-board,notes}.yml", str(deep_cfg)),
+    ):
+        payload = {"tool_name": "Bash", "tool_input": {"command": cmd}}
+        if cwd is not None:
+            payload["cwd"] = cwd
+        assert exemptions.write_refusal(payload, env) is not None, (cmd, cwd)
+
+    # Unrelated sibling or non-matching brace stays allowed.
+    assert exemptions.write_refusal(call("Bash", command=f"rm {deep_cfg}/{{foo,bar}}.txt"), env) is None
+
+    # R2-F1-OVERSIZE: oversized Bash event with omitted custom path denies while custom SAFO_BOARD/SAFO_AGENTS exists
+    # even when no exemptions.yaml or exemptions.state exists on disk.
+    oversized = json.dumps({"tool_name": "Bash", "tool_input": {"command": "echo ok"}, "pad": "x" * 2048}).encode()
+    assert exemptions.oversized_event_refusal(oversized, env) == exemptions.TOO_LARGE_DENIAL
+    agents_only_env = {"HOME": str(tmp_path), "SAFO_AGENTS": str(agents_file_path)}
+    assert exemptions.oversized_event_refusal(oversized, agents_only_env) == exemptions.TOO_LARGE_DENIAL
+    missing_custom_env = {"HOME": str(tmp_path), "SAFO_BOARD": str(deep_cfg / "does-not-exist.yml")}
+    assert exemptions.oversized_event_refusal(oversized, missing_custom_env) == ""

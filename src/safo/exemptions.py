@@ -4242,6 +4242,26 @@ def _classify_denied_command(
     return _EXEMPTIONS_REFUSAL
 
 
+def _custom_repo_targets_and_ancestors(
+    custom_entries: list[tuple[str, str, str]],
+) -> tuple[set[str], set[str]]:
+    """Return `(targets, non_root_ancestors)` for custom `SAFO_BOARD`/`SAFO_AGENTS*` paths and all their ancestors."""
+    targets: set[str] = set()
+    ancestors: set[str] = set()
+    for raw_p, real_p, _ in custom_entries:
+        for path in (raw_p, real_p):
+            targets.add(path)
+            for parent in Path(path).parents:
+                p_str = os.path.normpath(str(parent))
+                if p_str != os.sep:
+                    ancestors.add(p_str)
+                    with contextlib.suppress(OSError, ValueError):
+                        real_parent = os.path.realpath(p_str)
+                        if real_parent != os.sep:
+                            ancestors.add(real_parent)
+    return targets, ancestors
+
+
 def _command_writes_custom_repo_paths(
     command: str,
     extra_board: Sequence[Path],
@@ -4252,7 +4272,7 @@ def _command_writes_custom_repo_paths(
     cwd: str | None,
 ) -> bool:
     """True when `command` would modify or destructively target a custom `SAFO_BOARD`, `SAFO_AGENTS`, or
-    `SAFO_AGENTS_LOCAL` path (including symlinks, env-var references, and relative paths from `cwd`/`cd`)."""
+    `SAFO_AGENTS_LOCAL` path, any of its ancestor directories, or a glob/brace pattern matching them."""
     custom_entries = _custom_path_entries(extra_board, extra_agents)
     if not custom_entries:
         return False
@@ -4264,15 +4284,11 @@ def _command_writes_custom_repo_paths(
         env_refs.append("SAFO_BOARD")
     if extra_agents:
         env_refs.extend(("SAFO_AGENTS", "SAFO_AGENTS_LOCAL"))
+    custom_targets, custom_ancestors = _custom_repo_targets_and_ancestors(custom_entries)
+    protected_all = custom_targets | custom_ancestors
     referenced = any(name in loose or name in squeezed for name in env_refs)
     if not referenced:
-        for raw_p, real_p, _ in custom_entries:
-            for target in (raw_p, real_p):
-                if target in loose or _CONCAT.sub("", target) in squeezed:
-                    referenced = True
-                    break
-            if referenced:
-                break
+        referenced = any(target in loose or _CONCAT.sub("", target) in squeezed for target in custom_targets)
     cd_dirs, dynamic_cd = _cd_targets(stripped, home, cwd=cwd)
     check_dirs: list[str] = []
     if isinstance(cwd, str) and cwd and os.path.isabs(cwd) and "\x00" not in cwd:
@@ -4281,38 +4297,68 @@ def _command_writes_custom_repo_paths(
         if cdir not in check_dirs:
             check_dirs.append(cdir)
     if not referenced:
-        custom_parents = {os.path.dirname(p) for raw_p, real_p, _ in custom_entries for p in (raw_p, real_p)}
-        custom_basenames = {os.path.basename(p) for raw_p, real_p, _ in custom_entries for p in (raw_p, real_p)}
+        custom_basenames = {os.path.basename(p) for p in protected_all if os.path.basename(p)}
+        checked_root = False
+        dotglob = _DOTGLOB_OPT.search(loose) is not None
         for token in set(_PROTECTED_TOK.findall(loose)):
             clean_tok = token.rstrip(",;:)")
             if "=" in clean_tok:
                 clean_tok = clean_tok.split("=", 1)[1]
+            if not clean_tok:
+                continue
             expanded = _expand_home_token(clean_tok, home)
             ckind, _ = _matches_custom_repo_path(clean_tok, expanded, custom_entries, check_dirs, files, folder)
             if ckind is not None:
                 referenced = True
                 break
             norm_exp = os.path.normpath(expanded)
-            if norm_exp in custom_parents:
+            if norm_exp == os.sep and not checked_root:
+                checked_root = True
+                if _has_destructive_root_arg(stripped):
+                    referenced = True
+                    break
+            if norm_exp in protected_all:
                 referenced = True
                 break
+            if expanded.startswith(os.sep):
+                with contextlib.suppress(OSError, ValueError):
+                    if os.path.realpath(norm_exp) in protected_all:
+                        referenced = True
+                        break
+            elif not clean_tok.startswith(("-", "~", "$")):
+                for bdir in check_dirs:
+                    joined = os.path.normpath(os.path.join(bdir, clean_tok))
+                    if joined in protected_all:
+                        referenced = True
+                        break
+                    with contextlib.suppress(OSError, ValueError):
+                        if os.path.realpath(joined) in protected_all:
+                            referenced = True
+                            break
+                if referenced:
+                    break
             if dynamic_cd and clean_tok in custom_basenames:
                 referenced = True
                 break
             if _GLOB.search(clean_tok):
-                for raw_p, real_p, _ in custom_entries:
-                    if _glob_component_match(expanded, raw_p) or _glob_component_match(expanded, real_p):
-                        referenced = True
-                        break
-                    if any(
-                        _glob_component_match(os.path.normpath(os.path.join(bdir, clean_tok)), target)
-                        for bdir in check_dirs
-                        for target in (raw_p, real_p)
-                    ):
-                        referenced = True
-                        break
-                if referenced:
+                eff_expanded = _brace_to_glob(expanded)
+                eff_rel = _brace_to_glob(clean_tok)
+                candidates = [eff_expanded]
+                if ".." in eff_expanded.split("/"):
+                    norm_glob = os.path.normpath(eff_expanded)
+                    if norm_glob != eff_expanded:
+                        candidates.append(norm_glob)
+                if not expanded.startswith(os.sep):
+                    for bdir in check_dirs:
+                        candidates.append(os.path.normpath(os.path.join(bdir, eff_rel)))
+                if any(_glob_component_match(cand, target) for cand in candidates for target in protected_all):
+                    referenced = True
                     break
+                if (dotglob or dynamic_cd) and not expanded.startswith(os.sep):
+                    norm_rel_glob = os.path.normpath(eff_rel)
+                    if any(fnmatch.fnmatchcase(name, norm_rel_glob) for name in custom_basenames):
+                        referenced = True
+                        break
     if not referenced:
         return False
     write_verb = _WRITE_VERB.search(loose) is not None
@@ -4381,7 +4427,7 @@ def oversized_event_refusal(raw: bytes, env: Mapping[str, str]) -> str:
     )
     if refusal is not None:
         return refusal.reason
-    if any(os.path.lexists(path) for path in files[:2]):
+    if any(os.path.lexists(path) for path in (*files[:2], *custom_board, *custom_agents)):
         return TOO_LARGE_DENIAL
     return ""
 
