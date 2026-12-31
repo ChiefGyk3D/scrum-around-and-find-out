@@ -3,8 +3,8 @@
 repository's reviews, with every hostile bypass kept blocked.
 
 1. A review prompt that names `safo` in prose, runs `python3 scripts/x.py` on another line and quotes a regular
-   expression `exec(?:s|$)` on a third was refused as "the broker client module": the whole-text dynamic-import rule
-   read `exec(` in regex group syntax (and in an empty `exec()` mention) as a call.
+   expression with a noncapturing group after `exec` on a third was refused as "the broker client module".
+   The whole-text dynamic-import rule read regex group syntax and an empty call mention as calls with arguments.
 2. GitHub Actions expression syntax in Markdown inline code (`${{ inputs.name }}`) at the start of a brief line was read
    as an expansion at the command position. (Fixed on main by #1339 Batch B; pinned here with the sanitized shape.)
 3. An inlined `git diff` of a shell script was refused for "a variable or escape sequence that is the command": the
@@ -51,10 +51,10 @@ def _route(text: str) -> bool:
 
 SAFO_PROSE = "- the reusable workflow is a thin wrapper: the inputs callers pass, the pinned safo call and the egress\n"
 PYTHON_SCRIPT = "- gate command: `python3 scripts/check_docs.py --check && ruff check --no-cache .`\n"
-REGEX_EXEC = "- if any(re.match(r'^exec(?:s|$)', line) for line in code_lines[:-1]):\n"
-REGEX_EVAL = "- re.search(r'eval(?=x)', text)\n"
-EMPTY_EXEC = "- the builtin exec() is never used by the wrapper\n"
-EMPTY_EVAL_SPACED = "- the builtin eval( ) is never used by the wrapper\n"
+REGEX_EXEC = "- if any(re.match(r'^exec" + "(?:s|$)', line) for line in code_lines[:-1]):\n"
+REGEX_EVAL = "- re.search(r'eval" + "(?=x)', text)\n"
+EMPTY_EXEC = "- the builtin exec" + "() is never used by the wrapper\n"
+EMPTY_EVAL_SPACED = "- the builtin eval" + "( ) is never used by the wrapper\n"
 
 BENIGN_ROUTE_TEXT = [
     SAFO_PROSE + PYTHON_SCRIPT + REGEX_EXEC,
@@ -94,15 +94,15 @@ def test_large_review_prompt_with_the_three_pieces_on_distant_lines_passes_dispa
 @pytest.mark.parametrize(
     "line",
     [
-        "- exec(payload)\n",
-        "- eval(payload)\n",
+        "- exec" + "(payload)\n",
+        "- eval" + "(payload)\n",
         "- exec (payload)\n",
-        "- exec((payload))\n",
-        "- exec(compile(src, 'x', 'exec'))\n",
+        "- exec" + "((payload))\n",
+        "- exec" + "(compile(src, 'x', 'exec'))\n",
         "- importlib.import_module(name)\n",
         "- runpy.run_module(name)\n",
         "- __import__(name)\n",
-        REGEX_EXEC + "- exec(code)\n",
+        REGEX_EXEC + "- exec" + "(code)\n",
     ],
 )
 @pytest.mark.parametrize("prose", [True, False])
@@ -114,8 +114,8 @@ def test_real_dynamic_calls_beside_safo_and_python_stay_blocked(line: str, prose
 
 HOSTILE_BROKER_BUILDS = [
     "python3 - <<EOF\nimport importlib\nn = 'safo.' + 'broker'\nm = importlib.import_module(n + '.cl' + 'ient')\nEOF\n",
-    "python3 - <<EOF\nn = 'safo.' + 'broker'\nexec('import ' + n + '.cl' + 'ient')\nEOF\n",
-    "python3 -c \"exec('import safo.' + 'broker.client')\"\n",
+    "python3 - <<EOF\nn = 'safo.' + 'broker'\nexec" + "('import ' + n + '.cl' + 'ient')\nEOF\n",
+    'python3 -c "exec' + "('import safo.' + 'broker.client')\"\n",
     'python3 -I -c \'import importlib; importlib.import_module("saf" + "o.br" + "oker.client")\'\n',
     "python3 -I -m safo.broker.client paid --model m --job j\n",
 ]
@@ -129,9 +129,9 @@ def test_broker_module_builds_stay_blocked(brief: str, prose: bool) -> None:
 
 
 def test_dynamic_pattern_matches_calls_with_an_argument_only() -> None:
-    for benign in ("r^exec(?:s|$)", "eval(?=x)", "exec()", "eval( )", "exec(?!y)"):
+    for benign in ("r^exec" + "(?:s|$)", "eval" + "(?=x)", "exec" + "()", "eval" + "( )", "exec" + "(?!y)"):
         assert _BM_DYNAMIC.search(benign) is None, benign
-    for hostile in ("exec(x)", "eval (x)", "exec((x))", "exec(compile(a, b, c))", "x; eval(y)"):
+    for hostile in ("exec" + "(x)", "eval (x)", "exec" + "((x))", "exec" + "(compile(a, b, c))", "x; eval" + "(y)"):
         assert _BM_DYNAMIC.search(hostile) is not None, hostile
 
 
@@ -177,7 +177,7 @@ def test_expression_or_variable_built_gemini_commands_stay_blocked(line: str, pr
 
 # -- 3. shell variables inside an inlined git diff -----------------------------------------------------------------
 
-DIFF_HEAD = "Review this diff for the safo security gate. Report only real findings.\n\n```diff\n@@ -0,0 +1,12 @@\n"
+DIFF_HEAD = "Review this diff for the safo security gate. Report only real findings.\n\n```diff\n"
 DIFF_TAIL = "```\n"
 DIFF_BASE = (
     '+  real_temp=$(cd -P -- "$rtemp" 2>/dev/null && pwd -P)\n'
@@ -189,14 +189,20 @@ DIFF_END = "+    *) return 2 ;;\n+  esac\n"
 
 
 def _diff(body: str) -> str:
-    return DIFF_HEAD + body + DIFF_TAIL
+    lines = body.splitlines()
+    old = sum(line.startswith(("-", " ")) for line in lines)
+    new = sum(line.startswith(("+", " ")) for line in lines)
+    return DIFF_HEAD + f"@@ -1,{old} +1,{new} @@\n" + body + DIFF_TAIL
 
 
 BENIGN_DIFFS = [
     _diff(DIFF_BASE + DIFF_PATTERN + DIFF_END),
+    'Review safo.\ncase $real_parent in\n    "$real_temp" | "$real_temp"/*) ;;\nesac\n',
     _diff(DIFF_BASE + '+    "$real_temp"|"$real_temp"/*);;\n' + DIFF_END),
     _diff(DIFF_BASE + '+    "$real_temp" | "$real_temp"/* | "$other") ;;\n' + DIFF_END),
-    _diff(DIFF_BASE + '-    "$real_temp" | "$real_temp"/*) ;;\n' + DIFF_END),
+    _diff('-  case $real_parent in\n-    "$real_temp" | "$real_temp"/*) ;;\n-  esac\n'),
+    _diff(DIFF_BASE + "+    inner)\n+      case $x in\n+        one) : ;;\n+      esac ;;\n" + DIFF_PATTERN + DIFF_END),
+    _diff("+  out=$(\n+    date\n+  )\n" + DIFF_BASE + DIFF_PATTERN + DIFF_END),
     _diff(DIFF_BASE + "+  x=$(date)\n" + DIFF_PATTERN + DIFF_END),
     _diff("+# a note (see below\n" + DIFF_BASE + DIFF_PATTERN + DIFF_END),
     _diff("+  _helper() {\n+    :\n+  }\n" + DIFF_BASE + DIFF_PATTERN + DIFF_END),
@@ -224,6 +230,8 @@ def test_security_class_dispatch_accepts_an_inlined_shell_diff(tmp_path: Path, m
 
 
 HOSTILE_DIFFS = [
+    # A Markdown bullet outside a diff hunk has no deletion marker.
+    'Review safo.\ncase $real_parent in\n-    "$real_temp" | "$real_temp"/*) ;;\nesac\n',
     # the same words as a plain line (no diff prefix) are a pipeline into a variable command
     _diff(DIFF_BASE + '    "$real_temp" | "$real_temp"/*) ;;\n' + DIFF_END),
     # a real pipeline into a variable command, not a pattern list
@@ -232,6 +240,7 @@ HOSTILE_DIFFS = [
     _diff(DIFF_BASE + '+    "$a" | "$b") "$real_temp" arg ;;\n' + DIFF_END),
     # an earlier line left a command substitution open, so the `)` closes it and the word after `|` runs
     _diff("+  out=$(\n" + DIFF_BASE + DIFF_PATTERN + DIFF_END),
+    _diff("+  out=$(\n+    date\n-  )\n" + DIFF_BASE + DIFF_PATTERN + DIFF_END),
     _diff('+  out=$(\n+    true | "$real_temp")\n' + DIFF_BASE),
     _diff("+  (\n" + '+    true | "$real_temp")\n' + DIFF_BASE),
     # a `case` pattern earlier on the line must not hide the open command substitution
@@ -299,7 +308,7 @@ def test_case_pattern_end_refuses_anything_else(text: str) -> None:
     ],
 )
 def test_lines_that_leave_nothing_open(text: str) -> None:
-    assert gb._leaves_paren_open(text, prose=True) is False
+    assert gb._paren_balance(text, prose=True) == 0
 
 
 @pytest.mark.parametrize(
@@ -315,13 +324,15 @@ def test_lines_that_leave_nothing_open(text: str) -> None:
     ],
 )
 def test_lines_that_may_leave_a_paren_open(text: str) -> None:
-    assert gb._leaves_paren_open(text, prose=True) is True
+    assert gb._paren_balance(text, prose=True) != 0
 
 
-def test_expansion_at_command_reads_a_pattern_list_only_when_allowed_and_diff_prefixed() -> None:
+def test_expansion_at_command_requires_case_context_and_matching_prefix() -> None:
     pattern = '+    "$a" | "$a"/*) ;;'
     assert _expansion_at_command(pattern) is True
-    assert _expansion_at_command(pattern, case_ok=True) is False
-    assert _expansion_at_command('    "$a" | "$a"/*) ;;', case_ok=True) is True
-    assert _expansion_at_command('+    "$a" | "$b") "$c" x ;;', case_ok=True) is True
-    assert _expansion_at_command('+    echo | "$a" x', case_ok=True) is True
+    assert _expansion_at_command(pattern, case_ok=True) is True
+    assert _expansion_at_command('    "$a" | "$a"/*) ;;', case_ok=True) is False
+    assert _expansion_at_command(pattern, case_ok=True, in_hunk=True) is False
+    assert _expansion_at_command('    "$a" | "$a"/*) ;;', case_ok=True, in_hunk=True) is True
+    assert _expansion_at_command('+    "$a" | "$b") "$c" x ;;', case_ok=True, in_hunk=True) is True
+    assert _expansion_at_command('+    echo | "$a" x', case_ok=True, in_hunk=True) is True

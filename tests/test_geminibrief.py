@@ -45,6 +45,12 @@ def test_opposite_side_case_blocks_variable_command(header: str, side: str, pros
 
 
 @pytest.mark.parametrize("prose", [True, False])
+@pytest.mark.parametrize("side", ["+", "-"])
+def test_plain_case_cannot_authorize_markdown_bullet(side: str, prose: bool) -> None:
+    assert _blocked("  case $x in\n", prose, side)
+
+
+@pytest.mark.parametrize("prose", [True, False])
 @pytest.mark.parametrize(
     "prefix,side",
     [
@@ -52,7 +58,6 @@ def test_opposite_side_case_blocks_variable_command(header: str, side: str, pros
         ("@@ -8,2 +9,0 @@\n-", "-"),
         ("@@ -8 +9,2 @@\n ", "+"),
         ("@@ -8,2 +9 @@\n ", "-"),
-        ("", "+"),
     ],
 )
 def test_visible_case_allows_pattern(prefix: str, side: str, prose: bool) -> None:
@@ -94,8 +99,8 @@ def test_heredoc_only_masks_context_header_on_its_own_side(prose: bool) -> None:
         "@@ -8,0 +9,4 @@\n+cat <<-EOF\n+\tEOF\n",
         "@@ -8,0 +9,4 @@\n+cat <<\\EOF\n+EOF\n",
         "@@ -1,0 +1 @@\n+cat <<EOF\n@@ -8,0 +9,2 @@\n",
-        "+cat <<EOF\n```\n```diff\n",
-        "+cat <<EOF\ndiff --git a/foo b/foo\n",
+        "+cat <<EOF\n```\n```diff\n@@ -8,0 +9,2 @@\n",
+        "+cat <<EOF\ndiff --git a/foo b/foo\n@@ -8,0 +9,2 @@\n",
     ],
 )
 def test_real_case_after_heredoc_or_here_string_allows_pattern(prefix: str, prose: bool) -> None:
