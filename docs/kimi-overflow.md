@@ -22,10 +22,9 @@ The configured `input` must cover the higher of the two input rates. The estimat
 no cache discount. The example adds margin above both required rates. Check the endpoint's
 rates before granting a lease and raise the configured rates if needed.
 
-These are [historical Moonshot list prices](https://model-prices.com/providers/moonshotai/)
-checked December 31, 2026. [Kimi's pricing page](https://platform.kimi.ai/docs/pricing/chat)
-announces planned K2 retirement by the end of December 2026. Verify availability before
-granting a lease. The runner never substitutes another model.
+These are historical provider list prices checked December 31, 2026.
+Check current provider pricing and model availability (including planned K2
+retirement) before granting a lease. The runner never substitutes another model.
 
 ```json
 {
