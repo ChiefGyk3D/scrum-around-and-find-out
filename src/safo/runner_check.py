@@ -55,6 +55,9 @@ BACKEND_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 INLINE = re.compile(r"`([^`\n]+)`")
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# A command that names either heavy-work override can change where `safo-suite` runs (a config file, or the per-machine
+# mode, #1356): any mention makes the suite not count as remote-routed, the same fail-closed rule as `--local`.
+HEAVY_OVERRIDE_MENTION = re.compile(r"\bSAFO_HEAVY_(?:CONFIG|MODE)\b")
 SCP_LIKE = re.compile(r"^(?:[^@/:\s]+@)?([^@/:\s]+):([^/\s][^\s]*)$")
 REMOTE_LINE = re.compile(r"^(\S+)\t(.+) \((?:fetch|push)\)$")
 PUBLIC_HOST = "github.com"
@@ -503,7 +506,7 @@ def _classify_words(words: Sequence[str], depth: int, *, safo_suite_remote: bool
         opts, inner = rest[:sep], rest[sep + 1 :]
         found = _classify_words(inner, depth + 1, safo_suite_remote=safo_suite_remote) if inner else None
         has_config_override = any(opt == "--config" or opt.startswith("--config=") for opt in opts) or any(
-            w.startswith("SAFO_HEAVY_CONFIG=") for w in words
+            w.startswith(("SAFO_HEAVY_CONFIG=", "SAFO_HEAVY_MODE=")) for w in words
         )
         if not safo_suite_remote or "--local" in opts or has_config_override:
             return found
@@ -523,7 +526,7 @@ def _classify_words(words: Sequence[str], depth: int, *, safo_suite_remote: bool
 
 
 def classify(command: str, depth: int = 0, *, safo_suite_remote: bool = True) -> list[Finding]:
-    effective_suite_remote = safo_suite_remote and not bool(re.search(r"\bSAFO_HEAVY_CONFIG\b", command))
+    effective_suite_remote = safo_suite_remote and not bool(HEAVY_OVERRIDE_MENTION.search(command))
     try:
         segs, unsafe = _split(command)
     except _TooDeep:
@@ -1537,44 +1540,26 @@ def _advice(f: Finding, worktree: str, out: TextIO) -> None:
 def _load_active_heavy_config(env: Mapping[str, str]) -> object | None:
     """Load the active trusted heavy.yaml config for `env`, or None if unreadable/invalid."""
     from safo import heavy
-    from safo.errors import ConfigError
-    from safo.schema import _safe_load
-    from safo.trust import read_trusted_regular_file
 
-    named = env.get("SAFO_HEAVY_CONFIG", "")
-    if named:
-        target = Path(named)
-        required = True
-    else:
-        home = env.get("HOME", "")
-        if not home:
-            return heavy.HeavyConfig()
-        target = Path(home) / ".config" / "safo" / "heavy.yaml"
-        required = False
-    if not required and not target.exists() and not target.is_symlink():
-        return heavy.HeavyConfig()
-    try:
-        raw = read_trusted_regular_file(target, heavy.MAX_CONFIG_BYTES)
-        text = raw.decode("utf-8")
-        return heavy.parse_config(_safe_load(text, "heavy-work config"), "heavy-work config")
-    except (ConfigError, UnicodeDecodeError, OSError):
-        return None
+    cfg = heavy.machine_offload(env).config
+    return cfg
 
 
 def _safo_suite_routes_remote(env: Mapping[str, str]) -> bool:
-    """True when default safo-suite config routes to a remote target (enabled and target != local)."""
+    """True when default safo-suite config routes to a remote target (the machine mode is remote)."""
     from safo import heavy
 
-    cfg = _load_active_heavy_config(env)
-    if not isinstance(cfg, heavy.HeavyConfig):
-        return False
-    return bool(cfg.enabled and cfg.target != heavy.TARGET_LOCAL)
+    return heavy.machine_offload(env).remote
 
 
 def _runner_configured(env: Mapping[str, str]) -> bool:
-    """True when backends/order, RA_RUNNER_* env vars, or heavy.yaml ra_remote config provides a remote target."""
+    """True when backends/order, RA_RUNNER_* env vars, or heavy.yaml ra_remote config provides a remote target.
+
+    A machine configured for local heavy work (#1356) has no runner to offload to, whatever else is on disk."""
     from safo import heavy
 
+    if heavy.machine_offload(env).local:
+        return False
     if all(env.get(name, "").strip() for name in ("RA_RUNNER_HOST", "RA_RUNNER_KEY", "RA_RUNNER_USER")):
         return True
     cfg = _load_active_heavy_config(env)
@@ -1870,7 +1855,7 @@ def _hook_target_dirs(
     """Return candidate directories where unwrapped findings in `command` execute."""
     if depth > SHELL_DEPTH_LIMIT:
         return [base]
-    effective_suite_remote = safo_suite_remote and not bool(re.search(r"\bSAFO_HEAVY_CONFIG\b", command))
+    effective_suite_remote = safo_suite_remote and not bool(HEAVY_OVERRIDE_MENTION.search(command))
     vars_map = dict(shell_vars) if shell_vars is not None else {}
     events = _split_scoped(command)
     active: list[Path] = [base]
@@ -2102,6 +2087,11 @@ def main(
     }[rclass]
     out.write(label + "\n")
 
+    from safo import heavy
+
+    offload = heavy.machine_offload(env)
+    if offload.invalid:
+        out.write(f"note: heavy-work config is INVALID ({offload.detail}); local mode is not applied\n")
     suite_remote = _safo_suite_routes_remote(env)
     findings = [f for c in commands for f in classify(c, safo_suite_remote=suite_remote)]
     in_dev = worktree_allowed(worktree, env)
@@ -2111,6 +2101,8 @@ def main(
     checked = False
     for f in findings:
         decision = decide(f, rclass)
+        if decision == "suggest-remote" and offload.local:
+            decision = "keep-local-machine"
         if decision == "suggest-remote" and not in_dev:
             decision = "keep-local-worktree"
         if decision == "suggest-remote":
@@ -2130,6 +2122,11 @@ def main(
             _advice(f, shlex.quote(str(worktree)), out)
         elif decision == "keep-local-content":
             out.write(f"local {f.klass}: {f.command}\n  {refusal}\n")
+        elif decision == "keep-local-machine":
+            out.write(
+                f"local {f.klass}: {f.command}\n"
+                "  keep local: this machine is configured for local heavy work (heavy.yaml or SAFO_HEAVY_MODE)\n"
+            )
         elif decision == "keep-local-worktree":
             out.write(
                 f"local {f.klass}: {f.command}\n  keep local: the worktree is outside the runner's allowed folders "

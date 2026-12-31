@@ -2600,7 +2600,9 @@ def test_hook_rejects_local_heavy_config_subshell_cd_and_pytest_rootdir(tmp_path
         assert code == 2, cmd
         assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny", cmd
 
-    # R3a: default heavy.yaml disabling offload or selecting target: local makes safo-suite unwrapped.
+    # R3a (changed by #1356): a trusted default heavy.yaml that disables offload or selects target: local marks this
+    # machine as local-only, so `safo-suite` is not an unwrapped local run to flag and nothing is denied. A malformed
+    # file is never read as local: it stays fail-closed (still denied) below.
     safo_cfg_dir = home / ".config" / "safo"
     safo_cfg_dir.mkdir(parents=True, mode=0o700)
     heavy_cfg = safo_cfg_dir / "heavy.yaml"
@@ -2611,6 +2613,17 @@ def test_hook_rejects_local_heavy_config_subshell_cd_and_pytest_rootdir(tmp_path
         heavy_cfg.write_text(body, encoding="utf-8")
         heavy_cfg.chmod(0o600)
         ev = json.dumps({"tool_name": "Bash", "cwd": str(pub_wt), "tool_input": {"command": "safo-suite . -- pytest"}})
+        out = io.StringIO()
+        code = rc.main(["--hook", "--enforce"], env=env, out=out, err=io.StringIO(), stdin=io.StringIO(ev))
+        assert code == 0, body
+        assert out.getvalue() == "", body
+    for body in (
+        "version: 1\nheavy_work:\n  enabled: [false\n",
+        "version: 1\nheavy_work:\n  enabled: false\n  bogus: 1\n",
+    ):
+        heavy_cfg.write_text(body, encoding="utf-8")
+        heavy_cfg.chmod(0o600)
+        ev = json.dumps({"tool_name": "Bash", "cwd": str(pub_wt), "tool_input": {"command": "pytest"}})
         out = io.StringIO()
         code = rc.main(["--hook", "--enforce"], env=env, out=out, err=io.StringIO(), stdin=io.StringIO(ev))
         assert code == 2, body
@@ -2638,3 +2651,133 @@ def test_keep_local_message_distinguishes_ordinary_private_from_denylisted_and_u
     assert code == 0
     assert "repository status could not be proven; keep local" in out
     assert "may offload" not in out and "ra-remote" not in out
+
+
+# -- the per-machine mode (#1356) ---------------------------------------------------------------------------------
+
+
+def _machine_heavy(tmp_path: Path, body: str, mode: int = 0o600) -> Path:
+    folder = tmp_path / "home" / ".config" / "safo"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = folder / "heavy.yaml"
+    path.write_text(body, encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def _backends_order(home: Path) -> None:
+    be_dir = home / ".config" / "ra-remote" / "backends"
+    be_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (home / ".config").chmod(0o700)
+    (home / ".config" / "ra-remote").chmod(0o700)
+    order = be_dir / "order"
+    order.write_text("laptop\n", encoding="utf-8")
+    order.chmod(0o600)
+
+
+@pytest.mark.parametrize(
+    "body", ["version: 1\nheavy_work:\n  enabled: false\n", "version: 1\nheavy_work:\n  target: local\n"]
+)
+def test_local_machine_keeps_public_suites_local_with_no_advice_and_no_strict_failure(
+    tmp_path: Path, body: str
+) -> None:
+    repo = make_repo(tmp_path, "https://github.com/ChiefGyk3D/demo.git")
+    _machine_heavy(tmp_path, body)
+    code, out, _ = run(["--strict", "--repo", str(repo), "--command", "pytest -q"], env_for(tmp_path, **PUBLIC))
+    assert code == 0
+    assert "keep local: this machine is configured for local heavy work" in out
+    assert "ra-remote" not in out and "INVALID" not in out
+
+
+def test_env_override_local_is_the_same_as_a_local_file(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path, "https://github.com/ChiefGyk3D/demo.git")
+    code, out, _ = run(
+        ["--strict", "--repo", str(repo), "--command", "pytest -q"],
+        env_for(tmp_path, SAFO_HEAVY_MODE="local", **PUBLIC),
+    )
+    assert code == 0 and "configured for local heavy work" in out and "ra-remote" not in out
+
+
+def test_an_untrusted_heavy_yaml_is_noted_and_never_read_as_local(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path, "https://github.com/ChiefGyk3D/demo.git")
+    _machine_heavy(tmp_path, "version: 1\nheavy_work:\n  enabled: false\n", mode=0o666)
+    code, out, _ = run(["--strict", "--repo", str(repo), "--command", "pytest -q"], env_for(tmp_path, **PUBLIC))
+    assert code == 1
+    assert "note: heavy-work config is INVALID" in out and "local mode is not applied" in out
+    assert f"ra-remote --plan {repo} -- pytest -q" in out
+    assert "configured for local heavy work" not in out
+
+
+def test_local_machine_never_changes_private_repo_decisions(tmp_path: Path) -> None:
+    _machine_heavy(tmp_path, "version: 1\nheavy_work:\n  enabled: false\n")
+    ordinary = make_repo(tmp_path, "https://github.com/OtherOwner/demo-app", "ordinary")
+    code, out, _ = run(["--repo", str(ordinary), "--command", "pytest"], env_for(tmp_path, **PUBLIC))
+    assert code == 0
+    assert "ordinary private repos may offload when explicitly permitted" in out
+    assert "configured for local heavy work" not in out
+    denied = make_repo(tmp_path, "https://github.com/ChiefGyk3D/dotfiles", "denied")
+    _, out, _ = run(["--repo", str(denied), "--command", "pytest"], env_for(tmp_path, **PUBLIC))
+    assert "denylisted repository never runs on the runner" in out
+
+
+def test_runner_configured_and_routes_remote_follow_the_machine_mode(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    _backends_order(home)
+    ra_env = {"RA_RUNNER_HOST": "runner", "RA_RUNNER_KEY": "/k", "RA_RUNNER_USER": "u"}
+    base = {"HOME": str(home)}
+    assert rc._runner_configured(base) and rc._runner_configured({**base, **ra_env})
+    assert rc._safo_suite_routes_remote(base)
+    _machine_heavy(tmp_path, "version: 1\nheavy_work:\n  enabled: false\n")
+    assert not rc._runner_configured(base) and not rc._runner_configured({**base, **ra_env})
+    assert not rc._safo_suite_routes_remote(base)
+    assert rc._runner_configured({**base, "SAFO_HEAVY_MODE": "remote"})
+    assert rc._safo_suite_routes_remote({**base, "SAFO_HEAVY_MODE": "remote"})
+    assert not rc._runner_configured({**base, "SAFO_HEAVY_MODE": "local"})
+    _machine_heavy(tmp_path, "version: 1\nheavy_work:\n  enabled: [false\n")
+    assert rc._runner_configured(base), "a malformed file is never read as local"
+    assert not rc._safo_suite_routes_remote(base)
+
+
+_MODE_PREFIXED = (
+    "SAFO_HEAVY_MODE=local safo-suite . -- pytest",
+    "env SAFO_HEAVY_MODE=local safo-suite . -- pytest",
+    "env SAFO_HEAVY_MODE=remote safo-suite . -- pytest",
+    "export SAFO_HEAVY_MODE=local; safo-suite . -- pytest",
+    "bash -c 'SAFO_HEAVY_MODE=local safo-suite . -- pytest'",
+)
+
+
+def test_an_inline_heavy_mode_override_is_never_counted_as_remote_routed() -> None:
+    plain = rc.classify("safo-suite . -- pytest")
+    assert len(plain) == 1 and plain[0].wrapped is True
+    for command in _MODE_PREFIXED:
+        hits = rc.classify(command)
+        assert len(hits) == 1 and hits[0].klass == rc.FULL and not hits[0].wrapped, command
+
+
+def test_hook_denies_an_inline_heavy_mode_override_on_a_remote_machine_like_local(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    _backends_order(home)
+    wt = home / ".local" / "share" / "sample-dev" / "wt-test"
+    wt.mkdir(parents=True)
+    _git(wt, "init", "-q")
+    _git(wt, "remote", "add", "origin", "https://github.com/example-org/sample.git")
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "SAFO_PUBLIC_OWNERS": "example-org",
+        "SAFO_EXTRA_DEV_FOLDERS": "sample-dev",
+    }
+    assert rc._safo_suite_routes_remote(env)
+    for command in ("safo-suite --local -- pytest", *_MODE_PREFIXED):
+        event = json.dumps({"tool_name": "Bash", "cwd": str(wt), "tool_input": {"command": command}})
+        out = io.StringIO()
+        code = rc.main(["--hook", "--enforce"], env=env, out=out, err=io.StringIO(), stdin=io.StringIO(event))
+        assert code == 2, command
+        assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny", command
+    event = json.dumps({"tool_name": "Bash", "cwd": str(wt), "tool_input": {"command": "safo-suite . -- pytest"}})
+    quiet = io.StringIO()
+    assert rc.main(["--hook", "--enforce"], env=env, out=quiet, err=io.StringIO(), stdin=io.StringIO(event)) == 0
+    assert quiet.getvalue() == ""

@@ -159,6 +159,7 @@ def _private_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.
     # safo.guardlog, so state and config would land outside the private HOME. Child processes inherit os.environ.
     for name in XDG_NAMES:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("SAFO_HEAVY_MODE", raising=False)  # a desktop session may export the per-machine override
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     return home
 

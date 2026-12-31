@@ -26,6 +26,7 @@ import fcntl
 import hashlib
 import math
 import os
+import pwd
 import re
 import secrets
 import shlex
@@ -38,7 +39,7 @@ import threading
 import time
 import tomllib
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, NoReturn
@@ -374,20 +375,170 @@ def config_path(explicit: str | Path | None) -> tuple[Path, bool]:
     named = os.environ.get("SAFO_HEAVY_CONFIG")
     if named:
         return Path(named), True
-    return Path.home() / ".config" / "safo" / "heavy.yaml", False
+    try:
+        home = Path.home()
+    except RuntimeError:
+        # With HOME unset, Path.home() itself needs a working passwd lookup.
+        refuse("cannot determine the home directory for the heavy-work config")
+    return home / ".config" / "safo" / "heavy.yaml", False
 
 
 def load_config(path: str | Path | None) -> HeavyConfig:
     """The config at `path`, SAFO_HEAVY_CONFIG or the default file; the defaults when the default file is absent."""
     target, required = config_path(path)
-    if not required and not target.exists() and not target.is_symlink():
+    if not required and not _default_config_present(target):
         return HeavyConfig()
+    return _read_config_file(target)
+
+
+def _default_config_present(target: Path) -> bool:
+    """True when the default heavy.yaml exists (a link counts: the reader then refuses it); False only when it is
+    cleanly absent. An absence that cannot be trusted (a link or a plain file where the config folder should be, a
+    dangling link, any other lookup error) raises, so a hidden config is never read as the remote default."""
+    try:
+        os.lstat(target)
+    except FileNotFoundError:
+        for folder in (target.parent.parent, target.parent):  # ~/.config, then ~/.config/safo
+            try:
+                info = os.lstat(folder)
+            except FileNotFoundError:
+                return False  # genuinely missing from here down
+            if not stat.S_ISDIR(info.st_mode):
+                raise ConfigError("heavy-work config: a config folder is a link or not a directory") from None
+        return False
+    return True
+
+
+def _read_config_file(target: Path) -> HeavyConfig:
+    """Read, decode and validate one heavy.yaml through the trusted-file reader (fails closed on anything off)."""
     raw = read_trusted_regular_file(target, MAX_CONFIG_BYTES)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise ConfigError("heavy-work config: not valid UTF-8") from None
     return parse_config(_safe_load(text, "heavy-work config"), "heavy-work config")
+
+
+# -- the per-machine offload mode (#1356) -------------------------------------------------------------------------
+# One answer to "does this machine offload heavy work?", shared by safo-suite, the SessionStart runner probe,
+# safo-runner-check, `safo doctor` and the offload guard (#1268). Desktop with headroom: local. Lightweight laptop:
+# remote. The mode comes only from the trusted local heavy.yaml (or SAFO_HEAVY_CONFIG) and the optional SAFO_HEAVY_MODE
+# override; shared synced dotfiles stay identical across hosts. A file or override that cannot be trusted is `invalid`,
+# never quietly `local`. This module never changes which repositories may leave the machine: the data_class gates
+# (private and sensitive work stays local) run in their own places and are not consulted here.
+
+MODE_ENV = "SAFO_HEAVY_MODE"
+MODE_REMOTE = "remote"
+MODE_LOCAL = "local"
+MODE_INVALID = "invalid"
+MODE_SOURCE_DEFAULT = "default"
+MODE_SOURCE_FILE = "heavy.yaml"
+MODE_SOURCE_ENV = MODE_ENV
+MAX_MODE_DETAIL_CHARS = 120
+
+
+@dataclass(frozen=True)
+class MachineOffload:
+    """The machine's heavy-work mode: remote, local, or invalid (a config that could not be trusted)."""
+
+    mode: str
+    source: str
+    detail: str = ""  # one sanitized line explaining an invalid mode; empty otherwise
+    config: HeavyConfig | None = None  # the validated file settings; None when invalid
+    unreadable: bool = False  # invalid only because the config could not be looked up (permission denied)
+    probe_only: bool = False  # local override without a local suite route in both trusted and active settings
+
+    @property
+    def local(self) -> bool:
+        return self.mode == MODE_LOCAL
+
+    @property
+    def remote(self) -> bool:
+        return self.mode == MODE_REMOTE
+
+    @property
+    def invalid(self) -> bool:
+        return self.mode == MODE_INVALID
+
+
+def mode_override(env: Mapping[str, str]) -> str | None:
+    """The SAFO_HEAVY_MODE override ('local' or 'remote'), None when unset or empty; ConfigError on any other value."""
+    raw = env.get(MODE_ENV, "")
+    if raw == "":
+        return None
+    if raw not in (MODE_LOCAL, MODE_REMOTE):
+        raise ConfigError(f"{MODE_ENV} must be 'local' or 'remote'")
+    return raw
+
+
+def config_path_for_env(env: Mapping[str, str], *, ignore_named: bool = False) -> tuple[Path | None, bool]:
+    """The heavy.yaml to read for `env` and whether it must exist; None when there is no absolute HOME to look in.
+    `ignore_named` skips SAFO_HEAVY_CONFIG and gives the default per-user file."""
+    named = "" if ignore_named else env.get("SAFO_HEAVY_CONFIG", "")
+    if named:
+        return Path(named), True
+    home = env.get("HOME", "")
+    if not home or not os.path.isabs(home):
+        return None, False
+    return Path(home) / ".config" / "safo" / "heavy.yaml", False
+
+
+def load_config_for_env(env: Mapping[str, str], *, ignore_named: bool = False) -> HeavyConfig:
+    """The active heavy-work config for `env` (never the process environment); the defaults when the default file is
+    absent. A present file that is unreadable, untrusted or malformed raises, as `load_config` does."""
+    target, required = config_path_for_env(env, ignore_named=ignore_named)
+    if target is None:
+        return HeavyConfig()
+    if not required and not _default_config_present(target):
+        return HeavyConfig()
+    return _read_config_file(target)
+
+
+def _mode_detail(text: str) -> str:
+    line = output.line(" ".join(text.split()))
+    return line if len(line) <= MAX_MODE_DETAIL_CHARS else line[: MAX_MODE_DETAIL_CHARS - 3].rstrip() + "..."
+
+
+def routes_local(cfg: HeavyConfig) -> bool:
+    """True when this config sends heavy work to this machine (`enabled: false` or `target: local`)."""
+    return not cfg.enabled or cfg.target == TARGET_LOCAL
+
+
+def machine_offload(env: Mapping[str, str]) -> MachineOffload:
+    """This machine's heavy-work mode. The single source of truth for local versus remote offload (#1356).
+
+    Order: a bad SAFO_HEAVY_MODE or a present-but-untrusted heavy.yaml is `invalid` (fail closed, visible); then a valid
+    SAFO_HEAVY_MODE wins; then the file (`enabled: false` or `target: local` is local); no file is remote, the
+    documented default. Never raises on a bad file or override: those are the `invalid` mode."""
+    try:
+        override = mode_override(env)
+    except ConfigError as err:
+        return MachineOffload(MODE_INVALID, MODE_SOURCE_ENV, _mode_detail(str(err)))
+    try:
+        cfg = load_config_for_env(env)
+        # An env-selected config (SAFO_HEAVY_CONFIG) is validated, but it can never make the machine local: the
+        # PreToolUse guard cannot see an environment exported by an earlier shell call. Local needs the default file.
+        judged = load_config_for_env(env, ignore_named=True) if env.get("SAFO_HEAVY_CONFIG", "") else cfg
+    except OSError as err:
+        return MachineOffload(
+            MODE_INVALID,
+            MODE_SOURCE_FILE,
+            _mode_detail(f"heavy-work config: {err.strerror or type(err).__name__}"),
+            unreadable=isinstance(err, PermissionError),
+        )
+    except (SafoError, UnicodeError, ValueError, RecursionError) as err:
+        return MachineOffload(MODE_INVALID, MODE_SOURCE_FILE, _mode_detail(str(err) or type(err).__name__))
+    if override is not None:
+        probe_only = override == MODE_LOCAL and not (routes_local(judged) and routes_local(cfg))
+        return MachineOffload(override, MODE_SOURCE_ENV, config=cfg, probe_only=probe_only)
+    if routes_local(judged):
+        return MachineOffload(MODE_LOCAL, MODE_SOURCE_FILE, config=cfg)
+    return MachineOffload(MODE_REMOTE, MODE_SOURCE_DEFAULT, config=cfg)
+
+
+def machine_offload_mode(env: Mapping[str, str]) -> str:
+    """Just the mode string: `remote`, `local` or `invalid` (see `machine_offload`)."""
+    return machine_offload(env).mode
 
 
 # -- the job and the adapters -------------------------------------------------------------------------------------
@@ -2452,10 +2603,57 @@ def run_backend_probe(adapter: Adapter, backend: str, *, exclude_roots: Sequence
     return rc
 
 
+def _passwd_home() -> Path:
+    """Get the invoking account's home independently of the shell environment."""
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _check_environment_route(cfg: HeavyConfig, *, explicit_local: bool) -> None:
+    # A stateful shell can export either variable between PreToolUse checks.
+    named = os.environ.get("SAFO_HEAVY_CONFIG")
+    if explicit_local and not named:
+        return
+    implicit_local = not explicit_local and routes_local(cfg)
+    message = (
+        "exported HOME or SAFO_HEAVY_CONFIG cannot move safo-suite off the runner: "
+        "set heavy_work.enabled: false in the trusted heavy.yaml, or pass --local"
+    )
+    try:
+        home = _passwd_home()
+        if not home.is_absolute():
+            refuse(message)
+        if not named and Path.home().resolve() == home.resolve():
+            return
+    except (KeyError, OSError, RuntimeError, ValueError):
+        refuse(message)
+    # A named config must still pass the default file's validation, even with --local.
+    try:
+        default_cfg = load_config_for_env({"HOME": str(home)}, ignore_named=True)
+    except (OSError, ConfigError):
+        if not implicit_local:
+            raise
+        refuse(message)
+    if implicit_local and not routes_local(default_cfg):
+        refuse(message)
+
+
 def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
     if args.local and args.backend is not None:
         refuse("--local cannot be combined with --backend")
     cfg = load_config(args.config)
+    if args.config is None:
+        _check_environment_route(cfg, explicit_local=args.local)
+    override = mode_override(os.environ)  # a bad SAFO_HEAVY_MODE is a refusal, never a silent default
+    if override == MODE_LOCAL and cfg.enabled and cfg.target != TARGET_LOCAL and not args.local:
+        # The process environment is invisible to the PreToolUse guard (a stateful shell can export it in one call and
+        # run safo-suite in the next), so it may never move a remote-routed machine to local work. Reduce-only
+        # consumers (probe, doctor, runner-check) may honor it; the executor needs the trusted file or --local.
+        refuse(
+            f"{MODE_ENV}=local cannot move safo-suite off the runner: set heavy_work.enabled: false in the trusted "
+            "heavy.yaml, or pass --local for this run"
+        )
+    if override == MODE_REMOTE and (not cfg.enabled or cfg.target == TARGET_LOCAL):
+        cfg = replace(cfg, enabled=True, target=TARGET_RA_REMOTE)
     limits = effective_limits(cfg, args)
     cli_required_tools = _validate_tool_list(args.require_tool, "--require-tool")
     backend = effective_backend(cfg, args)

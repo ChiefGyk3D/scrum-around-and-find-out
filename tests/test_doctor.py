@@ -516,6 +516,54 @@ def test_doctor_checks_runtime_and_dev_tools_and_never_runs_presence_only_binari
     assert "package is" in line_for(out, "safo")
 
 
+def _heavy_yaml(home: Path, body: str, mode: int = 0o600) -> None:
+    folder = home / ".config" / "safo"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "heavy.yaml"
+    path.write_text(body, encoding="utf-8")
+    path.chmod(mode)
+
+
+def test_doctor_reports_a_local_heavy_work_machine_cleanly(world: tuple[Path, Path]) -> None:
+    bindir, home = world
+    stock(bindir)
+    _heavy_yaml(home, "version: 1\nheavy_work:\n  enabled: false\n")
+    code, out = doctor(bindir, home)
+    assert code == 0, out
+    assert "Heavy-work offload: local mode (heavy.yaml); runner not probed, no outage alarm." in out
+    assert "FAIL" not in out and "NOT SEEN" not in out
+
+
+def test_doctor_names_the_remote_default_without_a_heavy_yaml(world: tuple[Path, Path]) -> None:
+    bindir, home = world
+    stock(bindir)
+    code, out = doctor(bindir, home)
+    assert code == 0, out
+    assert "Heavy-work offload: remote mode (default)" in out
+
+
+@pytest.mark.parametrize("mode", [0o666, 0o660])
+def test_doctor_fails_visibly_on_an_untrusted_heavy_yaml(world: tuple[Path, Path], mode: int) -> None:
+    bindir, home = world
+    stock(bindir)
+    _heavy_yaml(home, "version: 1\nheavy_work:\n  enabled: false\n", mode=mode)
+    code, out = doctor(bindir, home)
+    assert code == 1, out
+    assert "FAIL: heavy-work config:" in out and "local mode is not applied" in out
+    assert "Heavy-work offload: local mode" not in out
+
+
+def test_doctor_fails_visibly_on_a_malformed_heavy_yaml_and_a_bad_override(world: tuple[Path, Path]) -> None:
+    bindir, home = world
+    stock(bindir)
+    _heavy_yaml(home, "version: 1\nheavy_work:\n  enabled: [false\n")
+    code, out = doctor(bindir, home)
+    assert code == 1 and "FAIL: heavy-work config:" in out
+    _heavy_yaml(home, "version: 1\nheavy_work:\n  enabled: false\n")
+    code, out = doctor(bindir, home, env={"SAFO_HEAVY_MODE": "LOCAL"})
+    assert code == 1 and "FAIL: heavy-work config: SAFO_HEAVY_MODE must be" in out
+
+
 @pytest.fixture
 def preflight_world(world: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     from safo import rmguard

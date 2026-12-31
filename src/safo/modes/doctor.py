@@ -9,6 +9,7 @@ the environment is printed or passed on.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from pathlib import Path
 
 from safo import dlp_policy, doctor_preflight, hooks_e2e, prereqs, routing_health, routing_selftest
@@ -108,6 +109,36 @@ def _load_agents_safe(ctx: LocalContext, args: argparse.Namespace) -> tuple[Agen
         return None, True
 
 
+def heavy_mode_report(env: Mapping[str, str], *, limited: bool = False) -> tuple[list[str], bool]:
+    """The heavy-work offload line for `safo doctor` (#1356) and whether it passes. A machine configured for local heavy
+    work is reported as such, never as a runner outage; a heavy.yaml or SAFO_HEAVY_MODE that cannot be trusted fails
+    visibly (it is never read as `local`). Nothing is probed or contacted."""
+    from safo import heavy
+
+    try:
+        found = heavy.machine_offload(env)
+    except Exception:
+        return ["FAIL: heavy-work mode: the check itself failed to run"], False
+    if found.invalid:
+        if limited and found.unreadable:  # only a permission-denied lookup inside a sandbox may stay unverified
+            return [f"Heavy-work offload: unverified in this sandbox ({found.detail})"], True
+        return [f"FAIL: heavy-work config: {found.detail} (local mode is not applied)"], False
+    if found.local:
+        note = (
+            " safo-suite itself still needs heavy.yaml (enabled: false) or --local to run here."
+            if found.source == heavy.MODE_SOURCE_ENV
+            else ""
+        )
+        return [
+            f"Heavy-work offload: local mode ({found.source}); runner not probed, no outage alarm. "
+            f"data_class rules are unchanged.{note}"
+        ], True
+    return [
+        f"Heavy-work offload: remote mode ({found.source}); `safo hooks status` shows the runner probe. "
+        "Set `heavy_work.enabled: false` in heavy.yaml for a local-only machine."
+    ], True
+
+
 def local_configured(ctx: LocalContext, doc: AgentsFile | None = None) -> bool:
     """Check the same trusted files as local run without contacting any endpoint."""
     if "local" not in LOCAL:
@@ -189,6 +220,9 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say(f"FAIL: routing selftest: {failure}")
     if not routing_failures:
         ctx.say("Routing selftest: PASS")
+    heavy_lines, heavy_ok = heavy_mode_report(ctx.env, limited=limited)
+    for heavy_line in heavy_lines:
+        ctx.say(heavy_line)
     drift_findings: tuple[dlp_policy.DriftFinding, ...] = ()
     raw_expected = list(getattr(args, "expect_data_class", ()) or ())
     expected_classes, expected_invalid = _parse_expected_classes(raw_expected)
@@ -216,6 +250,8 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if failing:
         ctx.say(f"FAIL: required and not satisfied: {', '.join(failing)}. See docs/prerequisites.md")
     if failing or not routing_ok or routing_failures or strict_drift or agents_config_error or expected_invalid:
+        return EXIT_DRIFT
+    if not heavy_ok:
         return EXIT_DRIFT
     ctx.say("OK: every required prerequisite is present")
     return EXIT_OK

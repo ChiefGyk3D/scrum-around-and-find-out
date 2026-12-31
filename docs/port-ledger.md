@@ -106,6 +106,7 @@ Decided 2026-11-27 under the secure-default rule: build nothing in the portable 
 | [#508](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/508): write cap and Kind writer for board reconcile | Not ported | His boards; the portable edition keeps task state in project storage, not a GitHub Project |
 | [#485](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/485): route full suites to the runner | Not ported | His runner machines |
 | [#494](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/494): `safo-runner-check` | Not ported | His runner machines |
+| [#1356](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1356): per-machine desktop or laptop heavy-work toggle | Not ported | Builds on the runner rows above, which stay SAFO-only; a future portable runner port ships the same configurable local-versus-remote toggle with no host or account literals |
 | [#463](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/463): re-pin every GYST caller | Not ported | His CI standard; each repo calls GYST on its own |
 | [#421](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/421): `exempt_authors` for Dependabot PRs | Not ported | Board rule of this repository |
 | [#403](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/403): SAFO activity pane | Not ported | Claude Code status surface for one maintainer |

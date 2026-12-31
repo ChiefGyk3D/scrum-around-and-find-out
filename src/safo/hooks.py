@@ -194,6 +194,8 @@ RUNNER_ENV = "SAFO_RUNNER_STATUS"
 RUNNER_TIMEOUT_SECONDS = 8
 RUNNER_BUSY_EXIT = 75  # EX_TEMPFAIL, as llm-local uses it: busy is not unreachable
 RUNNER_OK, RUNNER_BUSY, RUNNER_DOWN, RUNNER_NA = "ok", "busy", "down", "n/a"
+# This machine is configured for local heavy work (heavy.yaml or SAFO_HEAVY_MODE): the runner is not probed (#1356).
+RUNNER_LOCAL = "local"
 
 RUNNER_GRACE_SECONDS = 1  # after SIGTERM on a timeout, before SIGKILL to the whole process group
 RUNNER_PROBE_MAX_BYTES = 4096
@@ -383,7 +385,15 @@ def _resolve_on_path(binary: str, env: Mapping[str, str]) -> str | None:
 
 def probe_runner_detail(env: Mapping[str, str]) -> tuple[str, list[str]]:
     """Probe the configured runner (via SAFO_RUNNER_STATUS, else auto-detected ra-remote --probe when
-    ~/.config/ra-remote/backends/order exists) and return (status, [backend=state, ...])."""
+    ~/.config/ra-remote/backends/order exists) and return (status, [backend=state, ...]).
+
+    A machine configured for local heavy work (trusted heavy.yaml with `enabled: false` or `target: local`, or
+    SAFO_HEAVY_MODE=local) is never probed and never reported down: it returns RUNNER_LOCAL. An untrusted or malformed
+    heavy.yaml is not local: the probe runs as it always did, and `heavy_mode_notice` makes the problem visible."""
+    from safo import heavy
+
+    if heavy.machine_offload(env).local:
+        return RUNNER_LOCAL, []
     raw_cmd = env.get(RUNNER_ENV, "")
     try:
         argv = shlex.split(raw_cmd)
@@ -480,7 +490,7 @@ def latest_runner_job(env: Mapping[str, str]) -> str | None:
     return " ".join(parts)
 
 
-def runner_message(runner: str, backends: Sequence[str] = ()) -> str:
+def runner_message(runner: str, backends: Sequence[str] = (), *, local_suite: bool = True) -> str:
     suffix = f" Backends: {', '.join(backends)}." if backends else ""
     if runner == RUNNER_OK:
         if suffix:
@@ -490,7 +500,29 @@ def runner_message(runner: str, backends: Sequence[str] = ()) -> str:
         return f"Runner: busy (exit 75), not unreachable: retry or wait; no notice and no approval needed.{suffix}"
     if runner == RUNNER_DOWN:
         return f"Runner: NOT SEEN (its status command failed or timed out).{suffix} " + NOT_SEEN_CHOICES
+    if runner == RUNNER_LOCAL:
+        if not local_suite:
+            return "Runner: not probed."
+        return "Runner: not probed (local heavy-work mode). Run heavy suites locally with safo-suite."
     return ""
+
+
+def heavy_mode_notice(env: Mapping[str, str]) -> str:
+    """Explain a probe-only override or an invalid heavy-work configuration at SessionStart."""
+    from safo import heavy
+
+    found = heavy.machine_offload(env)
+    if found.probe_only:
+        return (
+            "SAFO_HEAVY_MODE=local only silences runner probes. To run heavy suites locally, use safo-suite --local "
+            "or set heavy_work.enabled: false in the trusted heavy.yaml."
+        )
+    if not found.invalid:
+        return ""
+    return (
+        f"Heavy-work config: INVALID ({found.detail}); local mode is NOT applied and the runner is probed as "
+        "before. Fix heavy.yaml or SAFO_HEAVY_MODE (docs/heavy-offload.md)."
+    )
 
 
 _ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -522,6 +554,7 @@ def session_message(
     kvm_reminder: str = "",
     allowlist_notice: str = "",
     bound_repo: str | None = None,
+    heavy_notice: str = "",
 ) -> str:
     """The one line the session starts with: whether the local LLM and the runner are there, and what the briefs must
     then say. A thing not seen is reported to the owner with four choices; a hook line never approves a workaround."""
@@ -540,7 +573,8 @@ def session_message(
             "Every Agent brief must name a configured local step or give the configured not-applicable marker "
             "and reason."
         )
-    extra = runner_message(runner, runner_backends)
+    # A probe-only override or failed mode check cannot justify recommending plain safo-suite.
+    extra = runner_message(runner, runner_backends, local_suite=not heavy_notice)
     from safo import routing_health
 
     try:
@@ -570,7 +604,7 @@ def session_message(
         "code and implementation work; read-only local inspection.",
         f"{extra} {routing}" if extra else routing,
     ]
-    for notice in (kvm_reminder, allowlist_notice):
+    for notice in (kvm_reminder, allowlist_notice, heavy_notice):
         cleaned = _sanitize_session_notice(notice)
         if cleaned:
             parts.append(cleaned)

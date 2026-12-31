@@ -4,8 +4,8 @@
 target instead of on the workstation. Today the target is the CI runner, reached with the `ra-remote` tool. The target is
 an adapter, so a cluster pool can replace or join it later without changing how the command is called.
 
-It is optional. With `enabled: false` in the config, `safo-suite` runs the command on this machine (niced, one at a
-time) and never calls `ra-remote`; an operator without a runner loses nothing.
+Offload is optional. Set `heavy_work.enabled: false` in the trusted default `~/.config/safo/heavy.yaml` to run
+commands on this machine by default (niced, one at a time).
 
 ## Use
 
@@ -72,6 +72,78 @@ placeholders is `examples/heavy.example.yaml`. No file means these defaults.
 | `ra_remote`: `host`, `key`, `user` | empty | optional single-runner settings; leave empty to use `~/.config/ra-remote/backends/order` or `RA_RUNNER_*` |
 
 The config holds a key path, never a key. A value still containing `REPLACE` is refused when the target is used.
+
+## Desktop or laptop: the per-machine mode
+
+Offload exists for a lightweight workstation. A desktop with local CPU and memory headroom does not need it, and should
+not be told a runner is missing. The mode is set per machine, in files that stay out of the shared, synced dotfiles, so
+the shared configuration stays identical across hosts.
+
+| Machine | `~/.config/safo/heavy.yaml` | Result |
+| --- | --- | --- |
+| Laptop (offload) | absent, or `heavy_work: {enabled: true, target: runner-ra-remote}` | remote mode, the default |
+| Desktop (local only) | `version: 1` plus `heavy_work: {enabled: false}`, or `heavy_work: {target: local}` | local mode |
+
+An optional `SAFO_HEAVY_MODE` environment variable (`local` or `remote`, nothing else) is an owner-profile setting for
+the read-only consumers below (the `SessionStart` probe, `safo hooks status`, `safo doctor` and `safo-runner-check`),
+where `local` can only reduce alarms and advice. It overrides a valid file for those; a value other than `local` or
+`remote` is a visible refusal, never a silent default.
+
+**The environment variable cannot make `safo-suite` run locally.** The `PreToolUse` guard never sees what a stateful
+shell exported in an earlier call, so `SAFO_HEAVY_MODE=local` against a remote-routed configuration makes `safo-suite`
+refuse (exit 2) and say so; use `heavy_work.enabled: false` in the trusted `heavy.yaml` (the desktop mechanism) or
+`--local` for one run. `SAFO_HEAVY_MODE=remote` may still force offload for a session on a machine whose file says local.
+
+`safo-suite` finds the trusted default `.config/safo/heavy.yaml` under the home directory listed in
+the passwd database for the process's real UID. A missing default means remote mode. If the default
+routes work to the runner, exporting `HOME`, `SAFO_HEAVY_CONFIG`, or both to select a local configuration
+causes exit 2 before any job starts or the runner is contacted, including for `--probe`.
+
+For one local run, pass `--local` or select a local file explicitly with `--config FILE` so the guard
+can see the choice. When `SAFO_HEAVY_CONFIG` selects a file, `safo-suite` validates both that file and
+the trusted default even for remote runs or with `--local`. An invalid file causes exit 2.
+
+The probe, doctor and runner-check validate the file named by `SAFO_HEAVY_CONFIG` but use the default file
+to determine machine mode unless `SAFO_HEAVY_MODE` overrides it.
+The planned `pytest-offload-guard` (#1268) should treat the file, not the environment, as the way to turn offload off.
+
+One helper answers "does this machine offload?" for everything below: `heavy.machine_offload(env)` (the mode, where it
+came from, and a one-line reason when it cannot be trusted) and `heavy.machine_offload_mode(env)` (just `remote`,
+`local` or `invalid`). The planned `pytest-offload-guard` (#1268) calls the same helper, so a desktop is never forced to
+offload a public repository's suite.
+
+In local mode:
+
+- `SessionStart` and `safo hooks probe` do not probe the runner and print an informational line (`Runner: not probed
+  (local heavy-work mode is configured on this machine)`). They never print `Runner: NOT SEEN` or the four outage
+  choices, even when `SAFO_RUNNER_STATUS` or `~/.config/ra-remote/backends/order` is present from shared dotfiles.
+  `safo hooks status` shows `heavy-work mode: local [heavy.yaml]`.
+- `safo-suite` runs on this machine (niced, one job at a time) and never calls `ra-remote`, as it already did for
+  `enabled: false` or `target: local` in the trusted file (see above for why the environment variable alone is not
+  enough).
+- `safo-runner-check` stops advising `ra-remote` for local full suites (`keep local: this machine is configured for local
+  heavy work`) and its `--hook` mode no longer warns or denies them.
+- `safo doctor` prints `Heavy-work offload: local mode (heavy.yaml); runner not probed, no outage alarm.`
+
+Fail closed, visibly:
+
+- A `heavy.yaml` that is malformed, uses an unknown key, is a symlink (or sits under one below your home), is writable
+  by group or others, is owned by someone else, is too large, or is not valid UTF-8 is **invalid**, never `local`. The
+  runner is probed as before, `SessionStart` adds `Heavy-work config: INVALID (reason); local mode is NOT applied`,
+  `safo doctor` prints `FAIL: heavy-work config` and exits non-zero, and `safo-suite` refuses. A valid
+  `SAFO_HEAVY_MODE` does not mask a broken file.
+- Only the process's own environment and your home folder are consulted; nothing a repository contains can switch the
+  mode. A config folder (`~/.config` or `~/.config/safo`) that is a link, a dangling link or a plain file is invalid too,
+  never "no file". Inside a restricted sandbox, `safo doctor` reports only a permission-denied lookup as unverified; a
+  file it can see and rejects still fails.
+- `safo-runner-check` never counts a `safo-suite` command that names `SAFO_HEAVY_MODE` or `SAFO_HEAVY_CONFIG` (inline,
+  `env`, `export`, inside `bash -c`) as remote-routed, exactly like `--local`: the hook judges it with its own
+  environment and cannot know what the prefixed command will do.
+- The mode changes only where heavy work runs. `data_class` is untouched: private and sensitive repositories stay local
+  whatever the machine mode, and the runner's own allow and deny lists still decide what may leave.
+
+The portable edition (SHIT) port is planned, not done (see the port ledger): it will ship the same configurable
+local-versus-remote heavy-work toggle with no host names, accounts or other maintainer-specific values built in.
 
 ## Non-package Python repositories (`--no-editable`)
 

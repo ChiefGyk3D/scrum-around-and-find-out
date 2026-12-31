@@ -84,6 +84,7 @@ from safo.hooks import (
     guard_forms,
     guard_output,
     guard_timeout_report,
+    heavy_mode_notice,
     installed_guard_timeout,
     is_safo_path,
     latest_runner_job,
@@ -1569,6 +1570,10 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
             )
 
         allowlist_notice = _bounded_probe_notice(_allowlist_notice)
+        heavy_notice = _bounded_probe_notice(
+            lambda: heavy_mode_notice(ctx.env),
+            on_error="Heavy-work config: MISMATCH (check failed to run) -- inspect 'safo doctor'.",
+        )
         message = session_message(
             doc,
             state,
@@ -1577,6 +1582,7 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
             kvm_reminder=kvm_reminder,
             allowlist_notice=allowlist_notice,
             bound_repo=read_bound_repo(binding_path, refresh=False),
+            heavy_notice=heavy_notice,
         )
         if start_warning:
             response = json.loads(session_output(f"{message} {start_warning}"))
@@ -3528,10 +3534,14 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
             backends = list(configured_runner_backends(ctx.env))
             r_state, r_details = probe_runner_detail(ctx.env)
             last_job = latest_runner_job(ctx.env)
+            from safo import heavy
+
+            heavy_found = heavy.machine_offload(ctx.env)
             payload: dict[str, Any] = {
                 **window_summary,
                 "approval": approval_info,
                 "denial_breaker": denial_breaker_info,
+                "heavy_mode": {"mode": heavy_found.mode, "source": heavy_found.source},
                 "runner": {
                     "backends": backends,
                     "probe": r_state,
@@ -3578,6 +3588,11 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
     r_state, r_details = probe_runner_detail(ctx.env)
     detail_suffix = f" ({', '.join(r_details)})" if r_details else ""
     ctx.say(f"  runner probe: {r_state}{detail_suffix}")
+    from safo import heavy
+
+    offload = heavy.machine_offload(ctx.env)
+    detail = f" ({offload.detail})" if offload.invalid else ""
+    ctx.say(f"  heavy-work mode: {offload.mode} [{offload.source}]{detail}")
     last_job = latest_runner_job(ctx.env)
     ctx.say(f"  runner last job: {last_job or 'none'}")
     # No session supplied: report unknown; never pick another session's cached state.
