@@ -45,6 +45,8 @@ from pathlib import Path
 from typing import TextIO
 from urllib.parse import urlsplit
 
+from safo import trust
+
 FULL = "full-suite"
 MUTATION = "mutation"
 HOOK_STDIN_TIMEOUT = 5.0
@@ -618,8 +620,9 @@ def _config_dir(env: Mapping[str, str]) -> Path | None:
 
 
 def _owner_only(info: os.stat_result, *, directory: bool) -> bool:
-    kind = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
-    return kind and info.st_uid == os.geteuid() and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    if directory:
+        return info.st_uid == os.geteuid() and trust.trusted_directory(info, allow_sticky_root=False)
+    return stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & trust.GROUP_OR_OTHER_WRITE
 
 
 def _same_file(first: os.stat_result, second: os.stat_result) -> bool:
@@ -643,7 +646,7 @@ def _same_file(first: os.stat_result, second: os.stat_result) -> bool:
 
 
 def _ancestry(path: Path, home: str) -> bool | None:
-    """Walk every component from the root with lstat. False: a symlink, `..`, or a bad ancestor below home.
+    """Walk every component from the root with lstat. False: a symlink, `..`, or an untrusted ancestor.
     None: a component is missing (nothing to read). True: clean."""
     if not path.is_absolute() or ".." in path.parts:
         return False
@@ -657,9 +660,9 @@ def _ancestry(path: Path, home: str) -> bool | None:
             return None
         except OSError:
             return False
-        if stat.S_ISLNK(info.st_mode) or (not stat.S_ISDIR(info.st_mode) and here != path):
-            return False
-        if below_home and (info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        if here == path:
+            return _owner_only(info, directory=False)
+        if not trust.trusted_directory(info) or (below_home and info.st_uid != os.geteuid()):
             return False
         if home and str(here) == home:
             below_home = True

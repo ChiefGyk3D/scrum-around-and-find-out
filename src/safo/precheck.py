@@ -429,7 +429,7 @@ def _checked_binary(path: str, reason: str, *, sha256: str = "") -> str:
     try:
         for component in reversed(binary.parents):
             info = component.lstat()
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners or info.st_mode & trust.GROUP_OR_OTHER_WRITE:
+            if not trust.trusted_directory(info, allow_sticky_root=False):
                 raise PrecheckRefusal(reason, "type, owner or mode")
         info = binary.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid not in owners or info.st_mode & unsafe:
@@ -995,15 +995,10 @@ def acquire(
         prefix += ["-c", "protocol.file.allow=always"]
 
     parent = dest.parent
-    owners = {0, trust.effective_uid()}
     try:
         for anc in (*reversed(parent.parents), parent):
             ainfo = anc.lstat()
-            if (
-                not stat.S_ISDIR(ainfo.st_mode)
-                or ainfo.st_uid not in owners
-                or (ainfo.st_mode & trust.GROUP_OR_OTHER_WRITE and not trust._private_group_dir(ainfo, allowed=True))
-            ):
+            if not trust.trusted_directory(ainfo, allow_sticky_root=False):
                 raise PrecheckRefusal(R_ACQUIRE, "untrusted or writable destination ancestor")
         if parent.resolve(strict=True) != parent:
             raise PrecheckRefusal(R_ACQUIRE, "symlinked destination parent")

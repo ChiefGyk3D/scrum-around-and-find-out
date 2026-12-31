@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from safo import trust
 from safo.bounded import loads
 from safo.errors import ConfigError, SafoError
 
@@ -67,7 +68,6 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-_GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
 
 # (usage_key, limit_key, max_allowed_limit)
 METRIC_SPECS: tuple[tuple[str, str, int], ...] = (
@@ -313,7 +313,6 @@ def _open_state_dir(state_dir: Path, *, create: bool) -> int:
             info = os.fstat(fd)
             if not stat.S_ISDIR(info.st_mode):
                 raise BudgetTamperError("budget state path component is not a directory")
-            sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
             if info.st_uid not in (0, uid):
                 raise BudgetTamperError("budget state directory ancestor is owned by another user")
             if is_last:
@@ -321,7 +320,7 @@ def _open_state_dir(state_dir: Path, *, create: bool) -> int:
                     raise BudgetTamperError("budget state directory must be owned by this user")
                 if stat.S_IMODE(info.st_mode) != 0o700:
                     raise BudgetTamperError("budget state directory must have exact 0700 permissions")
-            elif (info.st_mode & _GROUP_OR_OTHER_WRITE) and not sticky_root:
+            elif not trust.trusted_directory(info):
                 raise BudgetTamperError("budget state directory ancestor is writable by group or others")
         return fd
     except BaseException:

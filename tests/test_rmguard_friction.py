@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from safo import rmguard
+from safo import rmguard, trust
 
 GIT_ENV_NAMES = (
     "EDITOR",
@@ -1434,7 +1434,8 @@ def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(
         mp.setattr(rmguard, "_UNTRUSTED_PATH_TMP_ROOTS", ("/var/tmp",))
         mp.setattr(rmguard, "_UNTRUSTED_PATH_TMP_PREFIXES", ("/var/tmp/",))
 
-        # F1-2: group-writable PATH dir, group-writable ancestor, or missing python3 in PATH fails closed
+        # F1-2: shared group writable PATH directories and ancestors fail closed.
+        mp.setattr(trust, "private_group", lambda gid: False)
         gw_parent = test_root / "gw_parent"
         gw_bin = gw_parent / "bin"
         gw_bin.mkdir(parents=True)
@@ -1501,6 +1502,9 @@ def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(
         evil_target.chmod(0o775)
         assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
         evil_target.chmod(0o755)
+        # A user-owned symlink remains untrusted even after both directories are repaired.
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+        mp.setenv("PATH", str(evil_bin))
         assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is None
     (ws.folder / "re.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
     assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None

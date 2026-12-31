@@ -202,10 +202,7 @@ def _is_under_any(path: Path, roots: Iterable[Path]) -> bool:
 
 
 def _is_safe_temp_dir_stat(info: os.stat_result) -> bool:
-    if not stat.S_ISDIR(info.st_mode):
-        return False
-    sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
-    return sticky_root or prereqs._trusted_component(info)
+    return trust.trusted_directory(info)
 
 
 def _safe_temp_base(env: Mapping[str, str]) -> Path:
@@ -227,7 +224,7 @@ def _safe_temp_base(env: Mapping[str, str]) -> Path:
         if not _is_safe_temp_dir_stat(rinfo):
             raise ConfigError("resolved temporary base directory is not trusted")
         for parent in set(candidate.parents).union(resolved.parents):
-            if not _is_safe_temp_dir_stat(parent.stat()):
+            if not _is_safe_temp_dir_stat(parent.lstat()):
                 raise ConfigError("temporary base directory has an untrusted parent")
     except ConfigError:
         raise

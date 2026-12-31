@@ -485,6 +485,8 @@ class _Account:
 
 
 class _Group:
+    gr_name = "me"
+
     def __init__(self, members: list[str]) -> None:
         self.gr_mem = members
 

@@ -151,6 +151,7 @@ shipped milestones, active work, and upcoming Wave 1-3 ecosystem tracks live in
 | `card` | Edits one project card with one REST PATCH from a persisted map of ids and never lists the board; the same as the `safo-card` script. See [`docs/ratebudget.md`](docs/ratebudget.md) |
 | `kind` | Writes Kind on open board cards from labels and title prefixes and a human-approved map; residue is listed, never written; `--read-board`, `--propose`, `--map`, `--max-writes`. See [`docs/board-kind.md`](docs/board-kind.md) |
 | `routing-selftest` | Exercise routing decisions offline; also runs in CI and doctor. |
+| `worktree add --project PROJECT --branch BRANCH NAME` | Creates a private agent checkout from HEAD. Run at the main checkout root or pass `--repo PATH`. See [Agent worktrees](docs/worktree.md). |
 | `write-surface` | Lists which client write tools (Claude, Codex, Antigravity) map to one path, old, new shape and which are reported unsupported; `--check CLIENT TOOL --input JSON` tests one call. See [`docs/write-surface.md`](docs/write-surface.md) |
 | `kvm-stage` | Enables, disables, or verifies a toggleable KVM staging directory under a libvirt images root (`enable`, `disable`, `status`) with fail-closed `lstat` checks, atomic 0600 state, and a SessionStart reminder when enabled |
 | `agy-sync` | Checks, previews (`--dry-run`), or applies (`--apply`) missing tracked-repo work-dir allowlist entries in Antigravity settings with 0600 backups without changing deny or prompt rules |
@@ -347,6 +348,7 @@ replaced are gone.
 - [Gemini broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-broker)
 - [Gemini broker threat model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-broker-threat-model)
 - [SubQ overflow](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Overflow-subq): optional public-only SubQ overflow client and microdollar budget ledger
+- [Agent worktrees](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Worktree)
 - [Rmguard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Rmguard): `safo-rmguard`, the Bash hook that guards shared dev directories
 - [Pool guard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Pool-guard): `safo-pool-guard`, the PreToolUse hook that denies worker launches aimed at a hotter pool
 - [Idle check](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Idle-check): `safo-idle-check`, the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists

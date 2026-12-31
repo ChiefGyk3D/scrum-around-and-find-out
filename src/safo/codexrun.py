@@ -39,8 +39,8 @@ What it does, in order, and stops at the first refusal with NO codex call (exit 
 3. Finds codex (and node) ONLY through the private config `~/.config/safo/codex-run.json`, a JSON object with the key
    "codex" (an absolute, normalized path) and optionally "node"; the caller's PATH is never searched, and an unset
    or unusable config is exit 2 naming the expected key. The binary, its real path and EVERY folder above both must be
-   owned by this user or root and not writable by group or other (a sticky folder such as /tmp passes when root or
-   we own it). The config file itself must be ours and not group or world writable.
+   owned by this user or root. Directories allow this user's private group and sticky root ancestors such as /tmp.
+   The binary and our config file must have no group or world write access.
    Git runs (worktree checks) with the global and system config and attributes switched off, `core.hooksPath` at
    /dev/null, `core.fsmonitor` off, `protocol.allow` never and no optional locks. The worktree's `.git` file must name
    a `<main>/.git/worktrees/<name>` folder outside the worktree, below the home, ours, that names the worktree back.
@@ -1325,7 +1325,8 @@ def check_gitfile(marker: str, worktree: str, home: str) -> str:
     if not text.startswith("gitdir:") or "\n" in text:
         raise CodexRunError("the worktree's .git file does not name a git directory; nothing was run")
     target = text[len("gitdir:") :].strip()
-    gitdir = os.path.realpath(target if os.path.isabs(target) else os.path.join(worktree, target))
+    candidate = target if os.path.isabs(target) else os.path.join(worktree, target)
+    gitdir = os.path.realpath(candidate)
     parent = os.path.dirname(gitdir)
     shape = os.path.basename(parent) == "worktrees" and os.path.basename(os.path.dirname(parent)) == ".git"
     if not shape or not os.path.isdir(gitdir) or _under(gitdir, worktree) or not _under(gitdir, os.path.realpath(home)):
@@ -1333,34 +1334,11 @@ def check_gitfile(marker: str, worktree: str, home: str) -> str:
             "the worktree's .git file does not point into a main repository's .git/worktrees folder that we own "
             "outside the worktree; nothing was run"
         )
-    _trusted_chain(gitdir, "git directory", worktree=True, home=home)
+    _trusted_chain(candidate, "git directory", worktree=True, home=home)
     back = _read_small(os.path.join(gitdir, "gitdir")).strip()
     if not back or os.path.realpath(back) != os.path.join(worktree, ".git"):
         raise CodexRunError("the git directory does not name this worktree back; nothing was run")
     return gitdir
-
-
-def _has_symlink_or_traversal(path: str, real: str, home: str) -> bool:
-    """True when `path` contains `..` or traverses any symlink at or below `home`."""
-    if ".." in Path(path).parts:
-        return True
-    stripped = path.rstrip("/") or "/"
-    try:
-        if stat.S_ISLNK(os.lstat(stripped).st_mode):
-            return True
-    except OSError:
-        return True
-    abs_path = os.path.normpath(os.path.abspath(stripped))
-    real_home = os.path.realpath(home)
-    abs_home = os.path.normpath(os.path.abspath(home))
-    if abs_path == real:
-        return False
-    return not (
-        abs_home != real_home
-        and _under(abs_path, abs_home)
-        and _under(real, real_home)
-        and abs_path[len(abs_home) :] == real[len(real_home) :]
-    )
 
 
 def _check_standalone_objects_dir(git_fd: int, gitdir: str, home: str) -> os.stat_result:
@@ -1856,6 +1834,8 @@ def check_worktree(path: str, home: str, cls: str, allow_dirty: Sequence[str]) -
             "the worktree is not a folder under ~/.local/share/<name>-dev or a .claude/worktrees folder; "
             "nothing was run"
         )
+    if ".." in Path(path).parts or os.path.abspath(path) != real:
+        raise CodexRunError("the worktree path contains a symlink or traversal; nothing was run")
     _trusted_chain(real, "worktree", worktree=True, home=home)
     marker = os.path.join(real, ".git")
     standalone = False
@@ -1870,11 +1850,6 @@ def check_worktree(path: str, home: str, cls: str, allow_dirty: Sequence[str]) -
     if stat.S_ISREG(marker_st.st_mode):
         gitdir = check_gitfile(marker, real, home)
     elif stat.S_ISDIR(marker_st.st_mode) and cls == "review":
-        if _has_symlink_or_traversal(path, real, home):
-            raise CodexRunError(
-                "a standalone clone for read-only review must be a direct non-symlink path without '..'; "
-                "nothing was run"
-            )
         if allow_dirty:
             raise CodexRunError("--allow-dirty is not allowed on a standalone clone; nothing was run")
         gitdir, _ = _check_standalone_gitdir(real, home)
@@ -1947,9 +1922,9 @@ def _worktree_dir_issue(st: os.stat_result, *, parent: bool) -> str | None:
     if not stat.S_ISDIR(st.st_mode):
         return "is not a directory"
     mode = f"{stat.S_IMODE(st.st_mode):04o}"
+    if (parent or st.st_uid == os.geteuid()) and trust.trusted_directory(st, allow_sticky_root=parent):
+        return None
     if parent and st.st_uid == 0:
-        if not st.st_mode & 0o022 or bool(st.st_mode & stat.S_ISVTX):
-            return None
         if st.st_mode & 0o002:
             return f"mode {mode} is world-writable without sticky bit"
         return f"mode {mode} is group-writable without sticky bit"
@@ -1957,9 +1932,7 @@ def _worktree_dir_issue(st: os.stat_result, *, parent: bool) -> str | None:
         return "is not owned by this user"
     if st.st_mode & 0o002:
         return f"mode {mode} is world-writable (run chmod go-w or chmod 0700)"
-    if st.st_mode & 0o020 and not trust.private_group(st.st_gid):
-        return f"mode {mode} is writable by a non-private group (run chmod g-w or chmod 0700)"
-    return None
+    return f"mode {mode} is writable by a non-private group (run chmod g-w or chmod 0700)"
 
 
 def _trusted_worktree_dir(st: os.stat_result, *, parent: bool) -> bool:
@@ -2041,7 +2014,7 @@ def _open_trusted_dir_chain(path: str, what: str, *, home: str | None = None) ->
 
 
 def _trusted_chain(path: str, what: str, *, worktree: bool = False, home: str | None = None) -> None:
-    """Check every component from root down. Only worktree directory walks allow private group writes."""
+    """Check every component from root down. Directories may have private group write. Files stay strict."""
     if worktree:
         fd, _ = _open_trusted_dir_chain(path, what, home=home)
         os.close(fd)
@@ -2056,10 +2029,12 @@ def _trusted_chain(path: str, what: str, *, worktree: bool = False, home: str | 
             raise CodexRunError(f"the {what} path cannot be examined; nothing was run") from None
         if st.st_uid not in (0, os.geteuid()):
             raise CodexRunError(f"the {what} path has a component owned by someone else; nothing was run")
-        if stat.S_ISLNK(st.st_mode):
-            continue
-        sticky_ok = stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX
-        if st.st_mode & 0o022 and not sticky_ok:
+        if stat.S_ISLNK(st.st_mode) and current == path:
+            continue  # trusted_binary checks the resolved executable separately.
+        if current != path or stat.S_ISDIR(st.st_mode):
+            if not trust.trusted_directory(st):
+                raise CodexRunError(f"the {what} path has an untrusted directory; nothing was run")
+        elif st.st_mode & 0o022:
             raise CodexRunError(f"the {what} path has a component that group or others can write; nothing was run")
 
 
@@ -2128,6 +2103,8 @@ def configured_binaries(home: str, *, need_confinement: bool = False) -> RunConf
     codex home, and the confinement settings."""
     path = os.path.join(home, *CONFIG_FILE)
     expected = f'expected {path} holding a JSON object with the key "codex" (an absolute path) and optionally "node"'
+    if not trust.trusted_directory_chain(Path(path).parent):
+        raise CodexRunError(f"codex is not configured: {expected} in a trusted directory; nothing was run")
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
@@ -2475,16 +2452,18 @@ def private_chain(home: str, parts: Sequence[str]) -> str:
     """`home/parts...`, each folder made if missing, opened without following a link, ours; the last is mode 0700."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        fd, _ = _open_trusted_dir_chain(home, "state home", home=home)
         try:
-            for name in parts:
+            for index, name in enumerate(parts):
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(name, stat.S_IRWXU, dir_fd=fd)
                 nxt = os.open(name, flags, dir_fd=fd)
                 os.close(fd)
                 fd = nxt
                 st = os.fstat(fd)
-                if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+                if st.st_uid != os.geteuid() or not trust.trusted_directory(
+                    st, allow_sticky_root=False, allow_private_group=index < len(parts) - 1
+                ):
                     raise CodexRunError("a state folder is not private to this user; nothing was run")
             os.fchmod(fd, stat.S_IRWXU)
         finally:

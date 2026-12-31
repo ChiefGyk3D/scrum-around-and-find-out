@@ -56,6 +56,7 @@ maintainer, with the lessons that shaped it.
 - [safo-agy-hook](antigravity-hooks.md): the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards.
 - [safo doctor --hooks-e2e](hooks-e2e.md): live offline synthetic self-test harness for installed SAFO hook binaries.
 - [safo-review-gate](review-gate.md) checks local Daybreak receipts before a pull request opens.
+- [Agent worktrees](worktree.md)
 - [safo-rmguard](rmguard.md): the Bash hook that blocks wildcard and parent deletes in shared dev directories.
 - [safo-pool-guard](pool-guard.md): the PreToolUse hook that denies a worker launch aimed at a pool clearly hotter than a cooler worker pool.
 - [safo-idle-check](idle-check.md): the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists.

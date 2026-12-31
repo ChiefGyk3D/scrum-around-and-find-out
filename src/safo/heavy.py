@@ -43,7 +43,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, NoReturn
 
-from safo import gitconfig, idea_gate_io, output, safegit
+from safo import gitconfig, idea_gate_io, output, safegit, trust
 from safo.errors import ConfigError, SafoError
 from safo.heavy_report import (
     DEFAULT_MAXFAIL,
@@ -589,11 +589,8 @@ def _trusted_exec_path(path: Path, *, exclude_roots: Sequence[Path] = ()) -> str
             os.close(dir_fd)
             dir_fd = next_fd
             st = os.fstat(dir_fd)
-            if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
-                return None
             is_last_parent = idx == len(parents) - 1
-            sticky_root = bool(st.st_mode & stat.S_ISVTX) and st.st_uid == 0
-            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and (is_last_parent or not sticky_root):
+            if not trust.trusted_directory(st, allow_sticky_root=not is_last_parent):
                 return None
         file_fd = os.open(leaf, file_flags, dir_fd=dir_fd)
         try:
@@ -684,11 +681,8 @@ def _resolve_trusted_tunnel_binary(path: Path, *, exclude_roots: Sequence[Path] 
                 if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
                     return None
                 is_last_parent = idx == len(parents) - 1
-                sticky_root = bool(st.st_mode & stat.S_ISVTX) and st.st_uid == 0
-                grp_root = st.st_uid == 0 and st.st_gid == 0
-                if (st.st_mode & stat.S_IWOTH) and (is_last_parent or not sticky_root):
-                    return None
-                if (st.st_mode & stat.S_IWGRP) and not grp_root and (is_last_parent or not sticky_root):
+                grp_root = st.st_uid == 0 and st.st_gid == 0 and not st.st_mode & stat.S_IWOTH
+                if not grp_root and not trust.trusted_directory(st, allow_sticky_root=not is_last_parent):
                     return None
             lst = os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
             if stat.S_ISLNK(lst.st_mode):

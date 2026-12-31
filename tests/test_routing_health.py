@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from safo import agyhook, hooks, pace, prereqs, routing_health
+from safo import agyhook, hooks, pace, prereqs, routing_health, trust
 from safo.context import LocalContext
 from safo.modes import doctor
 
@@ -561,6 +561,7 @@ def test_partial_stale_or_untrusted_source_never_masked_by_healthy_peer(
     (cache_dir / "safo" / "codex-usage.json").unlink()
     codex_sessions = home / ".codex" / "sessions"
     codex_sessions.mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
     codex_sessions.chmod(0o770)
     reading = routing_health._read_codex_rollout_readonly({"HOME": str(home)}, now)
     assert reading.reason == "untrusted-path"

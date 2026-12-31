@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The trust policy for a local private file that carries a profile (spec section 7.2, rule 2).
 
-This is not `guardlog.trusted_dir`. That function judges one directory, follows a symlink to it and never looks at the
-file. A profile is text that ends up in files an agent obeys, so the file itself and every directory above it matter:
+A profile is text that ends up in files an agent obeys, so the file itself and every directory above it matter:
 whoever can write to either can change what the profile says.
 
 `trusted_regular_file(path)` walks the absolute path one component at a time from the root, each opened relative to the
@@ -11,7 +10,7 @@ directory above it without following a symlink, and judges everything on the ope
 - the file is a regular file (a FIFO is opened `O_NONBLOCK`, so it cannot hang us, and is then refused), owned by the
   effective user, and not writable by its group or by others;
 - every directory above it is owned by the effective user or by root and is not writable by its group or by others,
-  unless it is root-owned with the sticky bit (as `/tmp` is).
+  unless it is root-owned with the sticky bit (as `/tmp` is) or writable only by the owner through a private group.
 
 Every failure is a `ConfigError` that names the rule and never the path. A repository checkout does not go through this
 policy: its files belong to the runner, and the control there is review (section 7.2, rule 1).
@@ -59,13 +58,16 @@ def effective_uid() -> int:
 
 
 def private_group(gid: int) -> bool:
-    """True only when nobody but this user is in the group: no other listed member and no other account whose primary
-    group it is. Any lookup error is "not private". The same rule as `safo local report` (modes/local_report.py)."""
+    """Require the effective user's same-name primary group, with no other members."""
     try:
-        me = pwd.getpwuid(effective_uid()).pw_name
-        if any(member != me for member in grp.getgrgid(gid).gr_mem):
+        uid = effective_uid()
+        user = pwd.getpwuid(uid)
+        if gid != os.getegid() or gid != user.pw_gid:
             return False
-        return all(entry.pw_uid == effective_uid() for entry in pwd.getpwall() if entry.pw_gid == gid)
+        group = grp.getgrgid(gid)
+        if group.gr_name != user.pw_name or any(member != user.pw_name for member in group.gr_mem):
+            return False
+        return all(entry.pw_uid == uid for entry in pwd.getpwall() if entry.pw_gid == gid)
     except (KeyError, OSError, ValueError):
         return False
 
@@ -81,12 +83,38 @@ def _private_group_dir(info: os.stat_result, allowed: bool) -> bool:
     )
 
 
-def _check_directory(fd: int, allow_private_group: bool = False) -> None:
+def trusted_directory(
+    info: os.stat_result, *, allow_sticky_root: bool = True, allow_private_group: bool = True
+) -> bool:
+    """Judge one lstat or fstat result. Root sticky ancestors allow paths below /tmp."""
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (effective_uid(), 0):
+        return False
+    if not info.st_mode & GROUP_OR_OTHER_WRITE:
+        return True
+    if allow_sticky_root and info.st_uid == 0 and info.st_mode & stat.S_ISVTX:
+        return True
+    return _private_group_dir(info, allow_private_group)
+
+
+def trusted_directory_chain(path: Path, *, allow_sticky_root: bool = True) -> bool:
+    """Check every component including the named directory without resolving links."""
+    if ".." in path.parts:
+        return False
+    try:
+        absolute = path.absolute()
+        return all(
+            trusted_directory(part.lstat(), allow_sticky_root=allow_sticky_root)
+            for part in (*reversed(absolute.parents), absolute)
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _check_directory(fd: int, allow_private_group: bool = True) -> None:
     info = os.fstat(fd)
     if info.st_uid not in (effective_uid(), 0):
         raise ConfigError("a directory above the file is not owned by this user or root")
-    sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
-    if info.st_mode & GROUP_OR_OTHER_WRITE and not sticky_root and not _private_group_dir(info, allow_private_group):
+    if not trusted_directory(info, allow_private_group=allow_private_group):
         raise ConfigError("a directory above the file is writable by its group or by others")
 
 
@@ -121,11 +149,13 @@ def _snapshot(info: Any) -> tuple[int, ...]:
 
 
 def _open_checked(
-    path: Path, allow_private_group: bool = False, *, allow_root: bool = False, allow_private_group_file: bool = False
+    path: Path, allow_private_group: bool = True, *, allow_root: bool = False, allow_private_group_file: bool = False
 ) -> tuple[int, os.stat_result]:
     """A descriptor for the file, opened through checked directories, and the metadata it was judged on; the caller
     closes the descriptor."""
-    parts = Path(os.path.abspath(path)).parts
+    if ".." in path.parts:
+        raise ConfigError("a trusted file path cannot contain parent traversal")
+    parts = path.absolute().parts
     dir_fd: int | None = None
     try:
         dir_fd = os.open(parts[0], _DIR_FLAGS)
@@ -239,7 +269,7 @@ def trusted_regular_file(path: Path) -> None:
     os.close(fd)
 
 
-def read_trusted_regular_file(path: Path, limit: int, *, allow_private_group: bool = False) -> bytes:
+def read_trusted_regular_file(path: Path, limit: int, *, allow_private_group: bool = True) -> bytes:
     """The bytes of a file that passes the policy, judged on the descriptor that is read; at most `limit` bytes.
 
     `allow_private_group` lets a directory above the file be group-writable when it is this user's, its group is the

@@ -12,7 +12,7 @@ import stat
 import sys
 from pathlib import Path
 
-from safo import bounded, output, pace
+from safo import bounded, output, pace, trust
 
 _CLASSES = frozenset({"implementer", "copy", "review", "security-review", "design-judgment"})
 _SHIFTABLE = frozenset({"implementer", "copy", "review"})
@@ -50,8 +50,9 @@ def append_decision(mode: str, task: str | None, warned: bool) -> None:
             child = os.open(component, flags, dir_fd=fd)
             os.close(fd)
             fd = child
-            if index >= len(components) - 2 and os.fstat(fd).st_uid != os.getuid():
-                raise OSError("invalid state directory owner")
+            info = os.fstat(fd)
+            if not trust.trusted_directory(info) or (index >= len(components) - 2 and info.st_uid != os.getuid()):
+                raise OSError("invalid state directory owner or mode")
         log = os.open(
             "pace-guard.jsonl",
             os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,

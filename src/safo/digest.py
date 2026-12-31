@@ -19,7 +19,6 @@ import ctypes
 import dataclasses
 import errno
 import getpass
-import grp
 import os
 import pwd
 import re
@@ -37,7 +36,7 @@ import tomllib
 import unicodedata
 from dataclasses import dataclass, field
 
-from safo import gitconfig, output
+from safo import gitconfig, output, trust
 from safo.errors import ConfigError, SafoError
 
 EXIT_TIMEOUT = 124
@@ -441,18 +440,6 @@ def find_entry(argv: list[str], allow: tuple[AllowEntry, ...]) -> AllowEntry | N
     return max(hits, key=lambda e: len(e.cmd), default=None)
 
 
-def _private_group(gid: int) -> bool:
-    """True for a user-private group: it is your primary group and nobody else belongs to it."""
-    if gid != os.getgid():
-        return False
-    try:
-        if set(grp.getgrgid(gid).gr_mem) - {pwd.getpwuid(os.getuid()).pw_name}:
-            return False
-        return all(p.pw_gid != gid or p.pw_uid == os.getuid() for p in pwd.getpwall())
-    except KeyError:
-        return False
-
-
 def _check_dir_stat(st: os.stat_result, what: str, *, is_dir: bool = True, root_only: bool = False) -> None:
     """Owned by root or you, and not writable by others; group write only in a private group (directories only).
     With root_only the owner must be root and nothing may be writable by group or others."""
@@ -463,8 +450,8 @@ def _check_dir_stat(st: os.stat_result, what: str, *, is_dir: bool = True, root_
                 "root-owned directories is accepted"
             )
         return
-    group_ok = is_dir and _private_group(st.st_gid)
-    if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o002 or (st.st_mode & 0o020 and not group_ok):
+    trusted = trust.trusted_directory(st, allow_sticky_root=False) if is_dir else not st.st_mode & 0o022
+    if st.st_uid not in (0, os.getuid()) or not trusted:
         raise DigestError(f"{what} is owned by someone else or writable by group or others")
 
 

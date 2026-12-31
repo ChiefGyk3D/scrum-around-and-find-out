@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from safo import idea_gate
+from safo import idea_gate, trust
 from safo import idea_gate_routes as routes
 from safo.errors import SafoError
 from test_idea_gate import WORK, Fakes
@@ -248,6 +248,7 @@ def test_a_routes_file_in_a_group_writable_directory_is_refused(
     box = Box(tmp_path, monkeypatch)
     box.agents(tracking_repos=[WORK])
     path = write_routes(box, "")
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
     path.parent.chmod(0o770)
     code, _, err = go_real(box, "route", "x", "--working-repo", WORK, "--class", "homelab")
     assert code == 2 and "routes file" in err and "directory" in err

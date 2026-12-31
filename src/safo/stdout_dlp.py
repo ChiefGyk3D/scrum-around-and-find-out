@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
+from safo import trust
 from safo.errors import ConfigError, SafoError
 from safo.gemini import SECRET_SHAPES
 
@@ -462,10 +463,9 @@ def _open_parent_dir_nofollow(directory: Path) -> int:
             info = os.fstat(fd)
             if not stat.S_ISDIR(info.st_mode):
                 raise DlpRedactionError("directory path contains a non-directory component")
-            sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
             if info.st_uid not in (0, uid):
                 raise DlpRedactionError("directory ancestor is owned by another user")
-            if (info.st_mode & _GROUP_OR_OTHER_WRITE) and not sticky_root:
+            if not trust.trusted_directory(info):
                 raise DlpRedactionError("directory ancestor is writable by group or others")
         return fd
     except BaseException:

@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safo import pace
+from safo import pace, trust
 from safo.bounded import MAX_BYTES, loads, read_bounded
 from safo.cyber_tier import may_use_cyber_tier
 
@@ -189,14 +189,17 @@ def trusted_dir(folder: Path) -> bool:
     """True when `folder` is a directory owned by the effective user that no other user can write to.
 
     A lock is a pathname's current inode, and the mode, probe and log files are found by pathname, so whoever can write
-    to the directory can unlink and replace them. Judged on the directory itself (a link to it is followed); the
-    directories above it are the user's own business.
+    to the directory can unlink and replace them. Keep this folder strict even when its ancestors have a private group.
     """
     try:
-        info = os.stat(folder)
+        info = folder.lstat()
     except OSError:
         return False
-    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022
+    return (
+        info.st_uid == os.geteuid()
+        and trust.trusted_directory(info, allow_private_group=False, allow_sticky_root=False)
+        and trust.trusted_directory_chain(folder.absolute().parent)
+    )
 
 
 def ensure_dir(folder: Path, check_dir: bool = True) -> None:
@@ -209,6 +212,8 @@ def ensure_dir(folder: Path, check_dir: bool = True) -> None:
     while not here.exists() and here != here.parent:
         missing.append(here)
         here = here.parent
+    if check_dir and missing and not trust.trusted_directory_chain(here.absolute()):
+        raise PermissionError(f"{folder.name}: untrusted parent directory")
     for created in reversed(missing):
         try:
             os.mkdir(created, 0o700)

@@ -41,8 +41,9 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
-from safo import output
+from safo import output, trust
 from safo.errors import EXIT_UNKNOWN, SafoError
 
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -115,16 +116,20 @@ def scratch_root(home: str) -> str:
     without following a symlink and checked (ours, not writable by others); the last one must be mode 0700."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+        if not trust.trusted_directory_chain(Path(home)):
+            raise WrapperError("the home directory is not trusted; nothing was run")
+        fd = os.open(home, flags)
         try:
-            for name in SCRATCH_PARENT:
+            for index, name in enumerate(SCRATCH_PARENT):
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(name, 0o700, dir_fd=fd)
                 nxt = os.open(name, flags, dir_fd=fd)
                 os.close(fd)
                 fd = nxt
                 st = os.fstat(fd)
-                if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+                if st.st_uid != os.geteuid() or not trust.trusted_directory(
+                    st, allow_sticky_root=False, allow_private_group=index < len(SCRATCH_PARENT) - 1
+                ):
                     raise WrapperError("the wrapper's scratch folder is not private to this user; nothing was run")
             # 0o700 is owner-only, and a directory needs the x bit.
             # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions

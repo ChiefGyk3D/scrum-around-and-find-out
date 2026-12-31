@@ -35,7 +35,8 @@ What it does, in order, and stops at the first refusal with NO agy call (exit 2)
    `research` runs in an empty private folder and refuses `--worktree`.
 4. Finds agy ONLY through the private config `~/.config/safo/agy-run.json` (`{"agy": "/abs/path/to/agy"}`, opened
    `O_NOFOLLOW | O_NONBLOCK`, regular private single-link file); the caller's PATH is never searched. The config, the
-   binary, its real path and every folder above both must be ours or root's and not writable by group or other.
+   binary, its real path and every folder above both must be ours or root's. Only directories can allow writes by
+   the user's private group or use the root-owned sticky directory exception.
 5. Starts agy with an allow-list environment: a fixed PATH plus agy's folder, HOME from the account database, locale,
    a private TMPDIR and the SAFO envelope (`SAFO_ENVELOPE_VERSION`, `SAFO_ROLE`, `SAFO_PROVIDER`, `SAFO_MODEL`,
    `SAFO_RUN_ID`, and the validated optional `SAFO_PARENT_RUN_ID`, `SAFO_TASK_ID`, `SAFO_ATTEMPT`). Nothing of the

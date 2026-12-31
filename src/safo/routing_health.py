@@ -57,7 +57,6 @@ _CODEX_GUARD_MATCHERS = frozenset((hooks.GUARD_MATCHER, *hooks.LEGACY_GUARD_MATC
 _SUBPROCESS_ENV_KEYS = ("PATH", "HOME", "LANG", "TMPDIR")
 _PROBE_TIMEOUT_SECONDS = 2.0
 _PROBE_MAX_BYTES = 65_536
-_GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
 _O_DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 _O_FILE = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
 
@@ -580,36 +579,6 @@ def installed_rules() -> tuple[bool, str]:
         return False, "ROUTING FAIL: installed guard hook or executable unavailable"
 
 
-def _open_trusted_dir_nofollow(path: Path) -> int:
-    """Open an absolute directory path component-by-component with O_NOFOLLOW and verify trusted ancestors."""
-    raw = os.fspath(path)
-    if not raw or "\x00" in raw or not os.path.isabs(raw):
-        raise _HookTrustError("untrusted path")
-    parts = Path(raw).parts
-    if not parts or any(part in ("", ".", "..") for part in parts[1:]):
-        raise _HookTrustError("untrusted path")
-    dir_fd = -1
-    try:
-        try:
-            dir_fd = os.open(parts[0], _O_DIR)
-            trust._check_directory(dir_fd, allow_private_group=True)
-            for part in parts[1:]:
-                nxt = os.open(part, _O_DIR, dir_fd=dir_fd)
-                os.close(dir_fd)
-                dir_fd = nxt
-                trust._check_directory(dir_fd, allow_private_group=True)
-            return dir_fd
-        except FileNotFoundError:
-            raise
-        except (ConfigError, OSError):
-            raise _HookTrustError("untrusted path") from None
-    except BaseException:
-        if dir_fd != -1:
-            with contextlib.suppress(OSError):
-                os.close(dir_fd)
-        raise
-
-
 def _read_codex_rollout_readonly(env: Mapping[str, str], now: float) -> multipool.PoolReading:
     """Strictly read-only bounded Codex rollout reader (never writes highwater/state files)."""
     base = multipool.default_codex_home(env)
@@ -617,15 +586,11 @@ def _read_codex_rollout_readonly(env: Mapping[str, str], now: float) -> multipoo
     sessions_fd = -1
     try:
         try:
-            home_fd = _open_trusted_dir_nofollow(base)
+            home_fd = multipool._open_rollout_directory(base)
         except FileNotFoundError:
             return multipool._unknown_reading("codex-general", "codex", "no-cache")
-        except _HookTrustError:
+        except OSError:
             return multipool._unknown_reading("codex-general", "codex", "untrusted-path")
-        home_st = os.fstat(home_fd)
-        if home_st.st_uid != multipool._euid() or (home_st.st_mode & _GROUP_OR_OTHER_WRITE):
-            return multipool._unknown_reading("codex-general", "codex", "untrusted-path")
-
         try:
             sessions_fd = os.open("sessions", multipool._DIR_FLAGS, dir_fd=home_fd)
         except OSError as exc:
@@ -635,7 +600,7 @@ def _read_codex_rollout_readonly(env: Mapping[str, str], now: float) -> multipoo
                 return multipool._unknown_reading("codex-general", "codex", "untrusted-path")
             return multipool._unknown_reading("codex-general", "codex", "unreadable")
         sess_st = os.fstat(sessions_fd)
-        if sess_st.st_uid != multipool._euid() or (sess_st.st_mode & _GROUP_OR_OTHER_WRITE):
+        if sess_st.st_uid != multipool._euid() or not trust.trusted_directory(sess_st, allow_sticky_root=False):
             return multipool._unknown_reading("codex-general", "codex", "untrusted-path")
 
         candidates, saw_untrusted = multipool._walk_newest_rollouts(sessions_fd)

@@ -2265,6 +2265,14 @@ def test_unsafe_guard_ancestor(tmp_path: Path, mode: int, monkeypatch: pytest.Mo
         agyhook._validate_guard_argv("pre-tool", argv, {})
 
 
+def test_guard_rejects_symlinked_ancestor(tmp_path: Path) -> None:
+    guard = write_fake_guard(tmp_path, "bin", "pass")
+    alias = tmp_path / "alias"
+    alias.symlink_to(guard.parent)
+    with pytest.raises(agyhook.PayloadError, match="unsafe guard directory"):
+        agyhook._validate_guard_argv("pre-tool", (str(alias / guard.name),), {})
+
+
 def test_upg_private_group_allowed_and_shared_group_denied(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     parent = tmp_path / "upg-parent"
     parent.mkdir(mode=0o775)

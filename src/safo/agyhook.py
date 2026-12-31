@@ -322,7 +322,7 @@ def _trusted(info: os.stat_result) -> bool:
 
 
 def _trusted_dir(info: os.stat_result) -> bool:
-    return stat.S_ISDIR(info.st_mode) and _trusted(info)
+    return trust.trusted_directory(info, allow_sticky_root=False)
 
 
 def _trusted_executable(path: Path) -> bool:
@@ -334,7 +334,7 @@ def _trusted_ancestors(path: Path) -> bool:
     try:
         resolved = path.resolve(strict=True)
         for parent in set(path.parents).union(resolved.parents):
-            if not _trusted_dir(parent.stat()):
+            if not _trusted_dir(parent.lstat()):
                 return False
     except (OSError, RuntimeError):
         return False
@@ -855,7 +855,7 @@ def _validate_guard_argv(event: EventMode, argv: tuple[str, ...], env: Mapping[s
             raise PayloadError("untrusted guard owner")
         target = path.resolve(strict=True)
         for parent in set(path.parents).union(target.parents):
-            if not _trusted_dir(parent.stat()):
+            if not _trusted_dir(parent.lstat()):
                 raise PayloadError("unsafe guard directory")
         if not _trusted_executable(target):
             raise PayloadError("unsafe guard binary")

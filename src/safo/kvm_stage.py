@@ -181,8 +181,7 @@ def _check_state_ancestor_dir(fd: int, *, is_immediate_parent: bool) -> None:
         return
     if info.st_uid not in (euid, 0):
         raise ConfigError("a directory above the state file is not owned by this user or root")
-    sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
-    if info.st_mode & trust.GROUP_OR_OTHER_WRITE and not sticky_root:
+    if not trust.trusted_directory(info):
         raise ConfigError("a directory above the state file is writable by its group or by others")
 
 

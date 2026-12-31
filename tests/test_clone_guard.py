@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from safo import clone_guard, precheck
+from safo import clone_guard, precheck, trust
 
 GOOD = "https://github.com/ChiefGyk3D/example.git"
 BAD = "https://github.com/other/example"
@@ -507,6 +507,32 @@ def test_shadowed_command(
     check(capsys, command)
 
 
+def test_config_override_directory_policy(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = home / ".config"
+    config.mkdir()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    # Model system directories above the isolated home. Use real modes and owners at and below HOME.
+    lstat = Path.lstat
+
+    def metadata(path: Path) -> os.stat_result:
+        if path in home.parents:
+            return os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", metadata)
+    monkeypatch.setattr(trust, "private_group", lambda gid: True)
+    config.chmod(0o775)
+    assert not clone_guard._config_override()
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
+    assert clone_guard._config_override()
+    config.chmod(0o777)
+    assert clone_guard._config_override()
+    config.chmod(0o700)
+    config.rename(home / "real-config")
+    config.symlink_to(home / "real-config")
+    assert clone_guard._config_override()
+
+
 def test_inherited_config_home(capsys: pytest.CaptureFixture[str], home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     check(capsys, f"git clone {GOOD}", allow=True)
@@ -514,6 +540,9 @@ def test_inherited_config_home(capsys: pytest.CaptureFixture[str], home: Path, m
     config = home / ".config"
     config.mkdir(exist_ok=True)
     config.chmod(0o775)
+    monkeypatch.setattr(trust, "private_group", lambda gid: True)
+    check(capsys, f"git clone {GOOD}", allow=True)
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
     check(capsys, f"git clone {GOOD}")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "other"))
     check(capsys, f"git clone {GOOD}")

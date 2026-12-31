@@ -33,7 +33,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
+from safo import trust
 from safo.errors import SafoError
 
 ENV_BASE = frozenset({"PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "TZ"})
@@ -64,22 +66,26 @@ def effective_uid() -> int:
 
 
 def _untrusted(info: os.stat_result | SimpleNamespace, *, directory: bool) -> str:
-    """Why this is not trusted, or "". Only a root-owned sticky DIRECTORY may be group or other writable."""
+    """Why this is not trusted, or "". File permissions remain strict even below a private group directory."""
     if info.st_uid not in (effective_uid(), 0):
         return "owned by another user"
-    sticky_root = directory and info.st_mode & stat.S_ISVTX and info.st_uid == 0
-    if info.st_mode & GROUP_OR_OTHER_WRITE and not sticky_root:
+    if directory:
+        if not stat.S_ISDIR(info.st_mode):
+            return "not a directory"
+        if trust.trusted_directory(cast(os.stat_result, info)):
+            return ""
+    if info.st_mode & GROUP_OR_OTHER_WRITE:
         return "writable by its group or by others"
     return ""
 
 
 def _dir_problem(path: str) -> str:
-    """Why this directory is not trusted, or "": it and every directory above it, as named AND as resolved (a symlink
-    entry is judged by its target and the target's ancestors too), pass the directory policy."""
+    """Why this directory is not trusted, or "": it and every directory above it, as named and as resolved,
+    pass the directory policy."""
     for base in dict.fromkeys((path, os.path.realpath(path))):
         for target in (*_chain(base), base):
             try:
-                info = os.stat(target)
+                info = os.lstat(target)
             except OSError:
                 return f"{Path(target).name or target} cannot be checked"
             if not stat.S_ISDIR(info.st_mode):
@@ -117,34 +123,27 @@ def explain_missing(name: str, env: Mapping[str, str], what: str) -> SafoError:
     return SafoError(f"{what} was not found on PATH")
 
 
-def _config_problem(value: str, home: str | None, *, symlinks_ok: bool) -> str:
-    """Why this configuration root is not safe to hand to gh, or "": an absolute directory owned by the effective user,
-    not group or other writable, with trusted ancestors and (unless `symlinks_ok`) no symlink component."""
-    if not os.path.isabs(value):
-        return "is not an absolute path"
+def _config_problem(value: str, *, home: bool = False) -> str:
+    """Check gh configuration roots. Only HOME and ancestor directories permit a private group."""
+    if not os.path.isabs(value) or ".." in Path(value).parts:
+        return "is not a safe absolute path"
     try:
-        info = os.stat(value)
+        info = os.lstat(os.path.normpath(value))
     except OSError:
         return "is not an existing directory"
     if not stat.S_ISDIR(info.st_mode):
         return "is not a directory"
     if info.st_uid != effective_uid():
         return "is not owned by this user"
-    if info.st_mode & GROUP_OR_OTHER_WRITE:
+    if not trust.trusted_directory(info, allow_sticky_root=False, allow_private_group=home):
         return "is writable by its group or by others"
     for target in _chain(os.path.normpath(value)):
         try:
-            bad = _untrusted(os.stat(target), directory=True)
+            bad = _untrusted(os.lstat(target), directory=True)
         except OSError:
             return "cannot be checked"
         if bad:
             return f"has a parent directory {bad}"
-    if not symlinks_ok:
-        real, plain = os.path.realpath(value), os.path.normpath(value)
-        if home is not None and os.path.commonpath([plain, home]) == home:
-            plain = os.path.join(os.path.realpath(home), os.path.relpath(plain, home))
-        if real != plain:
-            return "has a symbolic link in its path"
     return ""
 
 
@@ -167,15 +166,14 @@ def child_env(env: Mapping[str, str], kind: str) -> dict[str, str]:
     out["PATH"] = trusted_path(out.get("PATH", ""))
     home = out.get("HOME")
     if home is not None:
-        problem = _config_problem(home, None, symlinks_ok=True)
+        problem = _config_problem(home, home=True)
         if problem:
             if kind == "gh":
                 raise SafoError(f"gh cannot be run safely: HOME {problem}")
             del out["HOME"]
-            home = None
     if kind == "gh":
         for name in CONFIG_NAMES:
-            if name in out and _config_problem(out[name], home, symlinks_ok=False):
+            if name in out and _config_problem(out[name]):
                 del out[name]
     return out
 
@@ -198,7 +196,7 @@ def trusted_executable(path: str, what: str) -> str:
     for candidate in (real, os.path.normpath(path)):
         for target in (*_chain(candidate), candidate):
             try:
-                info = os.stat(target)
+                info = os.stat(target) if target == candidate else os.lstat(target)
             except OSError:
                 raise SafoError(f"{what} cannot be checked") from None
             bad = _untrusted(info, directory=target != candidate)

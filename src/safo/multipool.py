@@ -727,6 +727,27 @@ def _read_rollout_tail_fd(dir_fd: int, name: str) -> tuple[bytes, bool]:
         _close_fd(fd)
 
 
+def _open_rollout_directory(path: Path) -> int:
+    """Open a rollout directory through trusted ancestors without following links."""
+    if not path.is_absolute() or ".." in path.parts or "\x00" in str(path):
+        raise _FileReadError("untrusted-path")
+    fd = os.open(path.anchor, _DIR_FLAGS)
+    try:
+        for part in path.parts[1:]:
+            if not trust.trusted_directory(os.fstat(fd)):
+                raise _FileReadError("untrusted-path")
+            child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            _close_fd(fd)
+            fd = child
+        info = os.fstat(fd)
+        if info.st_uid != _euid() or not trust.trusted_directory(info, allow_sticky_root=False):
+            raise _FileReadError("untrusted-path")
+        return fd
+    except BaseException:
+        _close_fd(fd)
+        raise
+
+
 def _open_dir_chain(root_fd: int, rel: tuple[str, ...]) -> int | None:
     cur = os.dup(root_fd)
     for part in rel:
@@ -737,6 +758,10 @@ def _open_dir_chain(root_fd: int, rel: tuple[str, ...]) -> int | None:
             return None
         _close_fd(cur)
         cur = nxt
+        info = os.fstat(cur)
+        if info.st_uid != _euid() or not trust.trusted_directory(info, allow_sticky_root=False):
+            _close_fd(cur)
+            return None
     return cur
 
 
@@ -772,7 +797,7 @@ def _walk_newest_rollouts(
                                 saw_untrusted = True
                                 continue
                             sub_st = os.fstat(sub)
-                            if sub_st.st_uid != uid or (sub_st.st_mode & stat.S_IWOTH):
+                            if sub_st.st_uid != uid or not trust.trusted_directory(sub_st, allow_sticky_root=False):
                                 _close_fd(sub)
                                 saw_untrusted = True
                                 continue
@@ -840,13 +865,10 @@ def read_codex_rollout_file(path: Path, *, now: float | None = None) -> PoolRead
     dfd = -1
     try:
         try:
-            dfd = os.open(os.fspath(path.parent), _DIR_FLAGS)
+            dfd = _open_rollout_directory(path.parent.absolute())
         except OSError as exc:
             if exc.errno == errno.ENOENT:
                 return _unknown_reading("codex-general", "codex", "no-cache")
-            return _unknown_reading("codex-general", "codex", "untrusted-path")
-        dst = os.fstat(dfd)
-        if dst.st_uid != _euid() or (dst.st_mode & stat.S_IWOTH):
             return _unknown_reading("codex-general", "codex", "untrusted-path")
         tail, partial_first = _read_rollout_tail_fd(dfd, name)
     except _FileReadError as err:
@@ -889,16 +911,11 @@ def read_codex_usage(
     sessions_fd = -1
     try:
         try:
-            resolved_home = base.resolve(strict=True)
-            home_fd = os.open(os.fspath(resolved_home), _DIR_FLAGS)
+            home_fd = _open_rollout_directory(base.absolute())
         except OSError as exc:
             if exc.errno == errno.ENOENT:
                 return _unknown_reading("codex-general", "codex", "no-cache")
             return _unknown_reading("codex-general", "codex", "untrusted-path")
-        home_st = os.fstat(home_fd)
-        if home_st.st_uid != _euid() or (home_st.st_mode & stat.S_IWOTH):
-            return _unknown_reading("codex-general", "codex", "untrusted-path")
-
         try:
             sessions_fd = os.open("sessions", _DIR_FLAGS, dir_fd=home_fd)
         except OSError as exc:
@@ -908,7 +925,7 @@ def read_codex_usage(
                 return _unknown_reading("codex-general", "codex", "untrusted-path")
             return _unknown_reading("codex-general", "codex", "unreadable")
         sess_st = os.fstat(sessions_fd)
-        if sess_st.st_uid != _euid() or (sess_st.st_mode & stat.S_IWOTH):
+        if sess_st.st_uid != _euid() or not trust.trusted_directory(sess_st, allow_sticky_root=False):
             return _unknown_reading("codex-general", "codex", "untrusted-path")
 
         candidates, saw_untrusted = _walk_newest_rollouts(sessions_fd)

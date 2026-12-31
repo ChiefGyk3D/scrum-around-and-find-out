@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safo import safegit
+from safo import safegit, trust
 from safo.errors import ConfigError, SafoError
 
 EXIT_VERIFIED = 0
@@ -393,7 +393,6 @@ def _ensure_private_root(root: Path, repo_real: Path) -> Path:
             if not stat.S_ISDIR(info.st_mode):
                 raise ConfigError("worktree root contains a non-directory component")
             is_last = idx == len(parts) - 1
-            sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
             if info.st_uid not in (0, uid):
                 raise ConfigError("worktree root has a parent owned by another user")
             if is_last:
@@ -401,7 +400,7 @@ def _ensure_private_root(root: Path, repo_real: Path) -> Path:
                     raise ConfigError("worktree root must be owned by the current user")
                 if stat.S_IMODE(info.st_mode) != stat.S_IRWXU:
                     raise ConfigError("worktree root must have exact 0o700 permissions")
-            elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not sticky_root:
+            elif not trust.trusted_directory(info):
                 raise ConfigError("worktree root has a parent directory writable by group or others")
     except OSError as exc:
         raise ConfigError(f"cannot prepare worktree root ({type(exc).__name__})") from None

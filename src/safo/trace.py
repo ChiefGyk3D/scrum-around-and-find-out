@@ -149,16 +149,8 @@ def _check_ancestor_dir(fd: int) -> None:
     uid = trust.effective_uid()
     if info.st_uid not in (uid, 0):
         raise UnsafeLedgerError("ledger ancestor directory is not owned by this user or root")
-    sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
-    if info.st_mode & trust.GROUP_OR_OTHER_WRITE and not sticky_root:
-        private_grp = (
-            not (info.st_mode & stat.S_IWOTH)
-            and info.st_uid == uid
-            and info.st_gid == os.getegid()
-            and trust.private_group(info.st_gid)
-        )
-        if not private_grp:
-            raise UnsafeLedgerError("ledger ancestor directory is writable by group or others")
+    if not trust.trusted_directory(info):
+        raise UnsafeLedgerError("ledger ancestor directory is writable by group or others")
 
 
 def _open_dir_chain(path: Path, *, allow_missing: bool) -> int | None:

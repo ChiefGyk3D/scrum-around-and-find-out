@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from hooksdata import agents_file
-from safo import idea_gate
+from safo import idea_gate, trust
 from safo.errors import SafoError
 from test_idea_gate import WORK, Fakes, go
 from test_idea_gate_real import Box, script
@@ -62,7 +62,8 @@ def test_memory_inside_the_working_directory_is_refused(box: Box, monkeypatch: p
         mem_with(box, str(exe))
 
 
-def test_memory_group_writable_file_or_parent_is_refused(box: Box) -> None:
+def test_memory_group_writable_file_or_parent_is_refused(box: Box, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
     exe = mem_exe(box)
     exe.chmod(0o770)
     with pytest.raises(SafoError, match="writable"):
@@ -102,7 +103,8 @@ def test_memory_trusted_path_and_bare_name_are_accepted(box: Box) -> None:
     assert mem_with(box, "mem") == ["hit"]
 
 
-def test_gh_in_a_group_writable_directory_is_exit_2(box: Box) -> None:
+def test_gh_in_a_group_writable_directory_is_exit_2(box: Box, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
     box.bin.chmod(0o775)
     only = {"PATH": str(box.bin)}  # no other gh on PATH: the real one must never run in a test
     with pytest.raises(SafoError, match="writable"):
@@ -239,7 +241,8 @@ def test_ledger_owned_by_another_user_is_refused(tmp_path: Path, monkeypatch: py
     assert code == 2 and "ledger is not owned" in err and f.created == []
 
 
-def test_group_writable_ledger_or_parent_is_refused(tmp_path: Path) -> None:
+def test_group_writable_ledger_or_parent_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
     ledger = tmp_path / "l.jsonl"
     ledger.write_text("")
     ledger.chmod(0o660)

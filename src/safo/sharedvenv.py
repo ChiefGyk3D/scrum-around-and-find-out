@@ -36,7 +36,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import NoReturn
 
-from safo import bounded, output
+from safo import bounded, output, trust
 
 ROOT_ENV = "SAFO_SHARED_VENV_ROOT"
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED = 0, 1, 2
@@ -243,7 +243,7 @@ def check_timeout(value: float) -> float:
 
 def _check_chain(path: Path, what: str) -> None:
     """Every existing ancestor of `path`: a real directory (no symbolic link), owned by this user or root, not writable
-    by group or others (a root-owned sticky directory such as /tmp is the one allowed exception)."""
+    by others (allow a private group or a root-owned sticky directory such as /tmp)."""
     for ancestor in reversed(Path(os.path.abspath(path)).parents):
         try:
             info = ancestor.lstat()
@@ -255,7 +255,7 @@ def _check_chain(path: Path, what: str) -> None:
             raise Refused(f"a non-directory on the path to {what}")
         if info.st_uid not in (os.geteuid(), 0):
             raise Refused(f"an ancestor of {what} is owned by another user")
-        if info.st_mode & 0o022 and not (info.st_mode & stat.S_ISVTX and info.st_uid == 0):
+        if not trust.trusted_directory(info):
             raise Refused(f"an ancestor of {what} is writable by group or others")
 
 

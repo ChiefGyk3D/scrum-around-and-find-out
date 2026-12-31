@@ -18,7 +18,7 @@ import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
-from safo import bounded, output, precheck, rmguard
+from safo import bounded, output, precheck, rmguard, trust
 
 LIMIT = 64 * 1024
 STDIN_SECONDS = 2.0
@@ -682,7 +682,7 @@ def _config_override() -> bool:
     if value is None:
         return False
     default = Path.home() / ".config"
-    if not default.is_absolute() or value != str(default):
+    if not default.is_absolute() or value != str(default) or not trust.trusted_directory_chain(default.parent):
         return True
     try:
         if default.resolve() != default:
@@ -692,7 +692,7 @@ def _config_override() -> bool:
         return False
     except (OSError, RuntimeError):
         return True
-    return not stat.S_ISDIR(info.st_mode) or bool(info.st_mode & 0o022)
+    return not trust.trusted_directory(info, allow_sticky_root=False)
 
 
 def _path_override() -> bool:

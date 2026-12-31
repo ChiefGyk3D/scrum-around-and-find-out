@@ -821,7 +821,8 @@ def test_normal_exit_kills_background_child(world: World, tmp_path: Path) -> Non
             os.kill(pid, signal.SIGKILL)
 
 
-def test_group_writable_config_parent_dir_is_refused(world: World) -> None:
+def test_group_writable_config_parent_dir_is_refused(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("safo.trust.private_group", lambda gid: False)
     cfg_dir = world.home / ".config" / "safo"
     cfg_dir.chmod(0o770)
     try:

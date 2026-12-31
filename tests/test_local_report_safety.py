@@ -141,6 +141,7 @@ def test_a_token_shaped_string_is_other_as_a_model_a_reason_or_a_counter_key(_pr
 
 class Group:
     def __init__(self, members: list[str]) -> None:
+        self.gr_name = "me"
         self.gr_mem = members
 
 

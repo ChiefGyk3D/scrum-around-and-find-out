@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from safo import action_trust, gitconfig, heavy, remerge, safegit
+from safo import action_trust, gitconfig, heavy, remerge, safegit, trust
 from safo.errors import ConfigError
 
 IDENT = {
@@ -438,7 +438,8 @@ def test_a_closed_directory_and_file_are_acceptable(tmp_path: Path) -> None:
     assert safegit._acceptable(str(binary), below=str(tmp_path.parent))
 
 
-def test_a_group_or_world_writable_parent_is_refused(tmp_path: Path) -> None:
+def test_a_group_or_world_writable_parent_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
     folder = tmp_path / "bin"
     folder.mkdir()
     binary = make_executable(folder / "git")
@@ -967,7 +968,10 @@ def test_a_push_or_fetch_over_ssh_runs_the_fixed_ssh_even_when_the_users_config_
 
 
 @pytest.mark.parametrize(("mode", "named"), [(0o777, False), (0o1777, False), (0o775, False), (0o755, True)])
-def test_a_known_hosts_in_a_writable_directory_is_not_named(tmp_path: Path, mode: int, named: bool) -> None:
+def test_a_known_hosts_in_a_writable_directory_is_not_named(
+    tmp_path: Path, mode: int, named: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
     repo = inert_repo(tmp_path)
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)

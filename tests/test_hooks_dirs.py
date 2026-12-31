@@ -99,6 +99,29 @@ def test_a_folder_the_effective_user_does_not_own_is_not_trusted(
     assert len(read_log(_private_home)) == 0, "nothing was appended to a folder somebody else owns"
 
 
+def test_guard_state_requires_safe_ancestors_and_a_strict_leaf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    parent = tmp_path / "parent"
+    folder = parent / "state"
+    folder.mkdir(parents=True, mode=0o700)
+    parent.chmod(0o775)
+    monkeypatch.setattr("safo.trust.private_group", lambda gid: True)
+    assert guardlog.trusted_dir(folder)
+    alias = tmp_path / "alias"
+    alias.symlink_to(parent)
+    assert not guardlog.trusted_dir(alias / folder.name)
+    with pytest.raises(PermissionError):
+        guardlog.ensure_dir(alias / "new")
+    assert not (parent / "new").exists()
+    folder.chmod(0o775)
+    assert not guardlog.trusted_dir(folder)
+    folder.chmod(0o700)
+    monkeypatch.setattr("safo.trust.private_group", lambda gid: False)
+    assert not guardlog.trusted_dir(folder)
+    monkeypatch.setattr("safo.trust.private_group", lambda gid: True)
+    parent.chmod(0o777)
+    assert not guardlog.trusted_dir(folder)
+
+
 def test_the_lock_and_the_writer_refuse_an_untrusted_folder_and_accept_a_private_one(tmp_path: Path) -> None:
     folder = tmp_path / "work"
     folder.mkdir()
