@@ -221,6 +221,15 @@ def test_a_genuinely_missing_config_folder_is_still_the_remote_default(_private_
     assert heavy.load_config(None) == heavy.HeavyConfig()
 
 
+def test_doctor_says_an_env_local_machine_still_needs_the_file_or_the_flag_for_safo_suite(_private_home: Path) -> None:
+    lines, ok = doctor_mode.heavy_mode_report(env_for(_private_home, SAFO_HEAVY_MODE="local"))
+    assert ok and "local mode (SAFO_HEAVY_MODE)" in lines[0]
+    assert "safo-suite itself still needs heavy.yaml (enabled: false) or --local" in lines[0]
+    put_heavy(_private_home, LOCAL_DISABLED)
+    lines, _ = doctor_mode.heavy_mode_report(env_for(_private_home))
+    assert "safo-suite itself" not in lines[0]
+
+
 def test_doctor_report_survives_a_crashing_check(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(env: Mapping[str, str]) -> heavy.MachineOffload:
         raise RuntimeError("boom")

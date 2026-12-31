@@ -124,9 +124,14 @@ def heavy_mode_report(env: Mapping[str, str], *, limited: bool = False) -> tuple
             return [f"Heavy-work offload: unverified in this sandbox ({found.detail})"], True
         return [f"FAIL: heavy-work config: {found.detail} (local mode is not applied)"], False
     if found.local:
+        note = (
+            " safo-suite itself still needs heavy.yaml (enabled: false) or --local to run here."
+            if found.source == heavy.MODE_SOURCE_ENV
+            else ""
+        )
         return [
             f"Heavy-work offload: local mode ({found.source}); runner not probed, no outage alarm. "
-            "data_class rules are unchanged."
+            f"data_class rules are unchanged.{note}"
         ], True
     return [
         f"Heavy-work offload: remote mode ({found.source}); `safo hooks status` shows the runner probe. "

@@ -2597,13 +2597,21 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
         refuse("--local cannot be combined with --backend")
     cfg = load_config(args.config)
     override = mode_override(os.environ)  # a bad SAFO_HEAVY_MODE is a refusal, never a silent default
+    if override == MODE_LOCAL and cfg.enabled and cfg.target != TARGET_LOCAL and not args.local:
+        # The process environment is invisible to the PreToolUse guard (a stateful shell can export it in one call and
+        # run safo-suite in the next), so it may never move a remote-routed machine to local work. Reduce-only
+        # consumers (probe, doctor, runner-check) may honor it; the executor needs the trusted file or --local.
+        refuse(
+            f"{MODE_ENV}=local cannot move safo-suite off the runner: set heavy_work.enabled: false in the trusted "
+            "heavy.yaml, or pass --local for this run"
+        )
     if override == MODE_REMOTE and (not cfg.enabled or cfg.target == TARGET_LOCAL):
         cfg = replace(cfg, enabled=True, target=TARGET_RA_REMOTE)
     limits = effective_limits(cfg, args)
     cli_required_tools = _validate_tool_list(args.require_tool, "--require-tool")
     backend = effective_backend(cfg, args)
     fetch = check_fetch(args.fetch)
-    if args.local or override == MODE_LOCAL or not cfg.enabled:
+    if args.local or not cfg.enabled:
         adapter: Adapter = LocalAdapter()
     else:
         adapter = make_adapter(cfg)

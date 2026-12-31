@@ -84,8 +84,16 @@ the shared configuration stays identical across hosts.
 | Laptop (offload) | absent, or `heavy_work: {enabled: true, target: runner-ra-remote}` | remote mode, the default |
 | Desktop (local only) | `version: 1` plus `heavy_work: {enabled: false}`, or `heavy_work: {target: local}` | local mode |
 
-An optional `SAFO_HEAVY_MODE` environment variable (`local` or `remote`, nothing else) overrides a valid file for one
-shell or session. A value other than those two is a visible refusal, never a silent default.
+An optional `SAFO_HEAVY_MODE` environment variable (`local` or `remote`, nothing else) is an owner-profile setting for
+the read-only consumers below (the `SessionStart` probe, `safo hooks status`, `safo doctor` and `safo-runner-check`),
+where `local` can only reduce alarms and advice. It overrides a valid file for those; a value other than `local` or
+`remote` is a visible refusal, never a silent default.
+
+**The environment variable cannot make `safo-suite` run locally.** The `PreToolUse` guard never sees what a stateful
+shell exported in an earlier call, so `SAFO_HEAVY_MODE=local` against a remote-routed configuration makes `safo-suite`
+refuse (exit 2) and say so; use `heavy_work.enabled: false` in the trusted `heavy.yaml` (the desktop mechanism) or
+`--local` for one run. `SAFO_HEAVY_MODE=remote` may still force offload for a session on a machine whose file says local.
+The planned `pytest-offload-guard` (#1268) should treat the file, not the environment, as the way to turn offload off.
 
 One helper answers "does this machine offload?" for everything below: `heavy.machine_offload(env)` (the mode, where it
 came from, and a one-line reason when it cannot be trusted) and `heavy.machine_offload_mode(env)` (just `remote`,
@@ -99,7 +107,8 @@ In local mode:
   choices, even when `SAFO_RUNNER_STATUS` or `~/.config/ra-remote/backends/order` is present from shared dotfiles.
   `safo hooks status` shows `heavy-work mode: local [heavy.yaml]`.
 - `safo-suite` runs on this machine (niced, one job at a time) and never calls `ra-remote`, as it already did for
-  `enabled: false` or `target: local`; `SAFO_HEAVY_MODE=local` does the same for one session.
+  `enabled: false` or `target: local` in the trusted file (see above for why the environment variable alone is not
+  enough).
 - `safo-runner-check` stops advising `ra-remote` for local full suites (`keep local: this machine is configured for local
   heavy work`) and its `--hook` mode no longer warns or denies them.
 - `safo doctor` prints `Heavy-work offload: local mode (heavy.yaml); runner not probed, no outage alarm.`

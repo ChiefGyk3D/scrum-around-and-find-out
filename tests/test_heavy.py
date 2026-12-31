@@ -2476,15 +2476,36 @@ def test_a_local_machine_config_runs_the_probe_locally_and_never_calls_ra_remote
     assert all_calls(fake) == []
 
 
-def test_env_override_local_beats_a_remote_config(
+def test_env_local_override_cannot_move_a_remote_routed_machine_off_the_runner(
+    home: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The stateful-shell shape: one tool call exports SAFO_HEAVY_MODE=local (the PreToolUse guard never judged it), the
+    # next runs plain `safo-suite`, which the guard sees as remote-routed. The executor must not run local silently.
+    monkeypatch.setenv("SAFO_HEAVY_MODE", "local")
+    cfg = write_config(home, CONFIG)
+    code, out, err = suite(capsys, "--probe", config=cfg)
+    assert code == 2 and "target=local" not in out
+    assert "SAFO_HEAVY_MODE=local cannot move safo-suite off the runner" in err
+    assert "heavy_work.enabled: false" in err and "--local" in err
+    assert all_calls(fake) == []
+    code_run, _, err_run = suite(capsys, "--no-preflight", "--", "true", config=cfg)
+    assert code_run == 2 and "cannot move safo-suite off the runner" in err_run
+    assert all_calls(fake) == []
+
+
+def test_env_local_override_is_harmless_when_the_file_or_the_flag_already_says_local(
     home: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("SAFO_HEAVY_MODE", "local")
-    code, out, _ = suite(capsys, "--probe", config=write_config(home, CONFIG))
+    local_cfg = write_config(home, "version: 1\nheavy_work:\n  enabled: false\n")
+    code, out, _ = suite(capsys, "--probe", config=local_cfg)
     assert code == 0 and "target=local state=ready" in out
-    assert all_calls(fake) == []
-    code_backend, _, err = suite(capsys, "--probe", "--backend", "laptop", config=write_config(home, CONFIG))
+    code_backend, _, err = suite(capsys, "--probe", "--backend", "laptop", config=local_cfg)
     assert code_backend == 2 and "--backend cannot be used when the selected target is local" in err
+    # write_config reuses one path: from here the file routes remote, so only --local can run it here
+    code_flag, out_flag, _ = suite(capsys, "--local", "--probe", config=write_config(home, CONFIG))
+    assert code_flag == 0 and "target=local state=ready" in out_flag
+    assert all_calls(fake) == []
 
 
 def test_env_override_remote_beats_a_local_config(
