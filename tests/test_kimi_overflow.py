@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run the standalone entry point with a real task budget and fixture-signed broker store."""
 
+import datetime as dt
 import io
 import json
 import sys
@@ -32,6 +33,14 @@ def reply(text: str = "answer") -> tuple[int, bytes]:
     ).encode()
 
 
+def route_agents() -> dict[str, Any]:
+    """Keep lease tests independent of the example's profile migration deadline."""
+    doc = agents_dict()
+    for name in doc.pop("profile_migration", {}).get("agents", []):
+        doc["agents"][name].setdefault("profile", {"status": "unmeasured", "brief": {"inline": "Public sources only."}})
+    return doc
+
+
 class Route:
     def __init__(self, home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(runner, "account_home", lambda: home)
@@ -45,7 +54,7 @@ class Route:
         )
         self.config.chmod(0o600)
         self.base = self.config.with_name("agents.yaml")
-        doc = agents_dict()
+        doc = route_agents()
         doc["repos"] = {"acme/demo": {"stage": "development", "data_class": "public"}}
         self.base.write_text(json.dumps(doc))
         self.base.chmod(0o600)
@@ -116,6 +125,33 @@ def test_lease_refusal_precedes_credentials(route: Route, case: str, monkeypatch
     assert route.run(None if case == "missing" else ident) == 2
     route.no_delivery()
     assert route.authorize.call_count == int(case != "missing")
+
+
+@pytest.mark.parametrize("ttl,expired", [("1h", True), ("2h", False)])
+def test_lease_across_utc_midnight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ttl: str, expired: bool) -> None:
+    now = dt.datetime(2026, 12, 31, 23, 30, tzinfo=dt.UTC).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(agentsfile, "_today", lambda: dt.datetime.fromtimestamp(time.time(), dt.UTC).date())
+    route = Route(tmp_path, monkeypatch)
+    ident = grant(route.store, ttl=ttl)
+    before = budgets.check_budget(route.state, scope="task", budget_id=route.task).used
+
+    now += 3600
+    assert route.run(ident) == (2 if expired else 0)
+    route.authorize.assert_called_once()
+    lease = route.store.list()[0]
+    used = budgets.check_budget(route.state, scope="task", budget_id=route.task).used
+    record = audit_chain.latest_matching(route.ledger, lambda row: row["event"] == "kimi-usage", lock_timeout=1)
+    if expired:
+        route.no_delivery()
+        assert lease["calls_used"] == lease["budget_usd_spent"] == 0
+        assert used == before
+        assert record is None
+    else:
+        route.send.assert_called_once()
+        assert lease["calls_used"] == 1 and lease["budget_usd_spent"] > 0
+        assert record and record["detail"]["actual_micro_usd"] == 18
+        assert record["detail"]["units"] == used["tokens"] == 9
 
 
 @pytest.mark.parametrize(
@@ -265,7 +301,7 @@ def test_public_flag_cannot_supply_or_upgrade_binding(route: Route, case: str) -
 
 @pytest.mark.parametrize("classification", ["public", "private", "sensitive", "missing", "disabled"])
 def test_repository_policy(route: Route, classification: str) -> None:
-    doc = agents_dict().copy()
+    doc = route_agents()
     if classification == "missing":
         doc["repos"] = {}
     else:
