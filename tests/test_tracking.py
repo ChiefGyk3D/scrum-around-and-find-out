@@ -958,7 +958,8 @@ def test_tracking_check_fails_closed_when_readonly_subagent_omits_marker() -> No
         read_only_types=("Explore",),
     )
     assert verdict is not None and verdict[0] == "no-issue" and seen == []
-    assert "issue: n/a - read-only inspection" in verdict[1]
+    hint = f"for read-only inspection use `{RO_MARKER}`; otherwise "
+    assert hint + tracking.HOW_TO_FILE in verdict[1]
 
 
 def test_tracking_check_still_validates_concrete_issue_when_present_alongside_marker() -> None:
@@ -988,7 +989,9 @@ def test_tracking_check_denies_write_capable_or_spoofed_subagent_with_readonly_m
         read_only_types=("Explore", "research"),
     )
     assert verdict is not None and verdict[0] == "no-issue" and seen == []
-    assert "issue: n/a - read-only inspection" not in verdict[1]
+    assert RO_MARKER not in verdict[1]
+    assert "for read-only inspection" not in verdict[1]
+    assert verdict[1].endswith(tracking.HOW_TO_FILE)
 
 
 def test_tracking_check_omitting_read_only_types_defaults_to_fail_closed() -> None:

@@ -498,7 +498,7 @@ def check(
                     else read_only_marker.strip()
                 )
             )
-            ro_hint = f", or for read-only inspection use `{example}`"
+            ro_hint = f"for read-only inspection use `{example}`; otherwise "
         return (
             "no-issue",
             (
@@ -509,8 +509,8 @@ def check(
                 if near_miss
                 else "the brief names no tracking item; "
             )
-            + HOW_TO_FILE
-            + ro_hint,
+            + ro_hint
+            + HOW_TO_FILE,
         )
     if accepted is not None and ref.tracker == "github" and ref.repo.lower() not in {a.lower() for a in accepted}:
         where = ", ".join(sorted(accepted)) or "none (set hooks.tracking_repos, or run in a repository with an origin)"

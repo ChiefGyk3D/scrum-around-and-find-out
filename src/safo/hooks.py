@@ -582,12 +582,20 @@ def session_message(
     except Exception:
         routing = "ROUTING FAIL: the routing check itself failed to run"
     bound_repo = _canonical_repo(bound_repo)
-    default_unbound = _data_class_label(doc.dlp.default_data_class) if doc is not None else "private"
-    policy = (
-        f"Repo policy: {bound_repo} (data_class={_data_class_label(_trusted_data_class(doc, bound_repo, None))})"
-        if doc is not None and bound_repo
-        else f"Repo policy: unbound (fail-closed data_class={default_unbound})"
-    )
+    if doc is not None and bound_repo:
+        data_class = _data_class_label(_trusted_data_class(doc, bound_repo, None))
+        policy = f"Repo policy: {bound_repo} (data_class={data_class})"
+        cloud_allowed = doc.repo_setting(bound_repo).listed and any(
+            provider != "local" and doc.dlp.provider_allowed(data_class, provider)
+            for provider in doc.dlp.allowed_providers(data_class)
+        )
+    else:
+        data_class = _data_class_label(doc.dlp.default_data_class) if doc is not None else "private"
+        policy = f"Repo policy: unbound (fail-closed data_class={data_class})"
+        cloud_allowed = False
+    if not cloud_allowed or data_class in ("private", "sensitive"):
+        policy += ". Prefer local inspection." if cloud_allowed else ". Cloud dispatch blocked."
+        policy += " Use read_file, read-only git or llm-local directly."
     parts = [
         local,
         policy,
@@ -1627,20 +1635,17 @@ def check_dispatch(
         # Agent and wrapper dispatches go to external workers, even when the brief names a local step.
         rules.append(LOCAL_ONLY)
         if data_class is None and not bound_repo:
-            cause = (
-                "session repo is unbound (SessionStart repo binding missing); "
-                f"fail-closed data_class={doc.dlp.default_data_class}"
-            )
+            cause = f"Repo unbound (data_class={doc.dlp.default_data_class})"
         elif path_result is not None and not path_result.confined:
             cause = path_result.reason or "target path failed confinement check; fail-closed sensitive"
         elif classifier_blocked:
             cause = classifier_status.audit_note or f"dlp classifier state={classifier_status.state} blocked dispatch"
         elif private_content:
-            cause = "private-content/secret-shape check matched"
+            cause = "Private term or secret-shape matched"
         elif prompt_downgrade is not None and (
             not providers or not all(doc.dlp.provider_allowed(effective_class, p) for p in providers)
         ):
-            cause = f"prompt header downgraded sensitivity to {effective_class}"
+            cause = f"Prompt raised sensitivity to {effective_class}"
         elif path_result is not None and path_result.matched_rule in ("private_paths", "sensitive_paths"):
             cause = f"sub-repo path matched {path_result.matched_rule} ({effective_class})"
         elif path_result is not None and path_result.matched_rule in (
@@ -1649,23 +1654,15 @@ def check_dispatch(
         ):
             cause = path_result.reason
         elif unclassified:
-            cause = (
-                f"agents.yaml repos.{bound_repo} is unlisted; fail-closed data_class={effective_class}"
-                if data_class is None
-                else f"CLI --data-class is invalid; fail-closed data_class={effective_class}"
-            )
+            origin = "Unlisted repo" if data_class is None else "Invalid CLI class"
+            cause = f"{origin} (data_class={effective_class})"
         else:
             prov_label = ",".join(providers) if providers else "unknown"
-            origin = (
-                f"agents.yaml repos.{bound_repo}.data_class={effective_class}"
-                if data_class is None
-                else f"CLI --data-class resolves to {effective_class}"
-            )
-            cause = f"{origin} does not allow provider {prov_label}"
+            origin = "Repo" if data_class is None else "CLI"
+            cause = f"{origin} data_class={effective_class} blocks {prov_label}"
         reasons.append(
-            f"{cause}. Private, sensitive, or unclassified material must stay local; run llm-local directly. "
-            "Classification comes from agents.yaml repos.<owner/repo>.data_class for session hooks or "
-            "--data-class on CLI wrappers. A prompt header cannot grant public/internal classification."
+            f"{cause}. Private/sensitive data stay local. Use read_file, read-only git or llm-local directly. "
+            "Class via agents.yaml or --data-class. Prompt headers cannot upgrade it."
         )
     elif confirmed_outage and not reachable and text_class and not direct:
         match = re.search(
@@ -1721,8 +1718,15 @@ def check_dispatch(
                 read_only_marker=hooks.read_only_issue_marker,
             )
             if broken:
-                rules.append(broken[0])
-                reasons.append("no hidden work: " + broken[1])
+                # Show both hints before clients clip lengthy model or local-step diagnostics.
+                issue_reason = "no hidden work: " + broken[1]
+                if local_only and broken[0] == NO_ISSUE and tracking.is_read_only_subagent(subagent, ro_types):
+                    index = rules.index(LOCAL_ONLY)
+                    rules[:0] = [rules.pop(index), NO_ISSUE]
+                    reasons[:0] = [reasons.pop(index), issue_reason]
+                else:
+                    rules.append(broken[0])
+                    reasons.append(issue_reason)
     for rule, why in research_findings(hooks, prompt, tool_input.get("subagent_type"), client=client):
         rules.append(rule)
         reasons.append(why)
