@@ -22,7 +22,7 @@ from safo import audit_chain, bounded, geminisign, key_ux
 if TYPE_CHECKING:
     from safo.approvalbroker.lease_signer import LeaseSigner
 
-ALLOWED_LEASE_SCOPES = frozenset({"kimi-api-overflow", "branch-push", "remote-suite"})
+ALLOWED_LEASE_SCOPES = frozenset({"kimi-api-overflow", "branch-push"})
 FORBIDDEN_LEASE_SCOPES = frozenset({"merge", "guard-edit", "prd-secrets", "exemptions", "admin", "*"})
 _ID = re.compile("[0-9a-f]{32}")
 _ISSUE = re.compile(r"(?=[^/]{1,39}/)[A-Za-z0-9](?:-?[A-Za-z0-9])*/(?!\.{1,2}#)[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,17}")

@@ -16,9 +16,7 @@ from typing import Any
 
 import pytest
 
-from safo import heavy, heavy_report, tracking
-from safo.approvalbroker import client
-from safo.approvalbroker.leases import LeaseError
+from safo import heavy, heavy_report
 from safo.errors import ConfigError
 from safo.schema import _safe_load
 
@@ -85,8 +83,6 @@ def home(_private_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     h = _private_home  # conftest: HOME and Path.home() are an empty temporary directory in every test
     (h / ".local" / "share" / "safo-dev" / "agents").mkdir(parents=True)
     monkeypatch.delenv("SAFO_HEAVY_CONFIG", raising=False)
-    monkeypatch.delenv("SAFO_LEASE_ID", raising=False)
-    monkeypatch.delenv("SAFO_LEASE_ISSUE", raising=False)
     return h
 
 
@@ -245,76 +241,6 @@ def test_the_registry_is_the_extension_point(home: Path) -> None:
 
 
 # -- the ra-remote adapter --------------------------------------------------------------------------------------
-
-
-LEASE_CONFIG = CONFIG + "  require_broker_lease: true\n"
-
-
-@pytest.mark.parametrize("override", [None, "cli", "env"])
-def test_required_remote_lease_missing_stops_before_any_probe(
-    home: Path,
-    repo: Path,
-    fake: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-    override: str | None,
-) -> None:
-    default = home / ".config" / "safo" / "heavy.yaml"
-    default.parent.mkdir(parents=True, exist_ok=True)
-    default.write_text(LEASE_CONFIG)
-    alternate = write_config(home, CONFIG + "  require_broker_lease: false\n")
-    if override == "env":
-        monkeypatch.setenv("SAFO_HEAVY_CONFIG", str(alternate))
-    monkeypatch.setattr(tracking, "cwd_repo", lambda *_: "owner/repo")
-    code, _, err = suite(capsys, str(repo), "--", "true", config=alternate if override == "cli" else None)
-    assert code == 2 and "lease" in err.lower()
-    assert all_calls(fake) == []
-
-
-@pytest.mark.parametrize("source", ["cli", "env", "config"])
-@pytest.mark.parametrize("refuse", [False, True])
-def test_remote_suite_requests_one_lease_debit_before_any_probe(
-    home: Path,
-    repo: Path,
-    fake: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-    source: str,
-    refuse: bool,
-) -> None:
-    ident = "a" * 32
-    issue = "owner/repo#1"
-    debits = []
-
-    def authorize(
-        self: client.ApprovalBrokerClient, scope: str, issue: str, estimated_cost_usd: str, *, lease_id: str
-    ) -> dict[str, Any]:
-        assert all_calls(fake) == []
-        assert self.socket_path == ("/run/test-broker.sock" if source == "config" else None)
-        debits.append((scope, issue, estimated_cost_usd, lease_id))
-        if refuse:
-            raise LeaseError("lease revoked")
-        return {"lease_id": lease_id, "calls_used": 1}
-
-    monkeypatch.setattr(client.ApprovalBrokerClient, "authorize_brokered_action", authorize)
-    monkeypatch.setattr(tracking, "cwd_repo", lambda *_: "owner/repo")
-    config = CONFIG
-    if source == "env":
-        monkeypatch.setenv("SAFO_LEASE_ID", ident)
-        monkeypatch.setenv("SAFO_LEASE_ISSUE", issue)
-    elif source == "config":
-        config = (
-            LEASE_CONFIG + f"  lease_id: '{ident}'\n  lease_issue: '{issue}'\n  broker_socket: /run/test-broker.sock\n"
-        )
-    args = ["--lease-id", ident, "--issue", issue] if source == "cli" else []
-    code, out, err = suite(capsys, *args, str(repo), "--", "true", config=write_config(home, config))
-    assert debits == [("remote-suite", issue, "0", ident)]
-    if refuse:
-        assert code == 2 and "lease" in err.lower()
-        assert all_calls(fake) == []
-    else:
-        assert code == 0 and "remote output line" in out
-        assert ["--plan" in call["argv"] for call in calls(fake)] == [True, False]
 
 
 def test_plan_then_run_with_exact_argv_and_separate_arguments(

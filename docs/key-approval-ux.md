@@ -78,7 +78,14 @@ the grant to the broker, which verifies it and owns the usage ledger. Losing bro
 access blocks verification and consumption even when the key is connected.
 The broker rejects caller-owned stores for enforcement. It keeps counters, revocations
 and the audit checkpoint in its own private directory. The same-UID test option
-prints a warning and cannot authorize CLI dispatch.
+prints a warning and cannot authorize brokered actions.
+
+The broker requires a task-scoped lease for every `kimi-api-overflow` request
+([SAFO#1358](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1358))
+and every brokered `branch-push`. One touch can cover multiple requests within the
+signed issue, scope, time, call and spending limits. Each approval consumes a call
+and the estimated cost. No caller setting disables this check. Remote test suites
+run independently and do not consume a lease.
 
 Lease grants use the [model approval roster](key-approval.md) and its revocation list.
 The signer uses the configured approval handle, including an explicit `SAFO_APPROVAL_KEY`,

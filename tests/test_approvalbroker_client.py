@@ -420,4 +420,35 @@ def test_missing_lease_socket_denies_dispatch(tmp_path: Path, monkeypatch: pytes
 
     monkeypatch.setattr(client, "DEFAULT_SOCKET", str(tmp_path / "missing.sock"))
     with pytest.raises(LeaseError, match="privileged lease broker"):
-        client.authorize_brokered_action("remote-suite", "acme/demo#12", "0", lease_id="a" * 32)
+        client.authorize_brokered_action("branch-push", "acme/demo#12", "0", lease_id="a" * 32)
+
+
+def test_leased_action_requires_receipt_for_exact_request() -> None:
+    import hashlib
+    import json
+
+    def build() -> bytes:
+        return client.build_request(
+            model="m",
+            route="branch-push",
+            client="c",
+            prompt="task",
+            issue="acme/demo#12",
+            lease_id="a" * 32,
+            cost_usd="0",
+            now=FIXED_NOW,
+        )
+
+    body = build()
+    fresh = build()
+    assert body != fresh
+
+    def submit(request: bytes, **extra: str) -> bool:
+        reply = {"status": "approved", "code": "ok", **extra}
+        raw = json.dumps(reply, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+        return client._parse_reply(raw, leased_body=request).approved
+
+    digest = hashlib.sha256(body).hexdigest()
+    assert submit(body, request_sha256=digest)
+    assert not submit(body)
+    assert not submit(fresh, request_sha256=digest)

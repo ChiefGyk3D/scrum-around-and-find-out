@@ -11,11 +11,12 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from typing import TextIO, cast
 
 from safo import output
 from safo.approvalbroker.canonical import Refusal, parse_client_request
-from safo.approvalbroker.leases import LeaseError, Record, broker_store
+from safo.approvalbroker.leases import ALLOWED_LEASE_SCOPES, LeaseError, Record, broker_store
 from safo.approvalbroker.transport import (
     MAX_FRAME_BYTES,
     FrameError,
@@ -121,7 +122,7 @@ def _lease_reply(request: Record, body: bytes, uid: int) -> dict[str, object]:
         result = store.revoke(params["lease_id"])
     elif action == "lease_verify":
         result = store.verify(**params)
-    elif action in {"lease_authorize", "lease_consume"}:
+    elif action == "lease_consume":
         result = store.consume_lease(**params)
     else:
         raise Refusal("schema")
@@ -135,6 +136,25 @@ def _lease_reply(request: Record, body: bytes, uid: int) -> dict[str, object]:
     if len(json.dumps(reply, separators=(",", ":"))) + 1 > MAX_FRAME_BYTES:
         raise Refusal("too_large")
     return reply
+
+
+def _action_reply(request: Record, body: bytes, uid: int) -> dict[str, object]:
+    """Authorize only the action and issue in this exact canonical request."""
+    route = request["route"]
+    lease = request.get("lease")
+    if route not in ALLOWED_LEASE_SCOPES:
+        if lease is not None:
+            raise Refusal("lease-denied")
+        # Single-use actions need a fresh hardware receipt. No verifier yet.
+        raise Refusal("not-implemented")
+    if lease is None:
+        raise Refusal("lease-denied")
+    now = datetime.now(UTC)
+    if not datetime.fromisoformat(request["created"]) <= now < datetime.fromisoformat(request["expires"]):
+        raise Refusal("lease-denied")
+    # consume_lease verifies the signed grant and publishes the debit under one lock.
+    broker_store(uid).consume_lease(lease["lease_id"], route, request["caller"]["issue"], lease["cost_usd"])
+    return {"status": "approved", "code": "ok", "request_sha256": hashlib.sha256(body).hexdigest()}
 
 
 class Server:
@@ -160,6 +180,8 @@ class Server:
             request = parse_client_request(body) if lane == "clients" else {}
             if "action" in request:
                 reply = _lease_reply(request, body, uid)
+            elif request:
+                reply = _action_reply(request, body, uid)
             else:
                 reply = {"status": "refused", "code": "not-implemented"}
         except LeaseError:

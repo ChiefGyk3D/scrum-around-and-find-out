@@ -212,7 +212,14 @@ def validate_schema(value: Any) -> None:
     import re
     from datetime import datetime
 
-    request = _object(value, REQUEST_KEYS)
+    if isinstance(value, dict) and "lease" in value:
+        request = _object(value, REQUEST_KEYS | {"lease"})
+        lease = _object(request["lease"], {"lease_id", "cost_usd", "nonce"})
+        _string(lease["lease_id"], 32, "[0-9a-f]{32}")
+        _string(lease["cost_usd"], 17)
+        _string(lease["nonce"], 32, "[0-9a-f]{32}")
+    else:
+        request = _object(value, REQUEST_KEYS)
     _range(request["version"], SCHEMA_VERSION, SCHEMA_VERSION)
     _string(request["model"], MAX_MODEL_CHARS, r"[a-z0-9][a-z0-9._-]*")
     _string(request["route"], MAX_ROUTE_CHARS, r"[a-z0-9][a-z0-9._-]*")
@@ -330,7 +337,7 @@ def _lease_schema(value: Any) -> dict[str, Any]:
         _object(params, set())
     elif action == "lease_revoke":
         _object(params, {"lease_id"})
-    elif action in {"lease_verify", "lease_authorize", "lease_consume"}:
+    elif action in {"lease_verify", "lease_consume"}:
         _object(params, {"lease_id", "scope", "issue", "cost_usd"})
         _string(params["scope"], 64)
         _string(params["issue"], MAX_ISSUE_CHARS)

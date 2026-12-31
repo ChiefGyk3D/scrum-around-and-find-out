@@ -6,37 +6,41 @@ The proposed [approval broker design](https://github.com/ChiefGyk3D/scrum-around
 
 A lease lets a caller debit a limited number of actions for specific issues after one hardware approval. The interactive client signs the grant and sends it to the broker. All lease operations require the broker, including read-only verification. Existing approval checks still apply.
 
-Grant a lease at a terminal with an enrolled hardware key. The example permits two zero-cost suite requests for a single issue during the next hour.
+Grant a lease at a terminal with an enrolled hardware key. The example permits up to two Kimi overflow requests for one issue during the next hour, with a shared budget of $0.50.
 
 ```sh
-safo approve grant --scope remote-suite --issues 'acme/demo#12' --ttl 1h --budget-usd 0 --max-calls 2
+safo approve grant --scope kimi-api-overflow --issues 'acme/demo#12' --ttl 1h --budget-usd 0.50 --max-calls 2
 safo approve list --json
-safo approve verify ID --scope remote-suite --issue 'acme/demo#12'
-safo approve dispatch ID --issue 'acme/demo#12'
-safo approve revoke ID
+safo approve verify ID --scope kimi-api-overflow --issue 'acme/demo#12'
 ```
 
-Replace `ID` with the 32-character hexadecimal lease ID. The grant accepts repeated `--scope` flags and a comma-separated list of exact, case-sensitive `owner/repo#N` references. Every listed scope applies to every listed issue. The scopes are `kimi-api-overflow`, `branch-push` and `remote-suite`. The store rejects unknown scopes, wildcards, `merge`, `guard-edit`, `prd-secrets`, `exemptions` and `admin` on both grant and use. Durations take a positive whole number followed by `s`, `m` or `h`. The default maximum is 12 hours, measured from creation, including signing time. Dollar inputs allow up to six decimal places. A zero budget permits only zero-cost calls. Use only non-sensitive text with `--note` because arguments can appear in process listings and shell history.
+Replace `ID` with the 32-character hexadecimal lease ID. Run `safo approve revoke ID` to end the lease early. The grant accepts repeated `--scope` flags and a comma-separated list of exact, case-sensitive `owner/repo#N` references. Every listed scope applies to every listed issue. The only scopes are `kimi-api-overflow` and `branch-push`. The store rejects unknown scopes, wildcards, `merge`, `guard-edit`, `prd-secrets`, `exemptions` and `admin` on both grant and use. Durations take a positive whole number followed by `s`, `m` or `h`. The default maximum is 12 hours, measured from creation, including signing time. Dollar inputs allow up to six decimal places. A zero budget permits only zero-cost calls. Use only non-sensitive text with `--note` because arguments can appear in process listings and shell history.
 
-### Suite dispatch
+### Mandatory approval for brokered actions
 
-Run `dispatch` from the repository root. It checks the checkout's GitHub origin and passes the lease ID and issue directly to the suite launcher in the same process. It requires a remote target and runs only `python -m pytest -q` for HEAD. It accepts no custom command, scope, cost, runner options or test arguments.
+The approval decision in `src/safo/approvalbroker/server.py` requires a task lease
+for `kimi-api-overflow` (the first integration in [SAFO#1358](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1358))
+and `branch-push`. The broker takes the scope from the route and the issue from
+`caller.issue`. There is no configuration switch to skip the check. A missing,
+expired, revoked, mismatched or exhausted lease blocks approval.
 
-To require leases for direct remote launches, set `heavy_work.require_broker_lease: true` in the trusted `~/.config/safo/heavy.yaml`. It defaults to false for existing installations. An alternate runner config cannot disable this requirement. Even with the default off, supplying a lease ID activates enforcement.
+Pass the exact issue, lease ID and estimated cost in decimal dollars with the
+approval request. For example, use `route="kimi-api-overflow"`,
+`issue="acme/demo#12"`, `lease_id=lease_id` and `cost_usd="0.25"` with
+`request_approval` alongside the model, prompt and client. Supply a trusted upper
+bound including provider overhead. The broker cannot measure the actual bill.
 
-```sh
-safo-suite --require-remote --lease-id ID --issue 'acme/demo#12' -- python -m pytest -q
-```
+The broker debits one call and the estimated cost before returning approval.
+Proceed only on an approved decision for that request. A later provider failure
+does not refund the debit. Check the ledger before retrying if the reply is lost.
+`verify` reserves nothing. A standalone `consume` spends a call without approving
+a request, so do not run it before requesting approval.
 
-Flags take precedence over `SAFO_LEASE_ID` and `SAFO_LEASE_ISSUE`, then `heavy_work.lease_id` and `heavy_work.lease_issue`. The launcher removes both variables from the runner environment. An optional `heavy_work.broker_socket` selects an absolute socket path with the same ownership and peer checks.
+The broker does not execute the provider call or Git push. Direct commands and
+host sessions are outside its control. Remote suites intentionally run without
+a lease. The suite launcher never checks or debits one.
 
-For both entry points, `safo-suite` checks the selected worktree's origin against the issue and requests one zero-dollar `remote-suite` debit before the first runner call, including the automatic plan. Missing credentials or broker refusal return exit 2 without starting the runner. A later plan failure, timeout or test failure still uses the call. Check the ledger before retrying. A remote `--check` runs preflight and uses a call when gated. Local runs, `--plan-only` and read-only `--probe` do not launch a remote suite or debit a lease.
-
-The origin check catches checkout mistakes. The grant does not bind a commit or authenticate checkout contents. Use a trusted home directory, source and runner configuration. This gate does not cover standalone runner commands, branch pushes, provider requests or host sessions.
-
-### Caller contract and storage
-
-Call `safo.approvalbroker.client.authorize_brokered_action(scope, issue, estimated_cost_usd, lease_id=lease_id)` once before each integrated action. A `LeaseError` denies the action. Supply a trusted upper bound in decimal dollars, including any provider overhead. The broker cannot measure the actual bill. Use `verify` only for a preview. It reserves nothing. The standalone command `safo approve consume ID --scope remote-suite --issue 'acme/demo#12' --cost-usd 0` debits a call without launching work. Do not pre-consume for dispatch.
+### Broker storage
 
 The broker uses `/run/safo-approval-broker.sock` and a private `/var/lib/safo-approval-broker` directory (0700) owned by the broker account. The caller and broker must have separate user IDs. The broker checks the signed user ID against `SO_PEERCRED` and selects the matching subdirectory for records, revocations, the audit ledger and its checkpoint. The client checks socket ownership and accepts only the root activation listener or the broker service as its peer. Each reply binds to the exact request and a fresh nonce. A receipt cannot be submitted as permission for a later call. The CLI has no local storage fallback. Existing user-owned records do not authorize actions. The `LeaseStore` option `allow_same_uid_for_tests=True` is for isolated tests only.
 

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bounded approval leases with deterministic signing and isolated state."""
 
+import datetime as dt
 import fcntl
 import hashlib
 import io
@@ -10,7 +11,6 @@ import socket
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Thread
@@ -19,15 +19,10 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-import test_heavy
-from safo import cli, heavy, tracking
+from safo import cli
 from safo.approvalbroker import client, leases, server, transport
 from safo.approvalbroker.lease_signer import detect_capabilities
 from safo.approvalbroker.leases import LeaseError, LeaseStore
-from safo.context import LocalContext
-from test_heavy import fake as fake
-from test_heavy import home as home
-from test_heavy import repo as repo
 from test_key_ux import mapped_system_owners as mapped_system_owners
 
 SCOPE = "kimi-api-overflow"
@@ -76,9 +71,13 @@ def grant(store: LeaseStore, **options: Any) -> str:
     return str(record["lease_id"])
 
 
+def test_only_brokered_scopes_are_leasable() -> None:
+    assert {SCOPE, "branch-push"} == leases.ALLOWED_LEASE_SCOPES
+
+
 def test_lifecycle(store: LeaseStore) -> None:
-    ident = grant(store, note="private note", scope=["remote-suite", SCOPE], issues=[ISSUE, "acme/demo#13"])
-    before = store.verify(ident, "remote-suite", "acme/demo#13")
+    ident = grant(store, note="private note", scope=["branch-push", SCOPE], issues=[ISSUE, "acme/demo#13"])
+    before = store.verify(ident, "branch-push", "acme/demo#13")
     assert before["expires_at"] - before["created_at"] == 3600
     assert before["budget_usd_cap"] == 1_250_000
     assert before["calls_used"] == before["budget_usd_spent"] == 0
@@ -97,7 +96,9 @@ def test_lifecycle(store: LeaseStore) -> None:
     assert "private note" not in audit + (store.directory / f"{ident}.json").read_text()
 
 
-@pytest.mark.parametrize("scope", ["merge", "guard-edit", "prd-secrets", "exemptions", "admin", "*", "branch-*"])
+@pytest.mark.parametrize(
+    "scope", ["merge", "guard-edit", "prd-secrets", "exemptions", "admin", "*", "branch-*", "remote-suite"]
+)
 def test_forbidden_scope(store: LeaseStore, scope: str) -> None:
     with pytest.raises(LeaseError):
         grant(store, scope=[SCOPE, scope])
@@ -264,7 +265,7 @@ GRANT = [
     "--scope",
     SCOPE,
     "--scope",
-    "remote-suite",
+    "branch-push",
     "--issues",
     ISSUE + ",acme/demo#13",
     "--ttl",
@@ -276,25 +277,29 @@ GRANT = [
 ]
 
 
-def memory_connection() -> MagicMock:
+class MemoryConnection(MagicMock):
     """Exercise both ends of the framed protocol without kernel socket access."""
-    request, response = io.BytesIO(), io.BytesIO()
-    peer = Mock()
-    peer.recv.side_effect = request.read
-    peer.send.side_effect = response.write
 
-    def receive(size: int) -> bytes:
-        if not peer.close.called:
-            request.seek(0)
-            server.Server({}, log=io.StringIO()).handle_connection(peer, "clients", os.geteuid())
-            response.seek(0)
-        return response.read(size)
+    def _get_child_mock(self, **kwargs: Any) -> MagicMock:
+        return MagicMock(**kwargs)
 
-    connection = MagicMock()
-    connection.__enter__.return_value = connection
-    connection.send.side_effect = request.write
-    connection.recv.side_effect = receive
-    return connection
+    def __init__(self, family: int, kind: int) -> None:
+        super().__init__()
+        request, response = io.BytesIO(), io.BytesIO()
+        peer = Mock()
+        peer.recv.side_effect = request.read
+        peer.send.side_effect = response.write
+
+        def receive(size: int) -> bytes:
+            if not peer.close.called:
+                request.seek(0)
+                server.Server({}, log=io.StringIO()).handle_connection(peer, "clients", os.geteuid())
+                response.seek(0)
+            return response.read(size)
+
+        self.__enter__.return_value = self
+        self.send.side_effect = request.write
+        self.recv.side_effect = receive
 
 
 @pytest.fixture(params=["memory", "unix"])
@@ -303,9 +308,10 @@ def broker_socket(
 ) -> Iterator[LeaseStore]:
     monkeypatch.setattr(server, "broker_store", lambda uid: store)
     monkeypatch.setattr(client, "_lease_socket_path", lambda: client.DEFAULT_SOCKET)
+    monkeypatch.setattr(client, "_verify_socket_path", lambda path, *, expected_uid: str(path))
     if request.param == "memory":
         module = Mock()
-        module.socket.side_effect = lambda family, kind: memory_connection()
+        module.socket = MemoryConnection
         monkeypatch.setattr(client, "socket", module)
         monkeypatch.setattr(transport, "peer_credentials", lambda sock: (os.getpid(), os.geteuid(), os.getegid()))
         yield store
@@ -332,6 +338,8 @@ def broker_socket(
 def test_same_uid_peer_refused(broker_socket: LeaseStore) -> None:
     ident = grant(broker_socket)
     assert not client._lease_peer_allowed(os.geteuid())
+    denied = request_action(ident)
+    assert not denied.approved and denied.code == "peer-uid-mismatch"
     with pytest.raises(LeaseError, match="separate privileged lease broker"):
         client.authorize_brokered_action(SCOPE, ISSUE, "0", lease_id=ident)
     assert broker_socket.list()[0]["calls_used"] == 0
@@ -377,60 +385,74 @@ def test_broker_forbidden_scope(broker: LeaseStore, scope: str) -> None:
     assert broker.list()[0]["calls_used"] == 0
 
 
-def suite_args(ident: str, issue: str) -> list[str]:
-    return ["--require-remote", "--lease-id", ident, "--issue", issue, "--", "python", "-m", "pytest", "-q"]
+def request_action(ident: str, *, route: str = SCOPE, issue: str = ISSUE, cost: str = "0.25") -> client.BrokerDecision:
+    return client.request_action_approval(
+        action_payload="task payload",
+        route=route,
+        issue=issue,
+        lease_id=ident,
+        cost_usd=cost,
+        socket_path=client.DEFAULT_SOCKET,
+    )
 
 
-def test_cli_dispatch(tmp_path: Path, broker: LeaseStore, monkeypatch: pytest.MonkeyPatch) -> None:
-    ident = grant(broker, scope=["remote-suite"], max_calls=1)
-    run = Mock()
-    launch = Mock(return_value=0)
-    monkeypatch.setattr(heavy, "main", launch)
-    monkeypatch.setattr(cli, "LocalContext", partial(LocalContext, run=run, repo_lookup=lambda cwd: "acme/demo"))
-    approve(tmp_path, "dispatch", "--issue", ISSUE, expected=2)
-    approve(tmp_path, "dispatch", ident, "--issue", "acme/other#12", expected=2)
-    launch.assert_not_called()
-    approve(tmp_path, "dispatch", ident, "--issue", ISSUE)
-    launch.assert_called_once_with(suite_args(ident, ISSUE))
-    run.assert_not_called()
-    assert broker.list()[0]["calls_used"] == 0
+@pytest.mark.parametrize("route", [SCOPE, "branch-push"])
+def test_action_single_debit_and_exhaustion(broker: LeaseStore, route: str) -> None:
+    ident = grant(broker, scope=[route], max_calls=1)
+    decision = request_action(ident, route=route)
+    assert decision.approved and decision.code == "ok"
+    denied = request_action(ident, route=route)
+    assert not denied.approved and denied.code == "lease-denied"
+    current = broker.list()[0]
+    assert current["calls_used"] == 1 and current["budget_usd_spent"] == 250_000
+    assert broker.ledger.read_text().count("lease.consume") == 1
 
 
-@pytest.fixture
-def suite_runner(home: Path, repo: Path, fake: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.chdir(repo)
-    monkeypatch.setenv("SAFO_HEAVY_CONFIG", str(test_heavy.write_config(home, test_heavy.CONFIG)))
-    monkeypatch.setattr(tracking, "cwd_repo", lambda *args, **kwargs: "acme/demo")
-    return fake
+def test_concurrent_action_last_call(broker: LeaseStore) -> None:
+    ident = grant(broker, max_calls=1)
+    barrier = Barrier(2, timeout=5)
 
+    def attempt(_: int) -> str:
+        barrier.wait()
+        return request_action(ident).code
 
-@pytest.mark.parametrize("entry", ["direct", "dispatch"])
-def test_suite_single_debit(tmp_path: Path, broker: LeaseStore, suite_runner: Path, entry: str) -> None:
-    ident = grant(broker, scope=["remote-suite"], max_calls=1)
-    if entry == "dispatch":
-        approve(tmp_path, "dispatch", ident, "--issue", ISSUE)
-    else:
-        assert heavy.main(suite_args(ident, ISSUE)) == 0
-    assert ["--plan" in call["argv"] for call in test_heavy.calls(suite_runner)] == [True, False]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(attempt, range(2))) == ["lease-denied", "ok"]
     assert broker.list()[0]["calls_used"] == 1
     assert broker.ledger.read_text().count("lease.consume") == 1
 
 
-@pytest.mark.parametrize("reason", ["revoked", "exhausted", "wrong-issue", "unknown"])
-def test_direct_suite_refused(broker: LeaseStore, suite_runner: Path, reason: str) -> None:
-    ident = grant(broker, scope=["remote-suite"], max_calls=1)
+@pytest.mark.parametrize("hours", [-1, 1])
+def test_action_outside_request_window(broker: LeaseStore, hours: int) -> None:
+    ident = grant(broker)
+    decision = client.request_action_approval(
+        action_payload="task payload",
+        route=SCOPE,
+        issue=ISSUE,
+        lease_id=ident,
+        cost_usd="0.25",
+        socket_path=client.DEFAULT_SOCKET,
+        now=dt.datetime.now(dt.UTC) + dt.timedelta(hours=hours),
+    )
+    assert not decision.approved and decision.code == "lease-denied"
+    assert broker.list()[0]["calls_used"] == 0
+
+
+@pytest.mark.parametrize("reason", ["revoked", "wrong-issue", "wrong-scope", "unknown", "budget"])
+def test_action_refused_without_debit(broker: LeaseStore, reason: str) -> None:
+    ident = grant(broker)
     if reason == "revoked":
         client.lease_request("lease_revoke", lease_id=ident)
-    elif reason == "exhausted":
-        client.authorize_brokered_action("remote-suite", ISSUE, "0", lease_id=ident)
-    elif reason == "unknown":
-        ident = "0" * 32
-    issue = "acme/demo#13" if reason == "wrong-issue" else ISSUE
     before = broker.list()
-    assert heavy.main(suite_args(ident, issue)) == 2
-    assert "lease.refuse" in broker.ledger.read_text()
+    denied = request_action(
+        "0" * 32 if reason == "unknown" else ident,
+        route="branch-push" if reason == "wrong-scope" else SCOPE,
+        issue="acme/demo#13" if reason == "wrong-issue" else ISSUE,
+        cost="1.250001" if reason == "budget" else "0.25",
+    )
+    assert not denied.approved and denied.code == "lease-denied"
     assert broker.list() == before
-    assert test_heavy.all_calls(suite_runner) == []
+    assert "lease.consume" not in broker.ledger.read_text()
 
 
 def test_cli_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broker: LeaseStore) -> None:
@@ -511,13 +533,3 @@ def test_firmware_matrix(tmp_path: Path, comment: str, generation: str, ctap23: 
     ident = grant(store)
     assert store.verify(ident, SCOPE, ISSUE)["signer_meta"]["firmware_generation"] == generation
     assert store.consume_lease(ident, SCOPE, ISSUE)["signer_meta"]["firmware_generation"] == generation
-
-
-@pytest.mark.parametrize("disabled", [True, False])
-def test_leased_suite_requires_remote(
-    disabled: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    cfg = heavy.HeavyConfig(enabled=False) if disabled else heavy.HeavyConfig(target="local")
-    monkeypatch.setattr(heavy, "load_config", lambda path: cfg)
-    assert heavy.main(["--require-remote", "--", "python", "-m", "pytest", "-q"]) == 2
-    assert "requires an enabled remote target" in capsys.readouterr().err

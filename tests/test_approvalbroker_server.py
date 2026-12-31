@@ -712,3 +712,38 @@ def test_lease_broker_custody(monkeypatch: pytest.MonkeyPatch) -> None:
     owner, mode = service_uid, 0o750
     with pytest.raises(leases.LeaseError, match="private broker storage"):
         leases.broker_store(1001)
+
+
+@pytest.mark.parametrize(
+    ("route", "with_lease", "code"),
+    [
+        ("kimi-api-overflow", False, "lease-denied"),
+        ("branch-push", False, "lease-denied"),
+        ("merge", True, "lease-denied"),
+        ("guard-edit", True, "lease-denied"),
+        ("merge", False, "not-implemented"),
+        ("guard-edit", False, "not-implemented"),
+    ],
+)
+def test_action_requires_matching_approval(
+    route: str, with_lease: bool, code: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise raw frames so client-side checks cannot mask a missing server gate."""
+    import json
+    from unittest.mock import Mock
+
+    from safo.approvalbroker import client, server
+
+    store = Mock()
+    monkeypatch.setattr(server, "broker_store", store)
+    request = json.loads(client.build_request(model="m", route=route, client="c", prompt="task", issue="acme/demo#12"))
+    if with_lease:
+        request["lease"] = {"lease_id": "a" * 32, "cost_usd": "0", "nonce": "b" * 32}
+    body = json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
+    response = io.BytesIO()
+    conn = Mock()
+    conn.recv.side_effect = io.BytesIO(struct.pack(">I", len(body)) + body).read
+    conn.send.side_effect = response.write
+    server.Server({}, log=io.StringIO()).handle_connection(conn, "clients", 1)
+    assert json.loads(response.getvalue()) == {"status": "refused", "code": code}
+    store.assert_not_called()

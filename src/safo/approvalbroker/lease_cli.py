@@ -3,16 +3,15 @@
 
 import argparse
 import json
-import os
 import re
 import sys
 from typing import Any
 
-from safo import askgate, tracking
+from safo import askgate
 from safo.context import LocalContext
 from safo.errors import ConfigError
 
-COMMANDS = ("grant", "list", "revoke", "verify", "consume", "dispatch")
+COMMANDS = ("grant", "list", "revoke", "verify", "consume")
 _GRANT = {"scope", "issues", "ttl", "budget_usd", "max_calls"}
 _USE = {"scope", "issue"}
 _FLAGS = _GRANT | _USE | {"note", "cost_usd", "json"}
@@ -25,16 +24,14 @@ def key_command_or_id(value: str) -> str:
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    group = parser.add_argument_group(
-        "leases", "grant | list [--json] | revoke ID | verify ID | consume ID | dispatch ID --issue REF (remote suite)"
-    )
+    group = parser.add_argument_group("leases", "grant | list [--json] | revoke ID | verify ID | consume ID")
     group.add_argument("--scope", action="append", help="one action, repeatable for grant")
     group.add_argument("--issues", help="comma-separated owner/repo#number references for grant")
     group.add_argument("--ttl", help="grant duration, e.g. 30m or 2h")
     group.add_argument("--budget-usd")
     group.add_argument("--max-calls", type=int)
     group.add_argument("--note")
-    group.add_argument("--issue", help="one owner/repo#number for verify, consume or dispatch")
+    group.add_argument("--issue", help="one owner/repo#number for verify or consume")
     group.add_argument("--cost-usd", help="cost for verify or consume, default 0")
     group.add_argument("--json", action="store_true", default=None)
 
@@ -69,9 +66,9 @@ def dispatch(ctx: LocalContext, args: argparse.Namespace) -> int | None:
     if any(getattr(args, name) for name in legacy.split()):
         raise ConfigError("lease commands cannot be combined with model or key options")
     ident = args.key_command
-    needs_id = command in {"revoke", "verify", "consume", "dispatch"}
+    needs_id = command in {"revoke", "verify", "consume"}
     if needs_id != bool(ident) or (ident and not re.fullmatch("[0-9a-f]{32}", ident)):
-        raise ConfigError("only revoke, verify, consume and dispatch take a lease ID")
+        raise ConfigError("only revoke, verify and consume take a lease ID")
     if command == "grant":
         if supplied - {"note"} != _GRANT:
             raise ConfigError(
@@ -90,18 +87,6 @@ def dispatch(ctx: LocalContext, args: argparse.Namespace) -> int | None:
     elif command in {"verify", "consume"}:
         if supplied - {"cost_usd"} != _USE or len(args.scope) != 1:
             raise ConfigError(f"use approve {command} ID --scope ACTION --issue REF [--cost-usd USD]")
-    elif command == "dispatch":
-        if supplied != {"issue"}:
-            raise ConfigError("use approve dispatch ID --issue REF")
-        cwd = os.getcwd()
-        repo = ctx.repo_lookup(cwd) if ctx.repo_lookup else tracking.cwd_repo(ctx.run, ctx.env, cwd)
-        if not repo or repo != args.issue.partition("#")[0]:
-            raise ConfigError("dispatch requires the issue repository as the current checkout's origin")
-        from safo import heavy
-
-        return heavy.main(
-            ["--require-remote", "--lease-id", ident, "--issue", args.issue, "--", "python", "-m", "pytest", "-q"]
-        )
     elif supplied and (command != "list" or supplied != {"json"}):
         raise ConfigError(f"unexpected options for approve {command}")
 

@@ -43,7 +43,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, NoReturn
 
-from safo import gitconfig, idea_gate_io, output, safegit, tracking
+from safo import gitconfig, idea_gate_io, output, safegit
 from safo.errors import ConfigError, SafoError
 from safo.heavy_report import (
     DEFAULT_MAXFAIL,
@@ -163,10 +163,6 @@ class HeavyConfig:
     checkout_root: str = "~/.local/share/safo-dev/agents"
     limits: Limits = field(default_factory=Limits)
     ra_remote: RaRemoteSettings = field(default_factory=RaRemoteSettings)
-    require_broker_lease: bool = False
-    broker_socket: str | None = None
-    lease_id: str | None = None
-    lease_issue: str | None = None
 
 
 @dataclass(frozen=True)
@@ -263,10 +259,6 @@ def parse_config(data: object, source: str) -> HeavyConfig:
         "heavy_work",
         {
             "enabled",
-            "require_broker_lease",
-            "broker_socket",
-            "lease_id",
-            "lease_issue",
             "preflight",
             "preflight_required_tools",
             "pytest",
@@ -363,17 +355,7 @@ def parse_config(data: object, source: str) -> HeavyConfig:
         if key_path:
             _expanded(key_path, "heavy_work.ra_remote.key", reader)
         ra = RaRemoteSettings(command=command, host=values["host"], key=key_path, user=values["user"], backend=backend)
-
-    def optional_string(key: str) -> str | None:
-        return reader.string(section[key], f"heavy_work.{key}") if key in section else None
-
     return HeavyConfig(
-        require_broker_lease=_flag(
-            reader, section.get("require_broker_lease", False), "heavy_work.require_broker_lease"
-        ),
-        broker_socket=optional_string("broker_socket"),
-        lease_id=optional_string("lease_id"),
-        lease_issue=optional_string("lease_issue"),
         enabled=enabled,
         preflight=preflight,
         preflight_required_tools=preflight_required_tools,
@@ -1857,7 +1839,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="send the worktree's dirty files too (it must be under the dev folder)",
     )
     p.add_argument("--local", action="store_true", help="the one local fallback: run here, niced, one job at a time")
-    p.add_argument("--require-remote", action="store_true", help="refuse a local target or disabled offload")
     p.add_argument("--plan-only", action="store_true", help="print the plan and stop")
     p.add_argument("--timeout", type=int, help="seconds for the command (5..7200)")
     p.add_argument("--cpus", type=int, help="CPU limit (1..16)")
@@ -1865,8 +1846,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--py", help=f"Python for the dependency venv ({', '.join(PYTHONS)})")
     p.add_argument("--profile", help=f"named runner container profile ({', '.join(PROFILES)})")
     p.add_argument("--backend", help="force one named backend from the configured backend list")
-    p.add_argument("--lease-id", help="remote-suite lease ID (default: SAFO_LEASE_ID or heavy_work.lease_id)")
-    p.add_argument("--issue", help="lease issue owner/repo#N (default: SAFO_LEASE_ISSUE or heavy_work.lease_issue)")
     p.add_argument("--wait", type=int, help=f"wait up to SECS (0..{MAX_WAIT_SECONDS}) while runners are busy")
     p.add_argument("--no-deps", action="store_true", help="skip the dependency install")
     p.add_argument(
@@ -2197,8 +2176,6 @@ def warn(message: str) -> None:
 def _child_env(extra: dict[str, str]) -> dict[str, str]:
     env = dict(os.environ)
     env.update(extra)
-    env.pop("SAFO_LEASE_ID", None)
-    env.pop("SAFO_LEASE_ISSUE", None)
     return env
 
 
@@ -2481,40 +2458,6 @@ def run_backend_probe(adapter: Adapter, backend: str, *, exclude_roots: Sequence
     return rc
 
 
-def _authorize_remote_suite(cfg: HeavyConfig, args: argparse.Namespace, worktree: Path) -> None:
-    """Debit before the first runner invocation, including the automatic plan."""
-    from safo.approvalbroker.client import ApprovalBrokerClient
-    from safo.approvalbroker.leases import LeaseError
-
-    # An alternate runner config cannot relax an existing lease policy.
-    selected, _ = config_path(args.config)
-    default = Path.home() / ".config" / "safo" / "heavy.yaml"
-    paths = [default]
-    if args.config is not None and os.environ.get("SAFO_HEAVY_CONFIG"):
-        paths.append(config_path(None)[0])
-    for path in paths:
-        if path == selected or (path == default and not path.exists() and not path.is_symlink()):
-            continue
-        policy = load_config(path)
-        if policy.require_broker_lease or policy.lease_id is not None:
-            cfg = policy
-            break
-
-    ident = args.lease_id if args.lease_id is not None else os.environ.get("SAFO_LEASE_ID", cfg.lease_id)
-    if not cfg.require_broker_lease and ident is None and args.issue is None:
-        return
-    issue = args.issue if args.issue is not None else os.environ.get("SAFO_LEASE_ISSUE", cfg.lease_issue)
-    if not ident or not issue:
-        refuse("remote suite requires a lease ID and issue (--lease-id ID --issue owner/repo#N)")
-    repo = tracking.cwd_repo(subprocess.run, os.environ, str(worktree))
-    if not repo or repo != issue.partition("#")[0]:
-        refuse("lease issue repository must match the worktree origin")
-    try:
-        ApprovalBrokerClient(cfg.broker_socket).authorize_brokered_action("remote-suite", issue, "0", lease_id=ident)
-    except LeaseError as exc:
-        refuse(f"remote-suite lease refused ({exc})")
-
-
 def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
     if args.local and args.backend is not None:
         refuse("--local cannot be combined with --backend")
@@ -2527,8 +2470,6 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
         adapter: Adapter = LocalAdapter()
     else:
         adapter = make_adapter(cfg)
-    if adapter.local and args.require_remote:
-        refuse("--require-remote requires an enabled remote target")
     if adapter.local and args.backend is not None:
         refuse("--backend cannot be used when the selected target is local")
     if args.probe:
@@ -2616,8 +2557,6 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
             say(f"plan: target={adapter.name} commit={sha[:12]} checkout={checkout}")
             env = _child_env(adapter.environment(job))
             plan = adapter.plan_argv(job)
-            if not adapter.local and not args.plan_only:
-                _authorize_remote_suite(cfg, args, worktree)
             if plan is None:
                 say(f"plan: nice {NICE_LEVEL}, one local heavy job at a time, run in {checkout}: {shlex.join(command)}")
             else:
