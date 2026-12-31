@@ -7,8 +7,9 @@ from pathlib import Path
 import pytest
 
 from agentsdata import agents_dict
-from safo import cyber_tier, multipool, router, router_guard, router_telemetry
+from safo import cyber_tier, hooks, multipool, router, router_activity, router_guard, router_telemetry
 from safo.agentsfile import parse_agents
+from safo.envelope import Action
 from safo.errors import ConfigError
 
 
@@ -197,3 +198,58 @@ def test_brief_paths_do_not_authorize_high_effort(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(router_telemetry, "record", lambda **kw: None)
     payload = _dispatch("worker", "Edit hooks.py", Model="gemini-4-neon-high")
     assert "escalation proof" in router_guard.admit(payload, {})
+
+
+@pytest.mark.parametrize(
+    "script",
+    (
+        "while condition: agent('a')",
+        "for item in items: agent(item)",
+        "def run(): agent('a')",
+        "[agent(item) for item in items]",
+        "{agent(item) for item in items}",
+        "{item: agent(item) for item in items}",
+        "(agent(item) for item in items)",
+        "handlers[0]('a')",
+        "async for item in items: agent(item)",
+        "async def run(): agent('a')",
+        "run = lambda: agent('a')",
+        "parallel(*tasks)",
+        "parallel(tasks)",
+        "map(agent, items)",
+        """exec("agent('a')")""",
+        """eval("agent('a')")""",
+        "getattr(worker, 'agent')('a')",
+        "class Worker: agent('a')",
+    ),
+)
+def test_dynamic_third_party_workflow_denied(script: str) -> None:
+    # Exercise the router independently of the adapter's own syntax restrictions.
+    act = Action(kind="dispatch", dispatch_prompt=script, dispatch_model="claude-sonnet-5-5-medium")
+    assert router_guard._workflow_models(act, {}) is None
+
+
+def test_dynamic_workflow_checks_explicit_child_model() -> None:
+    lead = "gemini-4-hydrogen-medium"
+    script = "while condition: agent('a', model='claude-sonnet-5-5-medium')"
+    act = Action(
+        kind="dispatch", dispatch_prompt=script, dispatch_model=lead, extra_models=("claude-sonnet-5-5-medium",)
+    )
+    assert router_guard._workflow_models(act, {}) is None
+    native = replace(act, dispatch_prompt="while condition: agent('a')", extra_models=())
+    assert router_guard._workflow_models(native, {}) == [lead]
+
+
+def test_bounded_third_party_workflow_at_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-sonnet-3p": reading(3)})
+    monkeypatch.setattr(router, "settings", lambda: {"max_concurrent_3p": 2})
+    monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
+    monkeypatch.setattr(router_telemetry, "record", lambda **kw: None)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    payload = {
+        "hookEventName": "PreToolUse",
+        "modelName": "claude-sonnet-5-5-medium",
+        "toolCall": {"name": "run_workflow", "args": {"Script": "parallel(agent('a'), agent('b'))"}},
+    }
+    assert router_guard.admit(payload, {}) == ""
+    assert router_activity.active_3p() == 2

@@ -22,6 +22,17 @@ def _high(model: str) -> bool:
 
 
 _CHILD_CALLS = ("agent", "invoke_subagent", "swarm")
+# Every comprehension, including a generator expression, contains an ast.comprehension.
+_REPEATABLE = (
+    ast.While,
+    ast.For,
+    ast.AsyncFor,
+    ast.comprehension,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.Lambda,
+    ast.ClassDef,
+)
 
 
 def _direct_child(node: ast.expr) -> bool:
@@ -37,15 +48,22 @@ def _workflow_models(act: Action, args: Mapping[str, Any]) -> list[str] | None:
     models = list(act.extra_models)
     dynamic = False
     for node in ast.walk(ast.parse(source)):
-        if isinstance(node, (ast.For, ast.comprehension, ast.FunctionDef)):
+        if isinstance(node, _REPEATABLE):
             dynamic = True
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+        if not isinstance(node, ast.Call):
+            continue
+        # Restrict calls to the adapter's known operations. Indirect calls can hide additional jobs.
+        if not isinstance(node.func, ast.Name):
+            if not isinstance(node.func, ast.Attribute) or node.func.attr not in antigravity._SAFE_SCRIPT_METHODS:
+                dynamic = True
             continue
         if _direct_child(node):
             # Explicit and inherited literals are already in extra_models, once per occurrence.
             if not any(keyword.arg in ("Model", "model") for keyword in node.keywords):
                 models.append(lead)
-            if any(keyword.arg in ("n", "tasks") for keyword in node.keywords):
+            if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+                keyword.arg in (None, "n", "tasks") for keyword in node.keywords
+            ):
                 dynamic = True
         elif node.func.id in ("parallel", "pipeline"):
             # Only inline calls have a one-to-one correspondence with the jobs in this batch.
@@ -55,6 +73,8 @@ def _workflow_models(act: Action, args: Mapping[str, Any]) -> list[str] | None:
                     dynamic = True
             if node.keywords:
                 dynamic = True
+        elif node.func.id not in antigravity._SAFE_SCRIPT_BUILTINS and node.func.id not in ("print", "dict", "phase"):
+            dynamic = True
     if dynamic and (third_party(lead) or any(map(third_party, models))):
         return None
     return models
