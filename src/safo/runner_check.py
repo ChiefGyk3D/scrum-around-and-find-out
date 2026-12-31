@@ -1534,44 +1534,26 @@ def _advice(f: Finding, worktree: str, out: TextIO) -> None:
 def _load_active_heavy_config(env: Mapping[str, str]) -> object | None:
     """Load the active trusted heavy.yaml config for `env`, or None if unreadable/invalid."""
     from safo import heavy
-    from safo.errors import ConfigError
-    from safo.schema import _safe_load
-    from safo.trust import read_trusted_regular_file
 
-    named = env.get("SAFO_HEAVY_CONFIG", "")
-    if named:
-        target = Path(named)
-        required = True
-    else:
-        home = env.get("HOME", "")
-        if not home:
-            return heavy.HeavyConfig()
-        target = Path(home) / ".config" / "safo" / "heavy.yaml"
-        required = False
-    if not required and not target.exists() and not target.is_symlink():
-        return heavy.HeavyConfig()
-    try:
-        raw = read_trusted_regular_file(target, heavy.MAX_CONFIG_BYTES)
-        text = raw.decode("utf-8")
-        return heavy.parse_config(_safe_load(text, "heavy-work config"), "heavy-work config")
-    except (ConfigError, UnicodeDecodeError, OSError):
-        return None
+    cfg = heavy.machine_offload(env).config
+    return cfg
 
 
 def _safo_suite_routes_remote(env: Mapping[str, str]) -> bool:
-    """True when default safo-suite config routes to a remote target (enabled and target != local)."""
+    """True when default safo-suite config routes to a remote target (the machine mode is remote)."""
     from safo import heavy
 
-    cfg = _load_active_heavy_config(env)
-    if not isinstance(cfg, heavy.HeavyConfig):
-        return False
-    return bool(cfg.enabled and cfg.target != heavy.TARGET_LOCAL)
+    return heavy.machine_offload(env).remote
 
 
 def _runner_configured(env: Mapping[str, str]) -> bool:
-    """True when backends/order, RA_RUNNER_* env vars, or heavy.yaml ra_remote config provides a remote target."""
+    """True when backends/order, RA_RUNNER_* env vars, or heavy.yaml ra_remote config provides a remote target.
+
+    A machine configured for local heavy work (#1356) has no runner to offload to, whatever else is on disk."""
     from safo import heavy
 
+    if heavy.machine_offload(env).local:
+        return False
     if all(env.get(name, "").strip() for name in ("RA_RUNNER_HOST", "RA_RUNNER_KEY", "RA_RUNNER_USER")):
         return True
     cfg = _load_active_heavy_config(env)
@@ -2099,6 +2081,11 @@ def main(
     }[rclass]
     out.write(label + "\n")
 
+    from safo import heavy
+
+    offload = heavy.machine_offload(env)
+    if offload.invalid:
+        out.write(f"note: heavy-work config is INVALID ({offload.detail}); local mode is not applied\n")
     suite_remote = _safo_suite_routes_remote(env)
     findings = [f for c in commands for f in classify(c, safo_suite_remote=suite_remote)]
     in_dev = worktree_allowed(worktree, env)
@@ -2108,6 +2095,8 @@ def main(
     checked = False
     for f in findings:
         decision = decide(f, rclass)
+        if decision == "suggest-remote" and offload.local:
+            decision = "keep-local-machine"
         if decision == "suggest-remote" and not in_dev:
             decision = "keep-local-worktree"
         if decision == "suggest-remote":
@@ -2127,6 +2116,11 @@ def main(
             _advice(f, shlex.quote(str(worktree)), out)
         elif decision == "keep-local-content":
             out.write(f"local {f.klass}: {f.command}\n  {refusal}\n")
+        elif decision == "keep-local-machine":
+            out.write(
+                f"local {f.klass}: {f.command}\n"
+                "  keep local: this machine is configured for local heavy work (heavy.yaml or SAFO_HEAVY_MODE)\n"
+            )
         elif decision == "keep-local-worktree":
             out.write(
                 f"local {f.klass}: {f.command}\n  keep local: the worktree is outside the runner's allowed folders "

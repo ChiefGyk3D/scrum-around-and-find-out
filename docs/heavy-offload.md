@@ -73,6 +73,52 @@ placeholders is `examples/heavy.example.yaml`. No file means these defaults.
 
 The config holds a key path, never a key. A value still containing `REPLACE` is refused when the target is used.
 
+## Desktop or laptop: the per-machine mode
+
+Offload exists for a lightweight workstation. A desktop with local CPU and memory headroom does not need it, and should
+not be told a runner is missing. The mode is set per machine, in files that stay out of the shared, synced dotfiles, so
+the shared configuration stays identical across hosts.
+
+| Machine | `~/.config/safo/heavy.yaml` | Result |
+| --- | --- | --- |
+| Laptop (offload) | absent, or `heavy_work: {enabled: true, target: runner-ra-remote}` | remote mode, the default |
+| Desktop (local only) | `version: 1` plus `heavy_work: {enabled: false}`, or `heavy_work: {target: local}` | local mode |
+
+An optional `SAFO_HEAVY_MODE` environment variable (`local` or `remote`, nothing else) overrides a valid file for one
+shell or session. A value other than those two is a visible refusal, never a silent default.
+
+One helper answers "does this machine offload?" for everything below: `heavy.machine_offload(env)` (the mode, where it
+came from, and a one-line reason when it cannot be trusted) and `heavy.machine_offload_mode(env)` (just `remote`,
+`local` or `invalid`). The planned `pytest-offload-guard` (#1268) calls the same helper, so a desktop is never forced to
+offload a public repository's suite.
+
+In local mode:
+
+- `SessionStart` and `safo hooks probe` do not probe the runner and print an informational line (`Runner: not probed
+  (local heavy-work mode is configured on this machine)`). They never print `Runner: NOT SEEN` or the four outage
+  choices, even when `SAFO_RUNNER_STATUS` or `~/.config/ra-remote/backends/order` is present from shared dotfiles.
+  `safo hooks status` shows `heavy-work mode: local [heavy.yaml]`.
+- `safo-suite` runs on this machine (niced, one job at a time) and never calls `ra-remote`, as it already did for
+  `enabled: false` or `target: local`; `SAFO_HEAVY_MODE=local` does the same for one session.
+- `safo-runner-check` stops advising `ra-remote` for local full suites (`keep local: this machine is configured for local
+  heavy work`) and its `--hook` mode no longer warns or denies them.
+- `safo doctor` prints `Heavy-work offload: local mode (heavy.yaml); runner not probed, no outage alarm.`
+
+Fail closed, visibly:
+
+- A `heavy.yaml` that is malformed, uses an unknown key, is a symlink (or sits under one below your home), is writable
+  by group or others, is owned by someone else, is too large, or is not valid UTF-8 is **invalid**, never `local`. The
+  runner is probed as before, `SessionStart` adds `Heavy-work config: INVALID (reason); local mode is NOT applied`,
+  `safo doctor` prints `FAIL: heavy-work config` and exits non-zero, and `safo-suite` refuses. A valid
+  `SAFO_HEAVY_MODE` does not mask a broken file.
+- Only the process's own environment and your home folder are consulted; nothing a repository contains can switch the
+  mode.
+- The mode changes only where heavy work runs. `data_class` is untouched: private and sensitive repositories stay local
+  whatever the machine mode, and the runner's own allow and deny lists still decide what may leave.
+
+The portable edition (SHIT) keeps parity: the same local-versus-remote heavy-work toggle is configurable there, with no
+host names, accounts or other maintainer-specific values built in (tracked in the port ledger).
+
 ## Non-package Python repositories (`--no-editable`)
 
 When a remote run installs dependencies (`no_deps: false`), `safo-suite` inspects the checkout's top-level

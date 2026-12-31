@@ -2459,3 +2459,58 @@ exit 0
     assert code_setup == heavy.EXIT_REFUSED
     assert "packaging metadata in worktree changed during the run" in err_setup
     assert not ran_marker.exists()
+
+
+# -- the per-machine mode (#1356) ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["version: 1\nheavy_work:\n  enabled: false\n", "version: 1\nheavy_work:\n  enabled: true\n  target: local\n"],
+)
+def test_a_local_machine_config_runs_the_probe_locally_and_never_calls_ra_remote(
+    home: Path, fake: Path, capsys: pytest.CaptureFixture[str], body: str
+) -> None:
+    code, out, _ = suite(capsys, "--probe", config=write_config(home, body))
+    assert code == 0 and "target=local state=ready" in out
+    assert all_calls(fake) == []
+
+
+def test_env_override_local_beats_a_remote_config(
+    home: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SAFO_HEAVY_MODE", "local")
+    code, out, _ = suite(capsys, "--probe", config=write_config(home, CONFIG))
+    assert code == 0 and "target=local state=ready" in out
+    assert all_calls(fake) == []
+    code_backend, _, err = suite(capsys, "--probe", "--backend", "laptop", config=write_config(home, CONFIG))
+    assert code_backend == 2 and "--backend cannot be used when the selected target is local" in err
+
+
+def test_env_override_remote_beats_a_local_config(
+    home: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SAFO_HEAVY_MODE", "remote")
+    cfg = write_config(home, "version: 1\nheavy_work:\n  enabled: false\n")
+    code, out, _ = suite(capsys, "--probe", config=cfg)
+    assert code == 0 and "state=ready" in out and "target=local" not in out
+    assert backend_probes(fake) == [{"argv": ["--probe"], "env": {}}]
+
+
+@pytest.mark.parametrize("value", ["LOCAL", "yes", " local", "false"])
+def test_a_bad_env_override_is_refused_visibly_not_defaulted(
+    home: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("SAFO_HEAVY_MODE", value)
+    code, _, err = suite(capsys, "--probe", config=write_config(home, CONFIG))
+    assert code == 2 and "SAFO_HEAVY_MODE must be 'local' or 'remote'" in err
+    assert all_calls(fake) == []
+
+
+def test_a_malformed_config_is_still_refused_with_the_override_set(
+    home: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SAFO_HEAVY_MODE", "local")
+    code, _, err = suite(capsys, "--probe", config=write_config(home, "version: 1\nheavy_work:\n  bogus: 1\n"))
+    assert code == 2 and "refused" in err
+    assert all_calls(fake) == []
