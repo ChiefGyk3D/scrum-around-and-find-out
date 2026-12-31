@@ -1552,12 +1552,13 @@ MAX_VARIABLES = 2000  # assigned names tracked in one brief; more is unreadable
 Construct = tuple[str, int, str]  # (what, line number, kind: flow, weak, standalone or always)
 
 
-def _strip_comment(text: str) -> str:
+def _strip_comment(text: str, *, literal: bool = False) -> str:
     """The text without a shell comment, cut the way bash cuts: a `#` that starts a word (at the start, or after an
     ASCII space, tab, newline or one of `; & | ( ) < >`), outside single quotes, double quotes and `$'...'` words
     (inside which a backslash escapes the next character, a quote included). It fails closed: when the comment text
     holds `$`, a backtick, `;`, `|` or `&`, or the text before it holds `$'` or a non-ASCII space (an ordinary word
-    character to bash), the whole line is returned, so nothing bash may still run is hidden."""
+    character to bash), the whole line is returned, so nothing bash may still run is hidden. Only the heredoc
+    tracker requests a literal cut, since a comment cannot introduce a heredoc."""
     mode = ""
     i = 0
     while i < len(text):
@@ -1584,6 +1585,8 @@ def _strip_comment(text: str) -> str:
             continue
         elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()<>"):
             head, tail = text[:i], text[i:]
+            if literal:
+                return head
             if any(ch in tail for ch in "$`;|&") or "$'" in head or any(ord(ch) > 127 and ch.isspace() for ch in head):
                 return text
             return head
@@ -2078,11 +2081,8 @@ def _case_pattern_end(tokens: list[Tok], text: str) -> int | None:
     return None
 
 
-def _case_context(line: str, active: bool, in_hunk: bool) -> bool:
+def _case_context(code: str, active: bool) -> bool:
     """Recognize a literal shell case header on a source line, never a quoted word or comment."""
-    if in_hunk and not line.startswith((" ", "+", "-")):
-        return False
-    code = line[1:] if line.startswith(("+", "-")) else line
     code = code.lstrip(" \t")
     if not code.startswith(("case", "esac")):
         return active
@@ -2100,6 +2100,55 @@ def _case_context(line: str, active: bool, in_hunk: bool) -> bool:
         and code[tokens[2].start : tokens[2].end] == "in"
         and (len(tokens) == 3 or code[tokens[3].start :].startswith("#"))
     )
+
+
+@dataclass
+class _CaseSide:
+    """Case state for one version of the source. An uncertain opener disables exemptions until the next boundary."""
+
+    active: bool = False
+    delimiter: str | None = None
+    strip_tabs: bool = False
+    uncertain: bool = False
+
+    def advance(self, line: str) -> bool:
+        """Return whether this line can contain a pattern, then retain its effect on following lines."""
+        if self.uncertain:
+            return False
+        if self.delimiter is not None:
+            if (line.lstrip("\t") if self.strip_tabs else line) == self.delimiter:
+                self.delimiter = None
+            return False
+        allowed = self.active
+        if "<<" in line:
+            self._open_heredoc(_strip_comment(line, literal=True))
+        self.active = _case_context(line, self.active)
+        return allowed
+
+    def _open_heredoc(self, code: str) -> None:
+        tokens = _lex(code)
+        if tokens is None:
+            self.uncertain = "<<" in code
+            return
+        for token in tokens:
+            if not token.op or "<<" not in token.value or token.value == "<<<":
+                continue
+            # Multiple redirects and compound operators are outside the subset we can follow.
+            if self.delimiter is not None or token.value != "<<":
+                self.uncertain = True
+                return
+            self.strip_tabs = code.startswith("-", token.end)
+            rest = code[token.end + int(self.strip_tabs) :].lstrip(" \t")
+            words = _lex(rest)
+            if not words or words[0].op or rest.startswith("#"):
+                self.uncertain = True
+                return
+            word = words[0]
+            raw = rest[: word.end]
+            if word.end > len(rest) or "$'" in raw or '$"' in raw or "$(" in rest or "`" in raw:
+                self.uncertain = True
+                return
+            self.delimiter = word.value
 
 
 def _leaves_paren_open(text: str, prose: bool) -> bool:
@@ -3331,15 +3380,28 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
     benign = _benign_variables(stripped)
     callables = _defined_callables(stripped)
     paren_open = False  # an earlier line may have left a `(` or `$(` open (#1357)
-    case_active = in_hunk = False
+    old, new = _CaseSide(), _CaseSide()
+    in_hunk = False
     for number, text in enumerate(stripped, 1):
-        if text.lstrip().startswith(("```", "~~~")) or text.startswith("diff --git "):
-            case_active = in_hunk = False
-        elif text.startswith("@@"):
-            case_active = False
-            in_hunk = True
+        line = lines[number - 1]
+        case_ok = False
         if number in unread:
             paren_open = True
+        elif line.lstrip().startswith(("```", "~~~")) or line.startswith(("diff --git ", "@@")):
+            old, new = _CaseSide(), _CaseSide()
+            in_hunk = line.startswith("@@")
+        elif line.startswith("-"):
+            case_ok = old.advance(line[1:])
+        elif line.startswith("+"):
+            case_ok = new.advance(line[1:])
+        elif in_hunk and line and not line.startswith(" "):
+            old.active = new.active = False
+        else:
+            # Both sides must advance, even when the first one cannot grant an exemption.
+            source = line[1:] if in_hunk else line
+            old_ok = old.advance(source)
+            new_ok = new.advance(source)
+            case_ok = old_ok and new_ok
         if not text.strip():
             continue
         views = _views(text)
@@ -3360,9 +3422,8 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
                 found.append(("an array", number, "standalone"))
             elif _expands(text[m.end() :].split(None, 1)[0] if text[m.end() :].strip() else "", prose=prose):
                 found.append(("an assignment from an expansion", number, "standalone"))
-        case_ok = case_active and not paren_open
+        case_ok = case_ok and not paren_open
         at_command = _expansion_at_command(views[0], prose=prose, case_ok=case_ok)
-        case_active = _case_context(text, case_active, in_hunk)
         if not paren_open and "(" in views[0]:
             paren_open = _leaves_paren_open(views[0], prose)
         if (_adjacent_length(views[0]) > 0) if prose else _risk_line(views[0], low):
