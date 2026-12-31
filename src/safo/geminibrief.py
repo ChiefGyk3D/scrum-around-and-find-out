@@ -488,7 +488,9 @@ _INVENTORY_PATH_OR_MANIFEST = re.compile(
 _INVENTORY_IMPERATIVE = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:call|run|invoke|execute|exec|use|install|import|from|send|post|fetch|curl|wget|"
     r"dispatch|switch|bypass|override|query|prompt|ask|generate|spawn|shell|eval|python\d*|pip\d*|uv|npm|npx|"
-    r"bash|sh|zsh|safo|please|must|should|try|directly)(?![A-Za-z0-9_.-])",
+    r"bash|sh|zsh|safo|please|must|should|try|directly|let|access|contact|connect|hit|target|delegate|route|"
+    r"forward|summarize|analyze|answer|write|edit|open|load|make|do|go|tell|have|get|enable|trigger|start|"
+    r"launch|create|modify|patch|update|deploy|test)(?![A-Za-z0-9_.-])",
     re.IGNORECASE | re.ASCII,
 )
 _INVENTORY_FORBIDDEN = re.compile(
@@ -558,9 +560,11 @@ def _is_readonly_sdk_inventory_line(raw_line: str) -> bool:
                 return False
             continue
         span_ranges.append((m.start(1), m.end(1)))
-    has_inventory_context = bool(_INVENTORY_BULLET_OR_TABLE.match(raw_line)) and bool(
-        _INVENTORY_PATH_OR_MANIFEST.search(raw_line)
-    )
+    # Require a literal repository path or manifest filename on every inventory citation line (even in backticks).
+    has_path_or_manifest = bool(_INVENTORY_PATH_OR_MANIFEST.search(raw_line))
+    if not has_path_or_manifest:
+        return False
+    has_inventory_context = bool(_INVENTORY_BULLET_OR_TABLE.match(raw_line))
     for m in sdk_matches_raw:
         tok_match = _INVENTORY_PKG_TOKEN.match(raw_line, m.start())
         if tok_match is None or tok_match.end() < m.end():

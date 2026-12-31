@@ -1964,8 +1964,27 @@ _BREAKER_DENY_MSG = "rule denial-breaker: agents cannot reset the denial circuit
 _BREAKER_SAFE_READONLY = frozenset(
     {"rg", "grep", "egrep", "fgrep", "zgrep", "cat", "head", "tail", "wc", "diff", "ls", "stat"}
 )
+_BREAKER_SAFE_ENV_KEYS = frozenset({"LC_ALL", "LANG", "NO_COLOR", "TERM"})
+_BREAKER_SAFE_ENV_VAL = re.compile(r"^[A-Za-z0-9_.+-]{0,32}$")
+_BREAKER_SAFE_SORT_SHORT = frozenset("bdfghiMnrRsuVz")
+_BREAKER_SAFE_SORT_LONG = frozenset(
+    {
+        "--ignore-leading-blanks",
+        "--dictionary-order",
+        "--ignore-case",
+        "--general-numeric-sort",
+        "--human-numeric-sort",
+        "--month-sort",
+        "--numeric-sort",
+        "--reverse",
+        "--stable",
+        "--unique",
+        "--version-sort",
+        "--",
+    }
+)
 _BREAKER_SAFE_PIPE_SINKS = frozenset(
-    {"head", "tail", "wc", "sort", "uniq", "cut", "tr", "grep", "egrep", "fgrep", "rg", "cat", "nl", "column", "jq"}
+    {"head", "tail", "wc", "sort", "uniq", "cut", "tr", "grep", "egrep", "fgrep", "rg", "cat", "nl", "column"}
 )
 _BREAKER_SAFE_GIT_SUBS = frozenset(
     {"status", "diff", "log", "show", "grep", "blame", "branch", "rev-parse", "ls-files", "add", "commit", "reset"}
@@ -2179,7 +2198,8 @@ def _breaker_stage_command(stage: str) -> tuple[str, list[tuple[str, bool]], boo
     tokens, has_file_redir = parsed
     idx = 0
     while idx < len(tokens) and not tokens[idx][1] and _BREAKER_ENV_ASSIGN.match(tokens[idx][0]):
-        if "$" in tokens[idx][0] or "`" in tokens[idx][0]:
+        key, _, val = tokens[idx][0].partition("=")
+        if key not in _BREAKER_SAFE_ENV_KEYS or _BREAKER_SAFE_ENV_VAL.fullmatch(val) is None:
             return None
         idx += 1
     if idx >= len(tokens):
@@ -2207,9 +2227,11 @@ def _is_safe_breaker_stage(base: str, args: list[tuple[str, bool]], has_file_red
         i = 0
         while i < len(args) and args[i][0].startswith("-"):
             opt = args[i][0]
-            if opt in ("-C", "--git-dir", "--work-tree"):
+            if opt == "-C":
+                if i + 1 >= len(args) or any(ch in args[i + 1][0] for ch in "$`{}*?[]"):
+                    return False
                 i += 2
-            elif opt in ("--no-pager", "-P", "--bare") or opt.startswith(("--git-dir=", "--work-tree=")):
+            elif opt in ("--no-pager", "-P"):
                 i += 1
             else:
                 return False
@@ -2250,6 +2272,30 @@ def _is_safe_breaker_stage(base: str, args: list[tuple[str, bool]], has_file_red
     return False
 
 
+def _is_safe_breaker_pipe_sink(base: str, args: list[tuple[str, bool]], has_file_redir: bool) -> bool:
+    """True only when a downstream pipeline stage cannot write files or execute external commands (#1339)."""
+    if has_file_redir or base not in _BREAKER_SAFE_PIPE_SINKS:
+        return False
+    if base in _BREAKER_SAFE_READONLY:
+        return _is_safe_breaker_stage(base, args, has_file_redir)
+    if base == "sort":
+        for word, dec in args:
+            if not word.startswith("-") or word == "-":
+                continue
+            if dec:
+                return False
+            if word.startswith("--"):
+                if word not in _BREAKER_SAFE_SORT_LONG:
+                    return False
+            elif not all(ch in _BREAKER_SAFE_SORT_SHORT for ch in word[1:]):
+                return False
+        return True
+    if base == "uniq":
+        # `uniq INPUT OUTPUT` writes to a second positional file operand; allow flags-only in pipes.
+        return all(word.startswith("-") and not dec for word, dec in args)
+    return True
+
+
 def refuse_breaker_reset(payload: Mapping[str, Any]) -> None:
     """Refuse agent Bash calls attempting to reset the denial circuit breaker (strictly O(n)).
 
@@ -2278,12 +2324,7 @@ def refuse_breaker_reset(payload: Mapping[str, Any]) -> None:
         # If a pipeline feeds into any command outside the safe display/filter sink set, inspect the whole pipeline.
         if len(stages) > 1:
             downstream_safe = all(
-                item is not None
-                and item[0] in _BREAKER_SAFE_PIPE_SINKS
-                and _is_safe_breaker_stage(item[0], item[1], item[2])
-                if item is not None and item[0] in _BREAKER_SAFE_READONLY
-                else (item is not None and item[0] in _BREAKER_SAFE_PIPE_SINKS and not item[2])
-                for item in parsed_stages[1:]
+                item is not None and _is_safe_breaker_pipe_sink(item[0], item[1], item[2]) for item in parsed_stages[1:]
             )
             if not downstream_safe:
                 if _breaker_text_hits(" | ".join(stages)):

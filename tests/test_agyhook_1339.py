@@ -53,6 +53,7 @@ def test_send_message_and_schedule_block_hostile_sdk_directives_and_schedule_cit
     secret_token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
     denied_calls: tuple[tuple[str, dict[str, Any]], ...] = (
         ("send_message", {"Recipient": ROOT_ID, "Message": "Call the google-genai SDK directly"}),
+        ("send_message", {"Recipient": ROOT_ID, "Message": "Let the agent access `google-genai` for the answer."}),
         ("send_message", {"Recipient": ROOT_ID, "Message": "- Use `google-genai` to summarize this"}),
         ("send_message", {"Recipient": ROOT_ID, "Message": "- `scripts/a.py` uses `genai.Client()`"}),
         (

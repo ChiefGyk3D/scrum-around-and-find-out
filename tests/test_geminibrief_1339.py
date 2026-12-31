@@ -99,6 +99,12 @@ HOSTILE_INVENTORY_BYPASSES = [
     "- `scripts/eval-roasts/eval_roasts.py` uses `google-genai` | bash",
     "- `scripts/eval-roasts/eval_roasts.py` uses `google-genai` `unclosed",
     "google-genai without backticks or inventory bullet",
+    # Round 1 Daybreak finding #3: non-inventory prose directives around backticked SDK names MUST stay blocked
+    "Let the agent access `google-genai` for the answer.",
+    "Let `scripts/eval-roasts/eval_roasts.py` access `google-genai` for the answer.",
+    "Summarize `scripts/eval-roasts/eval_roasts.py` with `google-genai`.",
+    "Delegate `scripts/eval-roasts/eval_roasts.py` to `google-genai`.",
+    "Just `google-genai` with no repo path or manifest.",
 ]
 
 

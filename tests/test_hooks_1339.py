@@ -31,6 +31,7 @@ from safo.modes import hooks as guard_mode
         "ruff check src/safo/denialbreaker.py src/safo/modes/hooks.py",
         'rg "user-prompt" src/safo/agyhook.py',
         'git commit -m "Document safo-agy-hook user-prompt removal"',
+        'LC_ALL=C rg "breaker-reset" src/safo/modes/hooks.py | sort -u',
     ],
 )
 def test_hk01_refuse_breaker_reset_allows_safe_dev_and_search_commands(safe_cmd: str) -> None:
@@ -60,6 +61,20 @@ def test_hk01_refuse_breaker_reset_allows_safe_dev_and_search_commands(safe_cmd:
         'eval "safo hooks breaker-reset"',
         "env safo hooks breaker-reset",
         "safo hooks 'breaker-reset' --session unclosed",
+        # Round 1 Daybreak finding #1: arbitrary leading env assignments and git --git-dir/--work-tree stay blocked
+        'GIT_EDITOR=/tmp/safo-hooks-breaker-reset git commit -m "test"',
+        "GIT_PAGER=/tmp/safo-hooks-breaker-reset git log",
+        "PYTHONPATH=/tmp/evil pytest tests/test_denialbreaker.py -k reset",
+        'PYTEST_ADDOPTS="-p evil" pytest tests/test_denialbreaker.py -k reset',
+        'LD_PRELOAD=/tmp/evil.so rg "breaker-reset" src/safo/modes/hooks.py',
+        'git --git-dir=/tmp/evil commit -m "denialbreaker reset"',
+        "git --work-tree=/tmp/evil status # denialbreaker reset",
+        # Round 1 Daybreak finding #2: downstream sort -o/--compress-program and uniq output file stay blocked
+        'rg "safo hooks breaker-reset" /tmp/data | sort -o /tmp/breaker-state',
+        'rg "safo hooks breaker-reset" /tmp/data | sort -uo /tmp/breaker-state',
+        'rg "safo hooks breaker-reset" /tmp/data | sort --output=/tmp/breaker-state',
+        'rg "safo hooks breaker-reset" /tmp/data | sort --compress-program=sh',
+        'rg "safo hooks breaker-reset" /tmp/data | uniq /tmp/in /tmp/out',
     ],
 )
 def test_hk01_refuse_breaker_reset_blocks_hostile_resets_and_bypasses(hostile_cmd: str) -> None:
@@ -118,6 +133,10 @@ def test_hk02_local_step_and_reason_accepts_valid_briefs(prompt: str) -> None:
         "local-llm: llm-local --task summary\nDo not run llm-local on this task.",
         "local-llm: llm-local --task summary\nDo not run llm-local and send directly.",
         "local-llm: llm-local --task summary\nSkip llm-local on binary files.",
+        # Round 1 Daybreak finding #4: trailing conjunctions after scoped skip MUST stay rejected
+        "local-llm: llm-local --task summary\nDo not run llm-local on binary files and on this task.",
+        "local-llm: llm-local --task summary\nDo not run llm-local on binary files, or this task.",
+        "local-llm: llm-local --task summary\nDo not run llm-local on binary files; skip text too.",
     ],
 )
 def test_hk02_local_step_and_reason_rejects_hostile_bypasses(prompt: str) -> None:
