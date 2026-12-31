@@ -1,13 +1,14 @@
 # safo hooks
 
-`safo hooks` turns the routing rules in `agents.yaml` into lifecycle hooks (native in Claude Code and adapted for
-Antigravity CLI through [safo-agy-hook](antigravity-hooks.md)), so they are enforced and not remembered. See
-[Configuration](configuration.md) for the `repos` `data_class` schema, current `LOCAL_ONLY` enforcement vs planned
-3-axis DLP (`#1291`), and config precedence, and [Roadmap](roadmap.md) for planned installed-hook E2E verification
-and unified Policy-as-Code work. The guard is a speed bump and an audit trail, not a security boundary: whoever writes
-a brief can type the approval token, and that includes a model that a prompt injection has talked into it.
+`safo hooks` checks the routing rules in `agents.yaml` at session start and before dispatch.
+For Antigravity CLI, see [safo-agy-hook](antigravity-hooks.md). References to Claude Code and
+`settings.json` here describe the legacy hook protocol. See [Configuration](configuration.md)
+for repository `data_class`, the three DLP axes and config precedence.
 
-| Command | Claude Code event | What it does |
+The guard leaves an audit trail. Anyone who writes a brief can type the approval token,
+including a model acting on a prompt injection. The guard alone cannot establish who approved a dispatch.
+
+| Command | Hook event | What it does |
 |---|---|---|
 | `safo hooks install [--settings PATH] [--mode warn\|block] [--command safo]` | none | Merges the hooks into a `settings.json` (default `~/.claude/settings.json`). Keeps every other hook and setting, is a no-op when run again, keeps a private backup before it replaces the file, and refuses to overwrite a file that changed while it worked (bytes, or the file itself: device, inode, size and modification time are checked again just before the replace, so a rename-over with identical bytes is caught too, with `settings changed while installing`). `--dry-run` writes nothing. |
 | `safo hooks probe` | SessionStart | Asks each Ollama endpoint in `agents.yaml` which models are loaded (two bounded GETs, never a generate), saves the answer and tells the session whether the local LLM is reachable. |
@@ -31,6 +32,32 @@ Session limit of the runner probe (#462): the probe runs the status command in i
 
 A line `safo hooks guard ...` from an earlier install is the legacy form. It keeps working (see below) and `install`
 migrates it.
+
+## Reading a denial
+
+Start with the `[category=...]` tag. [safo-rmguard](rmguard.md) and the Antigravity adapter use
+fixed diagnostic labels so you can report a failure without copying a command, a path or a helper value.
+
+| Category | What to check |
+| --- | --- |
+| `git-credential-helper` | Check the helper configuration and executable search path with `safo doctor`. |
+| `git-context`, `git-cwd-indirect` | Check the repository, working directory and linked worktree registration. |
+| `shared-zone`, `agent-root` | Check the exact target. The owner handles removal of agent directory roots. |
+| `guard-missing`, `guard-not-executable` | Check the installed launcher and its permissions. |
+| `guard-timeout`, `guard-json` | The guard timed out or returned invalid JSON. Check the installed hook chain. |
+| `guard-deny` | The guard denied the call. The adapter withholds the guard's raw reason. |
+
+Run `safo doctor` inside the affected checkout. Even if the command exits zero, check whether
+the Git credential helper and hook binary preflight checks each report `PASS` or `WARN`.
+
+The Git check reads system, user, environment and repository settings, including linked worktree
+configuration. It warns about repository includes and repository-level credential helpers.
+The hook check reads configured launchers, follows executable links and checks ownership and
+execute permissions. A warning identifies the client, command number and binary position when available.
+Each check has its own two-second limit. Neither executes the commands it inspects.
+
+A `WARN` from either check is advisory. A pass alone cannot prove a hook is installed or runs.
+Use [safo doctor --hooks-e2e](hooks-e2e.md) to exercise the installed binaries with offline fixtures.
 
 ## The guard's own entry point
 
@@ -727,8 +754,8 @@ A hook sits inside someone's session, so every error lets the work through, visi
   never fails open); an undelivered non-denial exits 0 for a known non-agent tool and 1 otherwise, both non-blocking. This is the one case where the guard
   exits 2. That the host treats exit 2 as a block and exit 1 as non-blocking is the host's documented hook contract,
   not verified by a test here. A failure in the diagnostic path is caught and becomes the same exit code.
-- The invariant, true by construction because the guard is a short-lived PROCESS: a thread cannot be cancelled, so
-  nothing relies on cancelling one. Bounded work runs in daemon threads that the main thread waits for with a deadline.
+- The invariant, true by construction because the guard is a short-lived PROCESS: a thread cannot be canceled, so
+  nothing relies on canceling one. Bounded work runs in daemon threads that the main thread waits for with a deadline.
   When one overruns, the main thread goes on without it, delivers the decision, and the process then ENDS through
   `os._exit` (the guard's only exit point, taken even when everything finished normally): every thread stops at
   once, runs no clean-up, and a blocked call can never resume. In detail:
@@ -884,8 +911,8 @@ the generic degraded line. A safo from before #615 does not know the new codes o
 log as degraded, the same as for `gemini-deny`. No prompt, description, address, endpoint name or loaded-model name is stored. Probe files
 untouched for a week are removed when a session starts. The mode lives in `~/.config/safo/mode`.
 
-SAFO creates its own state and config directories mode 0700. Before it uses one, the directory must be owned by the
-effective user and not group- or world-writable; otherwise the feature degrades visibly instead of trusting it: the
+SAFO creates its own state and config directories mode `0700`. Existing directories must belong to the
+effective user. Group write requires a verified [user-private group](worktree.md). If trust checks fail, the
 guard allows with the degraded notice and writes no log, lock or state there, the probe reports a state-write
 failure, and an untrusted config directory means the mode file is ignored (`warn`, health degraded). The reason is
 that a lock is a pathname's inode: anyone who can write the directory can unlink a held lock and make a second one, or
@@ -893,9 +920,9 @@ replace the mode, state and log files.
 
 ## Installing safely
 
-Run `safo hooks install --dry-run --settings /tmp/try.json` first. Start in `warn`, read `safo hooks status`, then
-switch to `block`. Before recommending `block`, run the disposable real-session smoke test listed in the plan (Task
-T9h, step 5): fixture tests cannot show that a real Claude Code session displays the warning or honours a denial.
+For [Antigravity CLI](antigravity-hooks.md), check the generated registration and run
+[the installed-hook self-test](hooks-e2e.md). Start in `warn` and read `safo hooks status`.
+Before switching to `block`, verify in a disposable session that the client displays warnings and honors denials.
 
 ## Where the local files may live
 

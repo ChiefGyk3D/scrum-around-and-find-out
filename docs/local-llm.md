@@ -3,11 +3,11 @@
 A local model costs nothing per call, so it is the cheapest agent in the mix. `safo local run`, the reachability probe and
 the dispatch guard are built; this page is the reasoning behind them and the failure modes that shaped them. The
 measurements were taken on one home Ollama server with two GPUs on 2026-10-07 and are the maintainer's, not general
-results. The commands are in [Usage](usage.md), the rules in [Routing](routing.md), the `data_class` and endpoint
+results. The commands are in [Usage](usage.md), the rules in [Dispatch](dispatch.md), the `data_class` and endpoint
 configuration layers in [Configuration](configuration.md), and the planned multi-node (`#1206`) and Qwen4 35B (`#1290`)
 work in [Roadmap](roadmap.md).
 
-The Claude Code plugin for Ollama is covered on [Claude Code plugins](plugins.md).
+[Claude Code plugins](plugins.md) covers the legacy integration.
 
 ## Why have one
 
@@ -15,12 +15,12 @@ On 2026-10-07 the maintainer noticed the local server had sat idle all day while
 local-first policy (updated 2026-12-18) separates confidentiality from cost savings: private and sensitive material
 stays on the local model (`LOCAL_ONLY`, see [Configuration](configuration.md)) -- repository-bound session hooks fail
 closed to `LOCAL_ONLY` for `private`, `sensitive`, or unlisted repositories, while headless CLI wrappers
-(`safo-codex-run`, `safo-agy-run`, `safo-claude-run`) follow an explicit `--data-class` flag (guarded by secret-shape
+(`safo-codex-run`, `safo-agy-run`) follow an explicit `--data-class` flag (guarded by secret-shape
 and private-term scans plus one-way prompt downgrade to `private`/`sensitive`). Bulk or repetitive text-in/text-out work
 (CI and log digests, issue triage, bulk summaries, repetitive drafts) goes to the local model first with an independent
-reviewer checking the result. Code, security review, state-changing work, and non-sensitive work where frontier quality
-matters more (complex specs, architecture/security prose, tight user-facing copy) or tiny mechanical edits may route
-directly to Antigravity or Codex with a concrete `local-llm: n/a - <reason>` line.
+reviewer checking the result. For eligible work, code, complex specs, tight user-facing copy and tiny
+mechanical edits can go directly to Antigravity or Codex with a concrete `local-llm: n/a - <reason>` line.
+Security review requires Codex on Daybreak.
 
 ## What it is good at
 
@@ -65,9 +65,10 @@ guessing:
 
 - `safo usage` probes each Ollama endpoint **read-only** with `GET /api/tags` and `GET /api/ps` with a 3-second timeout. It
   never calls the generate endpoint, so a probe can never load a model.
-- `safo route` uses the local agent only when the probe finds it reachable, and falls back to a named Claude model
-  otherwise.
-- If the endpoint disappears mid-request, `safo local run` names the fallback and exits 1.
+- `safo route` defaults local shapes to private. Only an explicit public or internal classification
+  permits consideration of a cloud fallback.
+- If the endpoint disappears mid-request, `safo local run` names the configured fallback and exits 1.
+  It never forwards your input. Check the classification before acting on that suggestion.
 - If the endpoint answers with a different model than routing chose (or names none), `safo local run` drops the answer,
   writes no outcome and exits 3. The reported name is untrusted data and is escaped and length-capped when shown.
 - Endpoints come from configuration, never from the repository. The shipped example uses a placeholder host; real endpoints
@@ -267,6 +268,6 @@ the other:
 - A copyrighted source is indexed locally and never committed. Index the project's own documents as a separate, labeled
   source so every answer says which one it came from.
 
-A local answer is always a draft. It is logged with zero review rounds and an independent reviewer (Antigravity,
-Codex, or Claude depending on the routing shape) checks it before anything lands.
+A local answer is always a draft. Have an independent reviewer check it before anything lands.
+Keep private and sensitive drafts local during review.
 See also [Lessons](lessons.md), [Configuration](configuration.md), and [Roadmap](roadmap.md).

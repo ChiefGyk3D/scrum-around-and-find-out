@@ -10,7 +10,7 @@ how to install them. DoIA's own documentation is a set of pages under its `docs/
 short README as the landing page; edits go to `docs/`, because the next wiki publish overwrites the wiki.
 
 [Roles](roles.md) says who does what at the level of agents and models, and [Routing](routing.md) says which task shape goes
-to which agent. DoIA says what a Claude Code, Copilot, Codex, ChatGPT or local-model agent is told to do once the lead has chosen it.
+to which agent. DoIA says what a Codex, Copilot, ChatGPT or local-model agent is told to do once the lead has chosen it.
 
 ## How SAFO and DoIA relate
 
@@ -27,9 +27,9 @@ to which agent. DoIA says what a Claude Code, Copilot, Codex, ChatGPT or local-m
 
 ## The four roles
 
-Roles describe how work gets done, not what the work is about. Each has a tier, which the Claude Code adapter turns into an
-explicit pinned model, and a set of tool capabilities, which the generator maps to each host's own tool names. DoIA
-generates the roles for Claude Code, Copilot and Codex; ChatGPT and local models get a one-file prompt export.
+Each role has a tier and a set of tool capabilities. DoIA maps the tools to each host's own names.
+It generates agents for Codex, Copilot and the legacy Claude Code adapter. ChatGPT and local models get
+a one-file prompt export.
 
 | Role | Tier | Tools | What it does |
 |---|---|---|---|
@@ -38,12 +38,10 @@ generates the roles for Claude Code, Copilot and Codex; ChatGPT and local models
 | `adversarial-reviewer` | standard | read, search, shell, skills | Assumes the change is wrong; every finding carries a reproduction, or is marked SPECULATIVE; complements the reviewer and does not replace it |
 | `transcriber` | cheap | read, search, edit, shell | Copies a plan's code byte for byte, runs the plan's commands and reports every deviation; not for design work or security-sensitive code the plan has not been reviewed on |
 
-- **Tiers.** `standard` is the current Sonnet and `cheap` is the current Haiku, pinned to exact model ids in DoIA's
-  `scripts/lib.py` and not to floating aliases, because an alias moves when a new model ships. Bumping a pin is a CHANGELOG
-  entry in DoIA. In DoIA v0.4.0 the pins are `claude-sonnet-5-5` and `claude-haiku-5-5`. The most capable tier is deliberately
-  assigned to no role and needs the maintainer's recorded OK with a reason. Copilot custom agents do not take a model from
-  the file, so the human picks it and records it in the brief. The Codex agent files pin no model either: the agent inherits
-  the parent's, and the report's `MODEL:` line names what the session reports.
+- **Tiers.** Codex agents inherit the parent's model and record the session's choice on the `MODEL:` line.
+  For Copilot, the human picks the model and records it in the brief. The legacy Claude Code adapter pins
+  `standard` to `claude-sonnet-5-5` and `cheap` to `claude-haiku-5-5` in DoIA v0.4.0.
+  The most capable tier has no assigned role and needs the maintainer's recorded OK with a reason.
 - **Tools.** Only the implementer and the transcriber can edit. The reviewers have no edit tool, but they do have a shell,
   which a tool list cannot make read-only, so their rule is to change nothing that outlives the review and to prove a clean
   tree at the end. The transcriber loads no packs. Codex has no per-tool allow list and a custom agent inherits the parent's
@@ -56,7 +54,7 @@ generates the roles for Claude Code, Copilot and Codex; ChatGPT and local models
 The one that dispatches the four is not an agent file, because an agent that can dispatch agents is exactly what DoIA's
 validator forbids. It is
 [`templates/lead.md`](https://github.com/ChiefGyk3D/department-of-internal-arguments/blob/v0.4.0/templates/lead.md), copied
-into the controller session's instructions (a project `CLAUDE.md`, a system prompt, or the top of a long-running session). It
+into the controller session's instructions (a project `AGENTS.md`, a system prompt, or the top of a long-running session). It
 covers how to brief, how to read a report, when the adversarial pass is wanted, the review loop, logging, and what the lead
 never does. It also carries orchestrator rules: the lead does not wait (a wait goes to a background task or a monitor
 agent, one watch per thing), a brief names its tracking item on an `issue:` line, a worktree dispatch starts with a `cd`
@@ -65,12 +63,12 @@ needs an observation through the path the user will use. In SAFO's [Roles](roles
 maintainer talks to.
 
 Nothing loads that template by itself, so DoIA's installer can write it as a marked block, with a release and a sha256, into
-the instruction file the controller session reads (`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex,
+the instruction file the controller session reads (`AGENTS.md` for Codex,
 `.github/copilot-instructions.md` for Copilot):
 
 ```
-python3 scripts/install.py --target /path/to/project --adapter none --lead CLAUDE.md
-python3 scripts/install.py --target /path/to/project --adapter none --lead CLAUDE.md --apply
+python3 scripts/install.py --target /path/to/project --adapter none --lead AGENTS.md
+python3 scripts/install.py --target /path/to/project --adapter none --lead AGENTS.md --apply
 ```
 
 The first command previews. `--adapter none` installs only the lead block; with another adapter `--lead` rides on the role
@@ -112,8 +110,8 @@ reading its instruction file; Codex, Copilot, ChatGPT and local-model loading ar
 
 ## The six packs
 
-A pack is domain knowledge the lead names in a brief when the task needs it; it is not carried by a role. On Claude Code a
-pack is a skill named `pack-<name>`, and on other hosts the pack text goes into the brief. The report's `PACKS LOADED` line
+The lead names the packs a task needs in the brief. Codex loads packs as skills named `pack-<name>`.
+For hosts without a pack loader, include the text in the brief. The report's `PACKS LOADED` line
 says which ones were loaded. DoIA's v0.4.0 README says there are six, and its Packs page lists and publishes all of them.
 
 - `python-untrusted-input`: Python that loads YAML or JSON from an untrusted source, calls HTTP or GraphQL APIs, or opens
@@ -132,8 +130,8 @@ says which ones were loaded. DoIA's v0.4.0 README says there are six, and its Pa
 ## Which routing shapes use each role
 
 These come from `shapes` in [`agents.yaml`](https://github.com/ChiefGyk3D/scrum-around-and-find-out/blob/main/agents.yaml),
-rendered on [Routing](routing.md#task-shapes). The mapping from agent to DoIA role is SAFO's own: DoIA's roles run on Claude,
-so a shape that names Claude Sonnet or Claude Haiku is where a role applies.
+rendered on [Routing](routing.md#task-shapes). The table preserves the historical Claude Code role assignments.
+Use [Dispatch](dispatch.md) to pick a worker for new tasks.
 
 | DoIA role | Shapes where it is the agent or the reviewer |
 |---|---|
@@ -151,14 +149,14 @@ Pin DoIA by tag, read what the installer would write, then apply it. This is DoI
 ```
 git clone --branch v0.4.0 https://github.com/ChiefGyk3D/department-of-internal-arguments
 cd department-of-internal-arguments
-python3 scripts/install.py --target /path/to/project --adapter claude
-python3 scripts/install.py --target /path/to/project --adapter both --apply
+python3 scripts/install.py --target /path/to/project --adapter codex
+python3 scripts/install.py --target /path/to/project --adapter codex --apply
 ```
 
 The first install command previews and writes nothing without `--apply`. `--adapter` is `claude`, `copilot`, `both` (Claude Code and Copilot) or `codex`, and
 `--pack NAME` (repeatable) limits which packs are installed. The installer is additive: it never overwrites a file that
 does not carry a generator marker, it refuses the whole install if any destination exists, it refuses symlinked destinations, and it refuses a
-target anywhere inside the DoIA repository, or one that is the filesystem root. Claude Code gets agents in `.claude/agents/` and packs as skills in
+target anywhere inside the DoIA repository, or one that is the filesystem root. The legacy Claude Code adapter installs agents in `.claude/agents/` and packs as skills in
 `.claude/skills/`; Copilot gets the agents only in `.github/agents/`, with no pack loader, so paste a pack into the brief.
 `--adapter codex` writes Codex custom agents as TOML in `.codex/agents/` and the packs as skills in `.agents/skills/`, with
 the same marker, `--update`, `--overlay` and `--list-managed` behavior. DoIA built the Codex adapter from OpenAI's Codex
@@ -168,16 +166,14 @@ For ChatGPT or a local model, DoIA's `scripts/export_prompt.py` writes one self-
 
 ### A user-level tree
 
-A user-level Claude Code tree, such as the one a dotfiles repository keeps, has no `.claude` level. `--layout user` writes
-`<target>/agents/<role>.md` and `<target>/skills/pack-<name>/SKILL.md` instead, with the same additive, preview-first
-behavior. It is for Claude Code and Codex: `--adapter copilot` or `both` with the user layout is refused. For Codex the
-target is your home directory (or a tree laid out like it), because Codex keeps user agents and user skills under two
+For Codex, use `--adapter codex --layout user`. The installer refuses `copilot` and `both` with this layout.
+The target is your home directory (or a tree laid out like it), because Codex keeps user agents and user skills under two
 roots with no common parent below home. DoIA's Install page says never to symlink the installed files into a dotfiles
 repository, because git stores the link and not the persona text.
 
 ```
-python3 scripts/install.py --target /path/to/user-tree --layout user --update
-python3 scripts/install.py --target /path/to/user-tree --layout user --update --apply
+python3 scripts/install.py --target /path/to/user-tree --adapter codex --layout user --update
+python3 scripts/install.py --target /path/to/user-tree --adapter codex --layout user --update --apply
 ```
 
 ### Keeping them current
@@ -185,13 +181,13 @@ python3 scripts/install.py --target /path/to/user-tree --layout user --update --
 When DoIA publishes a new release, check out its new tag in your clone and run the same command with `--update`:
 
 ```
-git -C department-of-internal-arguments fetch --tags
-git -C department-of-internal-arguments checkout v0.4.0
-python3 scripts/install.py --target /path/to/project --adapter both --update
-python3 scripts/install.py --target /path/to/project --adapter both --update --apply
+git fetch --tags
+git checkout v0.4.0
+python3 scripts/install.py --target /path/to/project --adapter codex --update
+python3 scripts/install.py --target /path/to/project --adapter codex --update --apply
 ```
 
-Run both from the clone. Replace DoIA release `v0.4.0` with the newer tag when there is one, after reading its CHANGELOG.
+Run these commands from the clone. Replace DoIA release `v0.4.0` with the newer tag when there is one, after reading its CHANGELOG.
 
 `--list-managed` is the read-only drift check. It lists every file under the target that carries the generator marker, with
 its release, its source and a status: `current`, `stale` (an older release), `differs` (this release, content changed),
@@ -220,10 +216,10 @@ creates overlay-sourced files `0600`. Prose in the additions can still ask for s
 read an overlay before installing it. With `--list-managed`, give `--overlay` as well, or overlay files report `unchecked`.
 
 ```
-python3 scripts/install.py --target /path/to/user-tree --layout user --overlay /path/to/overlay --update --apply
+python3 scripts/install.py --target /path/to/user-tree --adapter codex --layout user --overlay /path/to/overlay --update --apply
 ```
 
-Before relying on a persona in a host other than Claude Code, run DoIA's `evals/behavioral-evals.md` by hand in that
+Before relying on a persona in a host, run DoIA's `evals/behavioral-evals.md` by hand in that
 client. DoIA says it has no Copilot, ChatGPT or local-model runs, and that the Copilot tool names its generator writes are
 unverified. Its Codex row (26) is a hand run in Codex that has not been executed.
 

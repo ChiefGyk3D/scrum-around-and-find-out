@@ -19,11 +19,17 @@ Doctor reports only status and does not verify the configured binary.
 safo doctor
 ```
 
-One line per item: `present`, `missing`, `too old` or `unreadable` (the tool ran but printed no version, or failed). The
-exit code is 0 only when every **required** item is present at its minimum, and 1 otherwise. Optional tools, plugins and
-skill packs are reported and never change the code.
+Each tool gets a status of `present`, `missing`, `too old` or `unreadable`.
+Missing optional tools, plugins and skill packs are informational. A required tool below
+its minimum, a routing health or self-test failure, invalid [heavy-work configuration](heavy-offload.md)
+or a failed strict classification check makes doctor exit 1.
 
-It is read-only. The only thing it runs is `<tool> --version`, with stdin closed, a five-second timeout and a clean
+Run `safo doctor` in the affected repository or linked worktree to include its Git settings.
+Read the [Git and hook preflight warnings](hooks.md#reading-a-denial) even on exit 0.
+For a separate offline test of the installed hook binaries, use
+[`safo doctor --hooks-e2e`](hooks-e2e.md).
+
+The version check runs `<tool> --version`, with stdin closed, a five-second timeout and a clean
 environment (system default `PATH`, `HOME` when set, and `LC_ALL=C`), so no token or account setting reaches the child. It prints the digits of the version and
 nothing else the tool said. Doctor skips relative and empty `PATH` entries and tools inside the working directory.
 It probes the resolved regular executable only when the file and all directories on both paths are owned
@@ -64,8 +70,8 @@ To rehearse a machine without the binary, run pytest with `SAFO_TEST_NO_SSH_KEYG
 | `jq` | optional | none | 1.7 | inferred. Only `scripts/apply-baseline.sh` calls it, with `jq -e .`; any release that has `-e` works |
 | `doppler` | optional | none | 3.77.1 | inferred. The Action fetches its key through `dopplerhq/secrets-fetch-action`, not the CLI; the CLI is for the person managing the store |
 | `ollama` | optional | none | not installed | inferred. SAFO talks to the server over HTTP (`GET /api/tags`, `GET /api/ps`, generate), so the CLI is needed only on the server host. Reachability is `safo hooks probe` and `safo usage` |
-| `codex` | optional | 0.164.0 | 0.164.0 | inferred. SAFO reads Codex's own session files and never runs it. 0.164.0 is the maintainer's recorded floor for the `--cyber-access-program` flag used for security reviews (see [Claude Code plugins](plugins.md)); older builds ignore that flag. Not found in a vendor release note |
-| `claude` | optional | none | 2.1.312 | inferred. `safo hooks` installs a `SessionStart` and a `PreToolUse` hook into Claude Code's `settings.json`; no first version that has both was looked up |
+| `codex` | optional | 0.164.0 | 0.164.0 | verified in SAFO's tool list. [safo-codex-run](codex-run.md) launches Codex for assigned work. |
+| `claude` | optional | none | 2.1.312 | Legacy compatibility check for the [retired runner](claude-run.md). |
 | `agy` | optional | none | presence only | Antigravity CLI |
 | `safo` | optional | none | 0.2.0 | Installed SAFO CLI version (`safo --version`); compares against this package's `__version__` to surface older installs |
 | `safo-agy-hook` | optional | none | presence only | Antigravity hook adapter |
@@ -79,15 +85,14 @@ To rehearse a machine without the binary, run pytest with `SAFO_TEST_NO_SSH_KEYG
 | `shellcheck` | optional | none | 0.10.0 | Shell script static analyzer used by local verification gates |
 | `ssh-keygen` | optional | none | presence only | OpenSSH signing tool for hardware-key approvals and signed release tags (no `--version` flag; presence only) |
 
-Two more version facts that are not checked by `doctor`: `gh agent-task` (used by the Copilot meter) needs gh 2.80.0
-(verified: cli/cli release v2.80.0 introduces the `agent-task` command set; SAFO's own message in `safo agents-status` says
-the same), and the Codex plugin needs Node 18.18 or later (see [Claude Code plugins](plugins.md)).
+The Copilot meter uses `gh agent-task`, which requires gh 2.80.0. The CLI release
+and `safo agents-status` both record this minimum. Doctor checks the base gh minimum only.
 
 ## Skills and plugins
 
-All optional. SAFO works without them and nothing in the Action uses them; they are what the lead session uses to follow
-the playbook. Sources are public GitHub repositories. "Pin" is the commit the maintainer's install recorded on
-2026-10-29; "version" is the plugin's own number.
+The Action needs none of these extras. The table records historical versions and pins from
+2026-10-29, including the [legacy Claude Code plugins](plugins.md). See [Dispatch](dispatch.md)
+for current worker selection.
 
 | Item | Source | Version / pin | License | Notes |
 |---|---|---|---|---|
@@ -111,8 +116,7 @@ Names only. Nothing here is a value, and `safo doctor` never reads a secret.
 | A GitHub App (client id and private key) | the Action mints a one-hour installation token | inputs `client-id` and `private-key`, or Doppler, below |
 | Doppler | holds the App key so no workflow carries it | project and config named by the caller (`doppler-project`, `doppler-config`), a Service Account Identity (`doppler-identity-id`, OIDC); the secret itself must be named `PROJECTS_APP_PRIVATE_KEY`. This repository's live audit uses project `projects`, config `prd` |
 | Doppler service token (optional) | CI fallback when OIDC is not set up | repository secret `DOPPLER_TOKEN` |
-| ChatGPT plan or OpenAI API key | the Codex plugin | `codex login`, see [Claude Code plugins](plugins.md) |
-| A Claude plan | the lead session | Claude Code's own sign-in |
+| Codex access | Codex workers | The account configured for [safo-codex-run](codex-run.md) |
 | An Ollama server you run | the local model | `OLLAMA_HOST`, or the endpoints in your `agents.yaml`; no account |
 
 A config used by the Action should hold only what that job needs, because every secret in it is exported to the job. The

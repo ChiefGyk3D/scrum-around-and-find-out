@@ -16,10 +16,18 @@ agent name. Start both with a letter or digit. Branch names may contain slash-se
 components and internal periods. Parent traversal, flag-like names, symlinks in
 the directory chain and existing destinations are refused.
 
-An ancestor with mode `0775` is allowed when you own it and its group is your
+## Why a 0775 parent can hold a 0700 worktree
+
+The [hook](hooks.md) and worktree directory checks share the user-private group (UPG)
+rule. An ancestor with mode `0775` is allowed when you own it and its group is your
 same-name primary and effective group. No other account can have that primary
 group or appear on its member list. SAFO refuses group write access if it
-cannot verify membership.
+cannot verify membership. The new agent directory still has to be `0700`.
+
+SAFO also checks the source checkout, its `.git/HEAD` file and any existing
+`.git/worktrees` directory. If a guard later reports `git-context`, run
+[`safo doctor` in the affected checkout](hooks.md#reading-a-denial) to check
+Git configuration and worktree registration.
 
 - **Confidentiality.** SAFO reserves the directory with mode `0700` before
   `git worktree add`, including under umasks `0000` and `0002`. The Git child uses umask `0077`

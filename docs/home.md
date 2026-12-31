@@ -1,16 +1,25 @@
 # Scrum Around and Find Out
 
-A GitHub Project defined as code, an Action that applies it and keeps it current, and a playbook for running a
-small team of AI agents (Antigravity CLI, Codex, local LLMs, Copilot PR review, and Claude Code) under one human
-maintainer, with the lessons that shaped it.
+SAFO keeps a GitHub Project in sync with issues and pull requests across repositories.
+Each task starts with an issue and a board card. Every pull request links its issue.
 
-## Read in this order
+On `main`, [dispatch](dispatch.md) routes ordinary work by complexity to Antigravity Gemini, with OpenAI Codex,
+leased Kimi overflow and Antigravity 3P Sonnet available as capacity allows. Daybreak handles security review
+without overflow. Private, sensitive and unclassified work stays local with Ollama or local tools.
+Claude Code remains for legacy protocol compatibility only.
+
+[SHIT (Strategic Herding of IT Tasks)](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks) is the
+fully configurable, zero-dependency enterprise edition. Its P0 Beta gate is 100% complete on `main`.
+[GYST](https://github.com/ChiefGyk3D/git-your-ship-together) provides reusable CI workflows.
+
+## Playbook and command reference
 
 - [Journey](journey.md): a worked path from an issue to a merge.
 - [Design principles](design-principles.md): confidentiality, integrity and availability guide every change.
 - [Why](why.md): the problem, and the idea that the board is the one place work is visible.
-- [Configuration](configuration.md): config file precedence, repository `data_class` and `stage` markers, current `LOCAL_ONLY` enforcement vs planned 3-axis DLP (`#1291`), and `safo doctor` / `agy-sync` / `repo-sync` checks.
-- [Roadmap](roadmap.md): shipped milestones, in-progress work, planned Wave 1-3 ecosystem tracks, and portable-edition (SHIT) parity.
+- [Configuration](configuration.md) covers repository classification, merge policy and `safo doctor` checks for hook binaries and Git credential helpers.
+- [Dispatch](dispatch.md) explains task tiers, worker selection and approval checks.
+- [Roadmap](roadmap.md) tracks optional interactive Pi support and a governed headless/RPC worker for Phase P2 (v1.1+, [#1370](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1370)).
 - [Roles](roles.md) and [Routing](routing.md): who does what, and which agent a task goes to (routing is generated from `agents.yaml`).
 - [Personas](personas.md): the four roles (implementer, reviewer, adversarial reviewer, transcriber) and six packs defined in the Department of Internal Arguments, how SAFO relates to them, and how to install and update them.
 - [Agent profiles](profiles.md): how to brief each agent, with every claim tied to a pointer at a measurement (the loader, the evidence check and the rendering into `examples/harness/` are built).
@@ -20,7 +29,7 @@ maintainer, with the lessons that shaped it.
 - [Audit chain](audit-chain.md) shows how to record events, verify a checkpoint and export verified records.
 - [Port ledger](port-ledger.md): one row per SAFO item with its port decision for the portable edition: ported, port as configurable, deferred (with its blocking issue), proposed, or not ported and why.
 - [safo-pace](pace.md): `safo-pace`, the weekly pace routing mode, its thresholds and what each mode does to routing.
-- [Multi-pool pace](multipool-pace.md): provider-qualified usage readers (Claude, Codex, Antigravity), unified class markers, and 5h/weekly multi-pool balancing.
+- [Multi-pool pace](multipool-pace.md): provider-qualified usage readers (Codex, Antigravity and legacy Claude), unified class markers, and 5h/weekly multi-pool balancing.
 - [Pace guard](pace-guard.md): advisory dispatch warnings based on weekly pace.
 - [Pace routing guard](pace-route.md): how weekly pace affects dispatch routing and guard checks.
 - [Digest](digest.md): `safo-digest`, run an allow-listed command, save the full output privately and print a small capped digest.
@@ -53,16 +62,16 @@ maintainer, with the lessons that shaped it.
 - [Brokered Kimi overflow](kimi-overflow.md) covers paid requests, signed leases and task budgets.
 - [SubQ overflow](overflow-subq.md): optional, off-by-default public-only SubQ overflow client with dev-only credentials and a locked microdollar budget ledger.
 - [The Action](action.md): what it trusts from its caller: the trusted events, the bound revision the board file is read from, and what is and is not guaranteed.
-- [safo hooks](hooks.md): how Claude Code is made to hold the lead to `agents.yaml`, and what the guard cannot prove.
+- [safo hooks](hooks.md): how the legacy Claude Code protocol applies `agents.yaml`, and what the guard cannot prove.
 - [safo-agy-hook](antigravity-hooks.md): the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards.
 - [safo doctor --hooks-e2e](hooks-e2e.md): live offline synthetic self-test harness for installed SAFO hook binaries.
 - [safo-review-gate](review-gate.md) checks local Daybreak receipts before a pull request opens.
-- [Agent worktrees](worktree.md)
+- [Agent worktrees](worktree.md) explains how `safo worktree add` reserves a private directory with mode `0700`.
 - [safo-rmguard](rmguard.md): the Bash hook that blocks wildcard and parent deletes in shared dev directories.
 - [safo-pool-guard](pool-guard.md): the PreToolUse hook that denies a worker launch aimed at a pool clearly hotter than a cooler worker pool.
 - [safo-idle-check](idle-check.md): the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists.
 - [Idle policy](idle-policy.md): the `safo ready` source, idle rule, debounce and owner-controlled block rollout.
-- [Approval broker](approval-broker.md): proposed root-owned approval boundary.
+- [Approval broker](approval-broker.md) covers YubiKey-signed task leases and the proposed root-owned boundary.
 - [Approval broker skeleton](approval-broker-skeleton.md): refusal-only socket activation.
 - [Key approval](key-approval.md): approval for gated model tiers.
 - [Key approval rollout](key-approval-apply.md): applying the policy.
@@ -70,7 +79,7 @@ maintainer, with the lessons that shaped it.
 - [Key approval recovery](key-approval-recovery.md): lost keys and recovery.
 - [Changelog](CHANGELOG.md): changes by release.
 - [safo-shared-venv](shared-venv.md): one read-only, hash-locked venv per lockfile shared by every agent, built once under a lock, with its trust boundary.
-- [safo-claude-run](claude-run.md): client-neutral headless Claude Code (`claude -p`) worker runner with fixed classes, brief and pace checks, worktree checks, allowlisted env, and ledger.
+- [safo-claude-run](claude-run.md): legacy headless Claude Code (`claude -p`) worker runner with fixed classes, brief and pace checks, worktree checks, allowlisted env, and ledger.
 - [safo-codex-run repository checks](codex-run.md): what the wrapper checks in a worktree before codex starts, and the residual risk it does not close.
 - [safo-agy-run](agy-run.md): headless Antigravity workers on the Gemini and 3P Sonnet quota pools, for any lead, with fixed classes and the same checks as codex-run.
 - [Key approval UX](key-approval-ux.md): `safo-key-ux`, single-step YubiKey approval UX with firmware 5.8 CTAP 2.3 preference and `<5.8` FIDO2 fallback.
@@ -91,7 +100,7 @@ maintainer, with the lessons that shaped it.
 - [Handoff](handoff.md): how work moves from a card to a merged pull request without losing the thread.
 - [The review loop](review-loop.md): the implement, review, fix and adversarial cycle, with what the build showed.
 - [Multi-framework review](multi-framework-review.md)
-- [Claude Code plugins](plugins.md): set up the Codex and Ollama plugins, and where each one fits.
+- [Legacy Claude Code plugins](plugins.md) documents the earlier Codex and Ollama integration.
 - [Prerequisites](prerequisites.md): the tools, plugins, packs and accounts SAFO leans on, with verified minimum versions, and `safo doctor` to check them.
 - [Tools and approved-artifact registry](tools.md): `safo tools` (`check`, `advisory`, `verify`) and `safo registry verify` for 7-day release cooldowns, CLI flag contracts, and 0600 SHA-256 artifact pins.
 - [Local memory](mem.md) covers storing, finding and checking notes by trust zone with `safo-mem`.
@@ -104,7 +113,7 @@ maintainer, with the lessons that shaped it.
 - [Instruction scan](instruction-scan.md): `safo-instruction-scan`, a report-only scan of agent instruction files in an untrusted checkout, run before an agent loads them.
 - [safo-remerge](remerge.md): merge `origin/main` into a branch, keep both sides of changelog, home and README list conflicts, hand anything else to an agent.
 - [Runner-first](runner-first.md): `safo-runner-check`, which keeps heavy work on a public repo for the runner and prints the ra-remote command.
-- [Heavy-work offload](heavy-offload.md): `safo-suite`, run a heavy command for a worktree on a configured target (the runner today, a pool later), optional, with one explicit local fallback.
+- [Heavy-work offload](heavy-offload.md) explains per-machine settings for running heavy public suites remotely with `safo-suite`. Private suites stay local.
 - [Pre-clone check](precheck.md): a git-bouncer wrapper that clones only the commit it attested and refuses on anything but a clean pass, off by default.
 - [Shared GitHub API budget and card edits](ratebudget.md): `ghw`, `safo-ratebudget` and `safo-card`: one budget view for every session, one REST call per card edit.
 - [Write surface](write-surface.md): `safo write-surface` lists the client write tools SAFO can read as one path, old, new shape and the ones reported unsupported.

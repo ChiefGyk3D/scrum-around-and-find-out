@@ -4,8 +4,8 @@
 target instead of on the workstation. Today the target is the CI runner, reached with the `ra-remote` tool. The target is
 an adapter, so a cluster pool can replace or join it later without changing how the command is called.
 
-Offload is optional. Set `heavy_work.enabled: false` in the trusted default `~/.config/safo/heavy.yaml` to run
-commands on this machine by default (niced, one at a time).
+The [per-machine mode](#desktop-or-laptop-the-per-machine-mode) lets a laptop offload heavy suites
+while a desktop runs them locally at nice 10, one at a time.
 
 ## Use
 
@@ -79,10 +79,21 @@ Offload exists for a lightweight workstation. A desktop with local CPU and memor
 not be told a runner is missing. The mode is set per machine, in files that stay out of the shared, synced dotfiles, so
 the shared configuration stays identical across hosts.
 
-| Machine | `~/.config/safo/heavy.yaml` | Result |
+| Machine | `heavy_work` in `~/.config/safo/heavy.yaml` | Result |
 | --- | --- | --- |
-| Laptop (offload) | absent, or `heavy_work: {enabled: true, target: runner-ra-remote}` | remote mode, the default |
-| Desktop (local only) | `version: 1` plus `heavy_work: {enabled: false}`, or `heavy_work: {target: local}` | local mode |
+| Laptop | `heavy_work: {enabled: true, target: runner-ra-remote}` | Remote by default, even with no file |
+| Desktop | `heavy_work: {enabled: false}` or `heavy_work: {target: local}` | Local by default |
+
+Every file needs a top-level `version: 1`. Here's the complete desktop configuration.
+
+```yaml
+version: 1
+heavy_work:
+  enabled: false
+```
+
+Check `safo hooks status` for the mode and its source. With this file and no override,
+`safo-suite --probe` checks the local job slot.
 
 An optional `SAFO_HEAVY_MODE` environment variable (`local` or `remote`, nothing else) is an owner-profile setting for
 the read-only consumers below (the `SessionStart` probe, `safo hooks status`, `safo doctor` and `safo-runner-check`),
@@ -105,12 +116,6 @@ the trusted default even for remote runs or with `--local`. An invalid file caus
 
 The probe, doctor and runner-check validate the file named by `SAFO_HEAVY_CONFIG` but use the default file
 to determine machine mode unless `SAFO_HEAVY_MODE` overrides it.
-The planned `pytest-offload-guard` (#1268) should treat the file, not the environment, as the way to turn offload off.
-
-One helper answers "does this machine offload?" for everything below: `heavy.machine_offload(env)` (the mode, where it
-came from, and a one-line reason when it cannot be trusted) and `heavy.machine_offload_mode(env)` (just `remote`,
-`local` or `invalid`). The planned `pytest-offload-guard` (#1268) calls the same helper, so a desktop is never forced to
-offload a public repository's suite.
 
 In local mode:
 
@@ -235,7 +240,7 @@ When either Local AI or the private-network runner becomes unreachable after a p
 
 ## Limits
 
-- Because the runner sits on the owner's private network, both public repositories and private repositories explicitly listed on `ra-remote`'s allow list should offload heavy suites whenever the runner is reachable, keeping workstation load and hosted CI costs down.
+- Offload eligible public suites in remote mode. Keep private and sensitive work local even when the runner is reachable. Check [repository policy](configuration.md) before choosing a target.
 - It does not install anything and writes only into the checkout folder and the log folder. It never reads or edits the
   `ra-remote` deny file or allow list, the ssh config or any key. A private repository must already be on the owner's
   allow list for `ra-remote` to accept it.

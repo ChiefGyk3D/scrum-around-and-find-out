@@ -1,35 +1,40 @@
 # Scrum Around and Find Out
 
-> **The hard rule: no hidden work.** Every unit of work, human or agent, has an issue (or a Jira key) and a board card
-> before work starts, and every pull request links its issue (`Refs #n` or `Closes #n`). Work without a card is a defect
-> of the process. the guard hook (`safo-guard`), `safo audit`, `reconcile` and `sync` enforce it; see
-> [docs/no-hidden-work.md](docs/no-hidden-work.md).
+> **No hidden work.** Every task starts with an issue or Jira key and a board card. Every pull request links
+> its issue (`Refs #n` or `Closes #n`). [See what the guard and board checks enforce](docs/no-hidden-work.md).
 
-SAFO is three things, built for one maintainer running a team of AI agents across a dozen repositories:
+SAFO lets one maintainer run a GitHub Project and a team of AI agents across repositories. The board lives in
+[`board.yaml`](docs/board-yaml.md). The Action keeps cards current, and `safo audit` catches work the board missed.
+The [playbook](docs/why.md) explains what went wrong often enough to warrant a rule.
 
-1. **A GitHub Project defined as code.** `board.yaml` names the fields, options, iterations and views. An Action and a
-   command line (`safo`) apply it and keep the board current, in the modes listed under [What it does](#what-it-does).
-2. **Multi-client agent routing, hooks, and local-first governance.** `agents.yaml` and a private `agents.local.yaml`
-   override record routing shapes, repository `data_class` and `stage` policies, and local LLM endpoints (Ollama,
-   `llama.cpp`, and `llama-swap`) across Antigravity CLI, OpenAI Codex (including the Daybreak cyber tier), GitHub
-   Copilot PR review, and Claude Code. Commands read local usage meters, recommend routes, and enforce fail-closed
-   hooks; see [docs/configuration.md](docs/configuration.md) and [docs/routing.md](docs/routing.md).
-3. **A playbook, roadmap, and lessons wiki.** Why the team is run this way, who does what, what broke along the way,
-   and where the harness is heading next ([docs/roadmap.md](docs/roadmap.md)).
+Start with [Configuration](docs/configuration.md) to set repository policy, then follow
+[Dispatch](docs/dispatch.md) to see how a task gets to Antigravity CLI, OpenAI Codex, the Daybreak cyber tier
+or local Ollama. Paid [Kimi overflow](docs/kimi-overflow.md) requires a task budget and a signed lease.
+Claude Code remains for legacy protocol compatibility only.
 
-SAFO is at v0.2.0, and `main` is well ahead of it (the unreleased rows are marked below). The playbook pages start at
-[docs/why.md](docs/why.md), configuration details live in [docs/configuration.md](docs/configuration.md), and the
-active and upcoming tracks live in [docs/roadmap.md](docs/roadmap.md). The status table below says what is built,
-merged, and released.
+For teams, [SHIT (Strategic Herding of IT Tasks)](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks)
+is the fully configurable, zero-dependency enterprise edition. Its P0 Beta gate is 100% complete on `main`.
+[Git Your Ship Together (GYST)](https://github.com/ChiefGyk3D/git-your-ship-together) supplies reusable CI workflows.
+
+The latest SAFO release is v0.2.0. The table distinguishes it from unreleased work on `main`.
+The [roadmap](docs/roadmap.md) schedules optional interactive Pi support and a governed headless/RPC worker in
+Phase P2 (v1.1+, [#1370](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1370)).
 
 ## Status
 
 <!-- status:begin (generated from docs/status.yml by scripts/gen_readme_status.py; do not edit) -->
 
-Checked 2026-12-28 against `main` at e37ce4a1.
+Checked 2026-12-31 against `main` at 4b2e5134.
 
 | Piece | State |
 |---|---|
+| [Dispatch](docs/dispatch.md) scores complexity from T0 to T3, limits third-party usage and gives the lead model recommendations. Security work stays on Daybreak. | Built for #1360, merged on `main` and unreleased |
+| [Task leases](docs/approval-broker.md#task-leases) require a separately provisioned broker and support YubiKey 5.7 and 5.8. | Built for #1359, merged on `main` and unreleased |
+| [Kimi overflow](docs/kimi-overflow.md) through `safo overflow kimi` or `safo-kimi-run` debits a signed lease for each attempt. | Built for #1358, merged on `main` and unreleased |
+| [Configuration](docs/configuration.md) covers the three-axis DLP policy and `safo doctor` classification drift checks. | Built for #1291, merged on `main` and unreleased |
+| `safo doctor` checks Git credential helpers and hook binaries. [`safo doctor --hooks-e2e`](docs/hooks-e2e.md) tests installed hooks. | Built for #1190 and #1310, merged on `main` and unreleased |
+| [`safo worktree add`](docs/worktree.md) reserves a private directory with mode `0700` before checkout. | Built for #1191, merged on `main` and unreleased |
+| [Heavy test offload](docs/heavy-offload.md) supports a per-machine local or remote setting. | Built for #1356, merged on `main` and unreleased |
 | Approval broker skeleton (see [`docs/approval-broker-skeleton.md`](docs/approval-broker-skeleton.md)) | Built for #996; unreleased; not installed |
 | key doctor and recovery guide | Built for #942; unreleased |
 | Key management: list, add, revoke and remove hardware keys, with a last-key lockout guard (see [`docs/key-approval.md`](docs/key-approval.md)) | Built for #941; unreleased |
@@ -46,15 +51,15 @@ Checked 2026-12-28 against `main` at e37ce4a1.
 | `ready` (the deterministic, machine-readable ready-work list; see [`docs/idle-policy.md`](docs/idle-policy.md)) | Built for #674 (#675); merged on `main` and unreleased (after v0.2.0) |
 | `safo-digest` (run `git` or `gh` only, save the full output to a private file and print a small capped digest in a fixed untrusted-data frame; see [`docs/digest.md`](docs/digest.md)) | Built for #531; merged on `main` and unreleased (after v0.2.0) |
 | `lead-curve` (a read-only lead-session cost curve and handoff cost; see [`docs/spend-report.md`](docs/spend-report.md)) | Built for #556 (#558); merged on `main` and unreleased (after v0.2.0) |
-| `safo-activity` entry point (a one-line status segment, a table, JSON, a watch view and quiet event monitors for Codex jobs and plan windows, the local spend ledger, the local model and Copilot code review; local and read only; the network providers are opt in; a Claude Code pane ships in `mods/ai-activity/`; see [`docs/activity.md`](docs/activity.md)) | Built for #402; merged on `main` and unreleased (after v0.2.0) |
-| `usage` (Codex, Claude Code, Copilot and Ollama meters, local and read-only; the agents file comes only from `--agents`, `$SAFO_AGENTS` or `~/.config/safo/agents.yaml`, never the current directory) | Built, merged on `main` and released in v0.1.0 |
+| `safo-activity` entry point (a one-line status segment, a table, JSON, a watch view and quiet event monitors for Codex jobs and plan windows, the local spend ledger, the local model and Copilot code review; local and read only; the network providers are opt in; a legacy Claude Code pane ships in `mods/ai-activity/`; see [`docs/activity.md`](docs/activity.md)) | Built for #402; merged on `main` and unreleased (after v0.2.0) |
+| `usage` (Codex, legacy Claude Code, Copilot and Ollama meters, local and read-only; the agents file comes only from `--agents`, `$SAFO_AGENTS` or `~/.config/safo/agents.yaml`, never the current directory) | Built, merged on `main` and released in v0.1.0 |
 | `route` (recommends an agent and a reviewer from the rules and live headroom; dispatches nothing) | Built, merged on `main` and released in v0.1.0 |
-| `outcome add` and `usage --report` (a validated, private outcomes log in `~/.local/state/safo/`, summarised per agent) | Built, merged on `main` and released in v0.1.0 |
+| `outcome add` and `usage --report` (a validated, private outcomes log in `~/.local/state/safo/`, summarized per agent) | Built, merged on `main` and released in v0.1.0 |
 | `local run` (one prompt to the local model routing picks; never one that would evict a protected model) and the optional local-model clause on `status --post` | Built, merged on `main` and released in v0.1.0 |
 | `handoff check` (is the latest review report on a pull request about its current head; read-only, shows and never blocks; the merge step that passes the reviewed head to `safo-wait-ci` is not built, see [`docs/handoff.md`](docs/handoff.md)) | Built for issue #106 (first unit), merged on `main` and released in v0.2.0 |
-| `hooks` (a Claude Code SessionStart probe and a PreToolUse guard on the Agent and Bash tools that enforce `agents.yaml` and the rule that the lead never waits (see [`docs/orchestrator.md`](docs/orchestrator.md)): warn by default, block when asked, hook errors visibly degrade except that potentially gated dispatches deny when approval checks are unavailable; the approval token is a speed bump, not proof of the maintainer's approval, because a prompt-injected model can write it; see [`docs/hooks.md`](docs/hooks.md)) | Built, merged on `main`. The guard and probe were released in v0.1.0; the lead-waits rule (#77) was released in v0.2.0. The Agent-tool guard has run on real dispatches in warn mode (53 since 2026-10-09; see [Measurements](docs/measurements.md)), but the lead-waits rule has no measured hit rate yet and the disposable real-session smoke test that [`docs/hooks.md`](docs/hooks.md) asks for before `block` is not recorded as done |
+| `hooks` (a legacy Claude Code SessionStart probe and a PreToolUse guard on the Agent and Bash tools that enforce `agents.yaml` and the rule that the lead never waits (see [`docs/orchestrator.md`](docs/orchestrator.md)): warn by default, block when asked, hook errors visibly degrade except that potentially gated dispatches deny when approval checks are unavailable; the approval token is a speed bump, not proof of the maintainer's approval, because a prompt-injected model can write it; see [`docs/hooks.md`](docs/hooks.md)) | Built, merged on `main`. The guard and probe were released in v0.1.0; the lead-waits rule (#77) was released in v0.2.0. The Agent-tool guard has run on real dispatches in warn mode (53 since 2026-10-09; see [Measurements](docs/measurements.md)), but the lead-waits rule has no measured hit rate yet and the disposable real-session smoke test that [`docs/hooks.md`](docs/hooks.md) asks for before `block` is not recorded as done |
 | Owner approval for gated model tiers by a security key (touch and PIN) or the token, one method at a time, with an optional root-owned policy floor; see [`docs/key-approval.md`](docs/key-approval.md) | Built for #913; read-only key gate probe added for #953; unreleased (after v0.2.0) |
-| `dispatch-check` (the Agent-tool dispatch rules as a command for a worker not started through the Agent tool: `--client CLIENT --brief-file FILE --model M` for codex, agy or claude, exit 0 allow, exit 2 deny with the reason on stderr, any error denies; `safo-codex-run`, `safo-agy-run`, and `safo-claude-run` call it before launch) | Built for #1102 (epic #1100), merged on `main` and unreleased (after v0.2.0) |
+| `dispatch-check` (the Agent-tool dispatch rules as a command for a worker not started through the Agent tool: `--client CLIENT --brief-file FILE --model M` for codex, agy or legacy claude, exit 0 allow, exit 2 deny with the reason on stderr, any error denies; `safo-codex-run`, `safo-agy-run`, and `safo-claude-run` call it before launch) | Built for #1102 (epic #1100), merged on `main` and unreleased (after v0.2.0) |
 | `gemini` (a Gemini client that cannot spend money on its own: free-tier calls for public material only, the maintainer's own rate limits from a local append-only ledger, a 429 that stops the job and never falls through to a billed call, billed calls only through the separate broker (single-use approval signed by an enrolled hardware security key, a touch; see [`docs/gemini-broker.md`](docs/gemini-broker.md)), a hash-chained ledger that shows tampering, the free key read by name from the secret store; plus two guard rules that deny in every mode; see [`docs/gemini.md`](docs/gemini.md)) | Built for #200 (issues #195 and #196), released in v0.2.0. Tested against a fake server only: no real API call, key or spend has been made, and the maintainer's real free-tier limits are not yet in a config |
 | No hidden work (the guard needs an open `issue:` in every brief; `audit` finds pull requests with no linked issue and cards missing Kind, Epic, Effort or Area; `reconcile` and `sync` list what needs a human; see [`docs/no-hidden-work.md`](docs/no-hidden-work.md)). The pull request check that fails a pull request with no `Refs #n` is a reusable workflow in git-your-ship-together and is not built here | Built and merged on `main` (#60, issue #54); released in v0.2.0 |
 | Threat model before build (`audit` and `reconcile` find issues labeled `ai-surface` with no usable `threat-model:` line; a `threat-model` routing shape; see [`docs/threat-model.md`](docs/threat-model.md)). The check that the Threat Dragon file is well formed and moves with the AI surface is a reusable workflow in git-your-ship-together and is not built here | Built and merged on `main` (#71, issue #70); released in v0.2.0 |
@@ -65,7 +70,7 @@ Checked 2026-12-28 against `main` at e37ce4a1.
 | `protection` (the read-only branch-protection read-back, spec 8.5 R2(a); GET only, exit 2 when it cannot tell) | Built for #139, released in v0.2.0. Not yet checked against a fully protected live repository: the field names were compared only with this repository's own (partly protected) `main`, see the pull request |
 | `doctor` and [Prerequisites](docs/prerequisites.md) (verified minimum versions for the external tools, the plugins and packs SAFO relies on, the accounts and secret names; `safo doctor` is the read-only presence check, issue #197) | Built for #197 (#201), merged on `main` and released in v0.2.0 |
 | The playbook pages in `docs/` and this README | Merged on `main` and released in v0.1.0 |
-| The usage meter fix and the outcomes fields (the Claude meter now reads the usage fields Claude Code nests in its transcripts; outcomes records gain `model` and `credits_used`) | Built, merged on `main` and released in v0.1.2 |
+| The usage meter fix and the outcomes fields (the legacy Claude meter now reads the usage fields Claude Code nests in its transcripts; outcomes records gain `model` and `credits_used`) | Built, merged on `main` and released in v0.1.2 |
 | `safo-draft` (local-first drafts of issues, pull requests and comments, with checks before filing, and local five-line digests of CI logs and board drift; [`docs/local-draft.md`](docs/local-draft.md)) | Built, merged on `main` and unreleased (after v0.2.0) |
 | `kind` (rule-driven Kind for open board cards from a private REST snapshot and a human-approved map, with `reconcile --max-writes` and `--no-adds`; [`docs/board-kind.md`](docs/board-kind.md)) | Built, merged on `main` and unreleased (after v0.2.0) |
 | `ratebudget` and `card` (the shared GitHub API budget and single-request card edits as `safo` subcommands, beside the `ghw`, `safo-ratebudget` and `safo-card` scripts; [`docs/ratebudget.md`](docs/ratebudget.md)) | Built and merged on `main`; the `ghw`, `safo-ratebudget` and `safo-card` scripts are in v0.2.0, the `safo ratebudget` and `safo card` subcommands are unreleased |
@@ -74,19 +79,19 @@ Checked 2026-12-28 against `main` at e37ce4a1.
 | [Measurements](docs/measurements.md): what the first month measured, dated and aggregated | Written; read it as a soak, not a finding |
 | Issue #23 roadmap: agent profiles, promotion of lessons into rules, and metrics from the outcomes log | Profiles are built in stages: the loader, evidence resolution, `profiles verify` and the rendering into `examples/harness/`, and `profiles brief` (see [Agent profiles](docs/profiles.md)); the route surface, promotion that changes selection, and metrics from the outcomes log are not built |
 | `spend-post` (#538: the weekly spend summary posted to a private issue only; see [`docs/spend-report.md`](docs/spend-report.md)) | Built for #538 (#572), tested against a fake `gh`; merged on `main` and unreleased (after v0.2.0) |
-| `safo-pace` (the weekly pace routing mode, `normal` to `lockdown` or `unknown`, from the local Claude usage cache; one line, always exit 0, no network; see [`docs/pace.md`](docs/pace.md)) | Built and merged on `main`; unreleased (after v0.2.0) |
+| `safo-pace` (the weekly pace routing mode, `normal` to `lockdown` or `unknown`, from the legacy Claude usage cache; one line, always exit 0, no network; see [`docs/pace.md`](docs/pace.md)) | Built and merged on `main`; unreleased (after v0.2.0) |
 | `safo-codex-run` (one safe Codex command per task class from a prompt file, with the worktree and repository checks in [`docs/codex-run.md`](docs/codex-run.md)) | Built for #431 (#438); merged on `main` and unreleased (after v0.2.0) |
 | `merge` (the lead's head-pinned squash merge for repos marked `stage: development` in agents.yaml; an unlisted repo is production and refuses; gates: pinned head, named check run on that commit, review threads, mergeability; one exit code per refusal; see [`docs/merge.md`](docs/merge.md)) | Built for #762 and #767 (stage marker); merged on `main` (PR 769) and unreleased (after v0.2.0) |
 | `safo-wait-ci` (read-only wait for CI on a pull request or a pinned head commit; a separate entry point, not a `safo` subcommand; see [`docs/ship.md`](docs/ship.md)) | Built, merged on `main` and released in v0.2.0 |
 | `safo-eval-canary` (compare the local models' pass rates with a stored baseline and alert on a drop; see [`docs/local-eval.md`](docs/local-eval.md)) | Built for #540 (#563); merged on `main` and unreleased (after v0.2.0) |
 | [Pre-clone check](docs/precheck.md) (`safo-clone-guard` and the precheck module, a pinned `git-bouncer` v1.1.2 Podman wrapper that clones only the commit it attested; off by default) | Built for #736 (#737, #1171); merged on `main` and unreleased (after v0.2.0) |
-| `pace-route` (the dispatch guard rule: a Claude agent dispatch needs a class line and is denied when the weekly pace routes that class to Codex, the local model or a script; unknown pace routes hot; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; merged on `main` and unreleased (after v0.2.0) |
+| `pace-route` (the dispatch guard rule: a legacy Claude agent dispatch needs a class line and is denied when the weekly pace routes that class to Codex, the local model or a script; unknown pace routes hot; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; merged on `main` and unreleased (after v0.2.0) |
 | `routing-selftest` (offline check of the routing rules; runs in the CI gate and in `safo doctor`; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; merged on `main` and unreleased (after v0.2.0) |
 | `write-surface` (which client write tools SAFO can read as one path, old, new shape and which are reported unsupported; see [`docs/write-surface.md`](docs/write-surface.md)) | Built for #1104; merged on `main` and unreleased (after v0.2.0) |
 | `safo-agy-hook` (fail-closed Antigravity CLI hook shim and envelope adapter with swarm and `run_workflow` mapping and SessionStart repository binding; see [`docs/antigravity-hooks.md`](docs/antigravity-hooks.md)) | Built for #1103, #1184, #1185, #1294; merged on `main` and unreleased (after v0.2.0) |
-| `safo-agy-run` and `safo-claude-run` (headless Antigravity and Claude Code worker launchers with fixed task classes and dispatch checks; see [`docs/agy-run.md`](docs/agy-run.md) and [`docs/claude-run.md`](docs/claude-run.md)) | Built for #1073, #1102; merged on `main` and unreleased (after v0.2.0) |
-| `safo-pool-guard` and multi-pool pace (provider-qualified Claude, Codex and Antigravity meters, 5h headroom unlock and post-reset damping; see [`docs/pool-guard.md`](docs/pool-guard.md) and [`docs/multipool-pace.md`](docs/multipool-pace.md)) | Built for #1105, #1153, #1270; merged on `main` and unreleased (after v0.2.0) |
-| `safo-review-gate` and multi-framework review Stage 1 (local Daybreak receipt checks and path-driven framework selection; see [`docs/review-gate.md`](docs/review-gate.md) and [`docs/multi-framework-review.md`](docs/multi-framework-review.md)) | Built for #1164, #1223; merged on `main` and unreleased (after v0.2.0) |
+| `safo-agy-run` and `safo-claude-run` (headless Antigravity and legacy Claude Code worker launchers with fixed task classes and dispatch checks; see [`docs/agy-run.md`](docs/agy-run.md) and [`docs/claude-run.md`](docs/claude-run.md)) | Built for #1073, #1102; merged on `main` and unreleased (after v0.2.0) |
+| `safo-pool-guard` and multi-pool pace (provider-qualified legacy Claude, Codex and Antigravity meters, 5h headroom unlock and post-reset damping; see [`docs/pool-guard.md`](docs/pool-guard.md) and [`docs/multipool-pace.md`](docs/multipool-pace.md)) | Built for #1105, #1153, #1270; merged on `main` and unreleased (after v0.2.0) |
+| `safo-review-gate` and multi-framework review Stages 1 and 2 (local Daybreak receipt checks and path-driven framework selection; see [`docs/review-gate.md`](docs/review-gate.md) and [`docs/multi-framework-review.md`](docs/multi-framework-review.md)) | Built for #1164, #1223 and #1303; merged on `main` and unreleased (after v0.2.0) |
 | `safo-mem` (trust-zone-isolated local SQLite/FTS5 memory store; see [`docs/mem.md`](docs/mem.md)) | Built for #1131; merged on `main` and unreleased (after v0.2.0) |
 | `safo-audit-chain` (append-only SHA-256 hash-chained local audit ledger; see [`docs/audit-chain.md`](docs/audit-chain.md)) | Built for #1152; merged on `main` and unreleased (after v0.2.0) |
 | `safo-system-policy` (root-owned `/etc/safo` policy resolver; see [`docs/system-policy.md`](docs/system-policy.md)) | Built for #1150; merged on `main` and unreleased (after v0.2.0) |
@@ -124,18 +129,18 @@ shipped milestones, active work, and upcoming Wave 1-3 ecosystem tracks live in
 | `sync` | Brings the card of one issue or pull request event in line |
 | `reconcile` | Adds every missing open issue and pull request, marks closed ones Done with the date, fills Area. Idempotent. `--max-writes N` stops cleanly after N writes; `--no-adds` repairs cards already on the board; `--closed-only` writes only Status and Done date on closed cards ([`docs/board-kind.md`](docs/board-kind.md)) |
 | `status` | Posts a project status update from a Markdown file, or builds it from the board with `--post`: the cards are grouped and counted in code, with an optional one-line headline on top |
-| `agents-status` | One read-only view of what Claude, Codex and Copilot are doing |
+| `agents-status` | Shows the board, Codex, Copilot and routing guard counts in one read-only view |
 | `idlealarm` | Checks for ready work while the lead is idle, validates stored state, and optionally sends an alert; see [`docs/idle-policy.md`](docs/idle-policy.md) |
 | `exempt` | Adds, lists and removes owner-signed exemptions for known dispatch guard false positives; needs a terminal and a key touch to change; see [`docs/exemptions.md`](docs/exemptions.md) |
 | `ready` | Prints ready work in deterministic order, with `--json` for the state hash and worker count |
-| `usage` | What each agent has used and has left, from local files only: Codex windows, Claude Code tokens, Copilot sessions, Ollama reachability. `--report` summarises the outcomes log |
-| `spend` | A weekly token-spend report from the Claude transcripts, the Codex sessions and the `llm-local`, hook and `safo-draft` logs: weighted spend by pool, cache-read share, per lead turn and per merged PR, local use, agent first-turn context, and the change against a stored baseline. Read-only, counts only. See [`docs/spend-report.md`](docs/spend-report.md) |
+| `usage` | What each agent has used and has left, from local files only: Codex windows, legacy Claude Code tokens, Copilot sessions, Ollama reachability. `--report` summarizes the outcomes log |
+| `spend` | A weekly token-spend report from legacy Claude transcripts, the Codex sessions and the `llm-local`, hook and `safo-draft` logs: weighted spend by pool, cache-read share, per lead turn and per merged PR, local use, agent first-turn context, and the change against a stored baseline. Read-only, counts only. See [`docs/spend-report.md`](docs/spend-report.md) |
 | `protection` | Reads a default branch's protection back (`--repo OWNER/NAME`, ten conditions) or audits every repository in the board file against the standard (`--all`: `CI green` and the declared security checks required, a pull request required, force pushes and deletion off, admin bypass and conversation resolution reported). GET only. See [`docs/protection-audit.md`](docs/protection-audit.md) |
 | `merge` | The lead's head-pinned squash merge, `safo merge PR --repo OWNER/NAME --head SHA [--wait N]`, for repos marked `stage: development` in agents.yaml (an unlisted repo is production and refuses). Each refusal has its own exit code; the result is read back ([`docs/merge.md`](docs/merge.md)) |
 | `merge-queue` | Sequential multi-PR merge-queue orchestrator (`--repo OWNER/NAME [PR ...] [--discover] [--update-behind] [--wait N] [--json]`): checks `MERGEABLE`, `CLEAN`, `CI green`, `0` unresolved threads, and `safo-review-gate`, and prints exact head-pinned merge commands without auto-merging public or production repos ([`docs/merge-queue.md`](docs/merge-queue.md)) |
 | `revert-proof` | Automated revert-proof verification (`--pytest TARGET [--target PATH ...] [--commit SHA] [--json]`): reverts only production code changes inside an isolated throwaway git worktree, verifies tests fail without the fix, and cleans up unconditionally ([`docs/revert-proof.md`](docs/revert-proof.md)) |
 | `scripts/apply-baseline.sh --mode standard\|basic\|secret-scanning` and `scripts/gen-protection-plan.py` (#541: the branch standard, the BASIC gate and secret scanning for one repository or a generated owner-run plan; dry run by default, backup, read-back, rollback lines; see [`docs/branch-protection-baseline.md`](docs/branch-protection-baseline.md)) | Built; the maintainer runs it, an agent never does |
-| `lead-curve` | How lead-session cost grows with turn position, from the Claude lead transcripts: per session the turn count, context tokens and weighted spend by turn bucket, the share past turn 200 and 400, three labeled lines on where cost climbs, and the cost of each handoff (successor measured, note estimated). Read-only, counts only. See [`docs/spend-report.md`](docs/spend-report.md) |
+| `lead-curve` | How lead-session cost grows with turn position, from legacy Claude lead transcripts: per session the turn count, context tokens and weighted spend by turn bucket, the share past turn 200 and 400, three labeled lines on where cost climbs, and the cost of each handoff (successor measured, note estimated). Read-only, counts only. See [`docs/spend-report.md`](docs/spend-report.md) |
 | `spend-post` | Runs the `spend` report and posts a short summary (counts, weighted totals, change since the baseline) as one comment on an issue of a PRIVATE repo; refuses unless `gh api repos/OWNER/REPO --jq .private` says `true`, and the body carries no path, user or host name. No scheduler; timer and cron examples in [`docs/spend-report.md`](docs/spend-report.md) |
 | `route <shape>` | Which agent a task shape should go to, from the rules in `agents.yaml` and the live headroom. Recommends; dispatches nothing |
 | `outcome add` | Appends a finished task to the outcomes log |
@@ -144,7 +149,7 @@ shipped milestones, active work, and upcoming Wave 1-3 ecosystem tracks live in
 | `local run` | Sends one prompt to the local model (Ollama) that routing picks, never one that would evict a protected model |
 | `profiles verify` | Resolves every evidence pointer of the agent profiles in `agents.yaml` and prints each claim beside what it cites; checks CODEOWNERS covers the files the profiles are made from. Read-only |
 | `protection --repo OWNER/NAME` | Reads the default branch's protection back with GET requests only and exits 0 only when code-owner review, the `CI green` check, an up-to-date branch, administrators, no bypass, no force push or deletion and CODEOWNERS coverage (owners GitHub accepts, `board.yaml`, CODEOWNERS itself, and every existing or future file under `.github/workflows/`) all hold. Exit 1 names each condition that does not; exit 2 when a response cannot be read. A `CI green` check not pinned to an app prints a NOTE; `--require-app-id` makes the pin a condition. See [Adoption](docs/adoption.md) |
-| `hooks` | Makes Claude Code enforce `agents.yaml`: a session probe of the local model and a guard on every Agent dispatch (an explicit model, the approval token for Opus, a named local step). `install`, `mode`, `status`, `probe`, `guard`, `key-gate-active`; the installed guard hook is the `safo-guard` entry point ([`docs/hooks.md`](docs/hooks.md)) |
+| `hooks` | The legacy Claude Code hook protocol for `agents.yaml` includes a session probe of the local model and a guard on every Agent dispatch (an explicit model, the approval token for Opus, a named local step). `install`, `mode`, `status`, `probe`, `guard`, `key-gate-active`; the installed guard hook is the `safo-guard` entry point ([`docs/hooks.md`](docs/hooks.md)) |
 | `dispatch-check` | `--client codex\|agy\|claude --brief-file FILE\|- --model M` (`-` reads the brief from standard input): the Agent-tool dispatch rules (issue line, model, local step, approval, paid service) for a worker that does not start through the Agent tool. Exit 0 allow, exit 2 deny with the reason on stderr; any error denies. `safo-codex-run` calls it before codex starts. On allow it prints one line, `dispatch-check: allowed client=C model=M sha256=H` (H is the sha256 of the exact brief bytes checked). The check alone is not a gate: a launcher must launch with exactly model M and bytes with sha256 H, or not at all. The issue lookup uses a fixed PATH, never the caller's |
 | `approve` | In key mode, a denial names a challenge ID: use `safo approve --list`, then `safo approve CHALLENGE_ID`; configure approval with `safo approve setup`, check readiness with `safo approve doctor`, inspect enrolled keys with `safo approve keys list` and prepare another with `safo approve keys add` and type a reason; use `--gui` to force a signing dialog or `--no-gui` to require terminal signing prompts; token mode uses the existing token. See [`docs/usage.md`](docs/usage.md) |
 | `gemini` | `quota`, `ask`, `keys`, and the broker entries `paid` and `paid-dryrun`: a Gemini client that cannot spend money on its own: free-tier calls for public material follow the maintainer's own rate limits from a local ledger, a 429 stops the job and never falls through to a billed call, and a billed call goes only through the broker with its own single-use approval signed by a hardware security key; `keys` lists and checks the enrolled keys. The free key is read by name from the secret store at call time. Read-only unless you ask; see [`docs/gemini.md`](docs/gemini.md) |
@@ -164,7 +169,7 @@ shipped milestones, active work, and upcoming Wave 1-3 ecosystem tracks live in
 | `trace` | Stitches local JSONL ledgers (`hooks`, `codex-runs`, `agy-runs`, `claude-runs`, `outcomes`, `egress`) into a deterministic hierarchical execution tree (`--since`, `--issue`, `--session`, `--json`); see [`docs/observability.md`](docs/observability.md) |
 | `query` | Runs a single read-only SQLite `SELECT` over local JSONL ledgers in an ephemeral in-memory database with authorizer, C-level engine limits, progress bounds, and `--json` (`--tables` lists schemas); see [`docs/observability.md`](docs/observability.md) |
 | `digest` | Deterministic Tier-0 anomaly and friction digest (`--anomalies`, `--since`, `--json`) detecting client lockouts, rule denial spikes, retry loops, pace overrides, rework spikes, and context bloat with rule attribution; see [`docs/observability.md`](docs/observability.md) |
-| `doctor` | Is each prerequisite present, missing or too old? Python, git and gh are required; the other tools, plugins and skill packs are reported. Read-only: it runs only `<tool> --version`. See [`docs/prerequisites.md`](docs/prerequisites.md) |
+| `doctor` | Checks [prerequisites](docs/prerequisites.md), routing health, repository classification drift, hook binaries and Git credential helpers. [`--hooks-e2e`](docs/hooks-e2e.md) exercises the installed hooks with synthetic events. |
 
 The Action runs the modes that talk to the board. The local modes (`ready`, `usage`, `spend`, `spend-post`, `route`, `outcome`, `local`, `hooks`, `profiles`, `handoff`, `protection`, `doctor`, `routing-selftest`, `write-surface`, `kvm-stage`, `agy-sync`, `merge-queue`, `revert-proof`, `budgets`, `context-index`, `tools`, `registry`, `repo`, `trace`, `query`, `digest`) read
 files on a person's machine, or `protection` the repository's settings, and are not allowed in the Action.
@@ -178,7 +183,7 @@ for the owner's OK; that is why these stay separate entry points.
 | Command | Does |
 |---|---|
 | `safo-mem` | Appends notes to a local trust zone, searches them on demand and verifies the history. See [Local memory](docs/mem.md). |
-| `safo-pace` | Prints the weekly pace routing mode (`normal`, `shift`, `lean`, `hard`, `lockdown` or `unknown`) on one line from the local Claude usage cache, or inspects Codex/Antigravity usage (`--client`) and balances across pools (`--balance`). No network; always exits 0, so a broken reader never blocks a caller. `--json` prints the decision as an object. See [`docs/pace.md`](docs/pace.md) and [`docs/multipool-pace.md`](docs/multipool-pace.md) |
+| `safo-pace` | Prints the weekly pace routing mode (`normal`, `shift`, `lean`, `hard`, `lockdown` or `unknown`) on one line from the legacy Claude usage cache, or inspects Codex/Antigravity usage (`--client`) and balances across pools (`--balance`). No network; always exits 0, so a broken reader never blocks a caller. `--json` prints the decision as an object. See [`docs/pace.md`](docs/pace.md) and [`docs/multipool-pace.md`](docs/multipool-pace.md) |
 | `safo-codex-run` | Runs one Codex command per task class (`implementer`, `review`, `copy`, `security`) from a prompt file, with the model, sandbox and working root fixed in code and the worktree checked first. Stops with exit 2 and no Codex call on the first refusal. See [`docs/codex-run.md`](docs/codex-run.md) |
 | `safo-wait-ci <owner/repo> <pr\|sha>` | Read-only wait for CI on a pull request, or on a 40-hex commit that is the head of exactly one open pull request. Prints one result line. It is the same engine as `safo-ship` without the merge. See [`docs/ship.md`](docs/ship.md) |
 | `safo-eval-canary` | Runs the local-model fixtures and compares each pass rate with a stored baseline; an absolute drop past the threshold is an alert. `--update-baseline` writes the baseline. See [`docs/local-eval.md`](docs/local-eval.md) |
@@ -209,26 +214,27 @@ architecture specification in [docs/podman-stage2-architecture.md](docs/podman-s
 
 ## Routing
 
-The live routing table is generated from `agents.yaml` into [docs/routing.md](docs/routing.md) (`scripts/gen_routing.py`),
-and repository `data_class` / `LOCAL_ONLY` boundaries are documented in [docs/configuration.md](docs/configuration.md).
-The table below summarizes the current maintainer routing order (first match wins; replace with your own measurements):
+Start with the [repository policy](docs/configuration.md). Private, sensitive and unclassified work stays local.
+A prompt cannot declare a private repo public. Local Ollama also handles repetitive work like CI log digests.
+Code does the grouping and counting. The model writes the summary.
 
-| Kind of work | Goes to | Why (as measured) |
-|---|---|---|
-| Private or sensitive material; bulk/repetitive text-in, text-out (CI/log digests, triage, bulk summaries, repetitive drafts) | Local LLM (`llm-local` via Ollama, `llama.cpp`, or `llama-swap`) first; independent reviewer checks before apply | Keeps private data off external APIs (`LOCAL_ONLY`, `ALWAYS_BLOCK`) and costs nothing per call. Code does grouping and counting; the model writes prose only |
-| Small mechanical changes, technical docs, ops runbooks, orchestration | Antigravity CLI (Gemini primary; 3P Sonnet spillover on pace); Codex reviews | Low-friction parallel execution with multi-pool quota balancing (`safo-pace`, `safo-pool-guard`, `safo-agy-run`) |
-| Integration code, well-specified code, research, plans, second reviews | Codex (`safo-codex-run`); Antigravity reviews | Strong multi-file implementation and plan drafting; independent reviewer differs from author |
-| Adversarial and security review | Codex cyber tier (`gpt-6-sol` with `--cyber-access-program daybreak_blue` and `-c daybreak=true`) | Enforced in both directions by `cyber_tier.py` and `safo-codex-run --class security`; no general-model fallback |
-| Pull request second opinion | Copilot (pull request review only) | Automated diff comments as an extra reader, never the reviewer of record and never a merge gate |
-| Non-technical public voice copy and local-LLM steering text | ChatGPT general models / Codex with voice rules; maintainer reviews | Drafts only; maintainer approves anything published under his name |
-| Decisions, hardware changes, public/production merges | The lead frames options; the maintainer decides and merges | Merges on public and production repos stay human-gated; owner-gated judgment models require hardware-key or explicit approval |
+| Task | Route |
+|---|---|
+| Ordinary work | The complexity router scores T0 (mechanical) through T3 (complex) and selects an Antigravity Gemini model. Lead model hints are advisory. |
+| Overflow | The router lists OpenAI Codex implementer, leased Kimi, then Antigravity 3P Sonnet. Weekly usage, pace and concurrency limit third-party work. |
+| Paid Kimi requests | Each attempt debits a [YubiKey-signed task lease](docs/approval-broker.md#task-leases), even if delivery fails. |
+| Security and adversarial review | `safo-codex-run --class security` uses Daybreak only. No overflow. |
+| Independent review | A separate reviewer checks every implementation diff. Copilot PR review adds a second opinion. |
 
-Constraints that shape the table: private and unclassified repositories default fail-closed to `LOCAL_ONLY` until
-explicitly classified in `~/.config/safo/agents.local.yaml` ([docs/configuration.md](docs/configuration.md)); Codex's
-sandbox cannot commit inside a git worktree or open sockets, so the lead commits and offloads heavy public test suites
-to the remote runner (`safo-suite`); and every implementer diff gets an independent review before merge. Full agent
-profiles, historical screening measurements, and quota limits live in [docs/routing.md](docs/routing.md) and
-[docs/limits.md](docs/limits.md).
+[Dispatch](docs/dispatch.md) covers worker selection and launch checks. The [generated routing table](docs/routing.md)
+shows the task shapes in `agents.yaml` that `safo route` uses for recommendations.
+
+Before launching a worker, `safo doctor` checks hook binaries and Git credential helpers.
+[`safo worktree add`](docs/worktree.md) reserves a private directory with mode `0700` before checkout.
+[`safo-suite`](docs/heavy-offload.md) can offload heavy public test suites to a runner. Set the offload mode
+per machine. Private suites stay local.
+
+The maintainer approves spending, public copy and each public or production merge.
 
 ## Quick start
 
@@ -265,6 +271,12 @@ workflows already run this repository's checks, and its `project-sync.yml` is pl
 SAFO's Action. SAFO keeps its own project-management logic: shared CI plumbing belongs in GYST, a self-contained component
 keeps its logic in its own repository and GYST deploys it.
 
+## Portable edition
+
+[SHIT (Strategic Herding of IT Tasks)](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks)
+brings SAFO's issue tracking, review and merge rules to teams. Teams configure their own boards
+and tools and can work with or without a local model.
+
 ## Wiki
 
 The wiki is a generated mirror of `docs/` (edit the files, not the wiki): `scripts/gen_wiki.py` writes the pages, groups the sidebar from `docs/_sidebar.md`, and
@@ -272,7 +284,8 @@ The wiki is a generated mirror of `docs/` (edit the files, not the wiki): `scrip
 replaced are gone.
 
 - [Home](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki)
-- [Configuration](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Configuration): config file precedence, repository `data_class` and `stage` markers, current `LOCAL_ONLY` vs planned 3-axis DLP (`#1291`), and `safo doctor` / `agy-sync` / `repo-sync` checks
+- [Configuration](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Configuration) covers repository policy, routing and health checks.
+- [Dispatch](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Dispatch)
 - [Roadmap](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Roadmap): shipped milestones, active work, planned Wave 1-3 ecosystem tracks, and portable-edition (SHIT) parity
 - [Journey](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Journey): a worked path from issue to merge
 - [Why](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Why)
@@ -321,7 +334,7 @@ replaced are gone.
 - [Local memory](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Mem)
 - [Exemptions](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Exemptions)
 - [Sprint plan](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Sprint-plan)
-- [Claude-run](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Claude-run): `safo-claude-run`, standalone headless Claude Code worker runner
+- [Claude-run](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Claude-run): `safo-claude-run`, legacy Claude Code protocol compatibility
 - [Codex-run](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Codex-run)
 - [Agy-run](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Agy-run): `safo-agy-run`, headless Antigravity workers on the Gemini and 3P Sonnet quota pools
 - [safo-ship](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Ship): the tested merge watcher, with a queue mode
@@ -356,7 +369,7 @@ replaced are gone.
 - [Idle check](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Idle-check): `safo-idle-check`, the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists
 - [Idle policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Idle-policy): `safo ready`, debounce and event-driven idle enforcement
 - [System policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/System-policy) ([repository guide](docs/system-policy.md))
-- [Approval broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker): proposed root-owned approval boundary
+- [Approval broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker) covers task leases and the proposed root-owned boundary.
 - [Approval broker skeleton](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker-skeleton): refusal-only socket activation
 - [Key approval](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval): approval for gated model tiers
 - [Key approval rollout](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-apply): applying the policy
@@ -390,6 +403,6 @@ replaced are gone.
 - [Tools](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Tools): `safo tools` and `safo registry`, version pins, 7-day release cooldown advisories, CLI flag verification, and artifact SHA-256 checks.
 - [No-hidden-work](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/No-hidden-work)
 
-## Licence
+## License
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

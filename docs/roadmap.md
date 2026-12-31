@@ -4,8 +4,8 @@ This roadmap tracks what SAFO has shipped on `main`, what is actively in progres
 Waves 1 through 3, alongside sister-project parity with the portable edition
 ([Strategic-Herding-of-IT-Tasks](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks), SHIT).
 
-Last updated: `2026-12-28` against `main` (`e37ce4a1`). For a per-component inventory of shipped code, see the
-status table in `README.md` (`docs/status.yml`). For current vs planned DLP and configuration details, see
+Checked `main` at `4b2e5134` on December 31, 2026. For a per-component inventory of shipped code, see the
+status table in `README.md` (`docs/status.yml`). For DLP and configuration details, see
 [Configuration](configuration.md). For historical SAFO-to-SHIT port decisions, see [Port ledger](port-ledger.md).
 
 ## Architectural design constraints (all waves)
@@ -32,16 +32,23 @@ SAFO is at release `v0.2.0` with substantial security, multi-client, and isolati
 
 | Area | Shipped capabilities on `main` | Reference |
 | --- | --- | --- |
+| **Task routing** | The Antigravity Gemini router scores complexity from T0 to T3, advises the lead and caps third-party usage (#1360). Ordinary overflow lists OpenAI Codex, leased Kimi and Antigravity 3P Sonnet. Security review stays on Daybreak. | [Dispatch](dispatch.md) |
+| **Paid overflow and approvals** | Task leases support YubiKey 5.7 and 5.8 (#1359). Each Kimi attempt consumes a call and an estimated cost from the lease (#1358). | [Task leases](approval-broker.md#task-leases), [Kimi overflow](kimi-overflow.md) |
+| **Worker setup** | `safo doctor` checks hook binaries and Git credential helpers (#1190). `safo worktree add` reserves a `0700` directory (#1191). Each machine can set its own heavy test offload mode (#1356). | [Worktrees](worktree.md), [Heavy-work offload](heavy-offload.md) |
+| **Policy and diagnostics** | Three-axis DLP policy and repository classification drift checks (#1291), installed hook tests with `safo doctor --hooks-e2e` (#1310), tool checks (#1311) and local observability (#1307). | [Configuration](configuration.md), [Hook tests](hooks-e2e.md), [Tools](tools.md), [Observability](observability.md) |
 | **Board as code & Action** | `board.yaml` schema, `validate`, `bootstrap`, `audit`, `reconcile`, `sync`, `status --post`, `kind`, `cards`, `card`, `ratebudget`/`ghw`, `protection --all`, hash-pinned GitHub Action (`action.yml`) | [The board](board.md), [The Action](action.md) |
 | **Multi-client hooks & guards** | `safo-guard` (explicit model, approval gate, local-first + `LOCAL_ONLY` `data_class` boundary, no hidden work, lead-never-waits, provider spend and material rules), `safo-agy-hook` fail-closed Antigravity CLI shim + envelope adapter + swarm/`run_workflow` mapping + SessionStart repo binding (`#1103`, `#1184`, `#1185`, `#1294`), `safo-pool-guard`, `safo-pace-guard`, `safo-rmguard`, `safo-detachguard`, `safo-merge-hint`, `safo-idle-check`, `safo-clone-guard` (`git-bouncer` v1.1.2, `#736`), owner-signed `safo exempt` (`#1084`) | [safo hooks](hooks.md), [safo-agy-hook](antigravity-hooks.md), [Configuration](configuration.md) |
-| **Multi-pool routing & worker runners** | `safo route`, `safo-pace` + multi-pool provider-qualified usage meters (`#1105`, `#1153`, `#1270`), `safo-codex-run` (with strict Daybreak cyber-tier isolation), `safo-agy-run` (`#1073`), `safo-claude-run` (`#1102`), `safo dispatch-check`, `safo write-surface` (`#1104`), `safo-review-gate` (`#1223`), multi-framework review Stage 1 (`#1164`) | [Routing](routing.md), [Multi-pool pace](multipool-pace.md), [safo-review-gate](review-gate.md) |
+| **Multi-pool routing & worker runners** | `safo route`, `safo-pace` + multi-pool provider-qualified usage meters (`#1105`, `#1153`, `#1270`), `safo-codex-run` (with strict Daybreak cyber-tier isolation), `safo-agy-run` (`#1073`), legacy `safo-claude-run` (`#1102`), `safo dispatch-check`, `safo write-surface` (`#1104`), `safo-review-gate` (`#1223`), multi-framework review Stages 1 and 2 (`#1164`, `#1303`) | [Routing](routing.md), [Multi-pool pace](multipool-pace.md), [safo-review-gate](review-gate.md) |
 | **Hardware-key approvals & system policy** | Single-use SSH/FIDO2 hardware-key approval (`#913`), hardware-key setup, doctor, and key-management commands, `safo-askpass`, `safo-key-ux` YubiKey 5.8 CTAP 2.3 UX (`#1133`), root-owned `/etc/safo` `safo-system-policy` (`#1150`), approval broker refusal-only skeleton (`#996`) | [Key approval](key-approval.md), [Key approval UX](key-approval-ux.md), [System policy](system-policy.md) |
 | **Local LLM, evals & memory** | `safo local run`, Ollama + pluggable `llama.cpp` and `llama-swap` backends (`#1276`), exact `loaded_num_ctx` eviction guard, `safo-draft`, `safo-eval` deterministic code scorers, `safo-eval-canary`, `safo-mem` trust-zone SQLite/FTS5 memory (`#1131`), `safo-audit-chain` SHA-256 ledger (`#1152`), `safo-brief-scan`, `safo-instruction-scan`, untrusted-data canaries (`#662`) | [Local LLM](local-llm.md), [Local evaluation](local-eval.md), [Local memory](mem.md), [Audit chain](audit-chain.md) |
 | **Isolation & remote offload** | `safo-mcp-wrap` offline MCP process confinement (`#1151`), Tier-2 rootless Podman Stages 1, 2A (OWASP Threat Dragon v2 threat model), 2B (digest-pinned Containerfile), and 2C-1 (host UDS egress broker with `SO_PEERCRED`) (`#1132`, `#1227`, `#1231`, `#1232`), `safo-suite` remote runner offload (`#851`, `#1226`, `#1246`), `safo kvm-stage` and `safo agy-sync` (`#1285`), SubQ public-only overflow (`#1179`), context-rot monitor (`#1175`) | [Podman isolation](podman-isolation.md), [Podman Stage 2 architecture](podman-stage2-architecture.md), [Heavy-work offload](heavy-offload.md) |
 
-## In Progress
+## Future work
 
-Active tracks currently under implementation, benchmarking, or review:
+Phase P2 (v1.1+) tracks optional interactive Pi support and a governed headless/RPC worker
+([#1370](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1370)). Neither is an active dispatch route.
+
+## Work in progress as of December 28, 2026
 
 | Track | Scope | SAFO Issue(s) | SHIT Parity |
 | --- | --- | --- | --- |
@@ -50,9 +57,13 @@ Active tracks currently under implementation, benchmarking, or review:
 | **Guard friction & cutover stabilization** | CI code-span parser fix (`#1297`), image-generator / brand-asset `local-llm: n/a` classification, `exemptions.py` temp-dir narrowing, public-repo read-only subagent classification (`#1298`), `safo-pool-guard` quoted heredoc stripping and `DEFAULT_SEARCH_TYPES` (`self`, `research`) (`#1299`), `safo-review-gate` Daybreak `\| None \|` tolerance (`#1266`), `safo hooks status` Antigravity detection, `safo-clone-guard` in `agyhook.py`, and `safo doctor` Antigravity path fixes (`#1300`) | [#1297](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1297), [#1298](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1298), [#1299](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1299), [#1300](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1300), [#1266](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1266) | [SHIT #426](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/426), [SHIT #427](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/427), [SHIT #428](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/428), [SHIT #429](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/429) |
 | **Docs, wiki & roadmap refresh** | Author `docs/configuration.md` and `docs/roadmap.md`, refresh `docs/status.yml`, `README.md`, `docs/home.md`, `docs/_sidebar.md`, `docs/local-llm.md`, and `docs/hooks.md`, and verify `scripts/gen_wiki.py` mirror cleanliness | [#1200](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1200), [#1292](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1292) | [SHIT #423](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/423), [SHIT #391](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/391) |
 
-## Planned
+## December 28, 2026 planning snapshot
 
-Planned work is organized into three waves from the 2026-12-28 ecosystem gap analysis and harness tool-version
+The tables below preserve the original scope and cross-project issue links. Several tracks already have code on
+`main`, including the merge queue and revert proof (#1304), swarm budgets (#1305) and evaluation tools (#1306).
+Use the shipped section above and the README status table to check availability.
+
+The three waves come from the ecosystem gap analysis and harness tool-version
 audit, anchored by existing epics (`#654`, `#1100`, `#1132`, `#1280`, `#1290`, `#1291`) and two new cross-repo
 ecosystem epics:
 
@@ -69,10 +80,10 @@ High-ROI capabilities requiring zero external SaaS or new infrastructure:
 
 | Item | Capability | SAFO Issue(s) | SHIT Parity |
 | --- | --- | --- | --- |
-| **3-axis decoupled DLP & drift checks** | Replace coarse `LOCAL_ONLY` with per-class provider allowlists, per-class rule strictness (`block \| warn \| off`), sub-repo path overrides (`private_paths`, `sensitive_paths`, `public_paths`), and `safo doctor` / `repo-sync --check` public-repo visibility drift checks (see [Configuration](configuration.md)) | [#1291](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1291) | [SHIT #425](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/425), [SHIT #111](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/111) |
+| **3-axis decoupled DLP & drift checks** | Merged on `main`. The policy engine covers provider allowlists, rule strictness and path overrides. `safo doctor` checks classification drift (see [Configuration](configuration.md)) | [#1291](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1291) | [SHIT #425](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/425), [SHIT #111](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/111) |
 | **Multi-node local LLM routing** | Configurable multi-node endpoint chains and capability routing across dedicated inference servers without hardcoded hosts or laptop-GPU assumptions | [#1206](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1206) | Configurable multi-endpoint support in `config.toml` |
 | **Antigravity telemetry & spend attribution** | Ingest Antigravity Gemini and 3P Sonnet transcripts into `safo spend`, attributing tokens, cache-read share, wall-clock time, and review rework per issue and per PR | [#1280](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1280)-[#1284](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1284) | [SHIT #420](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/420), [SHIT #421](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/421) |
-| **Live installed-hook E2E self-test (Gap 30)** | `safo doctor --hooks-e2e`: synthetic throwaway-dir test piping `SessionStart` + `PreToolUse` payloads through installed hook binaries after every install or config sync | [#1310](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1310) | [SHIT #442](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/442) |
+| **Live installed-hook E2E self-test (Gap 30)** | Merged on `main`. `safo doctor --hooks-e2e` runs synthetic events through installed hook binaries on request. | [#1310](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1310) | [SHIT #442](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/442) |
 | **Unified startup tool-version & post-cooldown advisory (Gap 5)** | Approved-version allowlists + `ai-hardening` pins, out-of-band `safo tools check` (7-day default cooldown cache, `0600`), offline non-blocking launch/SessionStart notices, `safo tools verify <tool>`, API/model-registry freshness checks, and `safo registry verify` | [#1311](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1311) | [SHIT #435](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/435) |
 | **OWASP Agentic Top 10 & runtime safety nets (Gaps 1, 3)** | Add `OWASP_AGENTIC` (`ASI01`-`ASI10`) to `frameworks.py` Stage 2 in `safo-review-gate`, wire `denialbreaker.py` (`#1022`) into live hooks (soak then enforce), and wire `approvalbroker` (`#996`) into gated paths | [#1303](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1303) ([#1022](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1022), [#996](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/996)) | [SHIT #432](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/432) |
 | **Local trace trees, SQL analytics, anomaly digests & eval diffs (Gaps 10, 13-15, 23)** | `safo trace` hierarchical execution trees, windowed `safo hooks status --since`, read-only SQLite `safo query` over JSONL ledgers, deterministic `safo digest --anomalies`, `safo-eval diff` side-by-side snapshots (powering `#1290`), and uniform `--json` CLI contracts | [#1307](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1307) (epic [#1302](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1302)) | [SHIT #439](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/439) (epic [SHIT #430](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/430)) |
@@ -111,8 +122,9 @@ High-ROI capabilities requiring zero external SaaS or new infrastructure:
 
 ## Sister-project parity (portable edition, SHIT)
 
-Base governance, local-first routing, DLP, evals, observability, and isolation tracks maintain parity between SAFO
-and [Strategic-Herding-of-IT-Tasks](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks):
+[Strategic Herding of IT Tasks](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks) is the fully
+configurable, zero-dependency enterprise edition. Its P0 Beta gate is 100% complete on `main`.
+The following issues track shared work across both projects.
 
 - [SHIT #423](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/423) and
   [SHIT #391](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/391): enterprise-portable docs,

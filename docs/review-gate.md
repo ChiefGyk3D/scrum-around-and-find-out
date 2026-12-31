@@ -66,8 +66,8 @@ Each Git command has a ten second deadline and a 1 MiB output limit.
 
 ## Hook integration
 
-For Claude Code, use `safo-review-gate hook` on Bash PreToolUse. The default
-command does the same thing. For Antigravity, pass the gate to the
+The Bash PreToolUse event remains supported for legacy Claude Code configurations.
+For Antigravity, pass the gate to the
 hook adapter as a separate pre-tool guard.
 
 ```sh

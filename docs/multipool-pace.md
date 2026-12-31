@@ -3,8 +3,10 @@
 `safo-pace` supports provider-qualified usage readers, a unified brief class marker, and a multi-pool balancer that
 distributes non-security work across 5-hour and weekly quota windows without touching the network.
 
+See [Dispatch](dispatch.md) for current worker selection. With no arguments, `safo-pace` still reads
+the legacy Claude Code weekly window. Use `--client antigravity` for Gemini and third-party Sonnet.
+
 ```sh
-safo-pace                                          # default Claude weekly pace mode
 safo-pace --client codex                           # Codex 5h/weekly rate limits (rollout tail or --codex-cache)
 safo-pace --client codex --codex-cache PATH        # dedicated prompt-free strict-0600 Codex quota cache
 safo-pace --client antigravity                     # Antigravity dual buckets (agy-gemini, agy-sonnet-3p)
@@ -65,7 +67,7 @@ used percentage already implies `shift` or higher, in which case the lower-bound
 
 | Provider | Pool(s) | Family | Source | Hardening |
 |---|---|---|---|---|
-| `claude` | `claude-code` | `anthropic` | `~/.cache/safo/claude-usage.json` | Trusted regular file, no symlink follow, size/depth/duplicate-key/non-finite caps; any window at >= 100% triggers `lockdown` |
+| `claude` (legacy) | `claude-code` | `anthropic` | `~/.cache/safo/claude-usage.json` | Trusted regular file, no symlink follow, size/depth/duplicate-key/non-finite caps; any window at >= 100% triggers `lockdown` |
 | `codex` | `codex-general` | `openai` | Dedicated strict-`0600` prompt-free cache (`--codex-cache`) when configured; otherwise newest `rollout-*.jsonl` under `codex_home/sessions` (`$CODEX_HOME` or `~/.codex`) | Dedicated cache avoids rollout files entirely. Rollout fallback uses `O_NOFOLLOW` + `O_NONBLOCK` traversal, regular user-owned non-writable file, bounded <= 64 KiB tail-read scanned in memory for allowlisted rate-limit keys and record-level timestamps only (never file `mtime`); buffers and parsed dicts are cleared and released promptly (standard Python release, not cryptographic zeroization of immutable strings/bytes), and prompt text is never extracted, stored, logged, or emitted |
 | `antigravity` | `agy-gemini`, `agy-sonnet-3p` | `google`, `anthropic` | Strict `0600` JSON cache (`~/.cache/safo/antigravity-usage.json`) or pure parser `parse_antigravity_usage` | Component-wise `O_NOFOLLOW`, `O_NONBLOCK`, exact mode `0600`, 256 KiB cap, depth/duplicate-key/non-finite caps |
 
@@ -129,7 +131,7 @@ Seven pools are modeled in `src/safo/multipool.py`:
 | `llm-local` | `local` | No | Preferred for `text-local`; spillover for `mechanical` when cloud pools are hot or hard |
 | `agy-gemini` | `google` | Yes | General worker, network work, cross-family review |
 | `agy-sonnet-3p` | `anthropic` | Yes | General worker, network work, cross-family review |
-| `claude-code` | `anthropic` | Yes | General worker, network work, cross-family review |
+| `claude-code` | `anthropic` | Yes | Legacy Claude Code configurations only |
 | `codex-general` | `openai` | No | General worker and non-OpenAI second review; never receives network classes |
 | `kimi` | `moonshot` | No | Disabled by default; eligible only with `--allow-kimi` (`allow_kimi=True`) and `data_class="public"` |
 | `codex-cyber` | `openai` | No | Cyber tier only (`may_use_cyber_tier`); never selected for non-security classes |

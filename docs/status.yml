@@ -1,8 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # Source of the README status table. Edit this file, then run: python scripts/gen_readme_status.py --write
-checked: '2026-12-28'
-base: 'e37ce4a1'
+checked: '2026-12-31'
+base: '4b2e5134'
 rows:
+- piece: '[Dispatch](docs/dispatch.md) scores complexity from T0 to T3, limits third-party usage and gives the lead model recommendations. Security work stays on Daybreak.'
+  state: 'Built for #1360, merged on `main` and unreleased'
+- piece: '[Task leases](docs/approval-broker.md#task-leases) require a separately provisioned broker and support YubiKey 5.7 and 5.8.'
+  state: 'Built for #1359, merged on `main` and unreleased'
+- piece: '[Kimi overflow](docs/kimi-overflow.md) through `safo overflow kimi` or `safo-kimi-run` debits a signed lease for each attempt.'
+  state: 'Built for #1358, merged on `main` and unreleased'
+- piece: '[Configuration](docs/configuration.md) covers the three-axis DLP policy and `safo doctor` classification drift checks.'
+  state: 'Built for #1291, merged on `main` and unreleased'
+- piece: '`safo doctor` checks Git credential helpers and hook binaries. [`safo doctor --hooks-e2e`](docs/hooks-e2e.md) tests installed hooks.'
+  state: 'Built for #1190 and #1310, merged on `main` and unreleased'
+- piece: '[`safo worktree add`](docs/worktree.md) reserves a private directory with mode `0700` before checkout.'
+  state: 'Built for #1191, merged on `main` and unreleased'
+- piece: '[Heavy test offload](docs/heavy-offload.md) supports a per-machine local or remote setting.'
+  state: 'Built for #1356, merged on `main` and unreleased'
 - piece: 'Approval broker skeleton (see [`docs/approval-broker-skeleton.md`](docs/approval-broker-skeleton.md))'
   state: 'Built for #996; unreleased; not installed'
 - piece: 'key doctor and recovery guide'
@@ -35,23 +49,23 @@ rows:
   state: 'Built for #531; merged on `main` and unreleased (after v0.2.0)'
 - piece: '`lead-curve` (a read-only lead-session cost curve and handoff cost; see [`docs/spend-report.md`](docs/spend-report.md))'
   state: 'Built for #556 (#558); merged on `main` and unreleased (after v0.2.0)'
-- piece: '`safo-activity` entry point (a one-line status segment, a table, JSON, a watch view and quiet event monitors for Codex jobs and plan windows, the local spend ledger, the local model and Copilot code review; local and read only; the network providers are opt in; a Claude Code pane ships in `mods/ai-activity/`; see [`docs/activity.md`](docs/activity.md))'
+- piece: '`safo-activity` entry point (a one-line status segment, a table, JSON, a watch view and quiet event monitors for Codex jobs and plan windows, the local spend ledger, the local model and Copilot code review; local and read only; the network providers are opt in; a legacy Claude Code pane ships in `mods/ai-activity/`; see [`docs/activity.md`](docs/activity.md))'
   state: 'Built for #402; merged on `main` and unreleased (after v0.2.0)'
-- piece: '`usage` (Codex, Claude Code, Copilot and Ollama meters, local and read-only; the agents file comes only from `--agents`, `$SAFO_AGENTS` or `~/.config/safo/agents.yaml`, never the current directory)'
+- piece: '`usage` (Codex, legacy Claude Code, Copilot and Ollama meters, local and read-only; the agents file comes only from `--agents`, `$SAFO_AGENTS` or `~/.config/safo/agents.yaml`, never the current directory)'
   state: Built, merged on `main` and released in v0.1.0
 - piece: '`route` (recommends an agent and a reviewer from the rules and live headroom; dispatches nothing)'
   state: Built, merged on `main` and released in v0.1.0
-- piece: '`outcome add` and `usage --report` (a validated, private outcomes log in `~/.local/state/safo/`, summarised per agent)'
+- piece: '`outcome add` and `usage --report` (a validated, private outcomes log in `~/.local/state/safo/`, summarized per agent)'
   state: Built, merged on `main` and released in v0.1.0
 - piece: '`local run` (one prompt to the local model routing picks; never one that would evict a protected model) and the optional local-model clause on `status --post`'
   state: Built, merged on `main` and released in v0.1.0
 - piece: '`handoff check` (is the latest review report on a pull request about its current head; read-only, shows and never blocks; the merge step that passes the reviewed head to `safo-wait-ci` is not built, see [`docs/handoff.md`](docs/handoff.md))'
   state: 'Built for issue #106 (first unit), merged on `main` and released in v0.2.0'
-- piece: '`hooks` (a Claude Code SessionStart probe and a PreToolUse guard on the Agent and Bash tools that enforce `agents.yaml` and the rule that the lead never waits (see [`docs/orchestrator.md`](docs/orchestrator.md)): warn by default, block when asked, hook errors visibly degrade except that potentially gated dispatches deny when approval checks are unavailable; the approval token is a speed bump, not proof of the maintainer''s approval, because a prompt-injected model can write it; see [`docs/hooks.md`](docs/hooks.md))'
+- piece: '`hooks` (a legacy Claude Code SessionStart probe and a PreToolUse guard on the Agent and Bash tools that enforce `agents.yaml` and the rule that the lead never waits (see [`docs/orchestrator.md`](docs/orchestrator.md)): warn by default, block when asked, hook errors visibly degrade except that potentially gated dispatches deny when approval checks are unavailable; the approval token is a speed bump, not proof of the maintainer''s approval, because a prompt-injected model can write it; see [`docs/hooks.md`](docs/hooks.md))'
   state: Built, merged on `main`. The guard and probe were released in v0.1.0; the lead-waits rule (#77) was released in v0.2.0. The Agent-tool guard has run on real dispatches in warn mode (53 since 2026-10-09; see [Measurements](docs/measurements.md)), but the lead-waits rule has no measured hit rate yet and the disposable real-session smoke test that [`docs/hooks.md`](docs/hooks.md) asks for before `block` is not recorded as done
 - piece: 'Owner approval for gated model tiers by a security key (touch and PIN) or the token, one method at a time, with an optional root-owned policy floor; see [`docs/key-approval.md`](docs/key-approval.md)'
   state: 'Built for #913; read-only key gate probe added for #953; unreleased (after v0.2.0)'
-- piece: '`dispatch-check` (the Agent-tool dispatch rules as a command for a worker not started through the Agent tool: `--client CLIENT --brief-file FILE --model M` for codex, agy or claude, exit 0 allow, exit 2 deny with the reason on stderr, any error denies; `safo-codex-run`, `safo-agy-run`, and `safo-claude-run` call it before launch)'
+- piece: '`dispatch-check` (the Agent-tool dispatch rules as a command for a worker not started through the Agent tool: `--client CLIENT --brief-file FILE --model M` for codex, agy or legacy claude, exit 0 allow, exit 2 deny with the reason on stderr, any error denies; `safo-codex-run`, `safo-agy-run`, and `safo-claude-run` call it before launch)'
   state: 'Built for #1102 (epic #1100), merged on `main` and unreleased (after v0.2.0)'
 - piece: '`gemini` (a Gemini client that cannot spend money on its own: free-tier calls for public material only, the maintainer''s own rate limits from a local append-only ledger, a 429 that stops the job and never falls through to a billed call, billed calls only through the separate broker (single-use approval signed by an enrolled hardware security key, a touch; see [`docs/gemini-broker.md`](docs/gemini-broker.md)), a hash-chained ledger that shows tampering, the free key read by name from the secret store; plus two guard rules that deny in every mode; see [`docs/gemini.md`](docs/gemini.md))'
   state: 'Built for #200 (issues #195 and #196), released in v0.2.0. Tested against a fake server only: no real API call, key or spend has been made, and the maintainer''s real free-tier limits are not yet in a config'
@@ -73,7 +87,7 @@ rows:
   state: 'Built for #197 (#201), merged on `main` and released in v0.2.0'
 - piece: The playbook pages in `docs/` and this README
   state: Merged on `main` and released in v0.1.0
-- piece: The usage meter fix and the outcomes fields (the Claude meter now reads the usage fields Claude Code nests in its transcripts; outcomes records gain `model` and `credits_used`)
+- piece: The usage meter fix and the outcomes fields (the legacy Claude meter now reads the usage fields Claude Code nests in its transcripts; outcomes records gain `model` and `credits_used`)
   state: Built, merged on `main` and released in v0.1.2
 - piece: '`safo-draft` (local-first drafts of issues, pull requests and comments, with checks before filing, and local five-line digests of CI logs and board drift; [`docs/local-draft.md`](docs/local-draft.md))'
   state: Built, merged on `main` and unreleased (after v0.2.0)
@@ -91,7 +105,7 @@ rows:
   state: 'Profiles are built in stages: the loader, evidence resolution, `profiles verify` and the rendering into `examples/harness/`, and `profiles brief` (see [Agent profiles](docs/profiles.md)); the route surface, promotion that changes selection, and metrics from the outcomes log are not built'
 - piece: '`spend-post` (#538: the weekly spend summary posted to a private issue only; see [`docs/spend-report.md`](docs/spend-report.md))'
   state: 'Built for #538 (#572), tested against a fake `gh`; merged on `main` and unreleased (after v0.2.0)'
-- piece: '`safo-pace` (the weekly pace routing mode, `normal` to `lockdown` or `unknown`, from the local Claude usage cache; one line, always exit 0, no network; see [`docs/pace.md`](docs/pace.md))'
+- piece: '`safo-pace` (the weekly pace routing mode, `normal` to `lockdown` or `unknown`, from the legacy Claude usage cache; one line, always exit 0, no network; see [`docs/pace.md`](docs/pace.md))'
   state: Built and merged on `main`; unreleased (after v0.2.0)
 - piece: '`safo-codex-run` (one safe Codex command per task class from a prompt file, with the worktree and repository checks in [`docs/codex-run.md`](docs/codex-run.md))'
   state: 'Built for #431 (#438); merged on `main` and unreleased (after v0.2.0)'
@@ -103,7 +117,7 @@ rows:
   state: 'Built for #540 (#563); merged on `main` and unreleased (after v0.2.0)'
 - piece: '[Pre-clone check](docs/precheck.md) (`safo-clone-guard` and the precheck module, a pinned `git-bouncer` v1.1.2 Podman wrapper that clones only the commit it attested; off by default)'
   state: 'Built for #736 (#737, #1171); merged on `main` and unreleased (after v0.2.0)'
-- piece: '`pace-route` (the dispatch guard rule: a Claude agent dispatch needs a class line and is denied when the weekly pace routes that class to Codex, the local model or a script; unknown pace routes hot; see [`docs/pace-route.md`](docs/pace-route.md))'
+- piece: '`pace-route` (the dispatch guard rule: a legacy Claude agent dispatch needs a class line and is denied when the weekly pace routes that class to Codex, the local model or a script; unknown pace routes hot; see [`docs/pace-route.md`](docs/pace-route.md))'
   state: 'Built for #774; merged on `main` and unreleased (after v0.2.0)'
 - piece: '`routing-selftest` (offline check of the routing rules; runs in the CI gate and in `safo doctor`; see [`docs/pace-route.md`](docs/pace-route.md))'
   state: 'Built for #774; merged on `main` and unreleased (after v0.2.0)'
@@ -111,12 +125,12 @@ rows:
   state: 'Built for #1104; merged on `main` and unreleased (after v0.2.0)'
 - piece: '`safo-agy-hook` (fail-closed Antigravity CLI hook shim and envelope adapter with swarm and `run_workflow` mapping and SessionStart repository binding; see [`docs/antigravity-hooks.md`](docs/antigravity-hooks.md))'
   state: 'Built for #1103, #1184, #1185, #1294; merged on `main` and unreleased (after v0.2.0)'
-- piece: '`safo-agy-run` and `safo-claude-run` (headless Antigravity and Claude Code worker launchers with fixed task classes and dispatch checks; see [`docs/agy-run.md`](docs/agy-run.md) and [`docs/claude-run.md`](docs/claude-run.md))'
+- piece: '`safo-agy-run` and `safo-claude-run` (headless Antigravity and legacy Claude Code worker launchers with fixed task classes and dispatch checks; see [`docs/agy-run.md`](docs/agy-run.md) and [`docs/claude-run.md`](docs/claude-run.md))'
   state: 'Built for #1073, #1102; merged on `main` and unreleased (after v0.2.0)'
-- piece: '`safo-pool-guard` and multi-pool pace (provider-qualified Claude, Codex and Antigravity meters, 5h headroom unlock and post-reset damping; see [`docs/pool-guard.md`](docs/pool-guard.md) and [`docs/multipool-pace.md`](docs/multipool-pace.md))'
+- piece: '`safo-pool-guard` and multi-pool pace (provider-qualified legacy Claude, Codex and Antigravity meters, 5h headroom unlock and post-reset damping; see [`docs/pool-guard.md`](docs/pool-guard.md) and [`docs/multipool-pace.md`](docs/multipool-pace.md))'
   state: 'Built for #1105, #1153, #1270; merged on `main` and unreleased (after v0.2.0)'
-- piece: '`safo-review-gate` and multi-framework review Stage 1 (local Daybreak receipt checks and path-driven framework selection; see [`docs/review-gate.md`](docs/review-gate.md) and [`docs/multi-framework-review.md`](docs/multi-framework-review.md))'
-  state: 'Built for #1164, #1223; merged on `main` and unreleased (after v0.2.0)'
+- piece: '`safo-review-gate` and multi-framework review Stages 1 and 2 (local Daybreak receipt checks and path-driven framework selection; see [`docs/review-gate.md`](docs/review-gate.md) and [`docs/multi-framework-review.md`](docs/multi-framework-review.md))'
+  state: 'Built for #1164, #1223 and #1303; merged on `main` and unreleased (after v0.2.0)'
 - piece: '`safo-mem` (trust-zone-isolated local SQLite/FTS5 memory store; see [`docs/mem.md`](docs/mem.md))'
   state: 'Built for #1131; merged on `main` and unreleased (after v0.2.0)'
 - piece: '`safo-audit-chain` (append-only SHA-256 hash-chained local audit ledger; see [`docs/audit-chain.md`](docs/audit-chain.md))'

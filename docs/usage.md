@@ -29,8 +29,9 @@ Rehearsal checklist:
 - To edit an explicit target instead, run `safo approve method key --file /path/to/agents.yaml` with an absolute path to an existing copy. The method command refuses writes while `SAFO_AGENTS` or `SAFO_AGENTS_LOCAL` is set.
 
 
-These commands turn "which agent should do this?" from a feeling into a measurement, and `safo hooks` makes Claude Code
-hold the lead to the answer. None of them dispatches anything: the lead reads the answer and decides.
+`safo usage` measures headroom and `safo route` recommends a worker. The lead checks
+[dispatch policy](dispatch.md) before sending the brief. `safo local run` sends its
+input to the selected local endpoint.
 
 ```sh
 safo usage                          # what each agent has used and has left
@@ -39,7 +40,6 @@ safo outcome add --agent codex --shape research --review-rounds 1 --note "..."
 safo usage --report                 # the month, from the outcomes log
 safo local run --shape ci-log-summary --prompt-file log-summary.txt
 safo local report                   # how often briefs and sessions really used the local model
-safo hooks install                  # make Claude Code enforce the routing rules (warn mode first)
 safo hooks status                   # the guard mode and what it has logged
 ```
 
@@ -91,7 +91,7 @@ Its only network requests are the two it cannot avoid, both made with your own l
 | Agent | Source | Gives |
 |---|---|---|
 | Codex | `~/.codex/sessions/**/*.jsonl`, the `token_count` rows | `plan_type`, the weekly window identified by `window_minutes` in the newest session, its percent used and reset time, and per-session token totals. The reading is unknown with a reason if it is over 30 minutes old or cannot be read |
-| Claude Code | `~/.claude/projects/**/*.jsonl`, subagent transcripts included | Messages and tokens per model family (Opus, Sonnet, Haiku, and "other" for any other model), de-duplicated by message id; only the four token counters are read, so new fields in the usage object are ignored |
+| Claude Code (legacy) | `~/.claude/projects/**/*.jsonl`, subagent transcripts included | Messages and tokens per model family (Opus, Sonnet, Haiku, and "other" for any other model), de-duplicated by message id; only the four token counters are read, so new fields in the usage object are ignored |
 | Copilot | `gh agent-task list`; optionally the billing endpoint | Sessions this month; exact premium requests only if the token may read billing |
 | Ollama | `GET /api/tags`, `GET /api/ps` | Reachable or not, installed models, loaded models |
 
@@ -182,14 +182,9 @@ baseline: read-only, counts only. Weights, inputs, the baseline file and bounds 
 - Unknown headroom never blocks; it is printed.
 - The output ends with the value to put on the card's Agent field.
 
-The December 19, 2026 routing policy uses Antigravity and Codex for ordinary implementation and review.
-
-1. Keep private or sensitive material local only. Start bulk summaries, triage and drafts locally.
-   For non-sensitive work, explain any quality or mechanical reason for direct cloud routing.
-2. Use Antigravity for small mechanical changes and Codex for specified or integration work.
-3. Have the other agent review the change independently. Codex also reviews local drafts.
-4. Follow the dedicated security routes for risky work. Adversarial review requires the approved cyber tier.
-5. The lead frames decisions for the maintainer. Opus and Fable require approval for each use.
+See [Dispatch](dispatch.md) for worker selection, local model use and independent review.
+Keep private, sensitive and unclassified material local through review, including drafts.
+Security and adversarial reviews require the approved cyber tier.
 
 ## The local LLM
 
@@ -275,7 +270,7 @@ mismatch). A mismatch, or an answer that reports no model, drops the answer, pri
 models, writes no record and exits 3. If the routed name is not a valid model label (for example longer than 128
 characters), `local run` refuses before sending anything: nothing is generated or recorded, and the error shows the
 name escaped and capped.
-`safo usage --report` summarises a month per agent: tasks, how many needed fixes, review rounds, findings, tokens. It then
+`safo usage --report` summarizes a month per agent: tasks, how many needed fixes, review rounds, findings, tokens. It then
 adds a table per agent and model: runs, review rounds per run, the share of runs that needed fixes, findings by severity,
 credits used in total, and credits per run, per run that needed no fixes and per run that needed fixes. Rows without a
 model are grouped as `unknown`, sorted by agent and then model. The credit averages count only runs with credits recorded
@@ -292,9 +287,9 @@ The seed, [examples/outcomes-2026-10.jsonl](../examples/outcomes-2026-10.jsonl),
 
 ## Enforcing routing with hooks
 
-A rule that the lead has to remember is a rule that gets forgotten when the day is busy, so `safo hooks` makes Claude Code
-enforce the routing rules in `agents.yaml` instead. `safo hooks install` adds three entries to a Claude Code
-`settings.json`, keeps the ones already there and is safe to run again. A session-start probe asks each local LLM
+See [Antigravity hooks](antigravity-hooks.md) for current setup and [Dispatch](dispatch.md)
+for worker selection. The Claude Code hook protocol remains for legacy compatibility.
+A session-start probe asks each local LLM
 endpoint what is loaded and tells the session whether it is reachable. A Bash merge hint advises on direct
 `gh pr merge` calls; `safo hooks status` reports `merge hint: installed` or `merge hint: absent`. A guard runs before
 every Agent dispatch and checks the brief:

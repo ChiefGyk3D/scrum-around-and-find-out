@@ -170,15 +170,11 @@ characters, tabs, newlines and anything above ASCII become a space) and to a sho
 files are written atomically with mode 600, never through a symlink. The only thing written is a cache file under
 `$XDG_RUNTIME_DIR` (or `~/.cache`) and, when a script calls the helper, `~/.cache/safo/claude-usage.json`.
 
-## The Claude Code pane
+## Legacy Claude Code pane
 
-`mods/ai-activity/` is a Claude Code mod: a pane beside the chat that shows `safo-activity --table`, refreshed every 2
-seconds, with the Codex, Quota, Ollama, Ledger and Copilot headers in color. The `/ai` command shows or hides it. It
-looks up `safo-activity` on the path with `sh -c 'command -v ... && exec ... || exit 0'`, the same pattern the SAFO hooks
-use; when the tool is not installed the pane draws nothing, it is not opened at session start, and `/ai` says
-`safo-activity is not installed`. Headers use the `bold` text property, which every Claude Code version with mods
-accepts; newer versions list it as deprecated in favor of `weight`. To install, copy or link the folder as a Claude Code
-mod (see the mod authoring documentation of your Claude Code version). Nothing here changes any settings file.
+The old `/ai` pane in `mods/ai-activity/` displayed the same table. Run `safo-activity --watch`
+in a terminal for a live view. The Claude quota cache and combined budget line describe legacy
+usage. See [Dispatch](dispatch.md) for current worker selection.
 
 ## Startup cost
 

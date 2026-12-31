@@ -77,14 +77,16 @@ the board-less inputs (`project-url` and the status inputs, no `board-file`) exi
 What the Action trusts from the caller, and what it guarantees, is on [The Action](action.md): a credential is used only
 on the listed events, and the board file is read from the commit named by `trusted-ref` (default: the commit the run is on).
 
-## 5. Optional: the agent plugins
+## 5. Choose how to dispatch work
 
-To hand work to Codex or a local Ollama model from inside Claude Code, add the two plugins. The steps, including pointing
-the Ollama plugin at your server, are on [Claude Code plugins](plugins.md). Nothing in the Action needs them.
+The Action runs without agent plugins. If you use workers, see [Dispatch](dispatch.md)
+for data classification, local processing and worker selection. The earlier
+[Claude Code plugins](plugins.md) are legacy integrations.
 
 ## 6. Keep agent worktrees out of the index
 
-Claude Code puts agent worktrees under `.claude/worktrees/`. Each one is a nested repository, so a `git add -A` in the
+Use [safo worktree add](worktree.md) to create a private checkout outside the repository.
+Older checkouts may still have agent directories under `.claude/worktrees/`. Each one is a nested repository, so a `git add -A` in the
 parent stages it as a gitlink (mode 160000, an embedded repository) and the next push carries a pointer to a path nobody
 else has. Two controls, both offline:
 

@@ -3,9 +3,9 @@
 **The hard rule: no hidden work.** Every task, human or agent, has an issue and a board card before work starts, and every
 pull request links its issue. See [No hidden work](no-hidden-work.md).
 
-One maintainer with evenings and weekends, a dozen repositories, and a team of AI agents: a Claude lead with Claude
-subagents, OpenAI Codex, and GitHub Copilot's coding agent. Agents multiply output. Without a lead, review gates and one
-place to see the work, they multiply unverified churn instead.
+When Antigravity has one worktree and OpenAI Codex has another, a green test in one tells you
+nothing about the other. The lead tracks who owns each change and who checked it. See
+[Roles](roles.md) and [Dispatch](dispatch.md).
 
 ## The board is that one place
 
@@ -25,10 +25,11 @@ cards).
 
 ## What it will not do
 
-It does not run agents. It does not host anything: the Action runs in your workflow with your App's key. It does not touch
-fields it was not told about, and it never reopens a card.
+The board Action runs in your workflow with your App's key. It leaves fields outside its
+configuration alone and never reopens a card. Worker runners are separate from the board Action.
 
 ## The shape of a good week
 
-The maintainer decides and merges. The lead breaks work into cards, sets the Agent field, hands each task out with a brief,
-and checks the result with a fresh reviewer. CI green is the bar for a merge; the board shows the rest.
+The lead breaks work into cards, sets the Agent field, hands each task out with a brief
+and checks the result with a fresh reviewer. The maintainer can see which pull requests
+have passed CI green and which still need a decision.
