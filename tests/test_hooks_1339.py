@@ -75,6 +75,10 @@ def test_hk01_refuse_breaker_reset_allows_safe_dev_and_search_commands(safe_cmd:
         'rg "safo hooks breaker-reset" /tmp/data | sort --output=/tmp/breaker-state',
         'rg "safo hooks breaker-reset" /tmp/data | sort --compress-program=sh',
         'rg "safo hooks breaker-reset" /tmp/data | uniq /tmp/in /tmp/out',
+        # Copilot 5104710165 & 5104710196: column -o and |& stderr-pipeline into shell stay blocked
+        'rg "safo hooks breaker-reset" src/ | column -o /tmp/state',
+        'rg "safo hooks breaker-reset" src/ |& bash',
+        'rg "safo hooks breaker-reset" src/ |& sh',
     ],
 )
 def test_hk01_refuse_breaker_reset_blocks_hostile_resets_and_bypasses(hostile_cmd: str) -> None:

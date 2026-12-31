@@ -105,6 +105,12 @@ HOSTILE_INVENTORY_BYPASSES = [
     "Summarize `scripts/eval-roasts/eval_roasts.py` with `google-genai`.",
     "Delegate `scripts/eval-roasts/eval_roasts.py` to `google-genai`.",
     "Just `google-genai` with no repo path or manifest.",
+    # Copilot 5104710096: absolute paths and `..` traversal paths MUST NOT satisfy repo-path inventory gate
+    "- `/tmp/evil.py` uses `google-genai`",
+    "- `../../secret.py` uses `google-genai`",
+    "- `~/notes/file.py` uses `google-genai`",
+    "- `/etc/pyproject.toml` lists `google-genai`",
+    "- `a/../secret.py` uses `google-genai`",
 ]
 
 
@@ -260,6 +266,9 @@ def test_gb01_control_bytes_exempt_only_in_brief_mode_not_shell_mode() -> None:
     assert _has_concealing_escape(r'"\x1b[0m"', allow_control_bytes=False)
     assert _has_concealing_escape(r"$'\x00'", allow_control_bytes=True)
     assert _has_concealing_escape(r"\x00\x73", allow_control_bytes=True)
+    # Copilot 5104710133: prose=False keeps standalone control literals concealing in _flows/_findings
+    nul_flow = 'b"abc\\x00def"\nA=foo\n$A ask\n' + PUBLIC
+    assert GEMINI_PAID in _rules(nul_flow, prose=False)
 
 
 def test_gb03_expansion_at_command_apostrophe_and_bang_unary() -> None:

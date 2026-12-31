@@ -481,8 +481,8 @@ _INVENTORY_PKG_TOKEN = re.compile(
 _INVENTORY_CODE_SPAN = re.compile(r"`([^`\r\n]{1,120})`")
 _INVENTORY_BULLET_OR_TABLE = re.compile(r"^[ \t]*(?:(?:[-*+]|\d{1,3}[.)])[ \t]+|\|)")
 _INVENTORY_PATH_OR_MANIFEST = re.compile(
-    r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.[a-z0-9]{1,8}"
-    r"|\b(?:pyproject\.toml|requirements[\w.-]*\.txt|uv\.lock|poetry\.lock|package\.json|setup\.py|setup\.cfg|pipfile)\b)",
+    r"(?<![A-Za-z0-9_./~$-])(?:(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)+[A-Za-z0-9_][A-Za-z0-9_.-]*\.[a-z0-9]{1,8}"
+    r"|(?:pyproject\.toml|requirements[\w.-]*\.txt|uv\.lock|poetry\.lock|package\.json|setup\.py|setup\.cfg|pipfile)\b)",
     re.IGNORECASE | re.ASCII,
 )
 _INVENTORY_IMPERATIVE = re.compile(
@@ -560,8 +560,9 @@ def _is_readonly_sdk_inventory_line(raw_line: str) -> bool:
                 return False
             continue
         span_ranges.append((m.start(1), m.end(1)))
-    # Require a literal repository path or manifest filename on every inventory citation line (even in backticks).
-    has_path_or_manifest = bool(_INVENTORY_PATH_OR_MANIFEST.search(raw_line))
+    # Require a literal relative repository path or manifest filename (never absolute `/` or `..` traversal).
+    path_matches = list(_INVENTORY_PATH_OR_MANIFEST.finditer(raw_line))
+    has_path_or_manifest = any(".." not in m.group(0) for m in path_matches)
     if not has_path_or_manifest:
         return False
     has_inventory_context = bool(_INVENTORY_BULLET_OR_TABLE.match(raw_line))
@@ -3253,7 +3254,7 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
         at_command = _expansion_at_command(views[0], prose=prose)
         if (_adjacent_length(views[0]) > 0) if prose else _risk_line(views[0], low):
             found.append((RISK_LINE, number, "always"))
-        concealed = _has_concealing_escape(text.lower(), allow_control_bytes=True)
+        concealed = _has_concealing_escape(text.lower(), allow_control_bytes=prose)
         expands = _expands(text, prose=prose)
         option = bool(_GEMINI_OPTION.search(low))
         # independent checks: every one that holds is recorded, and the brief-wide gating picks what counts
@@ -3335,7 +3336,7 @@ def _findings(
         or PAID_CONFIG.search(whole)
         or VENDOR_HOST in whole
         or SDK.search(sdk_whole)
-        or _has_concealing_escape(joined.lower(), allow_control_bytes=True)
+        or _has_concealing_escape(joined.lower(), allow_control_bytes=prose)
     )
     weak_on = named
     standalone_on = named and bool(_PAID_TOKEN.search(whole))

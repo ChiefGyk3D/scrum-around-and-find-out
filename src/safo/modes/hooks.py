@@ -1984,7 +1984,7 @@ _BREAKER_SAFE_SORT_LONG = frozenset(
     }
 )
 _BREAKER_SAFE_PIPE_SINKS = frozenset(
-    {"head", "tail", "wc", "sort", "uniq", "cut", "tr", "grep", "egrep", "fgrep", "rg", "cat", "nl", "column"}
+    {"head", "tail", "wc", "sort", "uniq", "cut", "tr", "grep", "egrep", "fgrep", "rg", "cat", "nl"}
 )
 _BREAKER_SAFE_GIT_SUBS = frozenset(
     {"status", "diff", "log", "show", "grep", "blame", "branch", "rev-parse", "ls-files", "add", "commit", "reset"}
@@ -2104,6 +2104,10 @@ def _split_breaker_pipelines(command: str) -> list[list[str]] | None:
         if ch == "|":
             if i + 1 < n and command[i + 1] == "|":
                 flush_pipeline()
+                i += 2
+                continue
+            if i + 1 < n and command[i + 1] == "&":
+                flush_stage()
                 i += 2
                 continue
             flush_stage()
