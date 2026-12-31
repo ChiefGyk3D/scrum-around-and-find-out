@@ -1127,8 +1127,8 @@ _LOCAL_SCOPED_SKIP_SUFFIX = re.compile(
     r"[ \t]+(?:on|for)[ \t]+(?:raw[ \t]+|large[ \t]+)?"
     r"(?:binary|binaries|image|images|screenshot|screenshots|media|non-text|pdf|audio|video)"
     r"(?:[ \t]+(?:files?|assets?|inputs?|blobs?|payloads?))?"
-    r"(?:[ \t]*[.!?)]+(?=[ \t]*(?:\r?$|\s))|[ \t]*(?=\r?$))",
-    re.IGNORECASE | re.ASCII,
+    r"[ \t]*[.!?)]*[ \t]*(?=\r?$)",
+    re.IGNORECASE | re.ASCII | re.MULTILINE,
 )
 _LOCAL_NEGATION = re.compile(
     r"[ \t,:;()-]*(?:(?:is|was|has been|will be)[ \t]+)?"

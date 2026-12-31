@@ -101,7 +101,7 @@ def test_hk01_refuse_breaker_reset_blocks_hostile_resets_and_bypasses(hostile_cm
             "Do not use llm-local\n"
             "```\n"
         ),
-        ("local-llm: llm-local --task summary\nDo not run llm-local on binary files.\n"),
+        ("local-llm: llm-local --task summary\nDo not run llm-local on binary files.\nReview src/foo.py.\n"),
         ("local-llm: llm-local --task triage\nAvoid using llm-local for screenshots.\n"),
     ],
 )
@@ -137,6 +137,9 @@ def test_hk02_local_step_and_reason_accepts_valid_briefs(prompt: str) -> None:
         "local-llm: llm-local --task summary\nDo not run llm-local on binary files and on this task.",
         "local-llm: llm-local --task summary\nDo not run llm-local on binary files, or this task.",
         "local-llm: llm-local --task summary\nDo not run llm-local on binary files; skip text too.",
+        # Round 2 Daybreak finding #1: trailing text after terminal punctuation on the same line stays rejected
+        "local-llm: llm-local --task summary\nDo not run llm-local on binary files! and on this task.",
+        "local-llm: llm-local --task summary\nDo not run llm-local on binary files. Skip text too.",
     ],
 )
 def test_hk02_local_step_and_reason_rejects_hostile_bypasses(prompt: str) -> None:
