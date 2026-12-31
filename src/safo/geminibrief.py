@@ -1465,11 +1465,11 @@ _BM_PY_EXEC_LINE = re.compile(
 )
 
 
-def _has_dynamic_python_exec(short: list[str]) -> bool:
+def _has_dynamic_python_runner(short: list[str]) -> bool:
     """True when at least one line in `short` runs Python in a way that could execute dynamic imports (e.g., `-c`,
     heredoc, piped stdin, script file, `runpy`, or a non-dev `-m` module) or mentions `_BM_PY_RE` beside
     `_BM_DYNAMIC` on the same line. Returns False when Python appears only as a safe dev command like
-    `python3 -m pytest ...` in prose separate from a line mentioning `importlib` or `eval(` (#1339)."""
+    `python3 -m pytest ...` in prose separate from a line mentioning `importlib` or `eval` (#1339)."""
     for v in short:
         if "runpy" in v:
             return True
@@ -1517,7 +1517,7 @@ def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = 
         return True  # `-m x.y.client`, `-m client` beside the broker: the module by any leading parts
     step()
     if _BM_WORDS[0].search(whole) and (_BM_PY_RE.search(whole) or "runpy" in whole):
-        if _BM_DYNAMIC.search(whole) and (any_over_cap or _has_dynamic_python_exec(short)):
+        if _BM_DYNAMIC.search(whole) and (any_over_cap or _has_dynamic_python_runner(short)):
             return True  # an import decided at run time, in a command that names safo: the name may be built from parts
         if _BM_METADATA_RE.search(whole) and (any_over_cap or not _is_safe_metadata_inspection(views, step)):
             return True

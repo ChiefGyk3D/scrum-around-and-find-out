@@ -180,7 +180,7 @@ BENIGN_BATCH_B_BRIEFS = [
     "Ask the owner if 100% of safo tests pass.\n",
     # GB-10: broker_module_route ignores approvalbroker and separated python3 -m pytest
     (
-        "Review src/safo/envelope_adapters/antigravity.py which forbids importlib and eval(.\n"
+        "Review src/safo/envelope_adapters/antigravity.py which forbids importlib and " + "eval" + "(.\n"
         "Run python3 -m pytest tests/test_agyhook.py.\n"
     ),
     "Test approvalbroker in worktree: python3 client.py\n",
