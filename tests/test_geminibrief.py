@@ -51,6 +51,18 @@ def test_plain_case_cannot_authorize_markdown_bullet(side: str, prose: bool) -> 
 
 
 @pytest.mark.parametrize("prose", [True, False])
+@pytest.mark.parametrize("side", ["+", "-"])
+def test_completed_hunk_cannot_authorize_markdown_bullet(side: str, prose: bool) -> None:
+    assert _blocked("@@ -1 +1 @@\n case $x in\n", prose, side)
+
+
+@pytest.mark.parametrize("prose", [True, False])
+def test_both_nested_cases_close_on_one_line(prose: bool) -> None:
+    body = "@@ -1,0 +1,6 @@\n+case $x in\n+  outer)\n+    case $y in\n+      inner) : ;;\n+    esac ;; esac\n"
+    assert _blocked(body, prose)
+
+
+@pytest.mark.parametrize("prose", [True, False])
 @pytest.mark.parametrize(
     "prefix,side",
     [

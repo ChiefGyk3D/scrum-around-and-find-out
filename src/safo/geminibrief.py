@@ -1557,7 +1557,7 @@ def _strip_comment(text: str, *, literal: bool = False) -> str:
     (inside which a backslash escapes the next character, a quote included). It fails closed: when the comment text
     holds `$`, a backtick, `;`, `|` or `&`, or the text before it holds `$'` or a non-ASCII space (an ordinary word
     character to bash), the whole line is returned, so nothing bash may still run is hidden. Only the heredoc
-    tracker requests a literal cut, since a comment cannot introduce a heredoc."""
+    and case trackers request a literal cut, since comments cannot change shell context."""
     mode = ""
     i = 0
     while i < len(text):
@@ -2083,21 +2083,24 @@ def _case_pattern_end(tokens: list[Tok], text: str) -> int | None:
 def _case_context(code: str, depth: int) -> int:
     """Track nested literal shell case headers and terminators."""
     code = code.lstrip(" \t")
-    if not code.startswith(("case", "esac")):
+    if not code.startswith("case") and (not depth or "esac" not in code):
         return depth
+    code = _strip_comment(code, literal=True)
     tokens = _lex(code)
     if not tokens:
         return depth
-    if code[: tokens[0].end] == "esac":
-        return max(0, depth - 1)
+    # Nested cases can close together (`esac ;; esac`). Ignore arguments and quoted words.
+    for i, tok in enumerate(tokens):
+        if tok.quoted or tok.value != "esac":
+            continue
+        if i == 0 or (tokens[i - 1].op and tokens[i - 1].value[-1] in ";&"):
+            depth = max(0, depth - 1)
     # Require the header to end here. An inline arm could already have closed the case.
     if (
-        len(tokens) >= 3
+        len(tokens) == 3
         and code[: tokens[0].end] == "case"
         and not tokens[1].op
-        and not code[tokens[1].start :].startswith("#")
         and code[tokens[2].start : tokens[2].end] == "in"
-        and (len(tokens) == 3 or code[tokens[3].start :].startswith("#"))
     ):
         return depth + 1
     return depth
@@ -3148,7 +3151,8 @@ _RUNNERS = frozenset(
 )
 
 
-_HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?:\s|$)")
+# Bound the decimal fields before conversion. Omitted counts mean one, explicit zeros stay zero.
+_HUNK_HEADER = re.compile(r"^@@ -[0-9]{1,20}(?:,([0-9]{1,20}))? \+[0-9]{1,20}(?:,([0-9]{1,20}))? @@(?:[ \t]|$)")
 _RISK_VALUE_WORDS = ("ask", "approve", "paid")
 
 
@@ -3399,27 +3403,42 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
     callables = _defined_callables(stripped)
     # Plain shell lines update both sides. Only a hunk gives a leading + or - its diff meaning.
     old, new = _CaseSide(), _CaseSide()
-    in_hunk = False
+    old_left = new_left = 0
     for number, text in enumerate(stripped, 1):
         line = lines[number - 1]
         case_ok = False
+        in_hunk = False  # Describes this line, including the last line of a hunk.
         if number in unread:
+            if old_left or new_left:
+                old, new = old.boundary(), new.boundary()
+                old_left = new_left = 0
             old.paren_uncertain = new.paren_uncertain = True
         elif line.lstrip().startswith(("```", "~~~")) or line.startswith(("diff --git ", "@@")):
             old, new = old.boundary(), new.boundary()
-            in_hunk = _HUNK_HEADER.match(line) is not None
-        elif in_hunk and line.startswith("-"):
-            case_ok = old.advance(line[1:], prose=prose)
-        elif in_hunk and line.startswith("+"):
-            case_ok = new.advance(line[1:], prose=prose)
-        elif in_hunk and line and not line.startswith(" "):
-            old.depth = new.depth = 0
+            header = _HUNK_HEADER.match(line)
+            old_left, new_left = (int(header[1] or 1), int(header[2] or 1)) if header else (0, 0)
         else:
-            # Both sides must advance, even when the first one cannot grant an exemption.
-            source = line[1:] if in_hunk else line
-            old_ok = old.advance(source, prose=prose)
-            new_ok = new.advance(source, prose=prose)
-            case_ok = old_ok and new_ok
+            if old_left or new_left:
+                if line == r"\ No newline at end of file":
+                    continue
+                takes_old = line.startswith(("-", " "))
+                takes_new = line.startswith(("+", " "))
+                if (takes_old or takes_new) and old_left >= takes_old and new_left >= takes_new:
+                    in_hunk = True
+                    old_left -= takes_old
+                    new_left -= takes_new
+                    old_ok = not takes_old or old.advance(line[1:], prose=prose)
+                    new_ok = not takes_new or new.advance(line[1:], prose=prose)
+                    case_ok = old_ok and new_ok
+                else:
+                    old_left = new_left = 0
+                if not (old_left or new_left):
+                    old, new = old.boundary(), new.boundary()
+            if not in_hunk:
+                # Both sides must advance, even when the first one cannot grant an exemption.
+                old_ok = old.advance(line, prose=prose)
+                new_ok = new.advance(line, prose=prose)
+                case_ok = old_ok and new_ok
         if not text.strip():
             continue
         views = _views(text)
