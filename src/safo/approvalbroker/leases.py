@@ -17,11 +17,15 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from safo import audit_chain, bounded, geminisign, key_ux
+from safo import bounded, geminisign, output
 
 if TYPE_CHECKING:
     from safo.approvalbroker.lease_signer import LeaseSigner
 
+# lease_cli.dispatch handles approve consume ID --scope branch-push --issue REF.
+# Companion #1358 covers kimi-api-overflow.
+# repo-add requires single-use hardware-key approval. Merges, guard edits and
+# production secrets never accept leases.
 ALLOWED_LEASE_SCOPES = frozenset({"kimi-api-overflow", "branch-push"})
 FORBIDDEN_LEASE_SCOPES = frozenset({"merge", "guard-edit", "prd-secrets", "exemptions", "admin", "*"})
 _ID = re.compile("[0-9a-f]{32}")
@@ -218,6 +222,8 @@ def broker_store(peer_uid: int) -> LeaseStore:
 
 
 class LeaseStore:
+    # The guard imports lease validation through the broker client. Keep the
+    # argparse dependencies of audit_chain and key_ux local to storage operations.
     def __init__(
         self,
         directory: Path,
@@ -240,7 +246,7 @@ class LeaseStore:
         self._subject_uid = os.geteuid()
         self._test_only = allow_same_uid_for_tests is True
         if self._test_only:
-            print("WARNING: same-UID lease store enabled for tests only", file=sys.stderr)
+            output.write(sys.stderr, "WARNING: same-UID lease store enabled for tests only")
 
     def _require_access(self) -> None:
         if self._test_only:
@@ -252,6 +258,8 @@ class LeaseStore:
         _check_broker_directory(_BROKER_DIRECTORY, self._broker_uid)
 
     def _audit(self, event: str, detail: Record) -> None:
+        from safo import audit_chain
+
         try:
             audit_chain.append(self.ledger, "lease." + event, "safo", detail, lock_timeout=self.lock_timeout)
         except audit_chain.AuditChainError:
@@ -259,6 +267,8 @@ class LeaseStore:
 
     @contextmanager
     def _operation(self, action: str, lease_id: str | None = None) -> Iterator[int]:
+        from safo import audit_chain, key_ux
+
         self._require_access()
         try:
             with key_ux._replay_directory(self.directory) as root:
@@ -279,6 +289,8 @@ class LeaseStore:
 
     @contextmanager
     def _lock(self, root: int, lease_id: str, *, new: bool = False) -> Iterator[None]:
+        from safo import audit_chain, key_ux
+
         flags = os.O_RDWR | (os.O_CREAT | os.O_EXCL if new else 0)
         with key_ux._private_fd(lease_id + ".lock", flags, root) as fd:
             audit_chain.lock_exclusive(fd, self.lock_timeout)
@@ -290,6 +302,8 @@ class LeaseStore:
             raise LeaseError("invalid lease signature")
 
     def _read(self, root: int, lease_id: str) -> Record:
+        from safo import audit_chain, key_ux
+
         with key_ux._private_fd(lease_id + ".json", os.O_RDONLY, root) as fd:
             raw = key_ux._read_fd(fd, _LIMIT)
         record: Record = bounded.loads(raw, _LIMIT)
@@ -310,6 +324,8 @@ class LeaseStore:
         return record
 
     def _publish(self, root: int, record: Record, action: str, **detail: Any) -> None:
+        from safo import key_ux
+
         raw = _canonical(record) + b"\n"
         if len(raw) > _LIMIT:
             raise LeaseError("lease too large")
@@ -350,6 +366,8 @@ class LeaseStore:
 
     def import_grant(self, record: Record) -> Record:
         """Accept a new signed grant once, never importing mutable state from the caller."""
+        from safo import audit_chain
+
         lease_id = record.get("lease_id", "") if type(record) is dict else ""
         with self._operation("grant", lease_id) as root:
             _validate(record, lease_id, self.max_ttl_seconds, self._subject_uid)
