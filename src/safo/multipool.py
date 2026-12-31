@@ -306,6 +306,27 @@ def _unknown_reading(pool: str, provider: str, reason: str, *, age: float | None
     )
 
 
+def _active_highwater(directory: Path, pool: str, label: str, now: float) -> tuple[float, float] | None:
+    """Return active unexpired (used_pct, resets_at) from usage-highwater.json, or None when absent/expired."""
+    with contextlib.ExitStack() as stack:
+        try:
+            parent = highwater._directory(stack, directory, False)
+        except FileNotFoundError:
+            return None
+        data, _, _ = highwater._load(parent, now=now)
+    row = data.get(f"{pool}:{label}")
+    if not isinstance(row, Mapping):
+        return None
+    used = bounded.number(row.get("used_pct"))
+    reset = bounded.number(row.get("resets_at"))
+    if used is None or reset is None or reset <= now or used <= 0.0:
+        return None
+    max_span = pace.WEEK_SECONDS if label == "weekly" else FIVE_HOUR_SECONDS
+    if reset - now > max_span:
+        return None
+    return used, reset
+
+
 def _clamp_window(directory: Path, pool: str, label: str, window: WindowUsage, now: float) -> WindowUsage:
     used = highwater.clamp(
         directory,
@@ -380,8 +401,26 @@ def evaluate_pool_reading(
     if state_dir is not None and not stale:
         if resets is not None:
             weekly = _clamp_window(state_dir, pool, "weekly", weekly, now)
-        if active_5h is not None and active_5h.resets_at is not None:
-            active_5h = _clamp_window(state_dir, pool, "five_hour", active_5h, now)
+        elif idle_antigravity_zero:
+            # An undated 0.0% reading carries no cycle-reset proof and must never clear an active high-water mark.
+            try:
+                hw = _active_highwater(state_dir, pool, "weekly", now)
+            except (ConfigError, OSError, ValueError):
+                return _unknown_reading(pool, provider, "unreadable-highwater", age=clamped_age)
+            if hw is not None:
+                hw_used, hw_reset = hw
+                weekly = replace(weekly, used_percent=hw_used, resets_at=hw_reset)
+                resets = hw_reset
+        if active_5h is not None:
+            if active_5h.resets_at is not None:
+                active_5h = _clamp_window(state_dir, pool, "five_hour", active_5h, now)
+            elif provider == "antigravity" and active_5h.used_percent == 0.0:
+                try:
+                    hw_5h = _active_highwater(state_dir, pool, "five_hour", now)
+                except (ConfigError, OSError, ValueError):
+                    return _unknown_reading(pool, provider, "unreadable-highwater", age=clamped_age)
+                if hw_5h is not None:
+                    active_5h = replace(active_5h, used_percent=hw_5h[0], resets_at=hw_5h[1])
     if resets is None:
         elapsed = 0.0
         weekly_pace = 0.0
@@ -1119,15 +1158,29 @@ def parse_antigravity_usage(
     return result
 
 
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+
 def read_antigravity_usage(
     cache: Path | None = None,
     *,
     now: float | None = None,
     env: Mapping[str, str] | None = None,
+    sync: bool = False,
+    state_dir: Path | _UnsetType | None = _UNSET,
 ) -> dict[str, PoolReading]:
-    """Read a strict 0600 Antigravity JSON cache file into `agy-gemini` and `agy-sonnet-3p` readings."""
+    """Read a strict 0600 Antigravity JSON cache file into `agy-gemini` and `agy-sonnet-3p` readings.
+
+    Strictly read-only by default (`sync=False`). Pass `sync=True` with a non-None `state_dir` to refresh the
+    default cache from a trusted local FAFO snapshot before reading.
+    """
     clock = time.time() if now is None else now
-    if cache is None:
+    resolved_state_dir = pace.default_state_path(env).parent if isinstance(state_dir, _UnsetType) else state_dir
+    if cache is None and sync and resolved_state_dir is not None:
         from safo import agy_quota
 
         agy_quota.maybe_sync_default_cache(now=clock, env=env)
@@ -1136,7 +1189,7 @@ def read_antigravity_usage(
         raw, mtime = _read_strict_0600_file(target, limit=AGY_MAX_BYTES)
     except _FileReadError as err:
         return _agy_unknown_pair(err.reason)
-    return parse_antigravity_usage(raw, clock, file_mtime=mtime, state_dir=pace.default_state_path(env).parent)
+    return parse_antigravity_usage(raw, clock, file_mtime=mtime, state_dir=resolved_state_dir)
 
 
 # -- Multi-pool collection and balancer -------------------------------------------------------------------------------

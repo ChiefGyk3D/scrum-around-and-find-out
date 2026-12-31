@@ -502,11 +502,13 @@ def _ensure_private_dir(directory: Path) -> int:
         trust._check_directory(dir_fd, allow_private_group=True)
         for index, part in enumerate(parts[1:], start=1):
             is_leaf = index == len(parts) - 1
+            created = False
             try:
                 nxt = os.open(part, _O_DIR, dir_fd=dir_fd)
             except FileNotFoundError:
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(part, 0o700, dir_fd=dir_fd)
+                    created = True
                 nxt = os.open(part, _O_DIR, dir_fd=dir_fd)
             _close_fd(dir_fd)
             dir_fd = nxt
@@ -516,6 +518,9 @@ def _ensure_private_dir(directory: Path) -> int:
                 if st.st_uid != uid:
                     raise AgyQuotaError("untrusted-path")
                 if st.st_mode & 0o077:
+                    if not created:
+                        # Never mutate permissions on an existing shared directory (e.g. $HOME at 0755).
+                        raise AgyQuotaError("untrusted-path")
                     os.fchmod(dir_fd, 0o700)
                     st = os.fstat(dir_fd)
                     if st.st_mode & 0o077:
@@ -1413,7 +1418,7 @@ def balance_antigravity(
         },
     }
 
-    # Cyber-tier classes require codex-cyber unless author_family == "openai" (cross-family independence).
+    # Cyber-tier classes must never be downgraded to a non-cyber Antigravity pool regardless of author_family.
     if may_use_cyber_tier(task_class):
         if norm_author is None:
             return (
@@ -1430,21 +1435,20 @@ def balance_antigravity(
                 ),
                 prev_state,
             )
-        if norm_author != "openai":
-            return (
-                AgyBalanceDecision(
-                    pool=None,
-                    model=None,
-                    family=None,
-                    task_class=task_class,
-                    mode="unknown",
-                    reason="cyber-tier-requires-codex-cyber",
-                    spillover_active=False,
-                    damped=False,
-                    diagnostics=base_diag,
-                ),
-                prev_state,
-            )
+        return (
+            AgyBalanceDecision(
+                pool=None,
+                model=None,
+                family=None,
+                task_class=task_class,
+                mode="unknown",
+                reason="cyber-tier-requires-cyber-pool",
+                spillover_active=False,
+                damped=False,
+                diagnostics=base_diag,
+            ),
+            prev_state,
+        )
 
     # Lead ALWAYS stays Antigravity Gemini; never shifts to 3P Sonnet.
     if task_class == "lead":
@@ -1811,13 +1815,17 @@ def run_antigravity_balance_cli(args: argparse.Namespace, *, now: float | None =
     if not args.task_class:
         raise ValueError("--balance requires --task-class")
     clock = time.time() if now is None else now
+    no_state = bool(getattr(args, "no_state", False))
     cache_path = args.agy_cache if args.agy_cache is not None else default_cache_path()
-    readings = multipool.read_antigravity_usage(args.agy_cache, now=clock)
+    if no_state:
+        readings = multipool.read_antigravity_usage(args.agy_cache, now=clock, sync=False, state_dir=None)
+    else:
+        readings = multipool.read_antigravity_usage(args.agy_cache, now=clock, sync=(args.agy_cache is None))
     history = read_cache_history(cache_path)
 
     state_path: Path | None = None
     prev_state: dict[str, Any] = {}
-    if not getattr(args, "no_state", False):
+    if not no_state:
         raw_state = getattr(args, "state", None)
         state_path = raw_state if isinstance(raw_state, Path) else default_balancer_state_path()
         prev_state = _read_balancer_state(state_path)

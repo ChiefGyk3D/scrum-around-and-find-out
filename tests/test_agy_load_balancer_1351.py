@@ -808,3 +808,164 @@ def test_swarm_action_model_maps_concrete_3p_sonnet_and_keeps_opus_denied(monkey
         )
         is not None
     )
+
+
+# -- 6. Round 1 review regression tests (all 5 findings) --------------------------------------------------------------
+
+
+def test_r1_01_idle_zero_cannot_clear_active_highwater_lockdown(tmp_path: Path) -> None:
+    """An undated 0.0% Antigravity reading must never clear an active unexpired weekly high-water lockdown."""
+    from safo import highwater
+
+    state_dir = tmp_path / "safo-state"
+    state_dir.mkdir(mode=0o700)
+    now = at_elapsed(3 * DAY)
+
+    # Record a 100% weekly lockdown high-water mark for the active cycle ending at RESETS.
+    assert highwater.clamp(state_dir, "agy-sonnet-3p", "weekly", 100.0, RESETS, now, captured_at=now - 5) == 100.0
+
+    # Fresh undated 0.0% arrives before RESETS -> MUST stay clamped to 100% lockdown (available=False)!
+    clamped = multipool.evaluate_pool_reading(
+        "agy-sonnet-3p",
+        "antigravity",
+        five_hour=multipool.WindowUsage(0.0, None, multipool.FIVE_HOUR_SECONDS, now),
+        weekly=multipool.WindowUsage(0.0, None, pace.WEEK_SECONDS, now),
+        now=now + 10,
+        captured_at=now,
+        state_dir=state_dir,
+    )
+    assert clamped.mode == "lockdown"
+    assert clamped.available is False
+    assert clamped.weekly is not None and clamped.weekly.used_percent == 100.0
+
+    # Once the previous weekly cycle has genuinely expired (after RESETS), undated 0.0% is accepted as normal.
+    after_reset = RESETS + 120.0
+    cleared = multipool.evaluate_pool_reading(
+        "agy-sonnet-3p",
+        "antigravity",
+        five_hour=multipool.WindowUsage(0.0, None, multipool.FIVE_HOUR_SECONDS, after_reset),
+        weekly=multipool.WindowUsage(0.0, None, pace.WEEK_SECONDS, after_reset),
+        now=after_reset + 5,
+        captured_at=after_reset,
+        state_dir=state_dir,
+    )
+    assert (cleared.mode, cleared.available) == ("normal", True)
+
+    # Corrupt usage-highwater.json with undated 0.0% MUST fail closed (never silently allow).
+    hw_file = state_dir / "usage-highwater.json"
+    hw_file.write_text("{corrupt", encoding="utf-8")
+    hw_file.chmod(0o600)
+    corrupt = multipool.evaluate_pool_reading(
+        "agy-sonnet-3p",
+        "antigravity",
+        five_hour=multipool.WindowUsage(0.0, None, multipool.FIVE_HOUR_SECONDS, now),
+        weekly=multipool.WindowUsage(0.0, None, pace.WEEK_SECONDS, now),
+        now=now + 10,
+        captured_at=now,
+        state_dir=state_dir,
+    )
+    assert (corrupt.mode, corrupt.reason, corrupt.available) == ("unknown", "unreadable-highwater", False)
+
+
+@pytest.mark.parametrize("cyber_cls", ["security-review", "adversarial-review"])
+@pytest.mark.parametrize("author", ["openai", "google", "anthropic"])
+def test_r1_02_cyber_tier_never_falls_through_to_non_cyber_antigravity_pool(cyber_cls: str, author: str) -> None:
+    """balance_antigravity must refuse all cyber-tier tasks regardless of author_family (including openai)."""
+    now = at_elapsed(3 * DAY)
+    readings = {
+        "agy-gemini": make_reading("agy-gemini", weekly_used=20.0, five_used=10.0, elapsed_s=3 * DAY),
+        "agy-sonnet-3p": make_reading("agy-sonnet-3p", weekly_used=10.0, five_used=5.0, elapsed_s=3 * DAY),
+    }
+    decision, _ = agy_quota.balance_antigravity(cyber_cls, readings, now=now, author_family=author, data_class="public")
+    assert (decision.pool, decision.model, decision.mode, decision.reason) == (
+        None,
+        None,
+        "unknown",
+        "cyber-tier-requires-cyber-pool",
+    )
+
+
+def test_r1_03_ensure_private_dir_never_fchmods_existing_shared_dir(tmp_path: Path) -> None:
+    """An existing 0755 leaf directory must fail closed without mutating its permissions to 0700."""
+    now = at_elapsed(2 * DAY)
+    snap = tmp_path / "snap.json"
+    snap.write_text(json.dumps(fafo_snapshot_doc(now=now)))
+    snap.chmod(0o600)
+
+    shared = tmp_path / "shared-home"
+    shared.mkdir(mode=0o755)
+    shared.chmod(0o755)
+
+    with pytest.raises(agy_quota.AgyQuotaError) as err_cache:
+        agy_quota.sync_cache(shared / "antigravity-usage.json", source_path=snap, now=now)
+    assert err_cache.value.reason == "untrusted-path"
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755
+
+    with pytest.raises(agy_quota.AgyQuotaError) as err_state:
+        agy_quota._save_balancer_state(shared / "agy-balancer-state.json", {"spillover_active": False})
+    assert err_state.value.reason == "untrusted-path"
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755
+
+
+def test_r1_04_read_antigravity_usage_read_only_writes_zero_files(tmp_path: Path) -> None:
+    """Read-only read_antigravity_usage probes (state_dir=None or default sync=False) must never touch disk."""
+    now = at_elapsed(2 * DAY)
+    home = tmp_path / "home"
+    fafo_dir = home / ".local" / "state" / "fafo"
+    fafo_dir.mkdir(parents=True)
+    snap = fafo_dir / "snapshot.json"
+    snap.write_text(json.dumps(fafo_snapshot_doc(now=now, gem_wk=35.0, gem_5h=20.0, tp_wk=0.0, tp_5h=0.0)))
+    snap.chmod(0o600)
+    env = {"HOME": str(home)}
+
+    # state_dir=None -> strictly read-only, writes zero files.
+    ro = multipool.read_antigravity_usage(now=now, env=env, state_dir=None)
+    assert all(r.reason == "no-cache" for r in ro.values())
+    assert not (home / ".cache").exists()
+    assert not (home / ".local" / "state" / "safo").exists()
+
+    # Default sync=False -> also writes zero cache/lock files.
+    default_read = multipool.read_antigravity_usage(now=now, env=env)
+    assert all(r.reason == "no-cache" for r in default_read.values())
+    assert not (home / ".cache").exists()
+
+    # Explicit opt-in sync=True refreshes cache from the trusted local FAFO snapshot.
+    synced = multipool.read_antigravity_usage(now=now, env=env, sync=True)
+    assert synced["agy-gemini"].available is True
+    assert (home / ".cache" / "safo" / "antigravity-usage.json").is_file()
+
+
+def test_r1_05_poolguard_respects_xdg_cache_home_for_antigravity_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """poolguard.read_pool_usage and _attach_proactive_burn_ratio must honor XDG_CACHE_HOME consistently."""
+    home = tmp_path / "home"
+    home.mkdir()
+    xdg_cache = tmp_path / "custom-cache"
+    snap = tmp_path / "snap.json"
+    cache_path = xdg_cache / "safo" / "antigravity-usage.json"
+    t0 = at_elapsed(3 * DAY)
+
+    snap.write_text(json.dumps(fafo_snapshot_doc(now=t0 - 3600, gem_wk=34.0, gem_5h=20.0, tp_wk=0.0, tp_5h=0.0)))
+    snap.chmod(0o600)
+    agy_quota.sync_cache(cache_path, source_path=snap, now=t0 - 3600)
+    snap.write_text(json.dumps(fafo_snapshot_doc(now=t0, gem_wk=36.0, gem_5h=25.0, tp_wk=0.0, tp_5h=0.0)))
+    agy_quota.sync_cache(cache_path, source_path=snap, now=t0)
+
+    cfg = poolguard.Config()
+    # Explicit env with XDG_CACHE_HOME resolves custom cache and attaches burn_ratio.
+    loaded_explicit = poolguard.read_pool_usage(cfg, t0, str(home), env={"XDG_CACHE_HOME": str(xdg_cache)})
+    assert loaded_explicit["agy-gemini"]["weekly"] == pytest.approx(36.0)
+    assert loaded_explicit["agy-gemini"]["burn_ratio"] > 1.15
+
+    # Active process env matching HOME also honors XDG_CACHE_HOME.
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_cache))
+    loaded_ambient = poolguard.read_pool_usage(cfg, t0, str(home))
+    assert loaded_ambient["agy-gemini"]["weekly"] == pytest.approx(36.0)
+    assert loaded_ambient["agy-gemini"]["burn_ratio"] > 1.15
+
+    # Different home does NOT inherit ambient XDG_CACHE_HOME.
+    other_home = tmp_path / "other-home"
+    other_home.mkdir()
+    assert poolguard.read_pool_usage(cfg, t0, str(other_home)) == {}

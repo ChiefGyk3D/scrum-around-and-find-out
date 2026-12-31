@@ -688,7 +688,29 @@ def default_snapshot_paths(home: str) -> tuple[str, ...]:
     return (state,)
 
 
-def read_pool_usage(cfg: Config, now: float, home: str) -> Usage:
+def _agy_cache_path(home: str, env: Mapping[str, str] | None = None) -> str:
+    """Resolve antigravity-usage.json honoring XDG_CACHE_HOME when explicit or matching active HOME."""
+    from safo import agy_quota
+
+    if env is not None:
+        raw_xdg = env.get("XDG_CACHE_HOME", "")
+        if raw_xdg and os.path.isabs(raw_xdg) and ".." not in PurePosixPath(raw_xdg).parts:
+            return str(agy_quota.default_cache_path({"HOME": home, "XDG_CACHE_HOME": raw_xdg}))
+        return f"{home}/.cache/safo/antigravity-usage.json"
+    active_home = os.environ.get("HOME", "")
+    raw_xdg = os.environ.get("XDG_CACHE_HOME", "")
+    if (
+        raw_xdg
+        and os.path.isabs(raw_xdg)
+        and ".." not in PurePosixPath(raw_xdg).parts
+        and active_home
+        and os.path.normpath(home) == os.path.normpath(active_home)
+    ):
+        return str(agy_quota.default_cache_path({"HOME": home, "XDG_CACHE_HOME": raw_xdg}))
+    return f"{home}/.cache/safo/antigravity-usage.json"
+
+
+def read_pool_usage(cfg: Config, now: float, home: str, *, env: Mapping[str, str] | None = None) -> Usage:
     """Fresh used percents per pool. FAFO snapshot first, the two cache files fill any pool field still missing."""
     limit = cfg.stale_seconds
     usage: _Readings = {}
@@ -706,12 +728,11 @@ def read_pool_usage(cfg: Config, now: float, home: str) -> Usage:
     def missing(pools: Sequence[str]) -> bool:
         return any(f not in usage.get(p, {}) for p in pools for f in ("weekly", "five_hour"))
 
+    agy_cache = _agy_cache_path(home, env)
     if missing((POOL_CLAUDE,)):
         _fill_from_cache(f"{home}/.cache/safo/claude-usage.json", (POOL_CLAUDE,), now, limit, usage, agy=False)
     if missing((POOL_GEMINI, POOL_SONNET)):
-        _fill_from_cache(
-            f"{home}/.cache/safo/antigravity-usage.json", (POOL_GEMINI, POOL_SONNET), now, limit, usage, agy=True
-        )
+        _fill_from_cache(agy_cache, (POOL_GEMINI, POOL_SONNET), now, limit, usage, agy=True)
     if missing((POOL_GEMINI, POOL_SONNET)):
         _fill_from_cache(f"{home}/.cache/safo/agy-usage.json", (POOL_GEMINI, POOL_SONNET), now, limit, usage, agy=True)
     # Only the first fresh reading for each field may update its high-water mark.
@@ -724,11 +745,11 @@ def read_pool_usage(cfg: Config, now: float, home: str) -> Usage:
             window[field] = highwater.clamp(directory, pool, field, pct, reset, now, captured_at=stamp)
             if remaining is not None and 0 < remaining <= WEEK_SECONDS:
                 window["resets_in_s"] = remaining
-    _attach_proactive_burn_ratio(cfg, result, now, home)
+    _attach_proactive_burn_ratio(cfg, result, now, agy_cache)
     return result
 
 
-def _attach_proactive_burn_ratio(cfg: Config, result: Usage, now: float, home: str) -> None:
+def _attach_proactive_burn_ratio(cfg: Config, result: Usage, now: float, cache_path: str) -> None:
     """Compute proactive burn_ratio for the primary pool from monotonic history when available."""
     primary = cfg.primary_pool
     if primary not in (POOL_GEMINI, POOL_SONNET):
@@ -740,7 +761,7 @@ def _attach_proactive_burn_ratio(cfg: Config, result: Usage, now: float, home: s
 
     from safo import agy_quota
 
-    history = agy_quota.read_cache_history(Path(f"{home}/.cache/safo/antigravity-usage.json"))
+    history = agy_quota.read_cache_history(Path(cache_path))
     samples = history.get(primary, ())
     if not samples:
         return

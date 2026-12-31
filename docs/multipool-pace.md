@@ -32,8 +32,9 @@ used percentage already implies `shift` or higher, in which case the lower-bound
 Antigravity reports two independent pools (`agy-gemini` from the Gemini 5h/weekly buckets, and `agy-sonnet-3p` from the
 third-party 5h/weekly buckets). Buckets are validated independently per pool: pressure or a malformed bucket on one pool
 never masks headroom or discards a valid reading on the other. An untouched idle Antigravity bucket at `0.0%` used with
-`resets_at=null` is treated as fresh `normal` (`available=True`, Tier 0 cool 5h) only when its capture timestamp is fresh;
-stale or non-zero undated readings continue to fail closed.
+`resets_at=null` is treated as fresh `normal` (`available=True`, Tier 0 cool 5h) only when its capture timestamp is fresh
+and no active unexpired non-zero high-water entry exists for that pool; stale, non-zero undated readings, or active
+high-water lockdown entries continue to fail closed.
 
 ## Live Antigravity quota feeder and proactive load balancer (#1351)
 
@@ -42,7 +43,9 @@ stale or non-zero undated readings continue to fail closed.
 - **Strict-`0600` cache sync (`safo-pace --sync-agy`)**: ingests documented local quota snapshots (FAFO `snapshot.json`,
   raw `agy usage --json`, or FAFO `views.json`) with component-wise `O_NOFOLLOW`, `O_NONBLOCK`, `fstat` regular-file and
   permission checks, advisory `flock`, and atomic temp-file + `fsync` + rename into
-  `~/.cache/safo/antigravity-usage.json` inside a `0700` directory. Zero network access, zero subprocesses, zero
+  `~/.cache/safo/antigravity-usage.json` inside a `0700` directory (refusing without modifying permissions if an existing
+  leaf directory has group/other bits). Read-only `read_antigravity_usage` probes never write disk state unless
+  explicitly invoked with `sync=True` and a non-`None` `state_dir`. Zero network access, zero subprocesses, zero
   undocumented host probing, and zero prompt or secret text.
 - **Monotonic burn-rate history**: retains up to 96 strictly monotonic samples per pool (`agy-gemini`, `agy-sonnet-3p`)
   within the active weekly cycle and resets cleanly on a new cycle reset timestamp.
