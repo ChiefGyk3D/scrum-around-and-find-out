@@ -160,6 +160,22 @@ def test_read_line_bounded_overlong_line_fails_closed_without_truncating() -> No
     with pytest.raises(ConfigError, match="exceeded maximum length"):
         askgate.read_line_bounded(Terminal("A" * 20 + "\n"), timeout=1.0, max_bytes=10)
 
+    # Round 2 Finding 2: multi-byte UTF-8 counts UTF-8 bytes, not Python characters ("é"*10+"\n" = 21 bytes > 11).
+    multibyte = "\u00e9" * 10 + "\n"
+    assert len(multibyte) == 11 and len(multibyte.encode("utf-8")) == 21
+    with pytest.raises(ConfigError, match="exceeded maximum length"):
+        askgate.read_line_bounded(Terminal(multibyte), timeout=1.0, max_bytes=11)
+
+    rfd_u, wfd_u = os.pipe()
+    wrapper_u = os.fdopen(rfd_u, "r", encoding="utf-8")
+    try:
+        os.write(wfd_u, multibyte.encode("utf-8"))
+        with pytest.raises(ConfigError, match="exceeded maximum length"):
+            askgate.read_line_bounded(wrapper_u, timeout=1.0, max_bytes=11)
+    finally:
+        wrapper_u.close()
+        os.close(wfd_u)
+
 
 def test_read_line_bounded_drains_buffered_textiowrapper_before_polling_fd() -> None:
     """Round 1 Finding 8: buffered TextIOWrapper lines are consumed before polling the raw fd."""

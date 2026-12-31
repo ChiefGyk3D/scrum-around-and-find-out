@@ -257,7 +257,7 @@ def _read_stream_line(stream: Any, max_bytes: int) -> str:
         line = stream.readline()
     if not isinstance(line, str):
         return ""
-    if len(line) > max_bytes:
+    if len(line.encode("utf-8")) > max_bytes:
         raise ConfigError("interactive prompt line exceeded maximum length")
     return line
 
@@ -277,16 +277,16 @@ def _read_buffered_text_fd(
     prev_blocking = os.get_blocking(fd)
     selector = selectors.PollSelector()
     chunks: list[str] = []
-    total = 0
+    total_bytes = 0
     try:
         os.set_blocking(fd, False)
         selector.register(fd, selectors.EVENT_READ)
         while True:
-            piece = stream.readline(max_bytes + 1 - total)
+            piece = stream.readline(max_bytes + 1 - total_bytes)
             if isinstance(piece, str) and piece:
                 chunks.append(piece)
-                total += len(piece)
-                if total > max_bytes:
+                total_bytes += len(piece.encode("utf-8"))
+                if total_bytes > max_bytes:
                     raise ConfigError("interactive prompt line exceeded maximum length")
                 if piece.endswith("\n"):
                     return "".join(chunks)
@@ -301,11 +301,11 @@ def _read_buffered_text_fd(
                     raise PromptTimeoutError(action, limit, owner_command)
                 continue
 
-            piece = stream.readline(max_bytes + 1 - total)
+            piece = stream.readline(max_bytes + 1 - total_bytes)
             if isinstance(piece, str) and piece:
                 chunks.append(piece)
-                total += len(piece)
-                if total > max_bytes:
+                total_bytes += len(piece.encode("utf-8"))
+                if total_bytes > max_bytes:
                     raise ConfigError("interactive prompt line exceeded maximum length")
                 if piece.endswith("\n"):
                     return "".join(chunks)

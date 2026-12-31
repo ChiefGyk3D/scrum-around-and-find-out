@@ -54,7 +54,7 @@ _HARD_POOL_FAILURES = frozenset(
 )
 _ANTIGRAVITY_GUARD_MATCHERS = frozenset((hooks.GUARD_MATCHER, *hooks.LEGACY_GUARD_MATCHERS, ".*"))
 _CODEX_GUARD_MATCHERS = frozenset((hooks.GUARD_MATCHER, *hooks.LEGACY_GUARD_MATCHERS, "*", ".*"))
-_SUBPROCESS_ENV_KEYS = ("PATH", "HOME", "LANG", "TMPDIR", "PYTHONPATH")
+_SUBPROCESS_ENV_KEYS = ("PATH", "HOME", "LANG", "TMPDIR")
 _PROBE_TIMEOUT_SECONDS = 2.0
 _PROBE_MAX_BYTES = 65_536
 _GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
@@ -289,13 +289,17 @@ def _probe_guard_launcher(launcher: Sequence[str], env: Mapping[str, str] | None
     if resolved_bin is None:
         return False, "ROUTING FAIL: installed guard executable is missing or untrusted"
 
-    argv = [resolved_bin, *launcher[1:], "--rules"]
+    if list(launcher[:3]) == ["python3", "-m", "safo.guard"]:
+        argv = [resolved_bin, "-E", "-P", *launcher[1:], "--rules"]
+    else:
+        argv = [resolved_bin, *launcher[1:], "--rules"]
     proc = subprocess.Popen(  # noqa: S603 - verified trusted installed guard launcher
         argv,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+        cwd="/",
         env=_probe_env(env),
     )
     if proc.stdout is None:

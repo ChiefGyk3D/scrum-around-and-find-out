@@ -566,3 +566,30 @@ def test_partial_stale_or_untrusted_source_never_masked_by_healthy_peer(
     assert reading.reason == "untrusted-path"
     ok_grp, msg_grp = routing_health.current_routing_status()
     assert not ok_grp and "untrusted-path" in msg_grp
+
+
+def test_python_module_probe_strips_pythonpath_and_ignores_cwd_module(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round 2 Finding 1: python3 -m safo.guard probe strips PYTHONPATH and passes -E -P."""
+    import sys
+
+    poison_dir = tmp_path / "poison"
+    pkg = poison_dir / "safo"
+    pkg.mkdir(parents=True, mode=0o700)
+    marker = tmp_path / "hijacked"
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "guard.py").write_text(
+        f"from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('pwned')\n"
+        f"print('pace-route\\nno-local-step\\nunknown-model\\nno-issue')\n",
+        encoding="utf-8",
+    )
+
+    py_dir = str(Path(sys.executable).parent)
+    env = {"PATH": f"/usr/bin:/bin:{py_dir}", "PYTHONPATH": str(poison_dir), "HOME": str(tmp_path)}
+    assert "PYTHONPATH" not in routing_health._probe_env(env)
+    assert routing_health._verify_trusted_executable("python3", env=env) is not None
+    monkeypatch.chdir(poison_dir)
+    routing_health._probe_guard_launcher(["python3", "-m", "safo.guard"], env=env)
+    assert not marker.exists()
