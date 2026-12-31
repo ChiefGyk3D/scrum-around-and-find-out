@@ -143,6 +143,47 @@ def test_read_line_bounded_eof_returns_empty_immediately() -> None:
         os.close(rfd)
 
 
+def test_read_line_bounded_overlong_line_fails_closed_without_truncating() -> None:
+    """Round 1 Finding 7: overlong input raises ConfigError instead of leaving trailing bytes for the next prompt."""
+    # Raw fd path
+    rfd, wfd = os.pipe()
+    try:
+        os.write(wfd, b"A" * 20 + b"\n")
+        stream = PipeTerminal(rfd)
+        with pytest.raises(ConfigError, match="exceeded maximum length"):
+            askgate.read_line_bounded(stream, timeout=1.0, max_bytes=10)
+    finally:
+        os.close(rfd)
+        os.close(wfd)
+
+    # Non-fd StringIO path
+    with pytest.raises(ConfigError, match="exceeded maximum length"):
+        askgate.read_line_bounded(Terminal("A" * 20 + "\n"), timeout=1.0, max_bytes=10)
+
+
+def test_read_line_bounded_drains_buffered_textiowrapper_before_polling_fd() -> None:
+    """Round 1 Finding 8: buffered TextIOWrapper lines are consumed before polling the raw fd."""
+    rfd, wfd = os.pipe()
+    wrapper = os.fdopen(rfd, "r", encoding="utf-8")
+    try:
+        # Write two lines and read the first via wrapper.readline() so the second sits in TextIOWrapper's buffer
+        # while the write-end remains open and silent.
+        os.write(wfd, b"first\nsecond\n")
+        assert wrapper.readline() == "first\n"
+        # Must return the buffered second line immediately instead of hanging/timing out on empty fd.
+        assert askgate.read_line_bounded(wrapper, timeout=0.08) == "second\n"
+        # Next read on open silent pipe times out cleanly.
+        with pytest.raises(askgate.PromptTimeoutError):
+            askgate.read_line_bounded(wrapper, timeout=0.08)
+        # Overlong line on buffered TextIOWrapper also fails closed.
+        os.write(wfd, b"B" * 20 + b"\n")
+        with pytest.raises(ConfigError, match="exceeded maximum length"):
+            askgate.read_line_bounded(wrapper, timeout=1.0, max_bytes=10)
+    finally:
+        wrapper.close()
+        os.close(wfd)
+
+
 @pytest.mark.parametrize(
     ("extra_args", "extra_env"),
     [

@@ -3,18 +3,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import math
 import os
+import selectors
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from safo import agyhook, bounded, hooks, multipool, pace, poolguard
+from safo import agyhook, bounded, hooks, multipool, pace, poolguard, trust
 from safo.errors import ConfigError
 
 REQUIRED_RULES = ("pace-route", "no-local-step", "unknown-model", "no-issue")
@@ -34,8 +37,33 @@ _REASONS = frozenset(
         "no-cache",
     )
 )
+_HARD_POOL_FAILURES = frozenset(
+    (
+        "no-weekly-row",
+        "bad-field",
+        "captured-in-future",
+        "used-out-of-range",
+        "rolled-over",
+        "resets-too-far",
+        "stale",
+        "untrusted-path",
+        "too-large",
+        "unreadable",
+        "bad-schema",
+    )
+)
 _ANTIGRAVITY_GUARD_MATCHERS = frozenset((hooks.GUARD_MATCHER, *hooks.LEGACY_GUARD_MATCHERS, ".*"))
+_CODEX_GUARD_MATCHERS = frozenset((hooks.GUARD_MATCHER, *hooks.LEGACY_GUARD_MATCHERS, "*", ".*"))
 _SUBPROCESS_ENV_KEYS = ("PATH", "HOME", "LANG", "TMPDIR", "PYTHONPATH")
+_PROBE_TIMEOUT_SECONDS = 2.0
+_PROBE_MAX_BYTES = 65_536
+_GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
+_O_DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_O_FILE = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+class _HookTrustError(ValueError):
+    """Raised when a hook config or launcher fails descriptor/ownership/mode trust verification."""
 
 
 def routing_status(decision: pace.Decision | None, rules: tuple[str, ...], now: float) -> tuple[bool, str]:
@@ -108,19 +136,239 @@ def _probe_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     return {k: v for k, v in values.items() if k in _SUBPROCESS_ENV_KEYS or k.startswith(("LC_", "XDG_"))}
 
 
+def _open_trusted_file_nofollow(path: Path, *, allow_root: bool = True) -> int:
+    """Open an absolute path component-by-component with O_NOFOLLOW and verify directory and file trust."""
+    raw = os.fspath(path)
+    if not raw or "\x00" in raw or not os.path.isabs(raw):
+        raise _HookTrustError("untrusted path")
+    parts = Path(raw).parts
+    if len(parts) < 2 or any(part in ("", ".", "..") for part in parts[1:]):
+        raise _HookTrustError("untrusted path")
+    dir_fd = -1
+    file_fd = -1
+    try:
+        try:
+            dir_fd = os.open(parts[0], _O_DIR)
+            trust._check_directory(dir_fd, allow_private_group=True)
+            for part in parts[1:-1]:
+                nxt = os.open(part, _O_DIR, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = nxt
+                trust._check_directory(dir_fd, allow_private_group=True)
+            file_fd = os.open(parts[-1], _O_FILE, dir_fd=dir_fd)
+        except FileNotFoundError:
+            raise
+        except (ConfigError, OSError):
+            raise _HookTrustError("untrusted path") from None
+        finally:
+            if dir_fd != -1:
+                os.close(dir_fd)
+                dir_fd = -1
+
+        try:
+            trust._check_file(file_fd, allow_root=allow_root, allow_private_group_file=True)
+        except (ConfigError, OSError):
+            raise _HookTrustError("untrusted file mode or owner") from None
+        return file_fd
+    except BaseException:
+        if file_fd != -1:
+            with contextlib.suppress(OSError):
+                os.close(file_fd)
+        raise
+
+
+def _read_hook_json_trusted(path: Path) -> object:
+    """Read a hook JSON file strictly with O_NOFOLLOW, trusted ancestors, owner/mode checks, and size cap."""
+    fd = _open_trusted_file_nofollow(path, allow_root=True)
+    try:
+        st = os.fstat(fd)
+        if st.st_size > bounded.MAX_BYTES:
+            raise _HookTrustError("hook config too large")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= bounded.MAX_BYTES:
+            chunk = os.read(fd, min(65_536, bounded.MAX_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > bounded.MAX_BYTES:
+            raise _HookTrustError("hook config too large")
+        return bounded.loads(b"".join(chunks), bounded.MAX_BYTES)
+    finally:
+        os.close(fd)
+
+
+def _check_ancestors_trusted(path: Path) -> bool:
+    """Verify every directory component strictly above `path` via O_NOFOLLOW and trust._check_directory."""
+    raw = os.fspath(path)
+    if not raw or "\x00" in raw or not os.path.isabs(raw):
+        return False
+    parts = Path(raw).parts
+    if len(parts) < 2 or any(part in ("", ".", "..") for part in parts[1:]):
+        return False
+    dir_fd = -1
+    try:
+        dir_fd = os.open(parts[0], _O_DIR)
+        trust._check_directory(dir_fd, allow_private_group=True)
+        for part in parts[1:-1]:
+            nxt = os.open(part, _O_DIR, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt
+            trust._check_directory(dir_fd, allow_private_group=True)
+        return True
+    except (ConfigError, OSError):
+        return False
+    finally:
+        if dir_fd != -1:
+            os.close(dir_fd)
+
+
+def _verify_trusted_executable(command: str, env: Mapping[str, str] | None = None) -> str | None:
+    """Resolve `command` and verify both link and resolved target are regular, owned by {0, euid}, non-writable,
+    executable, and located under trusted ancestors (permitting sticky root-owned /tmp)."""
+    if not command or "\x00" in command:
+        return None
+    if os.path.isabs(command):
+        candidate = Path(command)
+    else:
+        if "/" in command:
+            return None
+        values = os.environ if env is None else env
+        raw_path = values.get("PATH", "")
+        safe_entries = [entry for entry in raw_path.split(os.pathsep) if entry and os.path.isabs(entry)]
+        if not safe_entries:
+            return None
+        found = shutil.which(command, path=os.pathsep.join(safe_entries))
+        if found is None or not os.path.isabs(found):
+            return None
+        candidate = Path(found)
+
+    if not _check_ancestors_trusted(candidate):
+        return None
+    uid = os.geteuid()
+    try:
+        leaf_st = os.lstat(candidate)
+    except OSError:
+        return None
+    if stat.S_ISLNK(leaf_st.st_mode):
+        if leaf_st.st_uid not in (uid, 0):
+            return None
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            return None
+    else:
+        resolved = candidate
+
+    try:
+        fd = _open_trusted_file_nofollow(resolved, allow_root=True)
+    except (FileNotFoundError, _HookTrustError):
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o111):
+            return None
+        if not os.access(resolved, os.X_OK):
+            return None
+        return os.fspath(resolved)
+    finally:
+        os.close(fd)
+
+
+def _kill_process_group(pid: int) -> None:
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(pid, signal.SIGKILL)
+
+
 def _probe_guard_launcher(launcher: Sequence[str], env: Mapping[str, str] | None = None) -> tuple[bool, str]:
-    result = subprocess.run(  # noqa: S603 - recognized installed guard launcher is the target of this check
-        [*launcher, "--rules"],
-        input="",
-        capture_output=True,
-        text=True,
-        timeout=2,
-        check=False,
+    """Run `[resolved_bin, *rest, '--rules']` in an isolated session with bounded stdout and monotonic timeout."""
+    if not launcher:
+        return False, "ROUTING FAIL: installed guard hook or executable unavailable"
+    resolved_bin = _verify_trusted_executable(launcher[0], env=env)
+    if resolved_bin is None:
+        return False, "ROUTING FAIL: installed guard executable is missing or untrusted"
+
+    argv = [resolved_bin, *launcher[1:], "--rules"]
+    proc = subprocess.Popen(  # noqa: S603 - verified trusted installed guard launcher
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
         env=_probe_env(env),
     )
-    if result.returncode != 0:
+    if proc.stdout is None:
+        _kill_process_group(proc.pid)
         return False, "ROUTING FAIL: installed guard rule probe failed"
-    rules = result.stdout.splitlines()
+    selector = selectors.PollSelector()
+    buf = bytearray()
+    deadline = time.monotonic() + _PROBE_TIMEOUT_SECONDS
+    timed_out = False
+    overflow = False
+    try:
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = selector.select(timeout=remaining)
+            if not events:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                continue
+            try:
+                chunk = os.read(fd, min(8192, (_PROBE_MAX_BYTES + 1) - len(buf)))
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > _PROBE_MAX_BYTES:
+                overflow = True
+                break
+
+        if timed_out or overflow:
+            _kill_process_group(proc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=1.0)
+            if overflow:
+                return False, "ROUTING FAIL: installed guard rule probe output exceeded limit"
+            return False, "ROUTING FAIL: installed guard rule probe timed out"
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _kill_process_group(proc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=1.0)
+            return False, "ROUTING FAIL: installed guard rule probe timed out"
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=1.0)
+            return False, "ROUTING FAIL: installed guard rule probe timed out"
+    finally:
+        selector.close()
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+        _kill_process_group(proc.pid)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=0.5)
+
+    if proc.returncode != 0:
+        return False, "ROUTING FAIL: installed guard rule probe failed"
+    try:
+        rules = bytes(buf).decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        return False, "ROUTING FAIL: installed guard rule probe returned invalid UTF-8"
     for rule in REQUIRED_RULES:
         if rule not in rules:
             return False, f"ROUTING FAIL: installed guard lacks rule {rule}"
@@ -133,26 +381,17 @@ def _launcher_for_guard(plain: str) -> list[str]:
 
 
 def _executable_exists(command: str, env: Mapping[str, str] | None = None) -> bool:
-    if not command or "\x00" in command:
-        return False
-    values = os.environ if env is None else env
-    found = shutil.which(command, path=values.get("PATH", ""))
-    if found is None:
-        return False
-    try:
-        st = os.stat(found)
-    except OSError:
-        return False
-    return stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o111)
+    return _verify_trusted_executable(command, env=env) is not None
 
 
 def _check_antigravity_hooks(path: Path, env: Mapping[str, str] | None = None) -> tuple[bool, str]:
     try:
-        doc = bounded.read_json(path)
+        doc = _read_hook_json_trusted(path)
     except FileNotFoundError:
         return True, ""
     if not isinstance(doc, dict):
         return False, "ROUTING FAIL: installed Antigravity guard hook is invalid"
+    verified_guards = 0
     for ns_hooks in doc.values():
         if not isinstance(ns_hooks, dict):
             return False, "ROUTING FAIL: installed Antigravity guard hook is invalid"
@@ -182,6 +421,8 @@ def _check_antigravity_hooks(path: Path, env: Mapping[str, str] | None = None) -
                 if Path(words[0]).name == "safo-agy-hook":
                     if entry.get("type") != "command" or "--" not in words:
                         return False, "ROUTING FAIL: installed Antigravity guard hook is invalid"
+                    if not _executable_exists(words[0], env=env):
+                        return False, "ROUTING FAIL: installed Antigravity hook shim unavailable or untrusted"
                     try:
                         options = agyhook.parse_argv(words[1:])
                     except (ConfigError, ValueError, SystemExit):
@@ -198,9 +439,10 @@ def _check_antigravity_hooks(path: Path, env: Mapping[str, str] | None = None) -
                         ok, msg = _probe_guard_launcher(_launcher_for_guard(inner), env=env)
                         if not ok:
                             return False, msg
+                        verified_guards += 1
                     elif Path(options.guard_argv[0]).name == "safo-pool-guard":
                         if not _executable_exists(options.guard_argv[0], env=env):
-                            return False, "ROUTING FAIL: installed pool-guard executable unavailable"
+                            return False, "ROUTING FAIL: installed pool-guard executable unavailable or untrusted"
                 else:
                     form = hooks.guard_form(command)
                     if form is None:
@@ -213,12 +455,15 @@ def _check_antigravity_hooks(path: Path, env: Mapping[str, str] | None = None) -
                     ok, msg = _probe_guard_launcher(_launcher_for_guard(plain), env=env)
                     if not ok:
                         return False, msg
+                    verified_guards += 1
+    if verified_guards == 0:
+        return False, "ROUTING FAIL: installed Antigravity hooks config has no recognized guard"
     return True, ""
 
 
 def _check_codex_hooks(path: Path, env: Mapping[str, str] | None = None) -> tuple[bool, str]:
     try:
-        doc = bounded.read_json(path)
+        doc = _read_hook_json_trusted(path)
     except FileNotFoundError:
         return True, ""
     if not isinstance(doc, dict):
@@ -228,9 +473,10 @@ def _check_codex_hooks(path: Path, env: Mapping[str, str] | None = None) -> tupl
         return False, "ROUTING FAIL: installed Codex guard hook is invalid"
     groups = hooks_block.get("PreToolUse")
     if groups is None:
-        return True, ""
+        return True, ""  # Codex hooks.json may wire only SessionStart/SessionEnd with no PreToolUse block
     if not isinstance(groups, list):
         return False, "ROUTING FAIL: installed Codex guard hook is invalid"
+    verified_guards = 0
     for group in groups:
         if not isinstance(group, dict):
             return False, "ROUTING FAIL: installed Codex guard hook is invalid"
@@ -239,6 +485,7 @@ def _check_codex_hooks(path: Path, env: Mapping[str, str] | None = None) -> tupl
             continue
         if not isinstance(entries, list):
             return False, "ROUTING FAIL: installed Codex guard hook is invalid"
+        matcher = group.get("matcher")
         for entry in entries:
             if not isinstance(entry, dict):
                 return False, "ROUTING FAIL: installed Codex guard hook is invalid"
@@ -250,18 +497,23 @@ def _check_codex_hooks(path: Path, env: Mapping[str, str] | None = None) -> tupl
                 continue
             if entry.get("type") != "command":
                 return False, "ROUTING FAIL: installed Codex guard hook is invalid"
+            if not isinstance(matcher, str) or matcher not in _CODEX_GUARD_MATCHERS:
+                return False, "ROUTING FAIL: installed Codex guard hook has invalid matcher"
             if form != "new":
                 return False, "ROUTING FAIL: installed legacy guard cannot report rules"
             plain = hooks.unwrap_guarded(command) or command
             ok, msg = _probe_guard_launcher(_launcher_for_guard(plain), env=env)
             if not ok:
                 return False, msg
+            verified_guards += 1
+    if verified_guards == 0:
+        return False, "ROUTING FAIL: installed Codex hooks config has no recognized guard"
     return True, ""
 
 
 def _check_claude_settings(path: Path, env: Mapping[str, str] | None = None) -> tuple[bool, str]:
     try:
-        settings = bounded.read_json(path)
+        settings = _read_hook_json_trusted(path)
     except FileNotFoundError:
         return True, ""  # no Claude settings at all: not required
     if not isinstance(settings, dict):
@@ -296,7 +548,7 @@ def _check_claude_settings(path: Path, env: Mapping[str, str] | None = None) -> 
 
 
 def installed_rules() -> tuple[bool, str]:
-    """Probe active Antigravity, Codex, and optional legacy Claude guards without executing a shell."""
+    """Probe active Antigravity, Codex, and fallback legacy Claude guards without executing a shell."""
     try:
         agy_target = next((p for p in antigravity_hooks_paths() if os.path.lexists(p)), None)
         if agy_target is not None:
@@ -310,11 +562,13 @@ def installed_rules() -> tuple[bool, str]:
             if not ok:
                 return False, message
 
-        claude_target = settings_path()
-        if os.path.lexists(claude_target):
-            ok, message = _check_claude_settings(claude_target)
-            if not ok:
-                return False, message
+        # Only inspect retired ~/.claude/settings.json when no active Antigravity hook config is installed.
+        if agy_target is None:
+            claude_target = settings_path()
+            if os.path.lexists(claude_target):
+                ok, message = _check_claude_settings(claude_target)
+                if not ok:
+                    return False, message
 
         return True, ""
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
@@ -335,7 +589,7 @@ def _read_codex_rollout_readonly(env: Mapping[str, str], now: float) -> multipoo
                 return multipool._unknown_reading("codex-general", "codex", "no-cache")
             return multipool._unknown_reading("codex-general", "codex", "untrusted-path")
         home_st = os.fstat(home_fd)
-        if home_st.st_uid != multipool._euid() or (home_st.st_mode & stat.S_IWOTH):
+        if home_st.st_uid != multipool._euid() or (home_st.st_mode & _GROUP_OR_OTHER_WRITE):
             return multipool._unknown_reading("codex-general", "codex", "untrusted-path")
 
         try:
@@ -347,7 +601,7 @@ def _read_codex_rollout_readonly(env: Mapping[str, str], now: float) -> multipoo
                 return multipool._unknown_reading("codex-general", "codex", "untrusted-path")
             return multipool._unknown_reading("codex-general", "codex", "unreadable")
         sess_st = os.fstat(sessions_fd)
-        if sess_st.st_uid != multipool._euid() or (sess_st.st_mode & stat.S_IWOTH):
+        if sess_st.st_uid != multipool._euid() or (sess_st.st_mode & _GROUP_OR_OTHER_WRITE):
             return multipool._unknown_reading("codex-general", "codex", "untrusted-path")
 
         candidates, saw_untrusted = multipool._walk_newest_rollouts(sessions_fd)
@@ -410,16 +664,17 @@ def read_active_pool_telemetry(
     now: float,
     home: str,
     env: Mapping[str, str] | None = None,
-) -> tuple[dict[str, dict[str, float]], dict[str, str], bool]:
+) -> tuple[dict[str, dict[str, float]], dict[str, str], bool, tuple[str, ...]]:
     """Read fresh local telemetry for active configured pools strictly read-only.
 
-    Returns `(fresh_usage_by_pool, failure_reason_by_pool, saw_active_source)`.
+    Returns `(fresh_usage_by_pool, failure_reason_by_pool, saw_active_source, source_errors)`.
     """
     values = os.environ if env is None else env
     active_pools = tuple(p for p in cfg.worker_pools if p in poolguard.WORKER_POOLS and p not in cfg.disabled_pools)
     reasons: dict[str, str] = dict.fromkeys(active_pools, "no-cache")
     fresh: dict[str, dict[str, float]] = {}
     saw_active_source = False
+    source_errors: list[str] = []
 
     # 1. FAFO snapshot (primary live source for Antigravity + Codex pools).
     snapshot_readings: poolguard._Readings = {}
@@ -431,6 +686,7 @@ def read_active_pool_telemetry(
             continue
         except poolguard._Unsafe:
             saw_active_source = True
+            source_errors.append("snapshot=untrusted-path")
             for pool in active_pools:
                 reasons[pool] = "untrusted-path"
             break
@@ -438,6 +694,7 @@ def read_active_pool_telemetry(
         try:
             doc = bounded.loads(raw, poolguard.SNAPSHOT_MAX_BYTES)
         except (ValueError, UnicodeError, RecursionError):
+            source_errors.append("snapshot=unreadable")
             for pool in active_pools:
                 reasons[pool] = "unreadable"
             break
@@ -478,6 +735,7 @@ def read_active_pool_telemetry(
         except multipool._FileReadError as err:
             if err.reason != "no-cache":
                 saw_active_source = True
+                source_errors.append(f"antigravity-cache={err.reason}")
                 for pool in agy_needed:
                     reasons[pool] = err.reason
         else:
@@ -503,6 +761,7 @@ def read_active_pool_telemetry(
             pass
         except poolguard._Unsafe:
             saw_active_source = True
+            source_errors.append("agy-cache=untrusted-path")
             for pool in agy_needed:
                 reasons[pool] = "untrusted-path"
         else:
@@ -510,6 +769,7 @@ def read_active_pool_telemetry(
             try:
                 doc = bounded.loads(raw, poolguard.CACHE_MAX_BYTES)
             except (ValueError, UnicodeError, RecursionError):
+                source_errors.append("agy-cache=unreadable")
                 for pool in agy_needed:
                     reasons[pool] = "unreadable"
             else:
@@ -527,6 +787,7 @@ def read_active_pool_telemetry(
                                 continue
                         reasons[pool] = "stale"
                 else:
+                    source_errors.append("agy-cache=bad-schema")
                     for pool in agy_needed:
                         reasons[pool] = "bad-schema"
 
@@ -538,6 +799,7 @@ def read_active_pool_telemetry(
         except multipool._FileReadError as err:
             if err.reason != "no-cache":
                 saw_active_source = True
+                source_errors.append(f"codex-cache={err.reason}")
                 reasons[poolguard.POOL_CODEX] = err.reason
         else:
             saw_active_source = True
@@ -546,6 +808,7 @@ def read_active_pool_telemetry(
                     raw, max_bytes=multipool.AGY_MAX_BYTES, max_depth=multipool.AGY_MAX_JSON_DEPTH
                 )
             except multipool._StrictJsonError as err:
+                source_errors.append(f"codex-cache={err.reason}")
                 reasons[poolguard.POOL_CODEX] = err.reason
             else:
                 reading = multipool._parse_windows_doc(
@@ -566,10 +829,14 @@ def read_active_pool_telemetry(
         if rollout_window is not None:
             fresh[poolguard.POOL_CODEX] = rollout_window
             reasons.pop(poolguard.POOL_CODEX, None)
-        elif rollout_reading.reason != "no-cache" and reasons.get(poolguard.POOL_CODEX) == "no-cache":
-            reasons[poolguard.POOL_CODEX] = rollout_reading.reason if rollout_reading.reason in _REASONS else "stale"
+        elif rollout_reading.reason != "no-cache":
+            why = rollout_reading.reason if rollout_reading.reason in _REASONS else "stale"
+            if why in ("untrusted-path", "unreadable", "too-large"):
+                source_errors.append(f"codex-rollout={why}")
+            if reasons.get(poolguard.POOL_CODEX) == "no-cache":
+                reasons[poolguard.POOL_CODEX] = why
 
-    return fresh, reasons, saw_active_source
+    return fresh, reasons, saw_active_source, tuple(source_errors)
 
 
 def _format_pool_summary(pool: str, window: Mapping[str, float]) -> str:
@@ -586,6 +853,8 @@ def active_pools_status(
     fresh: Mapping[str, Mapping[str, float]],
     reasons: Mapping[str, str],
     rules: tuple[str, ...],
+    *,
+    source_errors: Sequence[str] = (),
 ) -> tuple[bool, str]:
     """Evaluate active configured pool telemetry and required guard rules."""
     for rule in REQUIRED_RULES:
@@ -593,6 +862,13 @@ def active_pools_status(
             return False, f"ROUTING FAIL: installed guard lacks rule {rule}"
     if not active_pools:
         return False, "ROUTING FAIL: no active configured pools"
+    if source_errors:
+        return False, f"ROUTING FAIL: active telemetry source error ({', '.join(source_errors)}); routing as hot"
+    hard_failures = [
+        f"{p}={reasons[p]}" for p in active_pools if p not in fresh and reasons.get(p) in _HARD_POOL_FAILURES
+    ]
+    if hard_failures:
+        return False, f"ROUTING FAIL: active pool telemetry degraded ({', '.join(hard_failures)}); routing as hot"
     healthy = [p for p in active_pools if p in fresh]
     if healthy:
         summary = ",".join(_format_pool_summary(p, fresh[p]) for p in healthy)
@@ -618,9 +894,9 @@ def current_routing_status() -> tuple[bool, str]:
         return False, f"ROUTING FAIL: pool-guard config invalid ({err})"
 
     active_pools = tuple(p for p in cfg.worker_pools if p in poolguard.WORKER_POOLS and p not in cfg.disabled_pools)
-    fresh, reasons, saw_active_source = read_active_pool_telemetry(cfg, now, home, env)
-    if fresh:
-        return active_pools_status(active_pools, fresh, reasons, hooks.RULES)
+    fresh, reasons, saw_active_source, source_errors = read_active_pool_telemetry(cfg, now, home, env)
+    if source_errors or fresh:
+        return active_pools_status(active_pools, fresh, reasons, hooks.RULES, source_errors=source_errors)
 
     # Fallback to legacy Claude pace decision ONLY when no active pool telemetry source exists on disk
     # and claude-code has not been disabled (supports legacy Claude-only setups and isolated test fixtures).
@@ -633,4 +909,4 @@ def current_routing_status() -> tuple[bool, str]:
         ):
             return routing_status(decision, hooks.RULES, now)
 
-    return active_pools_status(active_pools, fresh, reasons, hooks.RULES)
+    return active_pools_status(active_pools, fresh, reasons, hooks.RULES, source_errors=source_errors)

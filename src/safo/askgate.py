@@ -9,6 +9,7 @@ and deny cleanly on expiry.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import math
 import os
@@ -251,10 +252,69 @@ def require_interactive(
 
 def _read_stream_line(stream: Any, max_bytes: int) -> str:
     try:
-        line = stream.readline(max_bytes)
+        line = stream.readline(max_bytes + 1)
     except TypeError:
         line = stream.readline()
-    return line[:max_bytes] if isinstance(line, str) else ""
+    if not isinstance(line, str):
+        return ""
+    if len(line) > max_bytes:
+        raise ConfigError("interactive prompt line exceeded maximum length")
+    return line
+
+
+def _read_buffered_text_fd(
+    stream: Any,
+    fd: int,
+    *,
+    limit: float,
+    max_bytes: int,
+    action: str,
+    owner_command: str,
+    clock: Callable[[], float],
+) -> str:
+    """Read one bounded line from a buffered TextIOBase backed by `fd`, draining buffered text before polling `fd`."""
+    deadline = clock() + limit
+    prev_blocking = os.get_blocking(fd)
+    selector = selectors.PollSelector()
+    chunks: list[str] = []
+    total = 0
+    try:
+        os.set_blocking(fd, False)
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            piece = stream.readline(max_bytes + 1 - total)
+            if isinstance(piece, str) and piece:
+                chunks.append(piece)
+                total += len(piece)
+                if total > max_bytes:
+                    raise ConfigError("interactive prompt line exceeded maximum length")
+                if piece.endswith("\n"):
+                    return "".join(chunks)
+                continue
+
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise PromptTimeoutError(action, limit, owner_command)
+            events = selector.select(timeout=remaining)
+            if not events:
+                if clock() >= deadline:
+                    raise PromptTimeoutError(action, limit, owner_command)
+                continue
+
+            piece = stream.readline(max_bytes + 1 - total)
+            if isinstance(piece, str) and piece:
+                chunks.append(piece)
+                total += len(piece)
+                if total > max_bytes:
+                    raise ConfigError("interactive prompt line exceeded maximum length")
+                if piece.endswith("\n"):
+                    return "".join(chunks)
+            else:
+                return "".join(chunks)
+    finally:
+        selector.close()
+        with contextlib.suppress(OSError):
+            os.set_blocking(fd, prev_blocking)
 
 
 def read_line_bounded(
@@ -306,12 +366,23 @@ def read_line_bounded(
     if stat.S_ISREG(mode):
         return _read_stream_line(stream, max_bytes)
 
+    if isinstance(stream, io.TextIOBase) and getattr(stream, "buffer", None) is not None:
+        return _read_buffered_text_fd(
+            stream,
+            fd,
+            limit=limit,
+            max_bytes=max_bytes,
+            action=action,
+            owner_command=owner_command,
+            clock=clock,
+        )
+
     deadline = clock() + limit
     buf = bytearray()
     selector = selectors.PollSelector()
     try:
         selector.register(fd, selectors.EVENT_READ)
-        while len(buf) < max_bytes:
+        while len(buf) <= max_bytes:
             remaining = deadline - clock()
             if remaining <= 0:
                 raise PromptTimeoutError(action, limit, owner_command)
@@ -329,6 +400,8 @@ def read_line_bounded(
             if not chunk:
                 break
             buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ConfigError("interactive prompt line exceeded maximum length")
             if chunk == b"\n":
                 break
     finally:

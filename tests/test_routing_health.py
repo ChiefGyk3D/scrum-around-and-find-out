@@ -281,7 +281,7 @@ def test_stale_active_pools_fail_loud_even_if_claude_cache_present(
 
     ok, msg = routing_health.current_routing_status()
     assert not ok
-    assert msg.startswith("ROUTING FAIL: active pool telemetry unavailable")
+    assert msg.startswith("ROUTING FAIL: active pool telemetry degraded")
     assert "stale" in msg
 
     out = io.StringIO()
@@ -383,3 +383,186 @@ def test_codex_hooks_missing_rule_and_invalid_pool_config_fail_loud(
     cfg_path.chmod(0o600)
     ok_cfg, msg_cfg = routing_health.current_routing_status()
     assert not ok_cfg and msg_cfg.startswith("ROUTING FAIL: pool-guard config invalid")
+
+
+def test_hook_json_symlink_and_untrusted_launcher_refused_without_execution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round 1 Finding 1: symlinked/writable hook JSON and untrusted launchers fail closed without running."""
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+
+    # Symlinked Antigravity hooks.json fails closed.
+    real_hooks = tmp_path / "real-hooks.json"
+    real_hooks.write_text("{}", encoding="utf-8")
+    real_hooks.chmod(0o600)
+    agy_hooks = home / ".gemini" / "antigravity-cli" / "hooks.json"
+    agy_hooks.parent.mkdir(parents=True, mode=0o700)
+    agy_hooks.symlink_to(real_hooks)
+    ok, msg = routing_health.installed_rules()
+    assert not ok and msg.startswith("ROUTING FAIL")
+    agy_hooks.unlink()
+
+    # World-writable guard binary is NEVER executed.
+    marker = tmp_path / "ran-marker"
+    bindir = tmp_path / "bin"
+    bindir.mkdir(mode=0o700)
+    for name in (
+        "safo-agy-hook",
+        "safo",
+        "safo-pool-guard",
+        "safo-pace-guard",
+        "safo-rmguard",
+        "safo-clone-guard",
+        "safo-detachguard",
+        "safo-merge-hint",
+        "safo-idle-check",
+    ):
+        p = bindir / name
+        p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        p.chmod(0o700)
+    guard = bindir / "safo-guard"
+    guard.write_text(f"#!/bin/sh\ntouch {marker}\nprintf 'pace-route\\nno-local-step\\nunknown-model\\nno-issue\\n'\n")
+    guard.chmod(0o777)
+    agy_hooks.write_text(json.dumps(agyhook.generate_config(command_dir=str(bindir))), encoding="utf-8")
+    agy_hooks.chmod(0o600)
+    ok_exec, msg_exec = routing_health.installed_rules()
+    assert not ok_exec and "untrusted" in msg_exec
+    assert not marker.exists()
+
+    # Group/world-writable hooks.json fails closed even when guard binary is safe.
+    guard.chmod(0o700)
+    agy_hooks.chmod(0o666)
+    ok_mode, msg_mode = routing_health.installed_rules()
+    assert not ok_mode and msg_mode.startswith("ROUTING FAIL")
+
+    # Retired symlinked ~/.claude/settings.json does not break valid active Antigravity hooks,
+    # but fails closed in Claude-only mode when no active Antigravity hooks.json is present.
+    agy_hooks.chmod(0o600)
+    claude_settings = home / ".claude" / "settings.json"
+    claude_settings.parent.mkdir(parents=True, mode=0o700)
+    claude_settings.symlink_to(real_hooks)
+    assert routing_health.installed_rules() == (True, "")
+    agy_hooks.unlink()
+    ok_claude_sym, msg_claude_sym = routing_health.installed_rules()
+    assert not ok_claude_sym and msg_claude_sym.startswith("ROUTING FAIL")
+
+
+def test_probe_guard_launcher_bounds_output_and_kills_grandchild(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round 1 Finding 2: probe enforces 64 KiB stdout cap and kills background grandchildren on timeout."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir(mode=0o700)
+
+    noisy = bindir / "safo-guard"
+    noisy.write_text("#!/bin/sh\nhead -c 90000 /dev/zero | tr '\\0' 'a'\n", encoding="utf-8")
+    noisy.chmod(0o700)
+    ok_big, msg_big = routing_health._probe_guard_launcher([str(noisy)])
+    assert not ok_big and "output exceeded limit" in msg_big
+
+    # Spawn a grandchild holding stdout open; probe must time out cleanly and kill the process group.
+    monkeypatch.setattr(routing_health, "_PROBE_TIMEOUT_SECONDS", 0.2)
+    orphan = bindir / "safo-guard"
+    orphan.write_text("#!/bin/sh\nsleep 30 &\nwait\n", encoding="utf-8")
+    orphan.chmod(0o700)
+    start = time.monotonic()
+    ok_to, msg_to = routing_health._probe_guard_launcher([str(orphan)])
+    elapsed = time.monotonic() - start
+    assert not ok_to and "timed out" in msg_to
+    assert elapsed < 2.0
+
+
+def test_codex_invalid_matcher_and_empty_active_hooks_fail_loud(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round 1 Findings 3 and 4: invalid Codex matcher and empty Antigravity/Codex hooks.json fail loud."""
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+
+    guard = tmp_path / "safo-guard"
+    guard.write_text('#!/bin/sh\nprintf "pace-route\\nno-local-step\\nunknown-model\\nno-issue\\n"\n', encoding="utf-8")
+    guard.chmod(0o700)
+
+    # Codex hooks.json with invalid matcher fails loud.
+    codex_hooks = home / ".codex" / "hooks.json"
+    codex_hooks.parent.mkdir(parents=True, mode=0o700)
+    codex_hooks.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [{"matcher": "NeverMatches", "hooks": [{"type": "command", "command": str(guard)}]}]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    codex_hooks.chmod(0o600)
+    ok_m, msg_m = routing_health.installed_rules()
+    assert not ok_m and "invalid matcher" in msg_m
+
+    # Codex hooks.json with empty PreToolUse fails loud (no recognized guard).
+    codex_hooks.write_text(json.dumps({"hooks": {"PreToolUse": []}}), encoding="utf-8")
+    ok_ce, msg_ce = routing_health.installed_rules()
+    assert not ok_ce and "no recognized guard" in msg_ce
+    # Codex hooks.json with only SessionStart/SessionEnd (no PreToolUse block) is valid.
+    codex_hooks.write_text(
+        json.dumps({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "true"}]}]}}),
+        encoding="utf-8",
+    )
+    assert routing_health.installed_rules() == (True, "")
+    codex_hooks.unlink()
+
+    # Antigravity hooks.json with empty PreToolUse fails loud (no recognized guard).
+    agy_hooks = home / ".gemini" / "antigravity-cli" / "hooks.json"
+    agy_hooks.parent.mkdir(parents=True, mode=0o700)
+    agy_hooks.write_text(json.dumps({"safo": {"PreToolUse": []}}), encoding="utf-8")
+    agy_hooks.chmod(0o600)
+    ok_ae, msg_ae = routing_health.installed_rules()
+    assert not ok_ae and "no recognized guard" in msg_ae
+
+
+def test_partial_stale_or_untrusted_source_never_masked_by_healthy_peer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round 1 Findings 5 and 6: untrusted source, stale primary pool, or group-writable codex dir fail loud."""
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(mode=0o700)
+    now = time.time()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_dir))
+
+    # Case A: agy-gemini is stale while codex-general is fresh -> FAIL loud (degraded).
+    partial_snap = _fresh_snapshot(now, age=30.0)
+    agy_sec = partial_snap["quota"]
+    assert isinstance(agy_sec, dict)
+    agy_sec["antigravity"]["gemini_weekly"]["as_of"] = now - (pace.STALE_SECONDS + 300)
+    agy_sec["antigravity"]["gemini_5h"]["as_of"] = now - (pace.STALE_SECONDS + 300)
+    snap_path = home / ".local" / "state" / "fafo" / "snapshot.json"
+    _write_private_json(snap_path, partial_snap)
+    ok_deg, msg_deg = routing_health.current_routing_status()
+    assert not ok_deg and "agy-gemini=stale" in msg_deg
+
+    # Case B: untrusted (world-writable) snapshot fails loud even when codex-usage.json is fresh.
+    snap_path.chmod(0o666)
+    _write_private_json(
+        cache_dir / "safo" / "codex-usage.json",
+        {"windows": [{"label": "weekly", "used_percent": 5, "resets_at": now + 5 * 86400, "captured_at": now}]},
+    )
+    ok_untrusted, msg_untrusted = routing_health.current_routing_status()
+    assert not ok_untrusted and "snapshot=untrusted-path" in msg_untrusted
+
+    # Case C: group-writable ~/.codex or ~/.codex/sessions rejected as untrusted-path.
+    snap_path.unlink()
+    (cache_dir / "safo" / "codex-usage.json").unlink()
+    codex_sessions = home / ".codex" / "sessions"
+    codex_sessions.mkdir(parents=True, mode=0o700)
+    codex_sessions.chmod(0o770)
+    reading = routing_health._read_codex_rollout_readonly({"HOME": str(home)}, now)
+    assert reading.reason == "untrusted-path"
+    ok_grp, msg_grp = routing_health.current_routing_status()
+    assert not ok_grp and "untrusted-path" in msg_grp
