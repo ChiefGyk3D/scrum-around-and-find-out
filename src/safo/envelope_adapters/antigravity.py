@@ -291,7 +291,9 @@ def _script_models(source: str, host_model: str | None = None) -> list[str] | No
         if not (isinstance(value, ast.Constant) and isinstance(value.value, str)):
             return False
         candidate = _host_model(host_model) if value.value.strip().lower() == "inherit" else value.value
-        if not hooks.antigravity_model(candidate) or cyber_tier.names_cyber_tier(candidate):
+        if not (
+            hooks.antigravity_model(candidate) or hooks._concrete_antigravity_3p_model(candidate)
+        ) or cyber_tier.names_cyber_tier(candidate):
             return False
         models.append(candidate)
         return True
@@ -422,8 +424,9 @@ def _swarm_add(args: dict[str, Any], cwd: str | None, host_model: str | None) ->
 
 
 def _swarm_model(args: dict[str, Any], cwd: str | None) -> Action:
-    """Switching a worker's model: no brief exists, but the model must be a concrete approved Gemini one that the
-    approval policy does not gate. `name` may be omitted (the lead itself) but not empty."""
+    """Switching a worker's model: no brief exists, so the target must be a concrete approved Antigravity
+    model (Gemini or 3P Sonnet/Haiku) that the approval policy does not gate. `name` may be omitted (the
+    lead itself) but not empty."""
     from safo import cyber_tier, hooks
 
     unknown = Action(event="pre_action", kind="unknown", cwd=cwd)
@@ -432,7 +435,7 @@ def _swarm_model(args: dict[str, Any], cwd: str | None) -> Action:
         return unknown
     if not _nonempty(model) or str(model).strip().lower() == "inherit":
         return unknown
-    if not hooks.antigravity_model(model) or cyber_tier.names_cyber_tier(model):
+    if not hooks.antigravity_switch_model(model) or cyber_tier.names_cyber_tier(model):
         return unknown
     try:
         policy = hooks.approval_policy()

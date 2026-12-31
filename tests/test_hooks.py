@@ -3366,7 +3366,8 @@ def test_inherit_resolves_to_the_host_model_before_the_checks() -> None:
     assert safo_hooks.decide(safo_hooks.check_dispatch(doc, flow, True, client="antigravity-cli"), "block") == "deny"
     sonnet = _agy_dispatch_input("swarm", swarm, "Claude Sonnet 5.5 (Medium)")
     assert sonnet["model"] == "sonnet"
-    assert safo_hooks._claude_dispatch(doc, sonnet["model"], sonnet, "antigravity-cli") is True
+    # Antigravity 3P Claude spends Antigravity pool quota (agy-sonnet-3p), not the retired Claude Code cache.
+    assert safo_hooks._claude_dispatch(doc, sonnet["model"], sonnet, "antigravity-cli") is False
     # A Gemini host is not Claude pace-routed.
     gemini = _agy_dispatch_input("swarm", swarm, "Gemini 3.1 Pro (High)")
     assert safo_hooks._claude_dispatch(doc, gemini["model"], gemini, "antigravity-cli") is False
@@ -3468,7 +3469,10 @@ def test_gemini_alias_is_not_claude_pace_routed_for_antigravity_only() -> None:
     assert safo_hooks._claude_dispatch(doc, "pro", {}, "antigravity-cli") is False
     assert safo_hooks._claude_dispatch(doc, "Gemini Neon (High)", {}, "antigravity-cli") is False
     assert safo_hooks._claude_dispatch(doc, "pro", {}) is True
-    assert safo_hooks._claude_dispatch(doc, "opus", {}, "antigravity-cli") is True
+    assert safo_hooks._claude_dispatch(doc, "opus", {}) is True
+    assert safo_hooks._claude_dispatch(doc, "opus", {}, "antigravity-cli") is False
+    assert safo_hooks._claude_dispatch(doc, "claude-sonnet-5-5-high", {}, "antigravity-cli") is False
+    assert safo_hooks._claude_dispatch(doc, "claude-sonnet-5-5-high", {}, "claude-code") is True
 
 
 @pytest.mark.parametrize("gate", ["agents", "policy", "invalid", "missing", "none"])
@@ -3527,11 +3531,11 @@ def test_antigravity_swarm_and_workflow_model_guard(
 @pytest.mark.parametrize(
     ("host", "allowed", "claude"),
     [
-        ("Claude Opus 5", False, True),
-        ("Claude Sonnet 5", True, True),
+        ("Claude Opus 5", False, False),
+        ("Claude Sonnet 5", True, False),
         ("gemini-2.5-flash", True, False),
         ("Gemini Neon (High)", True, False),
-        ("sonnet", True, True),
+        ("sonnet", True, False),
     ],
 )
 def test_antigravity_inherit_invoke_routing(host: str, allowed: bool, claude: bool) -> None:

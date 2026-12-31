@@ -854,9 +854,14 @@ def _pace_mode() -> str:
 
 def _claude_dispatch(doc: AgentsFile, model: str, tool_input: Mapping[str, Any], client: str = "claude-code") -> bool:
     agents = known_agents(doc, model) if model else []
-    if not agents and client == ANTIGRAVITY_CLIENT and antigravity_model(model):
-        # A Gemini dispatch spends no Claude Code quota, so Claude pace-routing does not apply to it.
-        return False
+    if client == ANTIGRAVITY_CLIENT:
+        # Antigravity dispatches (Gemini and Antigravity 3P Claude Sonnet/Haiku/Opus) spend Antigravity
+        # pool quota (agy-gemini / agy-sonnet-3p), never the retired Claude Code pace cache. Opus remains
+        # gated by check_dispatch / potentially_gated / antigravity_model_denial.
+        if antigravity_model(model) or is_clearly_ungated(model):
+            return False
+        if agents and all(a.kind == "claude" or a.id.lower().startswith("claude-") for a in agents):
+            return False
     return not agents or any(a.kind == "claude" or a.id.lower().startswith("claude-") for a in agents)
 
 
@@ -1073,6 +1078,21 @@ def gate_outcome(potential: bool, method: str, policy_state: str, approval: str,
     return False, ""
 
 
+_CLAUDE_3P_ID = re.compile(r"claude-(sonnet|haiku)-[0-9]+(-[0-9]+)*(-[0-9]{8})?(-(low|medium|high|xhigh))?")
+
+
+def _concrete_antigravity_3p_model(model: object) -> bool:
+    """True for a concrete, ungated Antigravity 3P Claude Sonnet/Haiku model ID (never bare aliases or Opus)."""
+    if not isinstance(model, str) or not model.isascii() or model != model.strip():
+        return False
+    return _CLAUDE_3P_ID.fullmatch(model.lower()) is not None
+
+
+def antigravity_switch_model(model: object) -> bool:
+    """True for concrete approved Antigravity models allowed in swarm model switches (Gemini or 3P Sonnet/Haiku)."""
+    return (_concrete_gemini_model(model) or _concrete_antigravity_3p_model(model)) and not names_cyber_tier(model)
+
+
 def antigravity_model_denial(doc: AgentsFile, models: object, policy: tuple[str, frozenset[str]]) -> Verdict | None:
     """Switches and inner calls have no independent brief to authorize a gated model."""
     if policy[0] == "invalid":
@@ -1080,8 +1100,14 @@ def antigravity_model_denial(doc: AgentsFile, models: object, policy: tuple[str,
     if not isinstance(models, list) or not models:
         return Verdict(("approval-unavailable",), ("Missing Antigravity model list.",), "", False, False)
     for model in models:
-        if not _concrete_gemini_model(model) or names_cyber_tier(model):
-            return Verdict(("approval-required",), ("A concrete approved Gemini model is required.",), "", False, False)
+        if not antigravity_switch_model(model):
+            return Verdict(
+                ("approval-required",),
+                ("A concrete approved Antigravity model (Gemini or 3P Sonnet/Haiku) is required.",),
+                "",
+                False,
+                False,
+            )
         if potentially_gated({"model": model}, doc, policy, ANTIGRAVITY_CLIENT):
             return Verdict(
                 ("approval-required",), ("Approval is required for this Antigravity model.",), "", False, False
