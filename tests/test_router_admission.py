@@ -238,6 +238,22 @@ def test_swarm_group_switch_is_session_scoped(monkeypatch: pytest.MonkeyPatch, t
     assert router_activity.active_3p() == 1
 
 
+def test_swarm_all_preserves_anonymous_reservation(tmp_path: Path) -> None:
+    payload = {
+        "hookEventName": "PreToolUse",
+        "rootConversationId": ROOT,
+        "toolCall": {"name": "invoke_subagent", "args": {"Model": SONNET, "Prompt": "Implement"}},
+    }
+    assert not router_guard.admit(payload, {"SAFO_TASK_CLASS": "implementer"})
+    ledger = tmp_path / "router-slots.json"
+    (anonymous,) = json.loads(ledger.read_text())
+    assert anonymous["worker"] is None
+    assert not add(ROOT, "worker-one")
+    assert router_activity.active_3p() == 2
+    assert not switch(ROOT, "all", GEMINI)
+    assert json.loads(ledger.read_text()) == [anonymous]
+
+
 def test_empty_swarm_all_cannot_reserve_third_party_slot() -> None:
     assert "size unavailable" in switch(ROOT, "all")
     assert router_activity.active_3p() == 0

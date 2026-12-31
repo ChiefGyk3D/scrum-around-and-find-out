@@ -140,7 +140,7 @@ def release_child(session: str, child: str) -> None:
 def _switch_slots(worker: str, session_slots: list[_Slot]) -> list[_Slot] | None:
     """None means ambiguous. An empty selection means no current third-party reservation."""
     if worker.casefold() == "all":
-        return session_slots
+        return [row for row in session_slots if row.get("worker") is not None]
     name = _digest(worker)
     exact = [row for row in session_slots if row["worker"] == name]
     group = [row for row in session_slots if row["group"] == name]
