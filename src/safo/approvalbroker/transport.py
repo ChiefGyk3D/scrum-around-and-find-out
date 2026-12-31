@@ -3,7 +3,7 @@
 
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 MAX_FRAME_BYTES = 262144
 READ_DEADLINE_SECONDS = 5.0
@@ -70,7 +70,7 @@ def read_socket_frame(sock: object, *, clock: Callable[[], float] = time.monoton
 
 def write_reply(
     sock: object,
-    reply: dict[str, str],
+    reply: Mapping[str, object],
     *,
     clock: Callable[[], float] = time.monotonic,
     deadline_seconds: float = READ_DEADLINE_SECONDS,

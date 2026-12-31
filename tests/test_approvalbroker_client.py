@@ -395,3 +395,60 @@ def test_request_approval_separates_root_socket_owner_from_broker_service_peer_u
         t4.join(2.0)
         srv.close()
     assert dec_explicit.approved is True and dec_explicit.code == "ok"
+
+
+def test_lease_receipt_requires_exact_request() -> None:
+    import hashlib
+    import json
+
+    from safo.approvalbroker.leases import LeaseError
+
+    request = {"action": "lease_list", "params": {}, "nonce": "a" * 32, "version": 1}
+    body = canonical._encode(request).encode()
+    reply = {"status": "approved", "code": "ok", "result": [], "request_sha256": hashlib.sha256(body).hexdigest()}
+    raw = json.dumps(reply).encode() + b"\n"
+    assert client._lease_result(raw, body, "lease_list", {}) == []
+    fresh = canonical._encode({**request, "nonce": "b" * 32}).encode()
+    with pytest.raises(LeaseError):
+        client._lease_result(raw, fresh, "lease_list", {})
+    with pytest.raises(LeaseError):
+        client._lease_result(raw + raw, body, "lease_list", {})
+
+
+def test_missing_lease_socket_denies_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.approvalbroker.leases import LeaseError
+
+    monkeypatch.setattr(client, "DEFAULT_SOCKET", str(tmp_path / "missing.sock"))
+    with pytest.raises(LeaseError, match="privileged lease broker"):
+        client.authorize_brokered_action("branch-push", "acme/demo#12", "0", lease_id="a" * 32)
+
+
+def test_leased_action_requires_receipt_for_exact_request() -> None:
+    import hashlib
+    import json
+
+    def build() -> bytes:
+        return client.build_request(
+            model="m",
+            route="branch-push",
+            client="c",
+            prompt="task",
+            issue="acme/demo#12",
+            lease_id="a" * 32,
+            cost_usd="0",
+            now=FIXED_NOW,
+        )
+
+    body = build()
+    fresh = build()
+    assert body != fresh
+
+    def submit(request: bytes, **extra: str) -> bool:
+        reply = {"status": "approved", "code": "ok", **extra}
+        raw = json.dumps(reply, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+        return client._parse_reply(raw, leased_body=request).approved
+
+    digest = hashlib.sha256(body).hexdigest()
+    assert submit(body, request_sha256=digest)
+    assert not submit(body)
+    assert not submit(fresh, request_sha256=digest)

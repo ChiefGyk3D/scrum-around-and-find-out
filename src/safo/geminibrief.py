@@ -1050,8 +1050,10 @@ _BM_DYNAMIC = re.compile(
     # `importlib.metadata` via `_is_safe_metadata_inspection` when `safo` is named, and blocks `importlib`
     # entry-point loading via `_has_metadata_entrypoint_load` even without a literal `safo` (other non-`safo`
     # dynamic imports remain outside the `broker_module_route` scope).
+    # Count only calls to `exec` or `eval` with an argument (#1357). Regex groups beginning with a
+    # question mark and empty calls in prose cannot supply a module name.
     r"runpy|importlib(?!\.metadata\b)"
-    r"|__import__|import_module|run_module|run_path|(?<![\w-])(?:exec|eval)\s*\("
+    r"|__import__|import_module|run_module|run_path|(?<![\w-])(?:exec|eval)\s*\((?!\?|\s*\))"
 )
 _BM_METADATA_RE = re.compile(r"(?<![\w.-])importlib\.metadata(?![\w-])")
 _BM_METADATA_EP_RE = re.compile(r"(?<![a-z0-9-])entry_?points?(?![a-z0-9-])")
@@ -1549,12 +1551,13 @@ MAX_VARIABLES = 2000  # assigned names tracked in one brief; more is unreadable
 Construct = tuple[str, int, str]  # (what, line number, kind: flow, weak, standalone or always)
 
 
-def _strip_comment(text: str) -> str:
+def _strip_comment(text: str, *, literal: bool = False) -> str:
     """The text without a shell comment, cut the way bash cuts: a `#` that starts a word (at the start, or after an
     ASCII space, tab, newline or one of `; & | ( ) < >`), outside single quotes, double quotes and `$'...'` words
     (inside which a backslash escapes the next character, a quote included). It fails closed: when the comment text
     holds `$`, a backtick, `;`, `|` or `&`, or the text before it holds `$'` or a non-ASCII space (an ordinary word
-    character to bash), the whole line is returned, so nothing bash may still run is hidden."""
+    character to bash), the whole line is returned, so nothing bash may still run is hidden. Only the heredoc
+    and case trackers request a literal cut, since comments cannot change shell context."""
     mode = ""
     i = 0
     while i < len(text):
@@ -1581,6 +1584,8 @@ def _strip_comment(text: str) -> str:
             continue
         elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()<>"):
             head, tail = text[:i], text[i:]
+            if literal:
+                return head
             if any(ch in tail for ch in "$`;|&") or "$'" in head or any(ord(ch) > 127 and ch.isspace() for ch in head):
                 return text
             return head
@@ -2048,10 +2053,165 @@ def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bo
     return False
 
 
-def _expansion_at_command(text: str, depth: int = 0, *, prose: bool = False) -> bool:
+_CASE_PATTERN_CLOSERS = frozenset({")", ");;", ");&", ");;&"})
+
+
+def _case_pattern_end(tokens: list[Tok], text: str) -> int | None:
+    """The index of the `)` that ends a shell `case` pattern list that fills the whole start of a line (#1357): one or
+    more plain words joined by `|`, then `)` (or `);;`). Any operator other than `|` before it, a word that holds a
+    command substitution, a backtick or a brace, or a line that does not close the list returns None."""
+    expect_word = True
+    for i, tok in enumerate(tokens):
+        if expect_word:
+            if tok.op:
+                return None
+            raw = text[tok.start : tok.end]
+            if "$(" in raw or "`" in raw or "{" in raw:
+                return None
+            expect_word = False
+        elif not tok.op:
+            return None
+        elif tok.value == "|":
+            expect_word = True
+        elif tok.value in _CASE_PATTERN_CLOSERS:
+            return i
+        else:
+            return None
+    return None
+
+
+def _case_context(code: str, depth: int) -> int:
+    """Track nested literal shell case headers and terminators."""
+    code = code.lstrip(" \t")
+    if not code.startswith("case") and (not depth or "esac" not in code):
+        return depth
+    code = _strip_comment(code, literal=True)
+    tokens = _lex(code)
+    if not tokens:
+        return depth
+    # Nested cases can close together (`esac ;; esac`). Ignore arguments and quoted words.
+    for i, tok in enumerate(tokens):
+        if tok.quoted or tok.value != "esac":
+            continue
+        if i == 0 or (tokens[i - 1].op and tokens[i - 1].value[-1] in ";&"):
+            depth = max(0, depth - 1)
+    # Require the header to end here. An inline arm could already have closed the case.
+    if (
+        len(tokens) == 3
+        and code[: tokens[0].end] == "case"
+        and not tokens[1].op
+        and code[tokens[2].start : tokens[2].end] == "in"
+    ):
+        return depth + 1
+    return depth
+
+
+@dataclass
+class _CaseSide:
+    """Case state for one version of the source. An uncertain opener disables exemptions until the next boundary."""
+
+    depth: int = 0
+    delimiter: str | None = None
+    strip_tabs: bool = False
+    uncertain: bool = False
+    paren_depth: int = 0
+    paren_uncertain: bool = False
+
+    def boundary(self) -> _CaseSide:
+        """Reset case and heredoc context without losing a possible open substitution."""
+        return _CaseSide(paren_depth=self.paren_depth, paren_uncertain=self.paren_uncertain)
+
+    def advance(self, line: str, *, prose: bool = False) -> bool:
+        """Return whether this line can contain a pattern, then retain its effect on following lines."""
+        if self.uncertain:
+            return False
+        if self.delimiter is not None:
+            if (line.lstrip("\t") if self.strip_tabs else line) == self.delimiter:
+                self.delimiter = None
+            return False
+        allowed = self.depth > 0 and not self.paren_depth and not self.paren_uncertain
+        if not self.paren_uncertain and ("(" in line or ")" in line):
+            balance = _paren_balance(_views(line)[0], prose, self.paren_depth, in_case=self.depth > 0)
+            if balance is None:
+                self.paren_uncertain = True
+                allowed = False
+            else:
+                self.paren_depth = balance
+        if "<<" in line:
+            self._open_heredoc(_strip_comment(line, literal=True))
+        self.depth = _case_context(line, self.depth)
+        return allowed
+
+    def _open_heredoc(self, code: str) -> None:
+        tokens = _lex(code)
+        if tokens is None:
+            self.uncertain = "<<" in code
+            return
+        for token in tokens:
+            if not token.op or "<<" not in token.value or token.value == "<<<":
+                continue
+            # Multiple redirects and compound operators are outside the subset we can follow.
+            if self.delimiter is not None or token.value != "<<":
+                self.uncertain = True
+                return
+            self.strip_tabs = code.startswith("-", token.end)
+            rest = code[token.end + int(self.strip_tabs) :].lstrip(" \t")
+            words = _lex(rest)
+            if not words or words[0].op or rest.startswith("#"):
+                self.uncertain = True
+                return
+            word = words[0]
+            raw = rest[: word.end]
+            if word.end > len(rest) or "$'" in raw or '$"' in raw or "$(" in rest or "`" in raw:
+                self.uncertain = True
+                return
+            self.delimiter = word.value
+
+
+def _paren_balance(text: str, prose: bool, depth: int = 0, *, in_case: bool = False) -> int | None:
+    """Track open shell parentheses across lines (#1357). A plain word followed by an opening
+    parenthesis in prose opens nothing. Return None when a closer could belong to a case pattern
+    or when the lexer cannot read a possible opener."""
+    text = _strip_comment(text)
+    tokens = _lex(text)
+    if tokens is None and prose:
+        neutralized = _neutralize_prose_apostrophes(text)
+        if neutralized is not None:
+            text = neutralized[0]
+            tokens = _lex(text)
+    if tokens is None:
+        return None
+    # A case arm's delimiter cannot close a substitution opened on a previous line.
+    pattern_end = _case_pattern_end(tokens, text) if in_case else None
+    opened = False
+    prev: Tok | None = None
+    for index, tok in enumerate(tokens):
+        if tok.op:
+            for pos, char in enumerate(tok.value):
+                if char == "(":
+                    after_word = prev is not None and not prev.op and pos == 0
+                    dollar = after_word and prev is not None and prev.value.endswith("$") and prev.end == tok.start
+                    redirect = pos > 0 and tok.value[pos - 1] in "<>"
+                    diff_mark = after_word and prev is not None and prev.value in ("+", "-")
+                    if not after_word or dollar or redirect or diff_mark:
+                        depth += 1
+                        opened = True
+                elif char == ")" and depth and index != pattern_end:
+                    depth -= 1
+        prev = tok
+    if opened and any(not t.op and t.value.lower() == "case" for t in tokens):
+        return None
+    return depth
+
+
+def _expansion_at_command(
+    text: str, depth: int = 0, *, prose: bool = False, case_ok: bool = False, in_hunk: bool = False
+) -> bool:
     """True when a command word (the first word of a command, after an operator, or after env/command/exec...) holds a
     shell expansion, an ANSI-C word or a command substitution, so what runs is not what is written. A line the lexer
-    cannot read that holds one is unreadable, so True as well. A shell comment is not code."""
+    cannot read that holds one is unreadable, so True as well. A shell comment is not code. `case_ok` (#1357) is set
+    only after a visible `case ... in` with no tracked open parenthesis. Accept plain patterns outside a diff
+    and patterns with a change marker on the corresponding side inside a hunk."""
     if depth >= _MAX_CMDSUB_DEPTH:
         return True
     text = _strip_comment(text)
@@ -2111,6 +2271,14 @@ def _expansion_at_command(text: str, depth: int = 0, *, prose: bool = False) -> 
                 and _cond_end(rest_tokens, k, rest, diff_prefixed=True) is not None
             ):
                 return _scan_command_tokens(rest_tokens, rest, diff_prefixed=True, depth=depth)
+            if case_ok and in_hunk:
+                closer = _case_pattern_end(rest_tokens, rest)
+                if closer is not None:
+                    return _scan_command_tokens(rest_tokens[closer + 1 :], rest, diff_prefixed=True, depth=depth)
+    if case_ok and not in_hunk and not scan_text.startswith(("+", "-")):
+        closer = _case_pattern_end(tokens, scan_text)
+        if closer is not None:
+            tokens = tokens[closer + 1 :]
     return _scan_command_tokens(tokens, scan_text, diff_prefixed=False, depth=depth)
 
 
@@ -2983,7 +3151,8 @@ _RUNNERS = frozenset(
 )
 
 
-_HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?:\s|$)")
+# Bound the decimal fields before conversion. Omitted counts mean one, explicit zeros stay zero.
+_HUNK_HEADER = re.compile(r"^@@ -[0-9]{1,20}(?:,([0-9]{1,20}))? \+[0-9]{1,20}(?:,([0-9]{1,20}))? @@(?:[ \t]|$)")
 _RISK_VALUE_WORDS = ("ask", "approve", "paid")
 
 
@@ -3215,10 +3384,12 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
     found: list[Construct] = []
     stripped: list[str] = []
     names: set[str] = set()
+    unread: set[int] = set()  # 1-based numbers of the lines skipped for length; each may have left a `(` open
     for line in lines:
         tick()
         if prose and len(line) > LINE_CAP:
             stripped.append("")  # Preserve line numbers until _findings reports the cap.
+            unread.add(len(stripped))
             continue
         text = _strip_comment(line)
         stripped.append(text)
@@ -3230,7 +3401,44 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
         return [("more variables than can be followed", 1, "always")]
     benign = _benign_variables(stripped)
     callables = _defined_callables(stripped)
+    # Plain shell lines update both sides. Only a hunk gives a leading + or - its diff meaning.
+    old, new = _CaseSide(), _CaseSide()
+    old_left = new_left = 0
     for number, text in enumerate(stripped, 1):
+        line = lines[number - 1]
+        case_ok = False
+        in_hunk = False  # Describes this line, including the last line of a hunk.
+        if number in unread:
+            if old_left or new_left:
+                old, new = old.boundary(), new.boundary()
+                old_left = new_left = 0
+            old.paren_uncertain = new.paren_uncertain = True
+        elif line.lstrip().startswith(("```", "~~~")) or line.startswith(("diff --git ", "@@")):
+            old, new = old.boundary(), new.boundary()
+            header = _HUNK_HEADER.match(line)
+            old_left, new_left = (int(header[1] or 1), int(header[2] or 1)) if header else (0, 0)
+        else:
+            if old_left or new_left:
+                if line == r"\ No newline at end of file":
+                    continue
+                takes_old = line.startswith(("-", " "))
+                takes_new = line.startswith(("+", " "))
+                if (takes_old or takes_new) and old_left >= takes_old and new_left >= takes_new:
+                    in_hunk = True
+                    old_left -= takes_old
+                    new_left -= takes_new
+                    old_ok = not takes_old or old.advance(line[1:], prose=prose)
+                    new_ok = not takes_new or new.advance(line[1:], prose=prose)
+                    case_ok = old_ok and new_ok
+                else:
+                    old_left = new_left = 0
+                if not (old_left or new_left):
+                    old, new = old.boundary(), new.boundary()
+            if not in_hunk:
+                # Both sides must advance, even when the first one cannot grant an exemption.
+                old_ok = old.advance(line, prose=prose)
+                new_ok = new.advance(line, prose=prose)
+                case_ok = old_ok and new_ok
         if not text.strip():
             continue
         views = _views(text)
@@ -3251,7 +3459,7 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
                 found.append(("an array", number, "standalone"))
             elif _expands(text[m.end() :].split(None, 1)[0] if text[m.end() :].strip() else "", prose=prose):
                 found.append(("an assignment from an expansion", number, "standalone"))
-        at_command = _expansion_at_command(views[0], prose=prose)
+        at_command = _expansion_at_command(views[0], prose=prose, case_ok=case_ok, in_hunk=in_hunk)
         if (_adjacent_length(views[0]) > 0) if prose else _risk_line(views[0], low):
             found.append((RISK_LINE, number, "always"))
         concealed = _has_concealing_escape(text.lower(), allow_control_bytes=prose)
@@ -3261,7 +3469,14 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
         if at_command and ((refers and not resolved) or concealed):
             found.append(("a variable or escape sequence that is the command", number, "flow"))
         if at_command and not resolved:
-            found.append(("an expansion that is the command", number, "weak"))
+            # A partial diff may omit both the opener and the assignment. Treat this ambiguous command
+            # like an assigned variable on a SAFO surface even when the provider name is outside the hunk.
+            ambiguous = False
+            if not (case_ok and in_hunk) and views[0].startswith(("+", "-")) and ")" in views[0]:
+                rest = views[0][1:]
+                tokens = _lex(rest)
+                ambiguous = tokens is not None and _case_pattern_end(tokens, rest) is not None
+            found.append(("an expansion that is the command", number, "flow" if ambiguous else "weak"))
         if (
             callables
             and not _is_co_authored_by_gemini(text)
