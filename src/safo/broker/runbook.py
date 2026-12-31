@@ -77,7 +77,7 @@ deadline_seconds: 180
 # read 2026-10-31 (the page says "Last updated 2026-10-30 UTC"), and each model page for its output limit and thinking
 # levels (both say "Last updated 2026-10-29 UTC"); interim images from the image-generation page (updated 2026-10-26).
 # Nano Banana 2 and Nano Banana Pro are not listed: the design refuses them until their output cap is shown to hold.
-# Verify prices and limits before enabling paid calls. A table past its valid_through date refuses every paid call.
+# Read the pages again before you change a number. A table past its valid_through date refuses every paid call.
 prices:
   # The date the figures were read.
   price_checked: "2026-10-31"
@@ -88,7 +88,7 @@ prices:
       # image or text.
       kind: image
       # The vendor states no end date for these prices; this is the date by which you must read the pages again.
-      valid_through: "2027-12-31"
+      valid_through: "2026-12-31"
       # Input price (text, image, video) per million tokens.
       input_per_mtok: "1.50"
       # Text and thinking output price per million tokens.
@@ -118,7 +118,7 @@ prices:
       # image or text.
       kind: image
       # The vendor states no end date for these prices; this is the date by which you must read the pages again.
-      valid_through: "2027-12-31"
+      valid_through: "2026-12-31"
       # Input price (text, image, video) per million tokens.
       input_per_mtok: "0.25"
       # Text and thinking output price per million tokens.
@@ -373,9 +373,9 @@ def steps(login: str) -> tuple[Step, ...]:
             "final name and renames it, so the service never sees half a file, and it refuses to replace a file that "
             "exists. The line asks the machine for your numeric account id with id -u (a number, never a name) and "
             "writes it into allowed_uids. The file text sits in a quoted here-document, so nothing in it is "
-            "ever expanded or run. The example prices were read on 2026-10-31. Before enabling paid calls, verify "
-            "prices and limits against the vendor pages, set valid_through to your next review date, and update "
-            "the file as root. Restart the service after any change.",
+            "ever expanded or run. The prices were read from the vendor pricing page on 2026-10-31 and "
+            "run to the valid_through dates in the file; read the page again and correct the file (as root, then "
+            "restart the service) before you rely on a figure.",
             (
                 ssh(
                     'sh -c "test ! -e /etc/safo/broker.yaml '
