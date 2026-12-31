@@ -1050,8 +1050,11 @@ _BM_DYNAMIC = re.compile(
     # `importlib.metadata` via `_is_safe_metadata_inspection` when `safo` is named, and blocks `importlib`
     # entry-point loading via `_has_metadata_entrypoint_load` even without a literal `safo` (other non-`safo`
     # dynamic imports remain outside the `broker_module_route` scope).
+    # `exec(` and `eval(` count only as a call that carries an argument (#1357): `exec(?:s|$)` is regular-expression
+    # group syntax (a SyntaxError as code in Python, JavaScript and the shell), and `exec()` / `eval()` with nothing
+    # inside run nothing, so neither can build a module name; both are what a review of regex or prose text spells.
     r"runpy|importlib(?!\.metadata\b)"
-    r"|__import__|import_module|run_module|run_path|(?<![\w-])(?:exec|eval)\s*\("
+    r"|__import__|import_module|run_module|run_path|(?<![\w-])(?:exec|eval)\s*\((?!\?|\s*\))"
 )
 _BM_METADATA_RE = re.compile(r"(?<![\w.-])importlib\.metadata(?![\w-])")
 _BM_METADATA_EP_RE = re.compile(r"(?<![a-z0-9-])entry_?points?(?![a-z0-9-])")
@@ -2048,10 +2051,77 @@ def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bo
     return False
 
 
-def _expansion_at_command(text: str, depth: int = 0, *, prose: bool = False) -> bool:
+_CASE_PATTERN_CLOSERS = frozenset({")", ");;", ");&", ");;&"})
+
+
+def _case_pattern_end(tokens: list[Tok], text: str) -> int | None:
+    """The index of the `)` that ends a shell `case` pattern list that fills the whole start of a line (#1357): one or
+    more plain words joined by `|`, then `)` (or `);;`). Any operator other than `|` before it, a word that holds a
+    command substitution, a backtick or a brace, or a line that does not close the list returns None."""
+    expect_word = True
+    for i, tok in enumerate(tokens):
+        if expect_word:
+            if tok.op:
+                return None
+            raw = text[tok.start : tok.end]
+            if "$(" in raw or "`" in raw or "{" in raw:
+                return None
+            expect_word = False
+        elif not tok.op:
+            return None
+        elif tok.value == "|":
+            expect_word = True
+        elif tok.value in _CASE_PATTERN_CLOSERS:
+            return i
+        else:
+            return None
+    return None
+
+
+def _leaves_paren_open(text: str, prose: bool) -> bool:
+    """True when this line may leave a `(` or `$(` open for a later line to close (#1357). Only a `(` bash can open
+    counts: one right after `$`, in `<(` or `>(`, or at the start of a command. A `(` after a plain word (as in
+    `# a note (see below`) is a syntax error that opens nothing. A `)` with nothing open on the line is a `case`
+    pattern or closes an earlier line and never lowers the count below zero. Fail closed: a line the lexer cannot read
+    that holds a `(` counts, and so does a line that holds a `case` word beside any `(`, because there a pattern's
+    `)` could be taken for the closer of a `(` that is still open."""
+    text = _strip_comment(text)
+    tokens = _lex(text)
+    if tokens is None and prose:
+        neutralized = _neutralize_prose_apostrophes(text)
+        if neutralized is not None:
+            text = neutralized[0]
+            tokens = _lex(text)
+    if tokens is None:
+        return "(" in text
+    depth = 0
+    opened = False
+    prev: Tok | None = None
+    for tok in tokens:
+        if tok.op:
+            for pos, char in enumerate(tok.value):
+                if char == "(":
+                    after_word = prev is not None and not prev.op and pos == 0
+                    dollar = after_word and prev is not None and prev.value.endswith("$") and prev.end == tok.start
+                    redirect = pos > 0 and tok.value[pos - 1] in "<>"
+                    diff_mark = after_word and prev is not None and prev.value in ("+", "-")
+                    if not after_word or dollar or redirect or diff_mark:
+                        depth += 1
+                        opened = True
+                elif char == ")" and depth:
+                    depth -= 1
+        prev = tok
+    if not opened:
+        return False
+    return depth > 0 or any(not t.op and t.value.lower() == "case" for t in tokens)
+
+
+def _expansion_at_command(text: str, depth: int = 0, *, prose: bool = False, case_ok: bool = False) -> bool:
     """True when a command word (the first word of a command, after an operator, or after env/command/exec...) holds a
     shell expansion, an ANSI-C word or a command substitution, so what runs is not what is written. A line the lexer
-    cannot read that holds one is unreadable, so True as well. A shell comment is not code."""
+    cannot read that holds one is unreadable, so True as well. A shell comment is not code. `case_ok` (#1357) is set
+    by the caller only when no earlier line of the brief can have left a `(` open: a diff line (`+` or `-` in column
+    0) that is just a `case` pattern list (`"$a" | "$b"/*) ;;`) then names patterns, not commands to run."""
     if depth >= _MAX_CMDSUB_DEPTH:
         return True
     text = _strip_comment(text)
@@ -2111,6 +2181,10 @@ def _expansion_at_command(text: str, depth: int = 0, *, prose: bool = False) -> 
                 and _cond_end(rest_tokens, k, rest, diff_prefixed=True) is not None
             ):
                 return _scan_command_tokens(rest_tokens, rest, diff_prefixed=True, depth=depth)
+            if case_ok:
+                closer = _case_pattern_end(rest_tokens, rest)
+                if closer is not None:
+                    return _scan_command_tokens(rest_tokens[closer + 1 :], rest, diff_prefixed=True, depth=depth)
     return _scan_command_tokens(tokens, scan_text, diff_prefixed=False, depth=depth)
 
 
@@ -3215,10 +3289,12 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
     found: list[Construct] = []
     stripped: list[str] = []
     names: set[str] = set()
+    unread: set[int] = set()  # 1-based numbers of the lines skipped for length; each may have left a `(` open
     for line in lines:
         tick()
         if prose and len(line) > LINE_CAP:
             stripped.append("")  # Preserve line numbers until _findings reports the cap.
+            unread.add(len(stripped))
             continue
         text = _strip_comment(line)
         stripped.append(text)
@@ -3230,7 +3306,10 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
         return [("more variables than can be followed", 1, "always")]
     benign = _benign_variables(stripped)
     callables = _defined_callables(stripped)
+    paren_open = False  # an earlier line may have left a `(` or `$(` open (#1357)
     for number, text in enumerate(stripped, 1):
+        if number in unread:
+            paren_open = True
         if not text.strip():
             continue
         views = _views(text)
@@ -3251,7 +3330,9 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
                 found.append(("an array", number, "standalone"))
             elif _expands(text[m.end() :].split(None, 1)[0] if text[m.end() :].strip() else "", prose=prose):
                 found.append(("an assignment from an expansion", number, "standalone"))
-        at_command = _expansion_at_command(views[0], prose=prose)
+        at_command = _expansion_at_command(views[0], prose=prose, case_ok=not paren_open)
+        if not paren_open and "(" in views[0]:
+            paren_open = _leaves_paren_open(views[0], prose)
         if (_adjacent_length(views[0]) > 0) if prose else _risk_line(views[0], low):
             found.append((RISK_LINE, number, "always"))
         concealed = _has_concealing_escape(text.lower(), allow_control_bytes=prose)
