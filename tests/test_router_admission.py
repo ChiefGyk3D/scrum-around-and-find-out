@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 import io
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -127,6 +129,76 @@ def test_child_stop_requires_matching_reservation(monkeypatch: pytest.MonkeyPatc
         assert not add(ROOT, "replacement")
     assert "concurrency" in add(ROOT, "overflow")
     assert not switch(ROOT, "sibling", GEMINI)
+    assert router_activity.active_3p() == 1
+
+
+@pytest.mark.parametrize("first,second", [("team", "team-1"), ("team-1", "team")])
+def test_swarm_generated_name_collision_is_atomic(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, first: str, second: str
+) -> None:
+    monkeypatch.setattr(router, "settings", lambda: {"max_concurrent_3p": 4})
+    ledger = tmp_path / "router-slots.json"
+    sizes = {"team": 2, "team-1": 1}
+    assert not add(ROOT, first, n=sizes[first])
+    before = ledger.read_bytes()
+    assert "duplicate" in add(ROOT, second, n=sizes[second]).lower()
+    assert ledger.read_bytes() == before
+    assert not switch(ROOT, "team", GEMINI)
+    if first == "team-1":
+        assert ledger.read_bytes() == before
+        assert not switch(ROOT, "team-1", GEMINI)
+    assert router_activity.active_3p() == 0
+
+
+def test_swarm_group_switch_preserves_unrelated_numbered_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(router, "settings", lambda: {"max_concurrent_3p": 4})
+    assert not add(ROOT, "team", n=2)
+    assert not add(ROOT, "team-3")
+    assert not switch(ROOT, "team")
+    assert not switch(ROOT, "team", GEMINI)
+    assert router_activity.active_3p() == 1
+    assert not switch(ROOT, "team-3", GEMINI)
+    assert router_activity.active_3p() == 0
+
+
+@pytest.mark.parametrize("model", [SONNET, GEMINI])
+@pytest.mark.parametrize(
+    "name,size", [("team", 1), ("team", 2), ("team-1", 2)], ids=["duplicate-worker", "worker-and-group", "member"]
+)
+def test_swarm_ambiguous_switch_preserves_ledger(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str, size: int, model: str
+) -> None:
+    monkeypatch.setattr(router, "settings", lambda: {"max_concurrent_3p": 4})
+    ledger = tmp_path / "router-slots.json"
+    # Combine two independently admitted reservations with distinct identities.
+    assert not add(ROOT, name)
+    standalone = json.loads(ledger.read_text())
+    router_activity.release_session(ROOT)
+    assert not add(ROOT, "team", n=size)
+    ledger.write_text(json.dumps(standalone + json.loads(ledger.read_text())))
+    before = ledger.read_bytes()
+    assert "ambiguous" in switch(ROOT, name, model).lower()
+    assert ledger.read_bytes() == before
+    if name == "team-1":
+        assert not switch(ROOT, "team", GEMINI)
+        assert json.loads(ledger.read_text()) == standalone
+    assert not switch(ROOT, "all", GEMINI)
+    assert router_activity.active_3p() == 0
+
+
+def test_active_legacy_worker_blocks_named_changes_only_in_its_session(tmp_path: Path) -> None:
+    ledger = tmp_path / "router-slots.json"
+    key = ".".join(hashlib.sha256(value.encode()).hexdigest() for value in (ROOT, "team-1"))
+    ledger.write_text(json.dumps([[key, time.time()]]))
+    ledger.chmod(0o600)
+    before = ledger.read_bytes()
+    assert router_activity.active_3p() == 1
+    assert "legacy" in switch(ROOT, "team", GEMINI).lower()
+    assert "legacy" in add(ROOT, "new").lower()
+    assert ledger.read_bytes() == before
+    assert not add(OTHER, "team-1")
+    assert router_activity.active_3p() == 2
+    router_activity.release_session(ROOT)
     assert router_activity.active_3p() == 1
 
 
