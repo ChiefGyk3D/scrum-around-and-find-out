@@ -808,3 +808,128 @@ def test_untrusted_usage_history_is_untouched(tmp_path: Path, kind: str) -> None
     assert pace.read_decision(source, tmp_path / "state.json", now=at(50)).used == 6
     assert history.is_symlink() == (kind == "symlink")
     assert target.read_text() == original
+
+
+def test_sync_then_balance_one_decision(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    now = at(50)
+    source, target = tmp_path / "snapshot.json", tmp_path / "cache" / "agy.json"
+    snapshot = {
+        "captured_at": now,
+        "antigravity": {
+            "gemini_weekly": {"used_pct": 20, "resets_at": RESETS},
+            "gemini_5h": {"used_pct": 5, "resets_in_s": 1000},
+            "3p_weekly": {"used_pct": 0},
+            "3p_5h": {"used_pct": 0},
+        },
+    }
+    source.write_text(json.dumps(snapshot))
+    source.chmod(0o600)
+    args = [
+        "--sync-agy",
+        "--balance",
+        "--task-class",
+        "implementer",
+        "--data-class",
+        "public",
+        "--agy-snapshot",
+        str(source),
+        "--agy-cache",
+        str(target),
+        "--json",
+        "--no-state",
+        "--effort",
+        "S",
+    ]
+    assert pace.run(args, now=now) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert (out["pool"], out["tier"], out["model"]) == ("agy-gemini", "T1_SMALL", "gemini-helium-high")
+    assert target.stat().st_mode & 0o777 == 0o600
+    source.write_text("{}")
+    assert pace.run(args, now=now) == 1
+    assert json.loads(capsys.readouterr().out)["synced"] is False
+
+
+def test_router_telemetry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from safo import router_telemetry
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    path = tmp_path / "safo" / "router-telemetry.jsonl"
+    for rounds, delta, escalated in ((None, None, False), (2, 0.75, True), (0, 1, False)):
+        router_telemetry.record(
+            deterministic_tier="T0_MECHANICAL",
+            model="gemini-helium-low",
+            effort="XS",
+            escalated=escalated,
+            rounds_to_clear=rounds,
+            quota_pct_delta=delta,
+        )
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert pace.run(["--report", "--json"]) == 0
+    (group,) = json.loads(capsys.readouterr().out)["groups"]
+    assert (group["count"], group["outcomes"], group["pass_rate"]) == (3, 2, 0.5)
+    assert (group["escalation_rate"], group["quota_pct_delta"]) == (1 / 3, 1.75)
+    path.chmod(0o644)
+    assert pace.run(["--report", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "telemetry-unavailable"}
+    with pytest.raises(ValueError):
+        router_telemetry.record(
+            deterministic_tier="T0_MECHANICAL", model="gemini-helium-low", effort="XS", escalated=False
+        )
+
+
+@pytest.mark.parametrize("row", [None, [{}], "string", 42])
+def test_telemetry_non_object(row: object, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from safo import agy_quota, router_telemetry
+
+    raw = (json.dumps(row) + "\n").encode()
+    monkeypatch.setattr(agy_quota, "_read_trusted_file", lambda *a, **kw: (raw, 0.0))
+    assert pace.run(["--report", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "telemetry-unavailable"}
+    with pytest.raises(ValueError, match="invalid telemetry"):
+        router_telemetry._validate(row)
+
+
+def test_lead_no_advice_silent(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from safo import lead_advice
+
+    monkeypatch.setattr(lead_advice, "advise_lead", lambda session, task: "" if not session else task)
+    assert pace.run(["--advise-lead", "--json"]) == 0
+    assert capsys.readouterr().out == ""
+    assert pace.run(["--advise-lead", "--session-id", "s", "--task-class", "mechanical", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"advice": "mechanical"}
+
+
+def test_balance_escalation_requires_launcher_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+
+    from safo import multipool
+
+    args = argparse.Namespace(task_class="implementer", effort="S", label=["high-findings"])
+    monkeypatch.setenv("SAFO_ATTEMPT", "2")
+    monkeypatch.delenv("SAFO_ESCALATION_PROOF", raising=False)
+    assert not multipool.score_cli(args, {}).escalated
+    monkeypatch.setenv("SAFO_ESCALATION_PROOF", "high-findings")
+    route = multipool.score_cli(args, {})
+    assert route.escalated and route.tier == "T2_STANDARD"
+    monkeypatch.setenv("SAFO_ATTEMPT", "invalid")
+    assert not multipool.score_cli(args, {}).escalated
+
+
+def test_cli_record_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    args = ["--record-outcome", "--tier", "T1_SMALL", "--model", "gemini-low", "--effort", "S", "--json"]
+    assert pace.run([*args, "--rounds", "2", "--escalated", "--quota-delta", "0.5"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"recorded": True}
+    assert pace.run([*args, "--rounds", "0"]) == 0
+    capsys.readouterr()
+    assert pace.run([*args, "--rounds", "1", "--quota-delta", "nan"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "outcome-rejected"}
+    assert pace.run(["--report", "--json"]) == 0
+    (group,) = json.loads(capsys.readouterr().out)["groups"]
+    assert group["count"] == group["outcomes"] == 2
+    assert group["pass_rate"] == group["escalation_rate"] == group["quota_pct_delta"] == 0.5
+    assert group["rounds_to_clear"] == 2
+    with pytest.raises(SystemExit):
+        pace.run([*args, "--rounds", "4"])

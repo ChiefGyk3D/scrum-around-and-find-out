@@ -23,7 +23,7 @@ import yaml
 from agentsdata import agents_dict
 from codexrundata import OUTPUT_CANARY, PROMPT_CANARY, World, make_world
 from gitrepo import git
-from safo import agyrun, dispatchcheck
+from safo import agyrun, dispatchcheck, multipool, router, router_activity
 
 REPO = Path(__file__).resolve().parent.parent
 BRIEF = "issue: ChiefGyk3D/scrum-around-and-find-out#1073\nlocal-llm: n/a - unit test, no public prose\n"
@@ -86,6 +86,18 @@ elif mode == "sparse":
 @pytest.fixture
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     w = make_world(tmp_path)
+    monkeypatch.setattr(router_activity, "_folder", lambda: w.home / ".local/state/safo")
+    reading = multipool.PoolReading(
+        "agy-sonnet-3p",
+        "antigravity",
+        "anthropic",
+        "normal",
+        "ok",
+        weekly=multipool.WindowUsage(10, time.time() + 3600, 604800, time.time()),
+        weekly_elapsed=50,
+        available=True,
+    )
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda **kwargs: {"agy-sonnet-3p": reading})
     state = tmp_path / "agystate"
     state.mkdir()
     (state / "mode").write_text("ok")
@@ -918,3 +930,34 @@ def test_prompt_private_classification_overrides_public_flag(world: World, capsy
     assert calls(world) == []
     assert ledger(world) == []
     assert "stay local" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("cls", ["review-sonnet", "implementer-sonnet"])
+@pytest.mark.parametrize("limit", ["weekly", "concurrency"])
+def test_standalone_shared_limits(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cls: str, limit: str
+) -> None:
+    config = {"third_party_weekly_pct": 10} if limit == "weekly" else {"max_concurrent_3p": 1}
+    monkeypatch.setattr(router, "settings", lambda home: config)
+    if limit == "concurrency":
+        assert router_activity.reserve("native", 1, lambda _: "") == ""
+    assert go(world, cls) == 2
+    assert f"3p {limit} limit" in capsys.readouterr().err
+    assert calls(world) == ledger(world) == []
+
+
+def test_standalone_started_row_under_reservation_lock(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    append = agyrun.append_row
+
+    def check_lock(fd: int, row: dict[str, Any]) -> None:
+        if row["status"] == "started":
+            with (
+                (world.home / ".local/state/safo/router-slots.lock").open() as lock,
+                pytest.raises(BlockingIOError),
+            ):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        append(fd, row)
+        assert router_activity.active_3p() == int(row["status"] == "started")
+
+    monkeypatch.setattr(agyrun, "append_row", check_lock)
+    assert go(world, "review-sonnet") == 0

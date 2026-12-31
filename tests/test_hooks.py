@@ -3475,6 +3475,55 @@ def test_gemini_alias_is_not_claude_pace_routed_for_antigravity_only() -> None:
     assert safo_hooks._claude_dispatch(doc, "claude-sonnet-5-5-high", {}, "claude-code") is True
 
 
+@pytest.mark.parametrize("target", [{}, {"name": "coordinator"}])
+def test_swarm_coordinator_requires_owner_approval(target: dict[str, str]) -> None:
+    from safo import agyhook
+
+    payload = {
+        "hookEventName": "PreToolUse",
+        "conversationId": "session-a",
+        "toolCall": {"name": "swarm", "args": {"action": "model", "model": "gemini-3-pro", **target}},
+    }
+    with pytest.raises(agyhook.PayloadError, match="Coordinator model changes require explicit owner approval"):
+        agyhook.translate_payload("pre-tool", payload, {})
+
+
+def test_antigravity_session_start_lead_advisory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo import agyhook, multipool, router
+
+    settings = router.settings(tmp_path)
+    monkeypatch.setattr(router, "settings", lambda: settings)
+    reading = multipool.PoolReading(
+        "agy-gemini", "antigravity", "google", "normal", "", weekly_pace=0.7, available=True
+    )
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-gemini": reading})
+    monkeypatch.setattr(agyhook, "_validate_guard_argv", lambda event, args, env: args)
+    monkeypatch.setattr(agyhook, "run_guard", lambda *a, **kw: agyhook.GuardResult(0, b"", b""))
+    root = "11111111-1111-4111-8111-111111111111"
+    payload = {
+        "hookEventName": "SessionStart",
+        "conversationId": root,
+        "rootConversationId": root,
+        "modelName": "gemini-helium-medium",
+    }
+    for expected in (True, False):
+        out = io.StringIO()
+        assert (
+            agyhook.main(
+                ["--event", "session-start", "--", "safo", "hooks", "probe"],
+                stdin=io.StringIO(json.dumps(payload)),
+                stdout=out,
+                env={"HOME": str(tmp_path), "XDG_STATE_HOME": str(tmp_path)},
+            )
+            == 0
+        )
+        result = json.loads(out.getvalue())
+        if expected:
+            assert "/model gemini-4-neon-medium" in result["injectSteps"][0]["systemMessage"]["systemMessage"]
+        else:
+            assert result == {}
+
+
 @pytest.mark.parametrize("gate", ["agents", "policy", "invalid", "missing", "none"])
 @pytest.mark.parametrize("tool", ["swarm", "run_workflow"])
 def test_antigravity_swarm_and_workflow_model_guard(
@@ -3491,7 +3540,7 @@ def test_antigravity_swarm_and_workflow_model_guard(
     agents.write_text(yaml.safe_dump(data))
     set_probe(_private_home, agents=agents)
     args = (
-        {"action": "model", "model": "gemini-3-pro"}
+        {"action": "model", "name": "worker", "model": "gemini-3-pro"}
         if tool == "swarm"
         else {
             "Description": "issue: TEST-1\nlocal-llm: n/a - code",

@@ -779,6 +779,12 @@ def translate_payload(
         if tool_name == "run_workflow" and args.get("ScriptPath") is not None:
             raise PayloadError("ScriptPath needs a protected root-owned file and parents. Pass inline Script instead.")
         raise PayloadError("unmapped tool")
+    if act.kind == "model_switch":
+        target = str(args.get("name") or "").strip().casefold()
+        if target in ("", "coordinator", "self", "lead", "root"):
+            approval = f"{envelope.session_id}:{act.dispatch_model}"
+            if not envelope.session_id or env.get("SAFO_OWNER_COORDINATOR_MODEL") != approval:
+                raise PayloadError("Coordinator model changes require explicit owner approval. Use /model manually.")
     if pool_guard and tool_name in ("swarm", "run_workflow"):
         translated["tool_name"] = tool_name
         translated["tool_input"] = args
@@ -1603,6 +1609,18 @@ def main(
             if event == "pre-tool":
                 response = translate_pre_tool_result(result, silent_allow=options.silent_allow)
                 if (
+                    requested_name == "safo-guard"
+                    and translated.get("tool_name") in ("Agent", "SwarmModel", "run_workflow")
+                    and response.get("decision") == "allow"
+                ):
+                    from safo import router_guard
+
+                    checked, refusal = _run_bounded_db(
+                        lambda: router_guard.admit(payload, proc_env), deadline - time.monotonic()
+                    )
+                    if not checked or refusal:
+                        response = _fail_closed_pre_tool(refusal or "dispatch routing state unavailable")
+                if (
                     db_folder is not None
                     and db_cfg is not None
                     and db_session is not None
@@ -1664,8 +1682,45 @@ def main(
                             }
             elif event == "session-start":
                 response = translate_session_start_result(result)
+                if requested_name == "safo" and "agent_id" not in translated:
+
+                    def lead_hint() -> str:
+                        from safo.lead_advice import advise_lead
+
+                        return advise_lead(
+                            translated.get("session_id", ""),
+                            proc_env.get("SAFO_TASK_CLASS", ""),
+                            model=payload.get("modelName", ""),
+                            env=proc_env,
+                        )
+
+                    _, hint = _run_bounded_db(lead_hint, min(0.5, deadline - time.monotonic()))
+                    if hint:
+                        response.setdefault("injectSteps", []).append({"systemMessage": {"systemMessage": hint}})
             else:
                 response = translate_stop_result(result, continuation_active=continuation_active)
+                if (
+                    requested_name == "safo"
+                    and not response
+                    and not continuation_active
+                    and payload.get("fullyIdle") is True
+                    and translated.get("session_id")
+                    and validated(payload.get("conversationId"), SESSION_ID)
+                ):
+
+                    def release_slot() -> str:
+                        from safo import router_activity, router_guard, router_telemetry
+
+                        session = translated["session_id"]
+                        if payload["conversationId"] == session:
+                            router_activity.release_session(session)
+                        elif router_guard.third_party(str(payload.get("modelName", ""))):
+                            router_activity.release_child(session, payload["conversationId"])
+                        if session != payload["conversationId"] and not payload.get("error"):
+                            router_telemetry.complete(session, payload["conversationId"], payload.get("modelName", ""))
+                        return ""
+
+                    _run_bounded_db(release_slot, min(0.5, deadline - time.monotonic()))
         if (
             event == "pre-tool"
             and db_verdict is not None
