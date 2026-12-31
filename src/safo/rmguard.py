@@ -109,8 +109,16 @@ GIT_SAFE = _names(
 )
 # Per-worktree git subcommands that may run at an agent folder root: they change files inside that one work tree and
 # never remove the folder itself. Each one still has its arguments vetted (see `agent_git_args`).
-GIT_AGENT_ROOT_OK = _names("merge rebase switch checkout restore stash pull reset")
+GIT_AGENT_ROOT_OK = _names("merge rebase switch checkout restore stash pull reset cherry-pick")
 GIT_REBASE_RESUME = ("continue", "skip", "edit-todo", "quit")
+GIT_CHERRY_PICK_RESUME = ("continue", "skip", "quit")
+GIT_SEQUENCER_TODO_VERBS = _names("pick p revert")
+GIT_SEQUENCER_SAFE_OPTS = _names(
+    """
+    no-commit signoff allow-empty allow-empty-message keep-redundant-commits record-origin mainline strategy
+    strategy-option allow-ff fast-forward rerere-autoupdate
+    """
+)
 GIT_STASH_OK = _names("push save pop apply list show create store branch")
 # Long options (matched by any abbreviation) that run a program, move the work tree or the repository, read paths
 # from a file or write to a named file: never allowed on the root fast path.
@@ -560,9 +568,10 @@ _ZONE_NAME = re.compile(r"-dev(?![A-Za-z0-9_.])|/tmp/claude")
 _GIT_ENV = re.compile(r"GIT_(?:WORK_TREE|DIR|COMMON_DIR|INDEX_FILE|NAMESPACE|CONFIG\w*|ALTERNATE\w*|OBJECT_DIRECTORY)")
 # Environment names that make git run a program or load one from another place. Besides `_GIT_EXEC_ENV` these are
 # GIT_EXEC_PATH and GIT_TEMPLATE_DIR. The text scan finds them anywhere (an `export`, a prior assignment).
+# HOME redefinitions (as opposed to plain `$HOME` / `${HOME}` reads) are checked separately via `_HOME_REDEFINED`.
 _GIT_RISK_ENV = re.compile(
     r"(?<![A-Za-z0-9_])(?:GIT_(?:PAGER|EXTERNAL_DIFF|SSH(?:_COMMAND)?|ASKPASS|EDITOR|SEQUENCE_EDITOR|PROXY_COMMAND"
-    r"|EXEC_PATH|TEMPLATE_DIR)|SSH_ASKPASS|PAGER|EDITOR|VISUAL|HOME|XDG_CONFIG_HOME|PATH(?=\+?=))(?![A-Za-z0-9_])"
+    r"|EXEC_PATH|TEMPLATE_DIR)|SSH_ASKPASS|PAGER|EDITOR|VISUAL|XDG_CONFIG_HOME|PATH(?=\+?=))(?![A-Za-z0-9_])"
 )
 _CONFIG_SECTION = re.compile(r'\[([A-Za-z0-9.-]+)(?:[ \t]+"((?:[^"\\]|\\.)*)")?\][ \t]*(.*)\Z')
 _CONFIG_KEY = re.compile(r"([A-Za-z][A-Za-z0-9-]*)[ \t]*(?:=[ \t]*(.*))?\Z")
@@ -885,6 +894,50 @@ def _less_env_safe(assigns: Sequence[Word] = ()) -> bool:
     return True
 
 
+def _safe_pager_reason(
+    value: str,
+    *,
+    zones: Zones | None,
+    blocked_base: str | None,
+    created: set[str] | None,
+    assigns: Sequence[Word] = (),
+    allow_quotes: bool = False,
+) -> str:
+    """Return `""` when `value` is an allowlisted pager with a verified executable on `$PATH`, else a fixed reason."""
+    if value == "":
+        return ""
+    if not allow_quotes and value != value.strip():
+        return "unapproved pager command or whitespace"
+    raw = value
+    if allow_quotes and len(raw) >= 2 and raw[0] in ("'", '"') and raw[-1] == raw[0]:
+        raw = raw[1:-1]
+    if raw == "":
+        return ""
+    if "\0" in raw or any(ch in raw for ch in ";|&<>`$\n\r"):
+        return "unapproved pager shell metacharacters"
+    try:
+        parts = shlex.split(raw)
+    except ValueError:
+        return "unparseable pager setting"
+    if not parts:
+        return "empty pager command"
+    cmd, flags = parts[0], parts[1:]
+    if cmd == "cat":
+        if flags:
+            return "unapproved cat pager flags"
+    elif cmd == "less":
+        if not _less_env_safe(assigns):
+            return "unsafe LESS or LESSOPEN/LESSCLOSE/LESSKEY environment variable"
+        if not all(_LESS_SAFE_FLAGS.fullmatch(f) for f in flags):
+            return "unapproved less pager flags"
+    elif cmd == "more":
+        if not allow_quotes or not all(_MORE_SAFE_FLAGS.fullmatch(f) for f in flags):
+            return "unapproved more pager flags"
+    else:
+        return "unapproved pager command"
+    return _trusted_path_executable_reason(cmd, zones=zones, blocked_base=blocked_base, created=created)
+
+
 def _safe_pager_value(
     value: str,
     *,
@@ -896,36 +949,17 @@ def _safe_pager_value(
 ) -> bool:
     """Allow empty, `cat`, `less` (with safe display flags), or `more` (with safe flags), verifying the resolved
     binary via `_trusted_path_executable` and rejecting unsafe `less` preprocessor environment variables."""
-    if value == "":
-        return True
-    if not allow_quotes and value != value.strip():
-        return False
-    raw = value
-    if allow_quotes and len(raw) >= 2 and raw[0] in ("'", '"') and raw[-1] == raw[0]:
-        raw = raw[1:-1]
-    if raw == "":
-        return True
-    if "\0" in raw or any(ch in raw for ch in ";|&<>`$\n\r"):
-        return False
-    try:
-        parts = shlex.split(raw)
-    except ValueError:
-        return False
-    if not parts:
-        return False
-    cmd, flags = parts[0], parts[1:]
-    if cmd == "cat":
-        if flags:
-            return False
-    elif cmd == "less":
-        if not _less_env_safe(assigns) or not all(_LESS_SAFE_FLAGS.fullmatch(f) for f in flags):
-            return False
-    elif cmd == "more":
-        if not allow_quotes or not all(_MORE_SAFE_FLAGS.fullmatch(f) for f in flags):
-            return False
-    else:
-        return False
-    return _trusted_path_executable(cmd, zones=zones, blocked_base=blocked_base, created=created)
+    return (
+        _safe_pager_reason(
+            value,
+            zones=zones,
+            blocked_base=blocked_base,
+            created=created,
+            assigns=assigns,
+            allow_quotes=allow_quotes,
+        )
+        == ""
+    )
 
 
 def _stat_user_gitconfig_safe(st: os.stat_result, path: str, zones: Zones | None, blocked_base: str | None) -> bool:
@@ -1514,6 +1548,57 @@ def _sed_script_dangerous(script: str) -> bool:
     return False
 
 
+def _trusted_path_executable_reason(
+    command: str,
+    *,
+    allow_missing: bool = False,
+    zones: Zones | None = None,
+    blocked_base: str | None = None,
+    created: set[str] | None = None,
+) -> str:
+    """Resolve bare `command` along PATH, returning `""` on trust or a fixed diagnostic reason on refusal."""
+    if not command or "/" in command or "\0" in command or command in (".", ".."):
+        return "invalid helper command name"
+    raw_path = os.environ.get("PATH")
+    if not raw_path:
+        return "$PATH is unset or empty"
+    if zones is None:
+        env_home = os.environ.get("HOME")
+        if env_home and env_home.startswith("/"):
+            zones = Zones(env_home)
+    allowed_uids = frozenset({0, os.geteuid()})
+    created_targets = {t for p in created for t in (norm(p), os.path.realpath(p))} if created else set()
+    for entry in raw_path.split(os.pathsep):
+        inspected = _inspect_path_dir(entry, allowed_uids=allowed_uids, zones=zones, blocked_base=blocked_base)
+        if inspected is None:
+            return "untrusted, relative, writable, or dev-zone directory in $PATH"
+        resolved_dir, exists = inspected
+        entry_trimmed = entry[:-1] if len(entry) > 1 and entry.endswith("/") else entry
+        if not exists:
+            if created_targets and any(
+                t == path or path.startswith(t + "/") or t.startswith(path + "/")
+                for path in (entry_trimmed, resolved_dir)
+                for t in created_targets
+            ):
+                return "earlier command in the same line writes into a $PATH directory"
+            continue
+        candidate = posixpath.join(resolved_dir, command)
+        lexical_candidate = posixpath.join(entry_trimmed, command)
+        if created_targets and (candidate in created_targets or lexical_candidate in created_targets):
+            return "earlier command in the same line writes into a $PATH directory"
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return "could not inspect helper binary in $PATH"
+        resolved_bin = _trusted_root_node(lexical_candidate, expect_dir=False)
+        if resolved_bin is None or not os.access(resolved_bin, os.X_OK):
+            return "resolved git helper binary is not a root-owned non-writable executable"
+        return ""
+    return "" if allow_missing else "git helper binary not found in trusted $PATH"
+
+
 def _trusted_path_executable(
     command: str,
     *,
@@ -1532,46 +1617,16 @@ def _trusted_path_executable(
     executable. When `allow_missing` is True, a command absent from every PATH directory is
     accepted only if every PATH directory passes the skip check.
     """
-    if not command or "/" in command or "\0" in command or command in (".", ".."):
-        return False
-    raw_path = os.environ.get("PATH")
-    if not raw_path:
-        return False
-    if zones is None:
-        env_home = os.environ.get("HOME")
-        if env_home and env_home.startswith("/"):
-            zones = Zones(env_home)
-    allowed_uids = frozenset({0, os.geteuid()})
-    created_targets = {t for p in created for t in (norm(p), os.path.realpath(p))} if created else set()
-    for entry in raw_path.split(os.pathsep):
-        inspected = _inspect_path_dir(entry, allowed_uids=allowed_uids, zones=zones, blocked_base=blocked_base)
-        if inspected is None:
-            return False
-        resolved_dir, exists = inspected
-        entry_trimmed = entry[:-1] if len(entry) > 1 and entry.endswith("/") else entry
-        if not exists:
-            if created_targets and any(
-                t == path or path.startswith(t + "/") or t.startswith(path + "/")
-                for path in (entry_trimmed, resolved_dir)
-                for t in created_targets
-            ):
-                return False
-            continue
-        candidate = posixpath.join(resolved_dir, command)
-        lexical_candidate = posixpath.join(entry_trimmed, command)
-        if created_targets and (candidate in created_targets or lexical_candidate in created_targets):
-            return False
-        try:
-            os.lstat(candidate)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return False
-        resolved_bin = _trusted_root_node(lexical_candidate, expect_dir=False)
-        if resolved_bin is None:
-            return False
-        return os.access(resolved_bin, os.X_OK)
-    return allow_missing
+    return (
+        _trusted_path_executable_reason(
+            command,
+            allow_missing=allow_missing,
+            zones=zones,
+            blocked_base=blocked_base,
+            created=created,
+        )
+        == ""
+    )
 
 
 def _trusted_absolute_executable(path: str, *, allow_missing: bool = False) -> bool:
@@ -2668,14 +2723,14 @@ class Checker:
         while i < len(args):
             t = args[i].text
             if t == "-C" and i + 1 < len(args):
-                base = self.chdir_of(args[i + 1])[0]
+                base = self.chdir_from(args[i + 1], base)[0]
                 lost = lost or base is None
                 real_base = self.real_join(real_base, args[i + 1].text, base)
                 c_parent = c_parent or bool(_PARENT_SEGMENT.search(args[i + 1].text))
                 i += 2
             elif t.startswith("-C") and len(t) > 2:  # the attached form, `-C<dir>`
                 attached = Word(t[2:], shifted(args[i].glob), args[i].expands, args[i].quoted)
-                base = self.chdir_of(attached)[0]
+                base = self.chdir_from(attached, base)[0]
                 lost = lost or base is None
                 real_base = self.real_join(real_base, t[2:], base)
                 c_parent = c_parent or bool(_PARENT_SEGMENT.search(t[2:]))
@@ -2744,11 +2799,25 @@ class Checker:
         folder = self.agent_folder(base)
         repo_root: str | None = None
         if folder:
-            repo_root = (
-                None
-                if (lost or moved_git or c_parent or base is None or real_base != base)
-                else self.agent_repo_root(base, folder)
-            )
+            if lost:
+                root_reason = "could not resolve git -C directory"
+            elif moved_git:
+                root_reason = "global git option redirects repository or configuration"
+            elif c_parent:
+                root_reason = "-C path contains a parent traversal (..)"
+            elif base is None or real_base != base:
+                root_reason = "worktree path is missing or traverses a symlink"
+            else:
+                repo_root = self.agent_repo_root(base, folder)
+                root_reason = (
+                    ""
+                    if repo_root is not None
+                    else (
+                        "earlier command in the same line writes to an unresolved path"
+                        if self.unknown_write
+                        else "no verified symlink-free .git repository found inside the agent folder"
+                    )
+                )
             skip_hooks = self.git_readonly_skip_hooks_ok(
                 sub,
                 rest,
@@ -2758,8 +2827,17 @@ class Checker:
                 moved_git=moved_git,
                 redirected=redirected,
             )
-            if repo_root is None or not self.agent_git_context_ok(repo_root, folder=folder, skip_hooks=skip_hooks):
-                return Finding(f"`git {sub}` in an agent worktree with an unverified repository or environment", "")
+            if repo_root is None:
+                return Finding(
+                    f"`git {sub}` in an agent worktree with an unverified repository or environment ({root_reason})",
+                    "",
+                )
+            ctx_reason = self._agent_git_context_reason(repo_root, folder=folder, skip_hooks=skip_hooks)
+            if ctx_reason:
+                return Finding(
+                    f"`git {sub}` in an agent worktree with an unverified repository or environment ({ctx_reason})",
+                    "",
+                )
         if not unknown and (sub in GIT_SAFE or (sub == "branch" and self._git_branch_readonly(rest))):
             return self.git_safe(sub, rest, base, lost)
         if not unknown and not lost and not moved_git and self.agent_git_ok(sub, rest, base, real_base, c_parent):
@@ -2775,6 +2853,8 @@ class Checker:
             lost or redirected or base != self.cwd, redirected or lost, real_base
         ):
             return Finding("`git " + (sub or "?") + "` aimed outside its own agent folder by a redirecting option", "")
+        if folder and sub in GIT_AGENT_ROOT_OK and self.cwd is None:
+            return Finding(f"`git {sub}` targeting an agent worktree from an unknown working directory", "")
         dry = False
         pathspecs: list[Word] = []
         if sub == "clean" and not unknown:
@@ -2810,6 +2890,8 @@ class Checker:
                     return Finding("`git " + (sub or "?") + "` in a working directory that could not be followed", "")
                 return None
             found = self.judge_soft(Word(".", None, False, False))
+            if found and found.hint == "agent-root" and sub != "worktree":
+                return Finding("`git " + (sub or "?") + "` cannot run unchecked at an agent folder root", found.target)
             return Finding("`git " + (sub or "?") + "` in " + found.reason, found.target, found.hint) if found else None
         finally:
             self.cwd = saved
@@ -2913,10 +2995,21 @@ class Checker:
         return True
 
     @staticmethod
+    def chdir_from(word: Word, base: str | None) -> tuple[str | None]:
+        if word.expands or word.glob is not None:
+            return (None,)
+        res = resolve(word, base)
+        return (res[0] if res else None,)
+
+    @staticmethod
     def real_join(real: str | None, text: str, base: str | None) -> str | None:
         """Where a `-C <text>` really leads from `real`: git follows each symlink before it resolves a `..`, so the
         answer comes from the real file system and not from the lexical path."""
-        if real is None or base is None or "\0" in text or text.startswith("~"):
+        if base is None or "\0" in text or text.startswith("~"):
+            return None
+        if text.startswith("/"):
+            return os.path.realpath(text)
+        if real is None:
             return None
         return os.path.realpath(posixpath.join(real, text))
 
@@ -3117,8 +3210,70 @@ class Checker:
             return True
         return not (real_base == folder or real_base.startswith(folder + "/"))
 
+    def git_sequencer_ok(self, base: str) -> bool:
+        """Only allow cherry-pick when `.git/sequencer` is absent or holds strictly allowlisted todo/opts."""
+        dirs = self.git_dirs(base)
+        if dirs is None:
+            return False
+        gitdir = dirs[1]
+        if self.unknown_write:
+            return False
+        for path in self.created:
+            for target in (path, os.path.realpath(path)):
+                if target == gitdir or target.startswith(gitdir + "/"):
+                    return False
+        try:
+            try:
+                folder = os.open(
+                    posixpath.join(gitdir, "sequencer"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+                )
+            except FileNotFoundError:
+                return True
+            try:
+                todo = self.git_state_file("todo", folder)
+                for line in todo.split("\n"):
+                    words = line.split(maxsplit=1)
+                    if words and not words[0].startswith("#") and words[0].lower() not in GIT_SEQUENCER_TODO_VERBS:
+                        return False
+                try:
+                    opts = self.git_state_file("opts", folder)
+                except FileNotFoundError:
+                    return True
+                section = ""
+                for raw_line in opts.splitlines():
+                    line = raw_line.strip()
+                    if not line or line[0] in "#;":
+                        continue
+                    if line.endswith("\\"):
+                        return False
+                    if line.startswith("["):
+                        head = _CONFIG_SECTION.match(line)
+                        if head is None or head.group(1).lower() != "options" or head.group(2) is not None:
+                            return False
+                        section = "options"
+                        rest_line = head.group(3).strip()
+                        if not rest_line or rest_line[0] in "#;":
+                            continue
+                        line = rest_line
+                    key_m = _CONFIG_KEY.match(line)
+                    if key_m is None or section != "options":
+                        return False
+                    key = key_m.group(1).lower()
+                    val = (key_m.group(2) or "").strip()
+                    if key not in GIT_SEQUENCER_SAFE_OPTS:
+                        return False
+                    if key == "strategy" and val not in GIT_SAFE_STRATEGIES:
+                        return False
+                    if key == "strategy-option" and not _STRATEGY_OPTION.match(val):
+                        return False
+                return True
+            finally:
+                os.close(folder)
+        except (OSError, ValueError):
+            return False
+
     def _agent_git_sub_ok(self, sub: str, rest: list[Word], repo_root: str) -> bool:
-        """Vet a mutating git subcommand (args, strategy, rebase state, pull remotes) against `repo_root`."""
+        """Vet a mutating git subcommand (args, strategy, rebase/sequencer state, pull remotes) against `repo_root`."""
         if sub not in GIT_AGENT_ROOT_OK:
             return False
         skip = self.git_strategy_skip(sub, rest)
@@ -3130,6 +3285,12 @@ class Checker:
             ):
                 return False
             return self.git_rebase_ok(repo_root)
+        if sub == "cherry-pick":
+            if (self.assigns or not self.standalone) and any(
+                self.long_is(a.text, action, 1) for a in rest for action in GIT_CHERRY_PICK_RESUME
+            ):
+                return False
+            return self.git_sequencer_ok(repo_root)
         return self.pull_remote_ok(repo_root, rest, skip) if sub == "pull" else True
 
     def agent_git_ok(
@@ -3149,49 +3310,60 @@ class Checker:
             return False
         return self._agent_git_sub_ok(sub, rest, base)
 
-    def agent_git_context_ok(self, base: str, *, folder: str | None = None, skip_hooks: bool = False) -> bool:
-        """Even read-only commands can invoke helpers or fetch missing objects at an agent root."""
-        if self.git_env or self.exec_env:
-            return False
+    def _agent_git_context_reason(self, base: str, *, folder: str | None = None, skip_hooks: bool = False) -> str:
+        """Return `""` when the repository and environment are verified for an agent worktree, else a fixed reason."""
+        if self.git_env:
+            return "command sets a git repository-redirecting environment variable"
+        if self.exec_env:
+            return "command sets or references a git, pager, editor, PATH, or HOME environment override"
         for assign in self.assigns:
             name = assign.text.partition("=")[0]
             if (
                 name == "PATH"
+                or name == "HOME"
                 or name == "LESS"
                 or name in _LESS_BLOCKED_ENV
                 or _GIT_ENV.match(name)
                 or name in _GIT_EXEC_ENV
                 or _GIT_RISK_ENV.fullmatch(name)
             ):
-                return False
+                return "inline assignment overrides PATH, LESS, HOME, or a git/pager/editor environment variable"
         blocked_base = folder or base
         for name, value in os.environ.items():
             if name in _GIT_EXEC_ENV or name in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR") or _GIT_ENV.fullmatch(name):
                 if name in ("EDITOR", "VISUAL") and skip_hooks:
                     continue
                 if name in ("GIT_PAGER", "PAGER"):
-                    if not _safe_pager_value(
+                    why = _safe_pager_reason(
                         value,
                         zones=self.zones,
                         blocked_base=blocked_base,
                         created=self.created,
                         assigns=self.assigns,
                         allow_quotes=False,
-                    ):
-                        return False
+                    )
+                    if why:
+                        return f"ambient {name} failed verification ({why})"
                     continue
                 allowed = _GIT_BENIGN_AMBIENT_ENV.get(name)
                 if allowed is None or value not in allowed:
-                    return False
-                if value and not _trusted_path_executable(
-                    value, zones=self.zones, blocked_base=blocked_base, created=self.created
-                ):
-                    return False
-        return (
-            _safe_path_env(blocked_base)
-            and self.git_home_ok()
-            and self.git_repo_ok(base, skip_hooks=skip_hooks, folder=folder)
-        )
+                    label = name if name in _GIT_EXEC_ENV or name in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR") else "GIT_*"
+                    return f"unapproved ambient {label} environment variable"
+                if value:
+                    why = _trusted_path_executable_reason(
+                        value, zones=self.zones, blocked_base=blocked_base, created=self.created
+                    )
+                    if why:
+                        return f"ambient {name} failed verification ({why})"
+        if not _safe_path_env(blocked_base):
+            return "$PATH contains a relative, empty, or worktree-local directory"
+        if not self.git_home_ok():
+            return "ambient $HOME or $XDG_CONFIG_HOME does not match the verified home directory"
+        return self._git_repo_reason(base, skip_hooks=skip_hooks, folder=folder)
+
+    def agent_git_context_ok(self, base: str, *, folder: str | None = None, skip_hooks: bool = False) -> bool:
+        """Even read-only commands can invoke helpers or fetch missing objects at an agent root."""
+        return self._agent_git_context_reason(base, folder=folder, skip_hooks=skip_hooks) == ""
 
     def git_home_ok(self) -> bool:
         """git reads the global configuration from `$HOME` and `$XDG_CONFIG_HOME`; an inherited value that differs from
@@ -3317,7 +3489,76 @@ class Checker:
             return False
 
     @staticmethod
+    def git_entry_bad_reason(
+        section: str,
+        sub_section: str,
+        key: str,
+        value: str,
+        repo: bool,
+        *,
+        zones: Zones | None = None,
+        blocked_base: str | None = None,
+        created: set[str] | None = None,
+        skip_hooks: bool = False,
+        user_config_safe: bool = False,
+        assigns: Sequence[Word] = (),
+    ) -> str:
+        """Return `""` when one gitconfig entry is safe, else a fixed diagnostic reason."""
+        scope = "repository" if repo else "user"
+        if not repo and user_config_safe and section == "core" and key == "pager":
+            why = _safe_pager_reason(
+                value,
+                zones=zones,
+                blocked_base=blocked_base,
+                created=created,
+                assigns=assigns,
+                allow_quotes=True,
+            )
+            return f"user gitconfig core.pager failed verification ({why})" if why else ""
+        if not repo and user_config_safe and section == "core" and key == "editor" and skip_hooks:
+            return ""
+        if section in ("include", "includeif") or key in GIT_CONFIG_BAD_KEYS or key.startswith("recurse"):
+            return f"disallowed {scope} gitconfig entry"
+        if section == "filter":
+            if repo or sub_section.lower() != "lfs":
+                return f"disallowed {scope} gitconfig filter"
+            if key == "required":
+                return "" if value == "true" else "disallowed user git-lfs filter setting"
+            if value.startswith('"') and value.endswith('"'):
+                value = value[1:-1]
+            if (key, value) not in GIT_LFS_FILTERS:
+                return "disallowed user git-lfs filter command"
+            why = _trusted_path_executable_reason(
+                "git-lfs", allow_missing=True, zones=zones, blocked_base=blocked_base, created=created
+            )
+            return f"git-lfs filter failed verification ({why})" if why else ""
+        if (section, key) in GIT_CONFIG_BAD_PAIRS:
+            return f"disallowed {scope} gitconfig entry"
+        if section == "credential" and key == "helper":
+            if repo or value not in GIT_CREDENTIAL_HELPERS:
+                return f"disallowed {scope} credential helper"
+            if value in ("", '""'):
+                return ""
+            if value.startswith("!"):
+                binary = value[1:].split(None, 1)[0]
+                return (
+                    ""
+                    if _trusted_absolute_executable(binary, allow_missing=True)
+                    else "credential helper binary is not a trusted root-owned executable"
+                )
+            why = _trusted_path_executable_reason(
+                f"git-credential-{value}",
+                allow_missing=True,
+                zones=zones,
+                blocked_base=blocked_base,
+                created=created,
+            )
+            return f"credential helper failed verification ({why})" if why else ""
+        return "disallowed repository gitconfig url rewrite" if (repo and section == "url") else ""
+
+    @classmethod
     def git_entry_bad(
+        cls,
         section: str,
         sub_section: str,
         key: str,
@@ -3332,49 +3573,22 @@ class Checker:
         assigns: Sequence[Word] = (),
     ) -> bool:
         """The parser folds dotted and quoted subsections into the same base section."""
-        if not repo and user_config_safe and section == "core" and key == "pager":
-            return not _safe_pager_value(
+        return (
+            cls.git_entry_bad_reason(
+                section,
+                sub_section,
+                key,
                 value,
+                repo,
                 zones=zones,
                 blocked_base=blocked_base,
                 created=created,
+                skip_hooks=skip_hooks,
+                user_config_safe=user_config_safe,
                 assigns=assigns,
-                allow_quotes=True,
             )
-        if not repo and user_config_safe and section == "core" and key == "editor" and skip_hooks:
-            return False
-        if section in ("include", "includeif") or key in GIT_CONFIG_BAD_KEYS or key.startswith("recurse"):
-            return True
-        if section == "filter":
-            if repo or sub_section.lower() != "lfs":
-                return True
-            if key == "required":
-                return value != "true"
-            if value.startswith('"') and value.endswith('"'):
-                value = value[1:-1]
-            if (key, value) not in GIT_LFS_FILTERS:
-                return True
-            return not _trusted_path_executable(
-                "git-lfs", allow_missing=True, zones=zones, blocked_base=blocked_base, created=created
-            )
-        if (section, key) in GIT_CONFIG_BAD_PAIRS:
-            return True
-        if section == "credential" and key == "helper":
-            if repo or value not in GIT_CREDENTIAL_HELPERS:
-                return True
-            if value in ("", '""'):
-                return False
-            if value.startswith("!"):
-                binary = value[1:].split(None, 1)[0]
-                return not _trusted_absolute_executable(binary, allow_missing=True)
-            return not _trusted_path_executable(
-                f"git-credential-{value}",
-                allow_missing=True,
-                zones=zones,
-                blocked_base=blocked_base,
-                created=created,
-            )
-        return repo and section == "url"
+            != ""
+        )
 
     def _resolve_user_git_include(self, config_path: str, raw_target: str, blocked_base: str) -> str | None:
         """Resolve a static `include.path` / `includeIf.*.path` from a verified non-repo gitconfig."""
@@ -3402,7 +3616,7 @@ class Checker:
             return None
         return expanded
 
-    def _check_gitconfig_tree(
+    def _check_gitconfig_tree_reason(
         self,
         path: str,
         repo: bool,
@@ -3412,26 +3626,27 @@ class Checker:
         depth: int,
         visited: set[tuple[int, int]],
         entries_out: list[tuple[str, str, str, str]] | None = None,
-    ) -> bool:
+    ) -> str:
+        scope = "repository" if repo else "user"
         if depth > 2:
-            return False
+            return f"{scope} gitconfig include depth exceeded"
         parsed = self._read_gitconfig_with_stat(path)
         if parsed is None:
-            return False
+            return f"unreadable, symlinked, or unparseable {scope} gitconfig"
         if parsed is False:
-            return True  # FileNotFoundError: missing config/include is ignored by git
+            return ""  # FileNotFoundError: missing config/include is ignored by git
         st, entries = parsed
         file_id = (st.st_dev, st.st_ino)
         if file_id in visited:
-            return False
+            return f"cyclic {scope} gitconfig include"
         visited.add(file_id)
         user_safe = (not repo) and _stat_user_gitconfig_safe(st, path, self.zones, blocked_base)
         for section, sub_section, key, value in entries:
             if not repo and user_safe and section in ("include", "includeif") and key == "path":
                 inc_path = self._resolve_user_git_include(path, value, blocked_base)
                 if inc_path is None:
-                    return False
-                if not self._check_gitconfig_tree(
+                    return "unverified user gitconfig include target"
+                why = self._check_gitconfig_tree_reason(
                     inc_path,
                     False,
                     blocked_base=blocked_base,
@@ -3439,10 +3654,11 @@ class Checker:
                     depth=depth + 1,
                     visited=visited,
                     entries_out=entries_out,
-                ):
-                    return False
+                )
+                if why:
+                    return why
                 continue
-            if self.git_entry_bad(
+            why = self.git_entry_bad_reason(
                 section,
                 sub_section,
                 key,
@@ -3454,51 +3670,83 @@ class Checker:
                 skip_hooks=skip_hooks,
                 user_config_safe=user_safe,
                 assigns=self.assigns,
-            ):
-                return False
+            )
+            if why:
+                return why
             if entries_out is not None:
                 entries_out.append((section, sub_section, key, value))
-        return True
+        return ""
 
-    def git_repo_ok(self, base: str, *, skip_hooks: bool = False, folder: str | None = None) -> bool:
-        """The checks every agent root git command gets: the hooks folders (unless strictly read-only) and every
-        configuration file. `pull_remote_ok` judges the remote URLs on top of this."""
+    def _check_gitconfig_tree(
+        self,
+        path: str,
+        repo: bool,
+        *,
+        blocked_base: str,
+        skip_hooks: bool,
+        depth: int,
+        visited: set[tuple[int, int]],
+        entries_out: list[tuple[str, str, str, str]] | None = None,
+    ) -> bool:
+        return (
+            self._check_gitconfig_tree_reason(
+                path,
+                repo,
+                blocked_base=blocked_base,
+                skip_hooks=skip_hooks,
+                depth=depth,
+                visited=visited,
+                entries_out=entries_out,
+            )
+            == ""
+        )
+
+    def _git_repo_reason(self, base: str, *, skip_hooks: bool = False, folder: str | None = None) -> str:
+        """Return `""` when the repo hooks and gitconfig files pass verification, else a fixed diagnostic reason."""
         if self.unknown_write:
-            return False
+            return "earlier command in the same line writes to an unresolved path"
         dirs = self.git_dirs(base)
         if dirs is None:
-            return False
+            return "repository .git or linked worktree commondir/gitdir metadata could not be verified"
         if not skip_hooks and not self.git_hooks_ok(base):
-            return False
+            return "executable or unverified hook present in .git/hooks"
         paths = self.git_config_paths(base)
         if paths is None:
-            return False
+            return "repository .git or linked worktree commondir/gitdir metadata could not be verified"
         cfg_targets = {target for config_path, _ in paths for target in (config_path, os.path.realpath(config_path))}
         dir_targets = {target for gdir in dirs for target in (gdir, os.path.realpath(gdir))}
         for created_path in self.created:
             for target in (created_path, os.path.realpath(created_path)):
                 if target in cfg_targets or any(target == g or target.startswith(g + "/") for g in dir_targets):
-                    return False
+                    return "earlier command in the same line writes to .git or git configuration"
         blocked_base = folder or self.agent_folder(base) or base
         for path, repo in paths:
-            if not self._check_gitconfig_tree(
+            why = self._check_gitconfig_tree_reason(
                 path,
                 repo,
                 blocked_base=blocked_base,
                 skip_hooks=skip_hooks,
                 depth=0,
                 visited=set(),
-            ):
-                return False
-        return True
+            )
+            if why:
+                return why
+        return ""
+
+    def git_repo_ok(self, base: str, *, skip_hooks: bool = False, folder: str | None = None) -> bool:
+        """The checks every agent root git command gets: the hooks folders (unless strictly read-only) and every
+        configuration file. `pull_remote_ok` judges the remote URLs on top of this."""
+        return self._git_repo_reason(base, skip_hooks=skip_hooks, folder=folder) == ""
 
     @classmethod
     def git_strategy_skip(cls, sub: str, rest: list[Word]) -> set[int] | None:
-        """For merge, pull and rebase: only built-in strategies (any other name runs `git-merge-<name>` from PATH) and
-        plain strategy options. Returns the indexes of option values (not positional words), or None to refuse."""
+        """For merge, pull, rebase and cherry-pick: only built-in strategies (other names run `git-merge-<name>` on
+        PATH) and plain strategy options. Returns indexes of option values (not positional words), or None to refuse."""
         skip: set[int] = set()
-        if sub not in ("merge", "pull", "rebase"):
+        if sub not in ("merge", "pull", "rebase", "cherry-pick"):
             return skip
+        short_next = frozenset("Xm") if sub == "cherry-pick" else _SHORT_VALUE_NEXT
+        short_attached = frozenset("S") if sub == "cherry-pick" else _SHORT_VALUE_ATTACHED
         i = 0
         while i < len(rest):
             t = rest[i].text
@@ -3525,9 +3773,9 @@ class Checker:
                     value = rest[i].text
             elif t.startswith("-") and len(t) > 1:
                 for j, ch in enumerate(t[1:], start=1):
-                    if ch in _SHORT_VALUE_ATTACHED:
+                    if ch in short_attached:
                         break
-                    if ch in _SHORT_VALUE_NEXT:
+                    if ch in short_next:
                         value = t[j + 1 :]
                         if not value:
                             if i + 1 >= len(rest):
@@ -3738,12 +3986,20 @@ class Checker:
                 name, _, value = t[2:].partition("=")
                 if any(full.startswith(name) for full in GIT_AGENT_BAD_LONG) and name:
                     return False
+                if sub == "cherry-pick" and name and any(full.startswith(name) for full in ("edit", "gpg-sign")):
+                    return False
                 if self.agent_bad_text(value):
                     return False
                 continue
             if t.startswith("-") and t != "-":
                 if sub == "rebase" and "x" in t[1:]:
                     return False
+                if sub == "cherry-pick":
+                    for ch in t[1:]:
+                        if ch in ("e", "S"):
+                            return False
+                        if ch in ("X", "m"):
+                            break  # remaining characters in the cluster are the option value (e.g. -Xtheirs, -m1)
                 if self.agent_bad_text(t[2:]) and len(t) > 2:
                     return False
                 continue
@@ -4708,8 +4964,15 @@ def check(command: str, home: str, cwd: str | None) -> Finding | None:
         _ZONE_NAME.search(v) for v in (command, _QUOTES.sub("", command), _QUOTES.sub(" ", command))
     )
     checker.plain = plain_delete_word(command)
-    checker.git_env = bool(_GIT_ENV.search(_QUOTES.sub("", command)))
-    checker.exec_env = bool(_GIT_RISK_ENV.search(_QUOTES.sub("", command)) or _GIT_RISK_ENV.search(command))
+    flat = _QUOTES.sub("", command)
+    flat_joined = _QUOTES.sub("", command.replace("\\\n", ""))
+    checker.git_env = bool(_GIT_ENV.search(flat))
+    checker.exec_env = bool(
+        _GIT_RISK_ENV.search(flat)
+        or _GIT_RISK_ENV.search(command)
+        or _HOME_REDEFINED.search(flat_joined)
+        or _HOME_REDEFINED.search(command)
+    )
     checker.py_env = bool(_PY_RISK_ENV.search(_QUOTES.sub("", command)) or _PY_RISK_ENV.search(command))
     checker.ld_env = bool(_LD_RISK_ENV.search(_QUOTES.sub("", command)) or _LD_RISK_ENV.search(command))
     checker.path_env = bool(_PATH_RISK_ENV.search(_QUOTES.sub("", command)) or _PATH_RISK_ENV.search(command))

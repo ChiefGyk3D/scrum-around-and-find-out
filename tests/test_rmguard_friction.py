@@ -1737,3 +1737,195 @@ def test_1339_rm04_sed_script_operand_vs_dangerous_sed(ws: AgentWorkspace) -> No
     ):
         assert rmguard.check(bad, ws.home, str(ws.folder)) is not None, bad
     assert rmguard.check("sed -f /tmp/evil.sed /tmp/input", ws.home, str(ws.dev)) is not None
+
+
+# -- SAFO#1258: git -C merge/cherry-pick/checkout outside worktree + clarified repository/PATH diagnostics ------------
+
+
+def test_1258_git_dash_c_merge_cherry_pick_checkout_and_no_false_agent_root(ws: AgentWorkspace) -> None:
+    agent_root = ws.dev / "agents" / "wt-1258"
+    (agent_root / ".git").mkdir(parents=True)
+    (agent_root / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/owner/repo.git\n', encoding="utf-8"
+    )
+    sub = agent_root / "nested"
+    sub.mkdir()
+    other_agent = ws.dev / "agents" / "wt-other-1258"
+    (other_agent / ".git").mkdir(parents=True)
+    rel_from_home = agent_root.relative_to(ws.base).as_posix()
+
+    # Allowed from outside shared zones, from agent root, and from a subdir of the same agent folder.
+    for cmd in (
+        f"git -C {agent_root} merge origin/main",
+        f"git -C {agent_root} merge --no-edit origin/main",
+        f'git -C "$HOME/{rel_from_home}" merge origin/main',
+        f'git -C "${{HOME}}/{rel_from_home}" status | head -n 5',
+        f"git -C {agent_root} cherry-pick abc1234",
+        f"git -C {agent_root} cherry-pick -x -s --no-commit abc1234",
+        f"git -C {agent_root} cherry-pick --strategy=ort -X theirs abc1234",
+        f"git -C {agent_root} cherry-pick -Xtheirs -m1 abc1234",
+        f"git -C {agent_root} checkout -- src/foo.py",
+        f"git -C {agent_root} -C nested status",
+    ):
+        assert rmguard.check(cmd, ws.home, str(ws.outside)) is None, cmd
+        assert rmguard.check(cmd, ws.home, str(agent_root)) is None, cmd
+        assert rmguard.check(cmd, ws.home, str(sub)) is None, cmd
+
+    # Plain $HOME read chained with read-only git status inside an agent worktree is allowed.
+    assert rmguard.check('echo "$HOME" && git status', ws.home, str(agent_root)) is None
+    assert rmguard.check('echo "${HOME}" && git branch --show-current', ws.home, str(agent_root)) is None
+
+    # Nested repo inside an agent folder targeted via -C from outside is allowed.
+    assert rmguard.check(f"git -C {ws.repo} merge origin/main", ws.home, str(ws.outside)) is None
+    assert rmguard.check(f"git -C {ws.repo} cherry-pick abc1234", ws.home, str(ws.outside)) is None
+
+    # Unknown cwd (None) for mutating git -C stays DENIED, without falsely reporting agent-folder-root removal.
+    missing_cwd = rmguard.check(f"git -C {agent_root} merge origin/main", ws.home, None)
+    assert missing_cwd is not None
+    assert "removal of an agent folder root" not in missing_cwd.reason
+    assert missing_cwd.hint != "agent-root"
+    assert "unknown working directory" in missing_cwd.reason
+
+    # Cross-agent git -C stays DENIED with redirecting reason, not false root-removal.
+    cross = rmguard.check(f"git -C {agent_root} merge origin/main", ws.home, str(other_agent))
+    assert cross is not None
+    assert "removal of an agent folder root" not in cross.reason
+    assert "outside its own agent folder" in cross.reason
+
+    # git clean -fdx at an agent root stays DENIED, without falsely claiming agent-folder-root removal.
+    clean_found = rmguard.check(f"git -C {agent_root} clean -fdx", ws.home, str(ws.outside))
+    assert clean_found is not None
+    assert "removal of an agent folder root" not in clean_found.reason
+    assert clean_found.hint != "agent-root"
+
+    # Real removal commands on the agent root still report removal of an agent folder root.
+    for rm_cmd in (f"rm -rf {agent_root}", f"rmdir {agent_root}", f"mv {agent_root} /tmp/moved"):
+        rm_found = rmguard.check(rm_cmd, ws.home, str(ws.outside))
+        assert rm_found is not None and rm_found.hint == "agent-root", rm_cmd
+        assert "removal of an agent folder root" in rm_found.reason, rm_cmd
+    assert rmguard.check(f"git worktree remove {agent_root}", ws.home, str(ws.outside)) is not None
+
+    # Hostile cherry-pick options, HOME redefinitions, symlink targets, and .. traversals remain DENIED.
+    sym = ws.dev / "agents" / "wt-1258-sym"
+    sym.symlink_to(agent_root)
+    for bad in (
+        f"git -C {agent_root} cherry-pick --strategy=custom abc1234",
+        f"git -C {agent_root} cherry-pick --strategy custom abc1234",
+        f"git -C {agent_root} cherry-pick -X ';id' abc1234",
+        f"git -C {agent_root} cherry-pick --exec='id' abc1234",
+        f"git -C {agent_root} cherry-pick -e abc1234",
+        f"git -C {agent_root} cherry-pick --edit abc1234",
+        f"git -C {agent_root} cherry-pick --ed abc1234",
+        f"git -C {agent_root} cherry-pick -se abc1234",
+        f"git -C {agent_root} cherry-pick -ne abc1234",
+        f"git -C {agent_root} cherry-pick -S abc1234",
+        f"git -C {agent_root} cherry-pick -Skeyid abc1234",
+        f"git -C {agent_root} cherry-pick -nS abc1234",
+        f"git -C {agent_root} cherry-pick --gpg-sign abc1234",
+        f"git -C {agent_root} cherry-pick --gpg-sign=keyid abc1234",
+        f"git -C {agent_root} cherry-pick --gpg abc1234",
+        f"git -C {agent_root} cherry-pick ../evil",
+        f"git -C {agent_root} cherry-pick $SHA",
+        f"git -C {sym} merge origin/main",
+        f"git -C {agent_root}/../wt-1258 merge origin/main",
+        f"HOME=/tmp/evil git -C {agent_root} status",
+        'H""OME=/tmp/evil git status',
+        "export HOME=/tmp/evil && git status",
+        "unset HOME && git status",
+        'echo "${HOME:=/tmp/evil}" && git status',
+    ):
+        assert rmguard.check(bad, ws.home, str(agent_root)) is not None, bad
+
+    # Sequencer state verification for cherry-pick resume.
+    seq_dir = agent_root / ".git" / "sequencer"
+    seq_dir.mkdir()
+    (seq_dir / "todo").write_text("pick abc1234\n", encoding="utf-8")
+    (seq_dir / "opts").write_text("[options]\n\tstrategy = ort\n\tstrategy-option = theirs\n", encoding="utf-8")
+    assert rmguard.check(f"git -C {agent_root} cherry-pick --continue", ws.home, str(ws.outside)) is None
+    # Non-standalone resume is denied (prior command could rewrite sequencer state).
+    assert rmguard.check(f"echo hi && git -C {agent_root} cherry-pick --continue", ws.home, str(ws.outside)) is not None
+    # Malicious todo verb (exec) is denied.
+    (seq_dir / "todo").write_text("exec rm -rf .\n", encoding="utf-8")
+    assert rmguard.check(f"git -C {agent_root} cherry-pick --continue", ws.home, str(ws.outside)) is not None
+    # Malicious strategy in sequencer/opts is denied.
+    (seq_dir / "todo").write_text("pick abc1234\n", encoding="utf-8")
+    (seq_dir / "opts").write_text("[options]\n\tstrategy = custom\n", encoding="utf-8")
+    assert rmguard.check(f"git -C {agent_root} cherry-pick --continue", ws.home, str(ws.outside)) is not None
+    # Disallowed edit option in sequencer/opts is denied.
+    (seq_dir / "opts").write_text("[options]\n\tedit = true\n", encoding="utf-8")
+    assert rmguard.check(f"git -C {agent_root} cherry-pick --continue", ws.home, str(ws.outside)) is not None
+    # Symlinked sequencer directory is denied.
+    (seq_dir / "todo").unlink()
+    (seq_dir / "opts").unlink()
+    seq_dir.rmdir()
+    real_seq = ws.base / "outside-seq"
+    real_seq.mkdir()
+    (real_seq / "todo").write_text("pick abc1234\n", encoding="utf-8")
+    seq_dir.symlink_to(real_seq)
+    assert rmguard.check(f"git -C {agent_root} cherry-pick --continue", ws.home, str(ws.outside)) is not None
+
+
+def test_1258_clarified_diagnostics_for_unverified_repo_or_dev_path(
+    ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dirs = _setup_workstation_path_env(ws, monkeypatch, ("cat", "less"))
+    usr_bin = dirs["usr_bin"]
+    untrusted_dev_bin = dirs["tmp_attacker"]
+    dev_zone_bin = dirs["dev_bin"]
+
+    # 1. Chained/piped read-only git status on an untrusted dev $PATH with ambient PAGER=less explains $PATH.
+    monkeypatch.setenv("PATH", f"{untrusted_dev_bin}:{usr_bin}")
+    monkeypatch.setenv("PAGER", "less")
+    found_path = rmguard.check("git status --short | head -n 5", ws.home, str(ws.repo))
+    assert found_path is not None
+    assert "$PATH" in found_path.reason
+    assert "ambient PAGER" in found_path.reason
+    monkeypatch.delenv("PAGER")
+
+    # 2. Dev-zone directory in $PATH with user ~/.gitconfig core.pager = less explains user gitconfig + $PATH.
+    monkeypatch.setenv("PATH", f"{dev_zone_bin}:{usr_bin}")
+    gitconfig = ws.base / ".gitconfig"
+    gitconfig.write_text("[core]\n\tpager = less -FRX\n", encoding="utf-8")
+    gitconfig.chmod(0o600)
+    found_cfg_path = rmguard.check("git status && git branch --show-current", ws.home, str(ws.repo))
+    assert found_cfg_path is not None
+    assert "core.pager" in found_cfg_path.reason and "$PATH" in found_cfg_path.reason
+    gitconfig.unlink()
+
+    # 3. Relative directory in $PATH explains relative $PATH entry directly.
+    monkeypatch.setenv("PATH", f".:{usr_bin}")
+    found_rel_path = rmguard.check("git status | head -n 5", ws.home, str(ws.repo))
+    assert found_rel_path is not None
+    assert "$PATH" in found_rel_path.reason and "relative" in found_rel_path.reason
+    monkeypatch.setenv("PATH", str(usr_bin))
+
+    # 4. Broken linked worktree .git/commondir explains commondir/gitdir metadata failure.
+    broken_wt = ws.dev / "agents" / "wt-broken-commondir"
+    broken_wt.mkdir(parents=True)
+    (broken_wt / ".git").write_text("gitdir: /nonexistent/worktrees/wt-broken\n", encoding="utf-8")
+    found_commondir = rmguard.check("git status", ws.home, str(broken_wt))
+    assert found_commondir is not None
+    assert "commondir/gitdir" in found_commondir.reason
+
+    # 5. Executable hook in .git/hooks explains hooks on mutating/staging git add while read-only git status passes.
+    hooks_dir = ws.repo / ".git" / "hooks"
+    hooks_dir.mkdir(exist_ok=True)
+    hook = hooks_dir / "pre-commit"
+    hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hook.chmod(0o755)
+    assert rmguard.check("git status | head -n 5", ws.home, str(ws.repo)) is None
+    found_hook = rmguard.check("git add file.py", ws.home, str(ws.repo))
+    assert found_hook is not None and ".git/hooks" in found_hook.reason
+    hook.unlink()
+
+    # 6. Disallowed repo .git/config explains repository gitconfig.
+    ws.config.write_text("[core]\n\tfsmonitor = /bin/sh\n", encoding="utf-8")
+    found_repo_cfg = rmguard.check("git status | head -n 5", ws.home, str(ws.repo))
+    assert found_repo_cfg is not None and "repository gitconfig" in found_repo_cfg.reason
+    ws.config.write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n', encoding="utf-8")
+
+    # 7. Command-line env override explains environment override, and -C traversal/symlink explains path issue.
+    found_env = rmguard.check("PATH=/evil:$PATH git status", ws.home, str(ws.repo))
+    assert found_env is not None and "environment override" in found_env.reason
+    found_parent = rmguard.check(f"git -C {ws.repo}/../repo status", ws.home, str(ws.outside))
+    assert found_parent is not None and "parent traversal" in found_parent.reason

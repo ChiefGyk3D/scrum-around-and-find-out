@@ -29,7 +29,7 @@ rmguard_replay = load_tool("rmguard_replay")
 
 FIXTURE_DIR = ROOT / "tests" / "data" / "rmguard_replay"
 FAKE_HOME = "/home/dev"
-FIXTURE_FLOOR = 21  # lines in the fixture; the same number is pinned in tools/guard_fix_gate.json
+FIXTURE_FLOOR = 25  # lines in the fixture; the same number is pinned in tools/guard_fix_gate.json
 
 # Private-looking text that must never be committed in a fixture. Each entry is (name, pattern).
 PRIVATE = {
@@ -113,17 +113,21 @@ def test_replay_counts_and_blocks_over_the_fixture(
 
     assert rmguard_replay.main(["--projects", str(projects)]) == 0
     out = capsys.readouterr().out
-    assert "total Bash commands: 18\n" in out
-    assert "evaluated (a delete word, a character that can build one, or a zone): 16\n" in out
-    assert "blocked: 8 (8 distinct)\n" in out
+    assert "total Bash commands: 22\n" in out
+    assert "evaluated (a delete word, a character that can build one, or a zone): 20\n" in out
+    assert "blocked: 10 (10 distinct)\n" in out
     assert "switch -c feat/test" not in out
     assert "worktree add -b feat/new" not in out
     assert "worktree add --no-track -b feat/no-track" not in out
     assert "diff --stat" not in out
     assert "json.loads" not in out
     assert "checkout main" not in out
+    assert "merge --no-edit origin/main" not in out
+    assert "cherry-pick abc1234" not in out
     assert "awk '{print" not in out
     assert "s/a/b/e" in out
+    assert "cherry-pick --strategy=<redacted>" in out
+    assert "cherry-pick --edit abc1234" in out
     assert "branch -D feat/old" in out
     assert "worktree add --no-track ~/.local/share/example-dev/agents/worker-f" in out
     assert "worktree remove" in out
