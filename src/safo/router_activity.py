@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import pwd
+import secrets
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -47,9 +48,9 @@ def _launcher_count(now: float) -> int:
     return len(runs)
 
 
-def _slots(now: float, filename: str = "router-slots.json") -> list[list[str | float]]:
+def _slots(now: float) -> list[list[str | float]]:
     try:
-        data = bounded.loads(guardlog.bounded_read(_folder() / filename, 65536))
+        data = bounded.loads(guardlog.bounded_read(_folder() / "router-slots.json", 65536))
     except FileNotFoundError:
         return []
     if not isinstance(data, list) or not all(
@@ -88,27 +89,43 @@ def release_session(session: str) -> None:
 
 
 def release_child(session: str, child: str) -> None:
-    """Count a final child Stop at most once within the reservation lifetime."""
+    """Release only a uniquely identified child. An unrelated or ambiguous Stop proves nothing."""
+    if not child:
+        return
     folder = _folder()
-    key = _key(session)
-    stop = hashlib.sha256(_key(session, child).encode()).hexdigest()
+    key = _key(session, child)
     with guardlog.file_lock(folder / "router-slots.lock"):
-        now = time.time()
-        seen = _slots(now, "router-stops.json")
-        if any(row[0] == stop for row in seen):
-            return
-        # Do not evict unexpired receipts or risk releasing a sibling on a replay.
-        if len(seen) >= 512:
-            raise ValueError("third-party Stop log full")
-        seen.append([stop, now])
-        guardlog.write_text(folder / "router-stops.json", json.dumps(seen))
-        slots = _slots(now)
-        # Native Stop has no worker name. Prefer anonymous children over named reservations.
-        slot = next((row for row in slots if row[0] == key), None)
-        slot = slot or next((row for row in slots if str(row[0]).startswith(key + ".")), None)
-        if slot is not None:
-            slots.remove(slot)
+        slots = _slots(time.time())
+        matches = [row for row in slots if row[0] == key]
+        if len(matches) == 1:
+            slots.remove(matches[0])
             guardlog.write_text(folder / "router-slots.json", json.dumps(slots))
+
+
+def _switch_keys(session: str, worker: str, slots: list[list[str | float]]) -> list[str]:
+    """Resolve a switch against the current ledger, retaining multiplicity for admission."""
+    if worker.casefold() == "all":
+        prefix = _key(session) + "."
+        lead = _key(session, "")
+        return [
+            str(key)
+            for key, _ in slots
+            if str(key).startswith(prefix) and key != lead and not str(key).startswith(prefix + ".")
+        ]
+    candidates = {_key(session, worker)}
+    if worker:
+        # The Antigravity adapter permits up to 32 task names per swarm add.
+        candidates.update(_key(session, f"{worker}-{i}") for i in range(1, 33))
+    return [str(key) for key, _ in slots if key in candidates]
+
+
+def _new_keys(session: str, worker: str | None, count: int, numbered: bool) -> list[str]:
+    if worker is None:
+        # A separate namespace prevents swarm switches and child Stops from claiming anonymous work.
+        return [_key(session) + ".." + secrets.token_hex(16) for _ in range(count)]
+    if numbered or count > 1:
+        return [_key(session, f"{worker}-{i}") for i in range(1, count + 1)]
+    return [_key(session, worker)]
 
 
 def reserve(
@@ -118,26 +135,29 @@ def reserve(
     *,
     worker: str | None = None,
     switch: bool = False,
+    numbered: bool = False,
 ) -> str:
-    """Replace a named reservation atomically on switch."""
+    """Check capacity and replace an entire switch target under one lock."""
     folder = _folder()
-    key = _key(session, worker)
     with guardlog.file_lock(folder / "router-slots.lock"):
         now = time.time()
         slots = _slots(now)
-        previous = next((row for row in slots if row[0] == key), None)
-        if switch and previous is not None:
-            slots.remove(previous)
+        previous = _switch_keys(session, worker, slots) if switch and worker is not None else []
+        if previous:
+            slots = [row for row in slots if row[0] not in previous]
+        elif switch and worker is not None and worker.casefold() == "all" and count > 0:
+            return "Third-party swarm size unavailable."
         if count > 0:
             try:
                 active = _launcher_count(now) + len(slots)
             except (ConfigError, KeyError, OSError, TypeError, ValueError, OverflowError):
                 return "Third-party activity unavailable."
-            reason = denial(active + count - 1)
+            reason = denial(active + (len(previous) or count) - 1)
             if reason:
                 return reason
-            slots.extend([key, now] for _ in range(count))
-        elif not switch or previous is None:
+            keys = previous or _new_keys(session, worker, count, numbered)
+            slots.extend([key, now] for key in keys)
+        elif not previous:
             return ""
         guardlog.write_text(folder / "router-slots.json", json.dumps(slots))
     return ""

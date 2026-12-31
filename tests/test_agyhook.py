@@ -2630,7 +2630,8 @@ def test_native_router_admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     assert not router_guard.admit(switch, {})
     assert router_activity.active_3p() == 2
     router_activity.release_child(ROOT_ID, CHILD_ID)
-    assert router_activity.active_3p() == 1
+    # invoke_subagent does not supply the child ID at admission.
+    assert router_activity.active_3p() == 2
     invoke["toolCall"]["args"]["Prompt"] = "Review PR #1 and PR #2"
     assert "fresh" in router_guard.admit(invoke, {})
     add["toolCall"]["args"]["n"] = 2
@@ -2777,7 +2778,8 @@ def test_root_stop_releases_only_its_session_regardless_of_final_model(
     monkeypatch.setattr(router_telemetry, "complete", lambda *args: completions.append(args))
     monkeypatch.setattr(agyhook, "_validate_guard_argv", lambda event, args, env: args)
     monkeypatch.setattr(agyhook, "run_guard", lambda *a, **kw: agyhook.GuardResult(0, b"", b""))
-    assert not router_activity.reserve(ROOT_ID, 2, lambda _: "")
+    assert not router_activity.reserve(ROOT_ID, 1, lambda _: "", worker=CHILD_ID)
+    assert not router_activity.reserve(ROOT_ID, 1, lambda _: "")
     assert not router_activity.reserve(ROOT_ID, 1, lambda _: "", worker="worker-one")
     assert not router_activity.reserve(CHILD_ID, 1, lambda _: "", worker="worker-one")
     child = dict(stop_payload(), conversationId=CHILD_ID, modelName="claude-sonnet-5-5-medium")

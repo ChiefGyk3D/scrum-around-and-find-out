@@ -168,15 +168,16 @@ def admit(payload: dict[str, Any], env: Mapping[str, str]) -> str:
     workers = sum(map(third_party, models))
     switch = act.kind == "model_switch"
     worker = None
+    numbered = False
     if payload["toolCall"]["name"] == "swarm":
         if (switch or workers) and not envelope.session_id:
             return "Swarm reservations require a valid session."
         if workers:
             workers = max(workers, args.get("n", 1), len(args.get("tasks", [])))
-        if workers <= 1:
-            worker = str(args.get("name") or "").strip()
-            if switch and worker.casefold() in ("coordinator", "self", "lead", "root"):
-                worker = ""
+        worker = str(args.get("name") or "").strip()
+        numbered = not switch and "tasks" in args
+        if switch and worker.casefold() in ("coordinator", "self", "lead", "root"):
+            worker = ""
     if switch and not workers:
         return router_activity.reserve(envelope.session_id or "", 0, lambda _: "", worker=worker, switch=True)
     if workers:
@@ -193,6 +194,7 @@ def admit(payload: dict[str, Any], env: Mapping[str, str]) -> str:
             lambda active: router.third_party_denial(reading, active, config),
             worker=worker,
             switch=switch,
+            numbered=numbered,
         )
         if reason:
             return reason
