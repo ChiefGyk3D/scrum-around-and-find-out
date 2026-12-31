@@ -123,9 +123,13 @@ def post(base: str, body: bytes, key: str) -> tuple[int, bytes]:
                 headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
                 conn.request("POST", "/v1/chat/completions", body, headers)
                 with conn.getresponse() as response:
+                    # HTTPResponse decrements length as it reads the body.
+                    declared = response.length
+                    if declared is not None and declared > MAX_RESPONSE:
+                        raise OSError
                     data = response.read(MAX_RESPONSE + 1)
                     _remaining(deadline)
-                    if len(data) > MAX_RESPONSE or response.length:
+                    if len(data) > MAX_RESPONSE or (declared is not None and len(data) < declared):
                         raise OSError
                     return response.status, data
             finally:

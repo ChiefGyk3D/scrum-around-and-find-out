@@ -2699,6 +2699,11 @@ def test_idlealarm_is_a_top_level_command_for_the_guard() -> None:
     assert "idlealarm" in mod.TOP_LEVEL_COMMANDS
 
 
+def test_overflow_with_hooks_as_board_name_stays_with_argparse() -> None:
+    assert "overflow" in mod.TOP_LEVEL_COMMANDS
+    assert mod.guard_words(["--board", "hooks", "overflow", "--help"]) is None
+
+
 def test_the_static_top_level_commands_match_the_real_registry() -> None:
     """The guard never reads the registry; this is the only place it is compared against it."""
     from safo.modes import load_all  # local: the test, never the guard path, enumerates the modes

@@ -64,9 +64,10 @@ def test_one_direct_post(status: int, monkeypatch: pytest.MonkeyPatch) -> None:
         conn = factory.return_value
         reply = conn.getresponse.return_value.__enter__.return_value
         reply.status = status
-        reply.length = 0
-        reply.read.return_value = b"{}"
-        assert transport.post(BASE, b"payload", KEY) == (status, b"{}")
+        body = b"{}"
+        reply.length = len(body)
+        reply.read.return_value = body
+        assert transport.post(BASE, b"payload", KEY) == (status, body)
         assert factory.call_args.args == ("api.moonshot.ai", 443)
         context = factory.call_args.kwargs["context"]
         assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
@@ -81,12 +82,21 @@ def test_one_direct_post(status: int, monkeypatch: pytest.MonkeyPatch) -> None:
         conn.close.assert_called_once()
 
 
-@pytest.mark.parametrize("length", [0, 1])
-def test_oversize_or_truncated(length: int) -> None:
+def test_oversized_declaration_rejected_before_read() -> None:
+    with patch.object(transport, "_PublicPinnedHTTPSConnection") as factory:
+        reply = factory.return_value.getresponse.return_value.__enter__.return_value
+        reply.length = transport.MAX_RESPONSE + 1
+        with pytest.raises(OSError):
+            transport.post(BASE, b"{}", KEY)
+        reply.read.assert_not_called()
+
+
+@pytest.mark.parametrize("length", [None, 2])
+def test_oversize_or_truncated(length: int | None) -> None:
     with patch.object(transport, "_PublicPinnedHTTPSConnection") as factory:
         conn = factory.return_value
         reply = conn.getresponse.return_value.__enter__.return_value
-        reply.read.return_value = b"x" * (transport.MAX_RESPONSE + 1 if not length else 1)
+        reply.read.return_value = b"x" * (transport.MAX_RESPONSE + 1 if length is None else 1)
         reply.length = length
         with pytest.raises(OSError):
             transport.post(BASE, b"{}", KEY)
@@ -156,6 +166,10 @@ def test_elapsed_deadline_rejects_body() -> None:
         patch.object(transport, "_PublicPinnedHTTPSConnection") as factory,
         patch.object(transport, "_remaining", side_effect=[60, 59, TimeoutError(KEY)]),
     ):
+        reply = factory.return_value.getresponse.return_value.__enter__.return_value
+        reply.length = None
+        reply.read.return_value = b"{}"
         with pytest.raises(OSError, match=r"^Kimi request failed$"):
             transport.post(BASE, b"{}", KEY)
+        reply.read.assert_called_once()
         factory.return_value.close.assert_called_once()
