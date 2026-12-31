@@ -766,11 +766,12 @@ def test_swarm_action_model_maps_concrete_3p_sonnet_and_keeps_opus_denied(monkey
         assert translated["tool_input"] == {"model": concrete_model}
         assert safo_hooks.antigravity_model_denial(doc, [concrete_model], ("none", frozenset())) is None
 
-    # Bare symbolic aliases, padded whitespace, Opus, cyber-tier, and inherit MUST fail closed.
+    # Bare symbolic aliases, padded whitespace, unallowlisted IDs, Opus, cyber-tier, and inherit MUST fail closed.
     for forbidden in (
         "sonnet",
         "haiku",
         " claude-sonnet-5-5-high ",
+        "claude-sonnet-999-high",
         "opus",
         "claude-opus-5-5-high",
         "inherit",

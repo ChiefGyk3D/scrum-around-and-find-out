@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from safo import bounded, highwater, output, pace, trust
+from safo import agyrun, bounded, highwater, output, pace, trust
 from safo.cyber_tier import may_use_cyber_tier
 from safo.errors import ConfigError
 
@@ -44,7 +44,7 @@ POOL_GEMINI = "agy-gemini"
 POOL_SONNET = "agy-sonnet-3p"
 AGY_POOLS = (POOL_GEMINI, POOL_SONNET)
 
-DEFAULT_PRIMARY_MODEL = "gemini-4-neon-high"
+DEFAULT_PRIMARY_MODEL = agyrun.SPECS["implementer-gemini"].model
 DEFAULT_SPILLOVER_MODEL = "claude-sonnet-5-5-high"
 
 WEEK_SECONDS = pace.WEEK_SECONDS
@@ -81,11 +81,14 @@ _ISO_TS = re.compile(
 _VIEWS_PCT = re.compile(r"(?<!\d)([0-9]{1,3}(?:\.[0-9]+)?)%")
 _VIEWS_RESETS = re.compile(r"\bresets\s+(?:([0-9]+)d)?(?:([0-9]+)h)?(?:([0-9]+)m)?\b")
 
+_GEM = "gemini"
+_GEM_5H = f"{_GEM}-5h"
+_GEM_WEEKLY = f"{_GEM}-weekly"
 _SNAPSHOT_BUCKETS: Mapping[str, tuple[str, str, str]] = {
-    "gemini_weekly": ("gemini-weekly", POOL_GEMINI, "weekly"),
-    "gemini-weekly": ("gemini-weekly", POOL_GEMINI, "weekly"),
-    "gemini_5h": ("gemini-5h", POOL_GEMINI, "5h"),
-    "gemini-5h": ("gemini-5h", POOL_GEMINI, "5h"),
+    f"{_GEM}_weekly": (_GEM_WEEKLY, POOL_GEMINI, "weekly"),
+    _GEM_WEEKLY: (_GEM_WEEKLY, POOL_GEMINI, "weekly"),
+    f"{_GEM}_5h": (_GEM_5H, POOL_GEMINI, "5h"),
+    _GEM_5H: (_GEM_5H, POOL_GEMINI, "5h"),
     "3p_weekly": ("3p-weekly", POOL_SONNET, "weekly"),
     "3p-weekly": ("3p-weekly", POOL_SONNET, "weekly"),
     "3p_5h": ("3p-5h", POOL_SONNET, "5h"),
@@ -502,29 +505,20 @@ def _ensure_private_dir(directory: Path) -> int:
         trust._check_directory(dir_fd, allow_private_group=True)
         for index, part in enumerate(parts[1:], start=1):
             is_leaf = index == len(parts) - 1
-            created = False
             try:
                 nxt = os.open(part, _O_DIR, dir_fd=dir_fd)
             except FileNotFoundError:
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(part, 0o700, dir_fd=dir_fd)
-                    created = True
                 nxt = os.open(part, _O_DIR, dir_fd=dir_fd)
             _close_fd(dir_fd)
             dir_fd = nxt
             trust._check_directory(dir_fd, allow_private_group=not is_leaf)
             if is_leaf:
                 st = os.fstat(dir_fd)
-                if st.st_uid != uid:
+                if st.st_uid != uid or (st.st_mode & 0o077):
+                    # Fail closed without mutating permissions on any directory with group/other bits.
                     raise AgyQuotaError("untrusted-path")
-                if st.st_mode & 0o077:
-                    if not created:
-                        # Never mutate permissions on an existing shared directory (e.g. $HOME at 0755).
-                        raise AgyQuotaError("untrusted-path")
-                    os.fchmod(dir_fd, 0o700)
-                    st = os.fstat(dir_fd)
-                    if st.st_mode & 0o077:
-                        raise AgyQuotaError("untrusted-path")
         return dir_fd
     except AgyQuotaError:
         if dir_fd is not None:
@@ -948,7 +942,7 @@ def _build_cache_doc(
             row["reset_time"] = _iso_utc(snap.resets_at)
         return row
 
-    gem_buckets = [bucket_row(normalized.buckets[k]) for k in ("gemini-5h", "gemini-weekly") if k in normalized.buckets]
+    gem_buckets = [bucket_row(normalized.buckets[k]) for k in (_GEM_5H, _GEM_WEEKLY) if k in normalized.buckets]
     tp_buckets = [bucket_row(normalized.buckets[k]) for k in ("3p-5h", "3p-weekly") if k in normalized.buckets]
     groups: list[dict[str, Any]] = []
     if gem_buckets:

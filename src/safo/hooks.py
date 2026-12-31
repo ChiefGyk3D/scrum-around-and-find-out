@@ -1078,14 +1078,32 @@ def gate_outcome(potential: bool, method: str, policy_state: str, approval: str,
     return False, ""
 
 
-_CLAUDE_3P_ID = re.compile(r"claude-(sonnet|haiku)-[0-9]+(-[0-9]+)*(-[0-9]{8})?(-(low|medium|high|xhigh))?")
+ANTIGRAVITY_3P_MODELS: frozenset[str] = frozenset(
+    {
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-5-low",
+        "claude-sonnet-5-5-medium",
+        "claude-sonnet-5-5-high",
+        "claude-sonnet-5-5-xhigh",
+        "claude-sonnet-4-6",
+        "claude-sonnet-4-6-low",
+        "claude-sonnet-4-6-medium",
+        "claude-sonnet-4-6-high",
+        "claude-sonnet-4-5",
+        "claude-sonnet-4-5-low",
+        "claude-sonnet-4-5-medium",
+        "claude-sonnet-4-5-high",
+        "claude-haiku-4-5",
+        "claude-haiku-4-5-20251001",
+    }
+)
 
 
 def _concrete_antigravity_3p_model(model: object) -> bool:
-    """True for a concrete, ungated Antigravity 3P Claude Sonnet/Haiku model ID (never bare aliases or Opus)."""
+    """True only for an explicit, supported Antigravity 3P Sonnet/Haiku model ID (never arbitrary IDs or Opus)."""
     if not isinstance(model, str) or not model.isascii() or model != model.strip():
         return False
-    return _CLAUDE_3P_ID.fullmatch(model.lower()) is not None
+    return model.lower() in ANTIGRAVITY_3P_MODELS
 
 
 def antigravity_switch_model(model: object) -> bool:
