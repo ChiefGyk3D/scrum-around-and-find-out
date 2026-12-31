@@ -111,6 +111,9 @@ CONFIG_KEYS = frozenset(
         "primary_pace_limit",
         "primary_pace_min_elapsed_seconds",
         "primary_pace_min_weekly_pct",
+        "proactive_burn_ratio_limit",
+        "proactive_min_elapsed_seconds",
+        "proactive_min_weekly_pct",
     }
 )
 MODES = ("block", "warn", "off")
@@ -168,6 +171,9 @@ class Config:
     primary_pace_limit: float = 1.0
     primary_pace_min_elapsed_seconds: int = 86_400
     primary_pace_min_weekly_pct: float = 0.0
+    proactive_burn_ratio_limit: float = 1.15
+    proactive_min_elapsed_seconds: int = 86_400
+    proactive_min_weekly_pct: float = 15.0
 
     disabled_pools: tuple[str, ...] = ()
     readiness: Mapping[str, Readiness] | None = None
@@ -325,6 +331,17 @@ def parse_config(doc: object) -> Config:
                 raise ConfigError("bad primary_pace_min_elapsed_seconds")
             values[key] = value
         elif key == "primary_pace_min_weekly_pct":
+            values[key] = _pct_value(value)
+        elif key == "proactive_burn_ratio_limit":
+            burn_limit = _num(value)
+            if burn_limit is None or not 0.5 <= burn_limit <= 10.0:
+                raise ConfigError("bad proactive_burn_ratio_limit")
+            values[key] = burn_limit
+        elif key == "proactive_min_elapsed_seconds":
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= WEEK_SECONDS:
+                raise ConfigError("bad proactive_min_elapsed_seconds")
+            values[key] = value
+        elif key == "proactive_min_weekly_pct":
             values[key] = _pct_value(value)
         else:  # worker_pools or disabled_pools
             values[key] = _name_list(value, allowed=ALL_POOLS)
@@ -512,6 +529,19 @@ def _pace_trips(cfg: Config, window: Mapping[str, float], pace: float | None) ->
     return window.get("weekly", 0.0) >= cfg.primary_pace_min_weekly_pct
 
 
+def _burn_trips(cfg: Config, window: Mapping[str, float]) -> bool:
+    """True when proactive burn-rate projection exceeds sustainable budget AND early-window floors are met."""
+    ratio = _num(window.get("burn_ratio"))
+    if ratio is None or ratio < cfg.proactive_burn_ratio_limit:
+        return False
+    weekly = _num(window.get("weekly"))
+    remaining = _num(window.get("resets_in_s"))
+    if weekly is None or remaining is None or not 0 < remaining <= WEEK_SECONDS:
+        return False
+    elapsed_s = WEEK_SECONDS - remaining
+    return elapsed_s >= cfg.proactive_min_elapsed_seconds and weekly >= cfg.proactive_min_weekly_pct
+
+
 _Readings = dict[str, dict[str, tuple[float, object, float | None, float | None]]]
 
 
@@ -658,7 +688,29 @@ def default_snapshot_paths(home: str) -> tuple[str, ...]:
     return (state,)
 
 
-def read_pool_usage(cfg: Config, now: float, home: str) -> Usage:
+def _agy_cache_path(home: str, env: Mapping[str, str] | None = None) -> str:
+    """Resolve antigravity-usage.json honoring XDG_CACHE_HOME when explicit or matching active HOME."""
+    from safo import agy_quota
+
+    if env is not None:
+        raw_xdg = env.get("XDG_CACHE_HOME", "")
+        if raw_xdg and os.path.isabs(raw_xdg) and ".." not in PurePosixPath(raw_xdg).parts:
+            return str(agy_quota.default_cache_path({"HOME": home, "XDG_CACHE_HOME": raw_xdg}))
+        return f"{home}/.cache/safo/antigravity-usage.json"
+    active_home = os.environ.get("HOME", "")
+    raw_xdg = os.environ.get("XDG_CACHE_HOME", "")
+    if (
+        raw_xdg
+        and os.path.isabs(raw_xdg)
+        and ".." not in PurePosixPath(raw_xdg).parts
+        and active_home
+        and os.path.normpath(home) == os.path.normpath(active_home)
+    ):
+        return str(agy_quota.default_cache_path({"HOME": home, "XDG_CACHE_HOME": raw_xdg}))
+    return f"{home}/.cache/safo/antigravity-usage.json"
+
+
+def read_pool_usage(cfg: Config, now: float, home: str, *, env: Mapping[str, str] | None = None) -> Usage:
     """Fresh used percents per pool. FAFO snapshot first, the two cache files fill any pool field still missing."""
     limit = cfg.stale_seconds
     usage: _Readings = {}
@@ -676,8 +728,11 @@ def read_pool_usage(cfg: Config, now: float, home: str) -> Usage:
     def missing(pools: Sequence[str]) -> bool:
         return any(f not in usage.get(p, {}) for p in pools for f in ("weekly", "five_hour"))
 
+    agy_cache = _agy_cache_path(home, env)
     if missing((POOL_CLAUDE,)):
         _fill_from_cache(f"{home}/.cache/safo/claude-usage.json", (POOL_CLAUDE,), now, limit, usage, agy=False)
+    if missing((POOL_GEMINI, POOL_SONNET)):
+        _fill_from_cache(agy_cache, (POOL_GEMINI, POOL_SONNET), now, limit, usage, agy=True)
     if missing((POOL_GEMINI, POOL_SONNET)):
         _fill_from_cache(f"{home}/.cache/safo/agy-usage.json", (POOL_GEMINI, POOL_SONNET), now, limit, usage, agy=True)
     # Only the first fresh reading for each field may update its high-water mark.
@@ -690,7 +745,34 @@ def read_pool_usage(cfg: Config, now: float, home: str) -> Usage:
             window[field] = highwater.clamp(directory, pool, field, pct, reset, now, captured_at=stamp)
             if remaining is not None and 0 < remaining <= WEEK_SECONDS:
                 window["resets_in_s"] = remaining
+    _attach_proactive_burn_ratio(cfg, result, now, agy_cache)
     return result
+
+
+def _attach_proactive_burn_ratio(cfg: Config, result: Usage, now: float, cache_path: str) -> None:
+    """Compute proactive burn_ratio for the primary pool from monotonic history when available."""
+    primary = cfg.primary_pool
+    if primary not in (POOL_GEMINI, POOL_SONNET):
+        return
+    window = result.get(primary)
+    if not window or "weekly" not in window or "resets_in_s" not in window:
+        return
+    from pathlib import Path
+
+    from safo import agy_quota
+
+    history = agy_quota.read_cache_history(Path(cache_path))
+    samples = history.get(primary, ())
+    if not samples:
+        return
+    metrics = agy_quota.compute_burn_metrics(
+        samples,
+        weekly_used_pct=window["weekly"],
+        resets_at=now + window["resets_in_s"],
+        now=now,
+    )
+    if metrics.burn_ratio is not None and math.isfinite(metrics.burn_ratio) and metrics.burn_ratio > 0.0:
+        window["burn_ratio"] = round(metrics.burn_ratio, 3)
 
 
 # -- the balance decision ----------------------------------------------------------------------------------------------
@@ -737,7 +819,7 @@ def _missing_worker_data(cfg: Config, pool: str, window: Mapping[str, float]) ->
 
 
 def _over_pace(cfg: Config, pool: str, window: Mapping[str, float]) -> bool:
-    return pool == cfg.primary_pool and _pace_trips(cfg, window, _pace(cfg, window))
+    return pool == cfg.primary_pool and (_pace_trips(cfg, window, _pace(cfg, window)) or _burn_trips(cfg, window))
 
 
 def _preferred(cfg: Config, usage: Usage) -> str | None:
@@ -748,7 +830,13 @@ def _preferred(cfg: Config, usage: Usage) -> str | None:
     if _missing_worker_data(cfg, primary, window):
         return None
     pace = _pace(cfg, window)
-    if pace is None or _pace_trips(cfg, window, pace) or _locked(window) or _hot(cfg, window):
+    if (
+        pace is None
+        or _pace_trips(cfg, window, pace)
+        or _burn_trips(cfg, window)
+        or _locked(window)
+        or _hot(cfg, window)
+    ):
         return None
     return primary
 
@@ -908,6 +996,8 @@ def _judge_pool(cfg: Config, usage: Usage, target: str) -> Verdict:
         pace = _pace(cfg, here)
         if _pace_trips(cfg, here, pace) and pace is not None:
             reasons.append(f"weekly pace {pace:.2f}x >= {cfg.primary_pace_limit}x")
+        if _burn_trips(cfg, here):
+            reasons.append(f"proactive burn ratio {here['burn_ratio']:.2f}x >= {cfg.proactive_burn_ratio_limit}x")
         if _hot(cfg, here):
             reasons.append(f"5h {here['five_hour']:.0f}% >= {cfg.five_hour_hot_pct:g}%")
         if reasons:

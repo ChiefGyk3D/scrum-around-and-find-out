@@ -854,9 +854,14 @@ def _pace_mode() -> str:
 
 def _claude_dispatch(doc: AgentsFile, model: str, tool_input: Mapping[str, Any], client: str = "claude-code") -> bool:
     agents = known_agents(doc, model) if model else []
-    if not agents and client == ANTIGRAVITY_CLIENT and antigravity_model(model):
-        # A Gemini dispatch spends no Claude Code quota, so Claude pace-routing does not apply to it.
-        return False
+    if client == ANTIGRAVITY_CLIENT:
+        # Antigravity dispatches (Gemini and Antigravity 3P Claude Sonnet/Haiku/Opus) spend Antigravity
+        # pool quota (agy-gemini / agy-sonnet-3p), never the retired Claude Code pace cache. Opus remains
+        # gated by check_dispatch / potentially_gated / antigravity_model_denial.
+        if antigravity_model(model) or is_clearly_ungated(model):
+            return False
+        if agents and all(a.kind == "claude" or a.id.lower().startswith("claude-") for a in agents):
+            return False
     return not agents or any(a.kind == "claude" or a.id.lower().startswith("claude-") for a in agents)
 
 
@@ -1073,6 +1078,39 @@ def gate_outcome(potential: bool, method: str, policy_state: str, approval: str,
     return False, ""
 
 
+ANTIGRAVITY_3P_MODELS: frozenset[str] = frozenset(
+    {
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-5-low",
+        "claude-sonnet-5-5-medium",
+        "claude-sonnet-5-5-high",
+        "claude-sonnet-5-5-xhigh",
+        "claude-sonnet-4-6",
+        "claude-sonnet-4-6-low",
+        "claude-sonnet-4-6-medium",
+        "claude-sonnet-4-6-high",
+        "claude-sonnet-4-5",
+        "claude-sonnet-4-5-low",
+        "claude-sonnet-4-5-medium",
+        "claude-sonnet-4-5-high",
+        "claude-haiku-4-5",
+        "claude-haiku-4-5-20251001",
+    }
+)
+
+
+def _concrete_antigravity_3p_model(model: object) -> bool:
+    """True only for an explicit, supported Antigravity 3P Sonnet/Haiku model ID (never arbitrary IDs or Opus)."""
+    if not isinstance(model, str) or not model.isascii() or model != model.strip():
+        return False
+    return model.lower() in ANTIGRAVITY_3P_MODELS
+
+
+def antigravity_switch_model(model: object) -> bool:
+    """True for concrete approved Antigravity models allowed in swarm model switches (Gemini or 3P Sonnet/Haiku)."""
+    return (_concrete_gemini_model(model) or _concrete_antigravity_3p_model(model)) and not names_cyber_tier(model)
+
+
 def antigravity_model_denial(doc: AgentsFile, models: object, policy: tuple[str, frozenset[str]]) -> Verdict | None:
     """Switches and inner calls have no independent brief to authorize a gated model."""
     if policy[0] == "invalid":
@@ -1080,8 +1118,14 @@ def antigravity_model_denial(doc: AgentsFile, models: object, policy: tuple[str,
     if not isinstance(models, list) or not models:
         return Verdict(("approval-unavailable",), ("Missing Antigravity model list.",), "", False, False)
     for model in models:
-        if not _concrete_gemini_model(model) or names_cyber_tier(model):
-            return Verdict(("approval-required",), ("A concrete approved Gemini model is required.",), "", False, False)
+        if not antigravity_switch_model(model):
+            return Verdict(
+                ("approval-required",),
+                ("A concrete approved Antigravity model (Gemini or 3P Sonnet/Haiku) is required.",),
+                "",
+                False,
+                False,
+            )
         if potentially_gated({"model": model}, doc, policy, ANTIGRAVITY_CLIENT):
             return Verdict(
                 ("approval-required",), ("Approval is required for this Antigravity model.",), "", False, False
@@ -1101,10 +1145,34 @@ _LOCAL_REASON = re.compile(
 )
 _LOCAL_EXCUSE = re.compile(
     r"\b(?:(?:fast(?:er)?|quick(?:er)?|easy|easier)(?=[ \t]*(?:[.!?,;]*$|than[ \t]+(?:llm-local|local\b)))|"
-    r"convenien\w*|cheap(?:er)?|skip\w*|bypass\w*|lazy|lazier|"
-    r"prefer\w*|laziness|unsure|vague|whatever|maybe|might|unspecified|unknown|stuff|"
+    r"convenien\w*|cheap(?:er)?|skip(?:ping|s)?|lazy|lazier|"
+    r"prefer\w*|laziness|unsure|vague|whatever|maybe|might|unspecified|stuff|"
     r"don'?t[ \t]+want|do[ \t]+not[ \t]+want|ok(?:ay)?)\b",
     re.ASCII,
+)
+_LOCAL_SKIPPED_WORD = re.compile(r"\bskipped\b", re.ASCII)
+_LOCAL_SKIPPED_TECH = re.compile(
+    r"\bskipped[ \t]+(?:tests?|checks?|cases?|jobs?|items?|steps?|files?|suites?|runs?)\b",
+    re.ASCII,
+)
+_LOCAL_BYPASS_WORD = re.compile(r"\bbypass\w*\b", re.ASCII)
+_LOCAL_BYPASS_TECH = re.compile(
+    r"\b(?:(?:guard|auth|policy|filter|check|hook|sandbox|rule|waf|acl|security|adversarial)[ \t]+bypass\w*"
+    r"|bypass(?:es)?[ \t]+(?:vectors?|tests?|cases?|corpus|checks?|attempts?|regression|prevention|detection|"
+    r"hardening|audit|bugs?|issues?|fixes?))\b",
+    re.ASCII,
+)
+_LOCAL_UNKNOWN_WORD = re.compile(r"\bunknown\b", re.ASCII)
+_LOCAL_UNKNOWN_TECH = re.compile(
+    r"\bunknown[ \t]+(?!reason\b|cause\b|why\b|justification\b|task\b|work\b|stuff\b)[a-z]{2,}\b",
+    re.ASCII,
+)
+_LOCAL_SCOPED_SKIP_SUFFIX = re.compile(
+    r"[ \t]+(?:on|for)[ \t]+(?:raw[ \t]+|large[ \t]+)?"
+    r"(?:binary|binaries|image|images|screenshot|screenshots|media|non-text|pdf|audio|video)"
+    r"(?:[ \t]+(?:files?|assets?|inputs?|blobs?|payloads?))?"
+    r"[ \t]*[.!?)]*[ \t]*(?=\r?$)",
+    re.IGNORECASE | re.ASCII | re.MULTILINE,
 )
 _LOCAL_NEGATION = re.compile(
     r"[ \t,:;()-]*(?:(?:is|was|has been|will be)[ \t]+)?"
@@ -1158,6 +1226,28 @@ def _local_reason(note: str) -> tuple[bool, bool]:
     meaningful = {word for word in words if not _LOCAL_FILLER.fullmatch(word)}
     if direct:
         meaningful.difference_update(category.split())
+    # Allow `skipped`, `bypass*`, and `unknown` only inside verified technical noun phrases on explicit category lines.
+    if _LOCAL_SKIPPED_WORD.search(note) and (
+        not direct
+        or len(meaningful) < 2
+        or re.search(r"\b(?:local|llm-local)[ \t]+skipped\b", detail)
+        or len(_LOCAL_SKIPPED_WORD.findall(detail)) != len(_LOCAL_SKIPPED_TECH.findall(detail))
+    ):
+        return False, False
+    if _LOCAL_BYPASS_WORD.search(note) and (
+        not direct
+        or category not in {"security", "code", "implementation", "architecture", "quality"}
+        or len(meaningful) < 3
+        or re.search(r"\bbypass\w*[ \t]+(?:the[ \t]+)?(?:routing|local|llm-local)\b", detail)
+        or len(_LOCAL_BYPASS_WORD.findall(detail)) != len(_LOCAL_BYPASS_TECH.findall(detail))
+    ):
+        return False, False
+    if _LOCAL_UNKNOWN_WORD.search(note) and (
+        not direct
+        or len(meaningful - {"unknown"}) < 2
+        or len(_LOCAL_UNKNOWN_WORD.findall(detail)) != len(_LOCAL_UNKNOWN_TECH.findall(detail))
+    ):
+        return False, False
     # "test" alone is filler, but "unit test" and "test scripts" are supported reasons.
     if meaningful == {"test"}:
         return False, False
@@ -1167,7 +1257,8 @@ def _local_reason(note: str) -> tuple[bool, bool]:
     if category == "quality" and not re.search(
         r"\b(?:code|implementation|security|architecture|spec(?:ification)?s?|copy|review|design|"
         r"judgment|analysis|wording|typo|fix|correction|rename|edit|formatting|replacement|refactor|patch|diff|"
-        r"visual|image|artwork|raster|illustration|graphic)\b",
+        r"visual|image|artwork|raster|illustration|graphic|"
+        r"docs|documentation|changelog|notes|report|audit|prose|summary|triage|writing|explanation)\b",
         detail,
         re.ASCII,
     ):
@@ -1352,18 +1443,30 @@ def check_dispatch(
         rf"(?:disabled|skipped|bypassed|off|offline|unavailable|blocked))\b",
         flags,
     )
-    step_matches = list(step_re.finditer(prompt))
+    outside_fences = "\n".join(tracking._lines_outside_fences(prompt))
+    step_matches = list(step_re.finditer(outside_fences))
     negated_header = any(
         not na_re.match(header.group(0)) and step_re.match(header.group(0)) is None
-        for header in local_header_re.finditer(prompt)
+        for header in local_header_re.finditer(outside_fences)
+    )
+    prompt_skipped = any(
+        not (
+            re.match(
+                r"(?:do[ \t]+not|don'?t|never|avoid)[ \t]+(?:use|run|call|using|running|calling)[ \t]+",
+                m.group(0),
+                flags,
+            )
+            and _LOCAL_SCOPED_SKIP_SUFFIX.match(outside_fences, m.end())
+        )
+        for m in prompt_skip_re.finditer(outside_fences)
     )
     local_step = (
         bool(step_matches)
         and all(not _step_negated(step[1]) for step in step_matches)
         and not negated_header
-        and prompt_skip_re.search(prompt) is None
+        and not prompt_skipped
     )
-    notes = na_re.findall(prompt)
+    notes = na_re.findall(outside_fences)
     note = notes[0].strip(" \t") if len(notes) == 1 else ""
     na, direct = _local_reason(note.lower()) if note.partition(":")[0].isascii() else (False, False)
     bound_repo = _canonical_repo(repo())

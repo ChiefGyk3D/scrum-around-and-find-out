@@ -262,14 +262,16 @@ class EventScan:
             if folded_stripped != folded and folded_stripped not in views:
                 views.append(folded_stripped)
         for view in views:
-            self.safo = self.safo or "safo" in view
-            self.gemini = self.gemini or "gemini" in view
+            self.safo = self.safo or geminibrief._has_safo_wrapper_word(view)
+            self.gemini = self.gemini or "gemini" in geminibrief._strip_dot_gemini_paths(view)
             # each pattern runs only when its cheap precondition holds, so a long plain stream stays cheap
             if "\\" in view or "$'" in view or "printf" in view:
-                self.conceal = self.conceal or bool(geminibrief.CONCEAL.search(view))
-                if geminibrief._ANSI_ESCAPE.search(view) or (
-                    self.conceal and "printf" in view and re.search(r"printf\s+-v\b", view) is not None
-                ):
+                self.conceal = self.conceal or geminibrief._has_concealing_escape(view)
+                non_ws_ansi = any(
+                    geminibrief._SAFE_ANSI_WS.fullmatch(m.group(0)) is None
+                    for m in geminibrief._ANSI_ESCAPE.finditer(view)
+                )
+                if non_ws_ansi or (self.conceal and "printf" in view and re.search(r"printf\s+-v\b", view) is not None):
                     self.hit = True
             if geminibrief.has_route_hint(view) and geminibrief.broker_module_route(view.splitlines(), self._tick):
                 self.hit = True  # the broker client module run directly (#299), like a paid word
@@ -1958,22 +1960,45 @@ def _normalize_shell_for_breaker_reset(command: str) -> str:
     return text.translate(_SHELL_QUOTES).lower()
 
 
-def refuse_breaker_reset(payload: Mapping[str, Any]) -> None:
-    """Refuse agent Bash calls attempting to reset the denial circuit breaker (strictly O(n)).
+_BREAKER_DENY_MSG = "rule denial-breaker: agents cannot reset the denial circuit breaker; wait for a human message"
+_BREAKER_SAFE_READONLY = frozenset(
+    {"rg", "grep", "egrep", "fgrep", "zgrep", "cat", "head", "tail", "wc", "diff", "ls", "stat"}
+)
+_BREAKER_SAFE_ENV_KEYS = frozenset({"LC_ALL", "LANG", "NO_COLOR", "TERM"})
+_BREAKER_SAFE_ENV_VAL = re.compile(r"^[A-Za-z0-9_.+-]{0,32}$")
+_BREAKER_SAFE_SORT_SHORT = frozenset("bdfghiMnrRsuVz")
+_BREAKER_SAFE_SORT_LONG = frozenset(
+    {
+        "--ignore-leading-blanks",
+        "--dictionary-order",
+        "--ignore-case",
+        "--general-numeric-sort",
+        "--human-numeric-sort",
+        "--month-sort",
+        "--numeric-sort",
+        "--reverse",
+        "--stable",
+        "--unique",
+        "--version-sort",
+        "--",
+    }
+)
+_BREAKER_SAFE_PIPE_SINKS = frozenset(
+    {"head", "tail", "wc", "sort", "uniq", "cut", "tr", "grep", "egrep", "fgrep", "rg", "cat", "nl"}
+)
+_BREAKER_SAFE_GIT_SUBS = frozenset(
+    {"status", "diff", "log", "show", "grep", "blame", "branch", "rev-parse", "ls-files", "add", "commit", "reset"}
+)
+_BREAKER_SAFE_GH_SUBS = frozenset({"view", "list", "comment", "create", "edit", "diff", "checks", "status"})
+_BREAKER_SAFE_PY_MODS = frozenset({"pytest", "unittest", "py_compile", "ruff", "mypy"})
+_BREAKER_PY_CMD = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_BREAKER_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
-    Trust boundary (docs/design/denial-circuit-breaker.md): denialbreaker is a same-user brake against confused or
-    retry-looping agents, not an OS privilege boundary against a hostile same-user process; root-owned approvalbroker
-    provides the OS privilege boundary. This check blocks direct, string-concatenated, PTY-wrapped, and legacy
-    `safo-agy-hook --event user-prompt` reset attempts from agent Bash calls.
-    """
-    if payload.get("tool_name") != BASH_TOOL:
-        return
-    tool_input = payload.get("tool_input")
-    command = tool_input.get("command") if isinstance(tool_input, dict) else None
-    if not isinstance(command, str) or not command:
-        return
-    raw_lower = command.lower()
-    norm = _normalize_shell_for_breaker_reset(command)
+
+def _breaker_text_hits(text: str) -> bool:
+    """True when `text` matches any breaker-reset, legacy user-prompt, or PTY reset signature."""
+    raw_lower = text.lower()
+    norm = _normalize_shell_for_breaker_reset(text)
     compact = norm.translate(_SHELL_SPLIT_PUNCT)
     for view in (raw_lower, norm):
         has_context = any(tok in view for tok in _BREAKER_RESET_CONTEXT)
@@ -1983,22 +2008,340 @@ def refuse_breaker_reset(payload: Mapping[str, Any]) -> None:
             or "breaker-reset" in compact
             or "breakerreset" in compact
         ):
-            raise GeminiEventDeny(
-                BREAKER_RESET_DENIAL,
-                "rule denial-breaker: agents cannot reset the denial circuit breaker; wait for a human message",
-            )
+            return True
         if ("safo-agy-hook" in view or "agyhook" in view) and "user-prompt" in view:
-            raise GeminiEventDeny(
-                BREAKER_RESET_DENIAL,
-                "rule denial-breaker: agents cannot reset the denial circuit breaker; wait for a human message",
-            )
+            return True
         if any(tok in view for tok in _PTY_TOKENS) and (
             "breaker" in view or "denialbreaker" in view or ("safo" in view and "hooks" in view)
         ):
-            raise GeminiEventDeny(
-                BREAKER_RESET_DENIAL,
-                "rule denial-breaker: agents cannot reset the denial circuit breaker; wait for a human message",
+            return True
+    return False
+
+
+def _split_breaker_pipelines(command: str) -> list[list[str]] | None:
+    """Single-pass O(n) shell splitter into lists of pipeline stages (`;`, `&&`, `||`, `&`, newline separate
+    pipelines; `|` separates stages within a pipeline). Returns None (fail closed) on unbalanced quotes,
+    trailing backslash, or active command/process substitution (`$(`, backtick, `<(`, `>(` outside single quotes)."""
+    pipelines: list[list[str]] = []
+    current_pipe: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(command)
+
+    def flush_stage() -> None:
+        stage = "".join(buf).strip()
+        buf.clear()
+        if stage:
+            current_pipe.append(stage)
+
+    def flush_pipeline() -> None:
+        flush_stage()
+        if current_pipe:
+            pipelines.append(list(current_pipe))
+            current_pipe.clear()
+
+    while i < n:
+        ch = command[i]
+        if in_sq:
+            buf.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if ch == "`" or (ch == "$" and i + 1 < n and command[i + 1] == "("):
+                return None
+            buf.append(ch)
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            buf.append(ch)
+            buf.append(command[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "`" or (ch in "$<>" and i + 1 < n and command[i + 1] == "("):
+            return None
+        if ch in ";\n":
+            flush_pipeline()
+            i += 1
+            continue
+        if ch == "&":
+            if i + 1 < n and command[i + 1] == "&":
+                flush_pipeline()
+                i += 2
+                continue
+            # Keep `2>&1` / `>&` / `&>` redirections inside the stage; background `&` separates pipelines.
+            prev_ch = command[i - 1] if i > 0 else ""
+            next_ch = command[i + 1] if i + 1 < n else ""
+            if prev_ch in "<>" or next_ch == ">":
+                buf.append(ch)
+                i += 1
+                continue
+            flush_pipeline()
+            i += 1
+            continue
+        if ch == "|":
+            if i + 1 < n and command[i + 1] == "|":
+                flush_pipeline()
+                i += 2
+                continue
+            if i + 1 < n and command[i + 1] == "&":
+                flush_stage()
+                i += 2
+                continue
+            flush_stage()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if in_sq or in_dq:
+        return None
+    flush_pipeline()
+    return pipelines
+
+
+def _tokenize_breaker_stage(stage: str) -> tuple[list[tuple[str, bool]], bool] | None:
+    """Linear O(n) tokenizer for one simple pipeline stage returning `([(word, was_quoted_or_escaped), ...],
+    has_file_redir)`. Rejects unquoted parentheses, output file redirects (`>`/`>>` except `2>&1` or `/dev/null`),
+    and unbalanced quotes."""
+    tokens: list[tuple[str, bool]] = []
+    has_file_redir = False
+    i = 0
+    n = len(stage)
+    while i < n:
+        while i < n and stage[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        if stage[i] in "()":
+            return None
+        if stage[i] in "<>":
+            op_start = i
+            while i < n and stage[i] in "<>&":
+                i += 1
+            op = stage[op_start:i]
+            while i < n and stage[i] in " \t":
+                i += 1
+            tgt_start = i
+            while i < n and stage[i] not in " \t<>()":
+                i += 1
+            tgt = stage[tgt_start:i]
+            if ">" in op and not (op.endswith(">&") and tgt.isdigit()) and tgt != "/dev/null":
+                has_file_redir = True
+            continue
+        # Handle fd-prefixed redirection like `2>&1` or `2>/dev/null`.
+        if stage[i].isdigit() and i + 1 < n and stage[i + 1] in "<>":
+            i += 1
+            continue
+        word: list[str] = []
+        decorated = False
+        while i < n and stage[i] not in " \t<>()":
+            ch = stage[i]
+            if ch == "'":
+                decorated = True
+                i += 1
+                while i < n and stage[i] != "'":
+                    word.append(stage[i])
+                    i += 1
+                if i >= n:
+                    return None
+                i += 1
+            elif ch == '"':
+                decorated = True
+                i += 1
+                while i < n and stage[i] != '"':
+                    if stage[i] == "\\" and i + 1 < n:
+                        word.append(stage[i + 1])
+                        i += 2
+                    else:
+                        word.append(stage[i])
+                        i += 1
+                if i >= n:
+                    return None
+                i += 1
+            elif ch == "\\":
+                if i + 1 >= n:
+                    return None
+                decorated = True
+                word.append(stage[i + 1])
+                i += 2
+            else:
+                word.append(ch)
+                i += 1
+        tokens.append(("".join(word), decorated))
+    return tokens, has_file_redir
+
+
+def _breaker_stage_command(stage: str) -> tuple[str, list[tuple[str, bool]], bool] | None:
+    """Return `(basename_cmd, rest_tokens, has_file_redir)` if the stage begins with a plain unquoted, un-expanded
+    literal command name; None (fail closed) for dynamic, quoted, or unparseable commands."""
+    parsed = _tokenize_breaker_stage(stage)
+    if parsed is None:
+        return None
+    tokens, has_file_redir = parsed
+    idx = 0
+    while idx < len(tokens) and not tokens[idx][1] and _BREAKER_ENV_ASSIGN.match(tokens[idx][0]):
+        key, _, val = tokens[idx][0].partition("=")
+        if key not in _BREAKER_SAFE_ENV_KEYS or _BREAKER_SAFE_ENV_VAL.fullmatch(val) is None:
+            return None
+        idx += 1
+    if idx >= len(tokens):
+        return None
+    cmd_word, decorated = tokens[idx]
+    if decorated or any(ch in cmd_word for ch in "$`{}*?[]"):
+        return None
+    base = cmd_word.rsplit("/", 1)[-1]
+    return base, tokens[idx + 1 :], has_file_redir
+
+
+def _is_safe_breaker_stage(base: str, args: list[tuple[str, bool]], has_file_redir: bool) -> bool:
+    """True only when a single command stage is a proven non-breaker-resetting dev/inspection command (#1339)."""
+    if has_file_redir:
+        return False
+    if base in _BREAKER_SAFE_READONLY:
+        return not (
+            base == "rg"
+            and any(
+                w in ("--pre", "--hostname-bin") or w.startswith(("--pre=", "--hostname-bin=", "--pr=", "--hos="))
+                for w, _ in args
             )
+        )
+    if base == "git":
+        i = 0
+        while i < len(args) and args[i][0].startswith("-"):
+            opt = args[i][0]
+            if opt == "-C":
+                if i + 1 >= len(args) or any(ch in args[i + 1][0] for ch in "$`{}*?[]"):
+                    return False
+                i += 2
+            elif opt in ("--no-pager", "-P"):
+                i += 1
+            else:
+                return False
+        if i >= len(args) or args[i][1]:
+            return False
+        sub = args[i][0]
+        if sub not in _BREAKER_SAFE_GIT_SUBS:
+            return False
+        return not (
+            sub == "grep"
+            and any(w in ("-O", "--open-files-in-pager") or w.startswith(("-O", "--open")) for w, _ in args[i + 1 :])
+        )
+    if base == "gh":
+        i = 0
+        while i < len(args) and args[i][0] in ("-R", "--repo"):
+            i += 2
+        if i + 1 >= len(args) or args[i][1] or args[i + 1][1]:
+            return False
+        return args[i][0] in ("issue", "pr") and args[i + 1][0] in _BREAKER_SAFE_GH_SUBS
+    if base in ("pytest", "ruff", "mypy"):
+        return True
+    if _BREAKER_PY_CMD.fullmatch(base):
+        i = 0
+        while i < len(args):
+            opt, dec = args[i]
+            if dec:
+                return False
+            if opt == "-m":
+                if i + 1 >= len(args) or args[i + 1][1]:
+                    return False
+                return args[i + 1][0] in _BREAKER_SAFE_PY_MODS
+            if opt == "-c" or (opt.startswith("-") and "c" in opt[1:]):
+                return False
+            if opt.startswith("-"):
+                i += 1
+                continue
+            return False
+    return False
+
+
+def _is_safe_breaker_pipe_sink(base: str, args: list[tuple[str, bool]], has_file_redir: bool) -> bool:
+    """True only when a downstream pipeline stage cannot write files or execute external commands (#1339)."""
+    if has_file_redir or base not in _BREAKER_SAFE_PIPE_SINKS:
+        return False
+    if base in _BREAKER_SAFE_READONLY:
+        return _is_safe_breaker_stage(base, args, has_file_redir)
+    if base == "sort":
+        for word, dec in args:
+            if not word.startswith("-") or word == "-":
+                continue
+            if dec:
+                return False
+            if word.startswith("--"):
+                if word not in _BREAKER_SAFE_SORT_LONG:
+                    return False
+            elif not all(ch in _BREAKER_SAFE_SORT_SHORT for ch in word[1:]):
+                return False
+        return True
+    if base == "uniq":
+        # `uniq INPUT OUTPUT` writes to a second positional file operand; allow flags-only in pipes.
+        return all(word.startswith("-") and not dec for word, dec in args)
+    return True
+
+
+def refuse_breaker_reset(payload: Mapping[str, Any]) -> None:
+    """Refuse agent Bash calls attempting to reset the denial circuit breaker (strictly O(n)).
+
+    Trust boundary (docs/design/denial-circuit-breaker.md): denialbreaker is a same-user brake against confused or
+    retry-looping agents, not an OS privilege boundary against a hostile same-user process; root-owned approvalbroker
+    provides the OS privilege boundary. This check blocks direct, string-concatenated, PTY-wrapped, and legacy
+    `safo-agy-hook --event user-prompt` reset attempts from agent Bash calls while allowing command-verified read-only
+    searches, git/gh metadata commands, and pytest/py_compile invocations (#1339).
+    """
+    if payload.get("tool_name") != BASH_TOOL:
+        return
+    tool_input = payload.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str) or not command:
+        return
+    # Fast path: commands with zero breaker-reset / user-prompt / PTY markers pass in one linear pass.
+    if not _breaker_text_hits(command):
+        return
+    pipelines = _split_breaker_pipelines(command)
+    if pipelines is None:
+        raise GeminiEventDeny(BREAKER_RESET_DENIAL, _BREAKER_DENY_MSG)
+    for stages in pipelines:
+        parsed_stages = [_breaker_stage_command(stage) for stage in stages]
+        if any(item is None for item in parsed_stages):
+            raise GeminiEventDeny(BREAKER_RESET_DENIAL, _BREAKER_DENY_MSG)
+        # If a pipeline feeds into any command outside the safe display/filter sink set, inspect the whole pipeline.
+        if len(stages) > 1:
+            downstream_safe = all(
+                item is not None and _is_safe_breaker_pipe_sink(item[0], item[1], item[2]) for item in parsed_stages[1:]
+            )
+            if not downstream_safe:
+                if _breaker_text_hits(" | ".join(stages)):
+                    raise GeminiEventDeny(BREAKER_RESET_DENIAL, _BREAKER_DENY_MSG)
+                continue
+        for stage, parsed in zip(stages, parsed_stages, strict=True):
+            if parsed is None:
+                raise GeminiEventDeny(BREAKER_RESET_DENIAL, _BREAKER_DENY_MSG)
+            base, args, has_file_redir = parsed
+            if not _breaker_text_hits(stage):
+                continue
+            if not _is_safe_breaker_stage(base, args, has_file_redir):
+                raise GeminiEventDeny(BREAKER_RESET_DENIAL, _BREAKER_DENY_MSG)
 
 
 def _emit_breaker_denial(ctx: LocalContext, run: Run, reason: str) -> bool:

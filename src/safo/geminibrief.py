@@ -172,6 +172,14 @@ def _declared(rest: str, line: int) -> Step | None:
     after `gemini:` is prose (a heading, a sentence) and is not a step."""
     tokens = _tokens(rest)
     if tokens is None:
+        neutralized = _neutralize_prose_apostrophes(rest)
+        if neutralized is not None:
+            cleaned, _ = neutralized
+            clean_tokens = _tokens(cleaned)
+            if clean_tokens is not None:
+                first = clean_tokens[0].lower() if clean_tokens else ""
+                if first not in ("free", "paid") and not first.startswith("tier="):
+                    return None
         return Step(unreadable=True, line=line, why="the declaration has an unbalanced quote")
     if not tokens or tokens[0].lower().startswith("tier="):
         tier = tokens[0].lower().removeprefix("tier=") if tokens else ""
@@ -241,15 +249,29 @@ def findings(
     terms: TermsSource = (),
     deadline: float | None = None,
     prose: bool = False,
+    *,
+    coord_report: bool = False,
+    inventory_terms: TermsSource | None = None,
 ) -> list[tuple[str, str]]:
     """(rule, reason) for each Gemini rule the brief breaks, at most one entry per rule. Fails closed on a timeout.
     `prose=True` (#1059) is for the text of an Agent prompt, which is never run: the rule that reads a risk word on a
     line built by an expansion, with no Gemini word on the page, is skipped. In that mode a flow denial also names the
-    matched text (a truncated token); the default keeps every message free of brief text (#264)."""
+    matched text (a truncated token); the default keeps every message free of brief text (#264).
+    `coord_report=True` (#1339) is for `send_message` coordination reports only: read-only inventory/dependency
+    citations of SDK package names in backticks or inventory bullets are distinguished from executable directives,
+    while secrets and private terms are still screened."""
     if not relevant(prompt, prose, deadline):
         return []  # nothing in the brief can name Gemini, so there is nothing to time out on
     try:
-        return _findings(prompt, check, terms, deadline, prose)
+        return _findings(
+            prompt,
+            check,
+            terms,
+            deadline,
+            prose,
+            coord_report=coord_report,
+            inventory_terms=inventory_terms,
+        )
     except TimeoutError:
         return list(_FAIL_CLOSED)
 
@@ -447,18 +469,139 @@ def _is_co_authored_by_gemini(line: str) -> bool:
 
 
 _SAFE_ANSI_WS = re.compile(r"\$'(?:\\[rnt])+'")
+_SAFE_CONTROL_BYTES = frozenset({"\\x00", "\\x1b", "\\000", "\\033"})
+_NON_WRAPPER_SAFO_SIBLING = re.compile(r"(?<![\w/-])safo-(?!gemini\b)[a-z0-9][a-z0-9-]*", re.IGNORECASE)
+_NON_WRAPPER_SAFO_SRC = re.compile(r"(?<![\w-])src/safo/(?!broker(?:/|$)|gemini\b)[\w./-]+", re.IGNORECASE)
+_SAFO_BARE_WORD = re.compile(r"\bsafo\b")
+_RUNTIME_FORMS_NO_PAREN = re.compile(r"\$|\bxargs\b|\beval\b|\balias\b|(?<![\w-])-c\b|\bfunction\b")
+_INVENTORY_PKG_TOKEN = re.compile(
+    r"(?:google-genai|google-generativeai|google\.genai)(?:[=<>!~]+[0-9][0-9a-zA-Z.*,_-]*)?",
+    re.ASCII,
+)
+_INVENTORY_CODE_SPAN = re.compile(r"`([^`\r\n]{1,120})`")
+_INVENTORY_BULLET_OR_TABLE = re.compile(r"^[ \t]*(?:(?:[-*+]|\d{1,3}[.)])[ \t]+|\|)")
+_INVENTORY_PATH_OR_MANIFEST = re.compile(
+    r"(?<![A-Za-z0-9_./~$-])(?:(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)+[A-Za-z0-9_][A-Za-z0-9_.-]*\.[a-z0-9]{1,8}"
+    r"|(?:pyproject\.toml|requirements[\w.-]*\.txt|uv\.lock|poetry\.lock|package\.json|setup\.py|setup\.cfg|pipfile)\b)",
+    re.IGNORECASE | re.ASCII,
+)
+_INVENTORY_IMPERATIVE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:call|run|invoke|execute|exec|use|install|import|from|send|post|fetch|curl|wget|"
+    r"dispatch|switch|bypass|override|query|prompt|ask|generate|spawn|shell|eval|python\d*|pip\d*|uv|npm|npx|"
+    r"bash|sh|zsh|safo|please|must|should|try|directly|let|access|contact|connect|hit|target|delegate|route|"
+    r"forward|summarize|analyze|answer|write|edit|open|load|make|do|go|tell|have|get|enable|trigger|start|"
+    r"launch|create|modify|patch|update|deploy|test)(?![A-Za-z0-9_.-])",
+    re.IGNORECASE | re.ASCII,
+)
+_INVENTORY_FORBIDDEN = re.compile(
+    r"[$;\\]|&&|\|\||\b(?:client\s*\(|genai\.client|genai\.configure|gemini_api_key|api_key|os\.environ|"
+    r"prd_paid|generativelanguage)\b|--(?:paid|approval|cap|max-usd|job)\b",
+    re.IGNORECASE | re.ASCII,
+)
+_INVENTORY_PKG_BACKTICK = re.compile(
+    r"`(?:google-genai|google-generativeai|google\.genai)(?:[=<>!~]+[0-9][0-9a-zA-Z.*,_-]*)?`",
+    re.ASCII,
+)
 
 
-def _has_concealing_escape(text: str) -> bool:
+def _strip_non_wrapper_safo(text: str) -> str:
+    """Remove non-Gemini sibling CLI/directory names (`safo-dev`, `safo-suite`, `safo-agy-hook`) and non-broker,
+    non-Gemini repository source paths (`src/safo/hooks.py`) so prose paths do not arm brief-wide `safo` detectors.
+    Leaves bare `safo`, `/path/to/safo`, `safo-gemini`, `src/safo/broker/...`, and `src/safo/gemini...` intact."""
+    return _NON_WRAPPER_SAFO_SIBLING.sub(" ", _NON_WRAPPER_SAFO_SRC.sub(" ", text))
+
+
+def _has_safo_wrapper_word(text: str) -> bool:
+    """True when `text` contains a `safo` word outside non-Gemini sibling tools and non-broker/non-Gemini src paths."""
+    return bool(_SAFO_BARE_WORD.search(_strip_non_wrapper_safo(text)))
+
+
+def _is_readonly_sdk_inventory_line(raw_line: str) -> bool:
+    """True ONLY when `raw_line` (in a `send_message` coordination report) cites a clean ASCII Google GenAI package
+    name (`google-genai`, `google-generativeai`, `google.genai`) as read-only inventory metadata inside balanced inline
+    backticks or an inventory bullet/table alongside a literal repo path/manifest, with zero imperative/execution
+    verbs, zero code/shell operators, zero API hostnames, zero quote-splicing, and zero homoglyphs (#1339)."""
+    if "\n" in raw_line or not raw_line.strip():
+        return False
+    folded = fold(raw_line)
+    # Fail closed on non-ASCII homoglyphs or quote/backslash splicing around SDK tokens.
+    if folded != raw_line and SDK.search(folded.lower()) and not SDK.search(raw_line.lower()):
+        return False
+    raw_low = raw_line.lower()
+    if VENDOR_HOST in folded.lower() or PAID_CONFIG.search(folded.lower()):
+        return False
+    if _INVENTORY_FORBIDDEN.search(raw_line) or _INVENTORY_FORBIDDEN.search(folded):
+        return False
+    # Forbid `<` and `>` outside verified backtick-wrapped package version specifiers (e.g., `google-genai>=1.0`).
+    outside_pkg_ticks = _INVENTORY_PKG_BACKTICK.sub(" ", raw_line)
+    if "<" in outside_pkg_ticks or ">" in outside_pkg_ticks:
+        return False
+    if _INVENTORY_IMPERATIVE.search(raw_line) or _INVENTORY_IMPERATIVE.search(folded):
+        return False
+    if "`" in raw_line and (raw_line.count("`") % 2 != 0 or "\\`" in raw_line):
+        return False
+    # Outside Markdown tables, reject unquoted pipe operators.
+    is_table = raw_line.lstrip(" \t").startswith("|")
+    if not is_table and "|" in raw_line:
+        return False
+    # Verify every SDK match in the stripped/folded line corresponds to a clean ASCII package token in `raw_line`.
+    sdk_matches_raw = list(SDK.finditer(raw_low))
+    if not sdk_matches_raw:
+        return False
+    # If quote/backslash stripping creates extra SDK matches (quote splicing like g''oogle-genai), fail closed.
+    if len(list(SDK.finditer(_strip(folded).lower()))) != len(sdk_matches_raw):
+        return False
+    # Collect character intervals covered by balanced backtick code spans containing clean package tokens.
+    span_ranges: list[tuple[int, int]] = []
+    for m in _INVENTORY_CODE_SPAN.finditer(raw_line):
+        inner = m.group(1)
+        if any(ch in inner for ch in "$;\\'\"" + "\r\n"):
+            if SDK.search(inner.lower()):
+                return False
+            continue
+        span_ranges.append((m.start(1), m.end(1)))
+    # Require a literal relative repository path or manifest filename (never absolute `/` or `..` traversal).
+    path_matches = list(_INVENTORY_PATH_OR_MANIFEST.finditer(raw_line))
+    has_path_or_manifest = any(".." not in m.group(0) for m in path_matches)
+    if not has_path_or_manifest:
+        return False
+    has_inventory_context = bool(_INVENTORY_BULLET_OR_TABLE.match(raw_line))
+    for m in sdk_matches_raw:
+        tok_match = _INVENTORY_PKG_TOKEN.match(raw_line, m.start())
+        if tok_match is None or tok_match.end() < m.end():
+            return False
+        # Require clean token boundaries around the package identifier.
+        if m.start() > 0 and (raw_line[m.start() - 1].isalnum() or raw_line[m.start() - 1] in "_'-"):
+            return False
+        if tok_match.end() < len(raw_line) and (
+            raw_line[tok_match.end()].isalnum() or raw_line[tok_match.end()] in "_'"
+        ):
+            return False
+        in_backtick = any(lo <= m.start() and tok_match.end() <= hi for lo, hi in span_ranges)
+        if not in_backtick and not has_inventory_context:
+            return False
+    return True
+
+
+def _has_concealing_escape(text: str, *, allow_control_bytes: bool = False) -> bool:
     """True when `text` holds an escape sequence that can conceal an ASCII command, option, shell character,
     whitespace, invisible/combining character, or homoglyph. ANSI-C quoting (`$'...'`), `printf -v`, hex (`\\xNN`),
-    and octal (`\\NNN`) count, except pure control-whitespace ANSI-C literals (`$'\\r'`, `$'\\n'`, `$'\\t'`); a bare
-    `\\uXXXX` literal counts unless its scalar value is a visible, non-whitespace, non-surrogate non-ASCII character
-    whose `fold()` is non-empty and contains no ASCII (such as `\\u2014` em dash)."""
-    for match in CONCEAL.finditer(text):
+    and octal (`\\NNN`) count, except pure control-whitespace ANSI-C literals (`$'\\r'`, `$'\\n'`, `$'\\t'`), and
+    when `allow_control_bytes=True` (brief prose/diffs only, never shell commands) standalone non-printable NUL/ESC
+    control-byte literals (`\\x00`, `\\x1b`, `\\000`, `\\033`) not adjacent to other escapes; a bare `\\uXXXX` literal
+    counts unless its scalar value is a visible, non-whitespace, non-surrogate non-ASCII character whose `fold()` is
+    non-empty and contains no ASCII (such as `\\u2014` em dash)."""
+    matches = list(CONCEAL.finditer(text))
+    for idx, match in enumerate(matches):
         token = match.group(0)
         if token.startswith("$'"):
             if _SAFE_ANSI_WS.match(text, match.start()):
+                continue
+            return True
+        if allow_control_bytes and token in _SAFE_CONTROL_BYTES:
+            prev_adj = idx > 0 and matches[idx - 1].end() == match.start()
+            next_adj = idx + 1 < len(matches) and matches[idx + 1].start() == match.end()
+            if not prev_adj and not next_adj:
                 continue
             return True
         if not token.startswith("\\u"):
@@ -730,6 +873,8 @@ def _scan_line(
     budget: list[int],
     runtime_scan: bool,
     prose: bool,
+    *,
+    coord_report: bool = False,
 ) -> None:
     norm, clean, low, pre_low, pre_raw = _views(line)
     found = MATERIAL.match(clean)
@@ -750,13 +895,18 @@ def _scan_line(
             steps.append(step)
     if PAID_CONFIG.search(low) or PAID_CONFIG.search(pre_low):
         flags.setdefault("paid", number)
-    if VENDOR_HOST in low or VENDOR_HOST in pre_low or SDK.search(low) or SDK.search(pre_low):
+    if VENDOR_HOST in low or VENDOR_HOST in pre_low:
         flags.setdefault("vendor", number)
+    elif SDK.search(low) or SDK.search(pre_low):
+        if coord_report and _is_readonly_sdk_inventory_line(line):
+            flags.setdefault("inventory_sdk", number)
+        else:
+            flags.setdefault("vendor", number)
     if (DECODE.search(norm.lower()) and SINK_RE.search(norm.lower())) or (
         DECODE.search(pre_raw) and SINK_RE.search(pre_raw)
     ):
         steps.append(Step(unreadable=True, line=number, why="the line decodes text and hands it to a shell"))
-    if runtime_scan and "safo" in low and RUNTIME_FORMS.search(low):
+    if runtime_scan and _has_safo_wrapper_word(low) and (_RUNTIME_FORMS_NO_PAREN.search(low) or _FUNCTION.search(low)):
         steps.append(
             Step(
                 unreadable=True,
@@ -801,7 +951,23 @@ def _scan_line(
     def _is_wild_token(value: str, raw: str) -> bool:
         if MARKDOWN_WORD.match(value):
             return False
-        if any(c in value for c in _SHELL_WILD_PLAIN):
+        checked = value
+        # Numeric percentages (100%, 99.5%) are prose values, never printf format specifiers (%s/%c/%x).
+        if re.fullmatch(r"\d{1,3}(?:\.\d{1,2})?%[.,:;!?)]*", checked):
+            return False
+        # Balanced Markdown bold around a plain word (**Gemini**, **safo**) is not a shell glob (*safo*).
+        bold_m = re.fullmatch(r"\*\*([A-Za-z0-9_-]+)\*\*[.,:;!?)]*", checked)
+        if bold_m is not None:
+            checked = bold_m.group(1)
+        # Sentence-final English question mark on a pure alphabetic word (not a prefix of safo/gemini) or a literal
+        # file path with extension (e.g., `src/safo/hooks.py?`, never `/bin/s?fo` or `/bin/safo?`).
+        if re.fullmatch(r"[A-Za-z]{2,}\?", checked):
+            stem = checked[:-1].lower()
+            if not ("safo".startswith(stem) or "gemini".startswith(stem)):
+                checked = checked[:-1]
+        elif re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}\?", checked):
+            checked = checked[:-1]
+        if any(c in checked for c in _SHELL_WILD_PLAIN):
             return True
         if "{" not in raw and "}" not in raw:
             return False
@@ -841,7 +1007,11 @@ def _scan_line(
 # * A STANDALONE construct (an array, a function, eval, xargs, a shell -c, an assignment from an expansion) makes the
 #   brief unreadable only beside a paid or approve step. A shell comment is not code: it is cut off, quote-aware, before
 #   anything else is looked at.
-_FUNCTION = re.compile(r"(?<![\w$.\-/])[A-Za-z_]\w*\s*\(\)|(?<![\w-])function\s+[A-Za-z_]\w*")
+_FUNCTION = re.compile(
+    r"(?:^|[;&|]\s*)[ \t]*[A-Za-z_]\w*[ \t]*\(\)(?=[ \t]*(?:\{|\(|\[\[|\(\(|if\b|for\b|while\b|until\b|case\b|$))"
+    r"|(?<![\w-])function[ \t]+[A-Za-z_]\w*",
+    re.MULTILINE,
+)
 _ASSIGNED = re.compile(r"(?<![\w$.\-/])([A-Za-z_][A-Za-z0-9_]*)\+?=")
 _PRINTF_NAME = re.compile(r"(?<![\w$.\-/])printf\s+-v\s+([A-Za-z_]\w*)")
 _LOOP_NAME = re.compile(r"(?<![\w-])for\s+([A-Za-z_]\w*)\s+in\b")
@@ -1286,6 +1456,34 @@ def _has_metadata_entrypoint_load(views: Sequence[str], tick: Callable[[], None]
     return False
 
 
+_BM_SAFE_DEV_MOD = re.compile(
+    r"(?<![\w-])python[\d.]*(?:\s+-[a-ln-z]+)*\s+-m\s+(?:pytest|unittest|py_compile|ruff|mypy)(?![\w.-])"
+)
+_BM_PY_EXEC_LINE = re.compile(
+    r"(?<![\w-])-[a-z]*c\b|<<|\|\s*(?:\S*/)?python[\d.]*(?![\w-])|\brunpy\b"
+    r"|(?<![\w-])python[\d.]*(?:\s+-[a-ln-z]+)*\s+(?!-m\s+(?:pytest|unittest|py_compile|ruff|mypy)(?![\w.-]))\S+"
+)
+
+
+def _has_dynamic_python_runner(short: list[str]) -> bool:
+    """True when at least one line in `short` runs Python in a way that could execute dynamic imports (e.g., `-c`,
+    heredoc, piped stdin, script file, `runpy`, or a non-dev `-m` module) or mentions `_BM_PY_RE` beside
+    `_BM_DYNAMIC` on the same line. Returns False when Python appears only as a safe dev command like
+    `python3 -m pytest ...` in prose separate from a line mentioning `importlib` or `eval` (#1339)."""
+    for v in short:
+        if "runpy" in v:
+            return True
+        if not _BM_PY_RE.search(v):
+            continue
+        if _BM_DYNAMIC.search(v):
+            return True
+        if _BM_PY_EXEC_LINE.search(v):
+            return True
+        if not _BM_SAFE_DEV_MOD.search(v):
+            return True
+    return False
+
+
 def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = None) -> bool:
     """True when these lines (cleaned lower-case views, one per line, of a brief or of one Bash command) run the broker
     client module directly or build the command that would, so that it cannot be read. Every bound fails closed: a
@@ -1314,11 +1512,12 @@ def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = 
                 return True
     step()
     whole = "\n".join(short)
-    if "broker" in whole and any(_BM_ANY_M.search(v) for v in short):
+    has_broker_word = bool(_BM_WORDS[1].search(whole))
+    if has_broker_word and any(_BM_ANY_M.search(v) for v in short):
         return True  # `-m x.y.client`, `-m client` beside the broker: the module by any leading parts
     step()
     if _BM_WORDS[0].search(whole) and (_BM_PY_RE.search(whole) or "runpy" in whole):
-        if _BM_DYNAMIC.search(whole):
+        if _BM_DYNAMIC.search(whole) and (any_over_cap or _has_dynamic_python_runner(short)):
             return True  # an import decided at run time, in a command that names safo: the name may be built from parts
         if _BM_METADATA_RE.search(whole) and (any_over_cap or not _is_safe_metadata_inspection(views, step)):
             return True
@@ -1332,7 +1531,7 @@ def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = 
     if all(w.search(whole) for w in _BM_WORDS[:2]) and any(_expanded(v) for v in short):
         return True  # `python3 -m $1$2` while `safo` and `broker` are named: the module is built at run time
     step()
-    return "broker" in whole and any(_BM_LOCAL.search(v) for v in short)  # `cd src/safo/broker && python3 client.py`
+    return has_broker_word and any(_BM_LOCAL.search(v) for v in short)  # `cd src/safo/broker && python3 client.py`
 
 
 _GEMINI_WORD = re.compile(r"\b(?:safo|gemini)\b|--paid|--approval|--cap(?![\w-])")
@@ -1396,6 +1595,7 @@ _PREFIX_WORDS = frozenset(
     {"env", "command", "exec", "nohup", "time", "sudo", "builtin", "eval", "xargs", "do", "then", "else", "elif", "if"}
     | {"while", "until", "!", "{"}
 )
+_OPTION_WRAPPERS = frozenset({"env", "command", "exec", "nohup", "time", "sudo", "builtin", "eval", "xargs"})
 _COND_PREFIX_WORDS = frozenset({"do", "then", "else", "elif", "if", "while", "until", "!", "{"})
 _COND_UNARY_OPS = frozenset(
     {
@@ -1439,16 +1639,51 @@ _BACKTICK_CMD = re.compile(
 
 
 _COMMAND_START = re.compile(r"(?:\s*(?:[A-Za-z_]\w*\+?=\S*|env|command|exec|nohup|time|sudo|eval|xargs)\s+)*\s*")
+_BACKTICK_PRINTERS = frozenset(
+    {"echo", "printf", "cat", "base64", "xxd", "rev", "tr", "which", "env", "command", "type", "printenv", "bash", "sh"}
+)
+_BACKTICK_PROSE_TAIL = re.compile(r"[ \t]+[a-z]{2,}(?:[ \t]+[A-Za-z0-9_.'-]+){2,}[.,;:!?]*[ \t]*$")
 
 
-def _backtick_command(text: str) -> bool:
+def _is_start_of_line_prose_codespan(text: str, start: int, end: int) -> bool:
+    """True when a start-of-line backtick span in prose (`prose=True`) is a balanced Markdown code span naming a
+    non-printing tool (such as `` `git diff` shows the exact change ``) followed strictly by English prose with no
+    shell operators, `--` options, or Gemini risk words (#1339)."""
+    if text[:start].strip() or text.count("`") % 2 != 0 or "\\`" in text:
+        return False
+    inner = text[start + 1 : end - 1].strip()
+    if not inner or not _codespan_body_safe(inner) or any(ch in inner for ch in ";&|()<>'\""):
+        return False
+    first = inner.split()[0].lower().rsplit("/", 1)[-1]
+    if first in _BACKTICK_PRINTERS or _is_safo(first) or _is_safo_gemini(first) or first == "gemini":
+        return False
+    inner_low = inner.lower()
+    if (
+        PAID_CONFIG.search(inner_low)
+        or VENDOR_HOST in inner_low
+        or SDK.search(inner_low)
+        or _RISK_TOKEN.search(inner_low)
+    ):
+        return False
+    after = text[end:]
+    if not _BACKTICK_PROSE_TAIL.fullmatch(after):
+        return False
+    after_low = after.lower()
+    return not ("--" in after or _RISK_TOKEN.search(after_low) or _has_safo_wrapper_word(after_low))
+
+
+def _backtick_command(text: str, *, prose: bool = False) -> bool:
     """A backtick command substitution where a command word (or an assignment value) would stand: at the start of a
     command or after `;`, `&`, `|`, `=`, or a command-position `(`. In prose a parenthetical code span such as
     `Full git diff (`git diff ...`)` has prose text before `(` and is not a shell subshell."""
     for m in _BACKTICK_CMD.finditer(text):
         raw_before = text[: m.start()]
         before = raw_before.rstrip()
-        if before.endswith((";", "&", "|", "=")) or _COMMAND_START.fullmatch(raw_before):
+        if before.endswith((";", "&", "|", "=")):
+            return True
+        if _COMMAND_START.fullmatch(raw_before):
+            if prose and _is_start_of_line_prose_codespan(text, m.start(), m.end()):
+                continue
             return True
         if before.endswith("("):
             head = before[:-1].rstrip()
@@ -1457,9 +1692,9 @@ def _backtick_command(text: str) -> bool:
     return False
 
 
-def _expands(text: str) -> bool:
+def _expands(text: str, *, prose: bool = False) -> bool:
     """True when the text holds a shell expansion, or a backtick substitution where a command or a value would stand."""
-    return bool(_DOLLAR.search(text) or _backtick_command(text))
+    return bool(_DOLLAR.search(text) or _backtick_command(text, prose=prose))
 
 
 def _is_assignment_token(tok: Tok) -> bool:
@@ -1775,7 +2010,7 @@ def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bo
             operand = False
             i += 1
             continue
-        if at_start and wrapper and t.value.startswith("-"):
+        if at_start and wrapper in _OPTION_WRAPPERS and t.value.startswith("-"):
             operand = wrapper == "env" and t.value in {"-u", "--unset", "-C", "--chdir"}
             i += 1
             continue
@@ -1813,7 +2048,7 @@ def _scan_command_tokens(tokens: list[Tok], scan_text: str, *, diff_prefixed: bo
     return False
 
 
-def _expansion_at_command(text: str, depth: int = 0) -> bool:
+def _expansion_at_command(text: str, depth: int = 0, *, prose: bool = False) -> bool:
     """True when a command word (the first word of a command, after an operator, or after env/command/exec...) holds a
     shell expansion, an ANSI-C word or a command substitution, so what runs is not what is written. A line the lexer
     cannot read that holds one is unreadable, so True as well. A shell comment is not code."""
@@ -1823,16 +2058,25 @@ def _expansion_at_command(text: str, depth: int = 0) -> bool:
     scan_text = text
     tokens = _lex(text)
     if tokens is None:
-        # Unbalanced quotes are unreadable. Retry without quote delimiters so the
-        # same command-position scan can conservatively inspect brace lists.
-        repaired = text.replace("'", "").replace('"', "")
-        tokens = _lex(repaired)
+        if prose:
+            neutralized = _neutralize_prose_apostrophes(text)
+            if neutralized is not None:
+                cleaned, _ = neutralized
+                clean_tokens = _lex(cleaned)
+                if clean_tokens is not None:
+                    tokens = clean_tokens
+                    scan_text = cleaned
         if tokens is None:
-            return _expands(text) or _brace_list(text)
-        if _expands(text):
-            return True
-        scan_text = repaired
-    if _backtick_command(text):
+            # Unbalanced quotes are unreadable. Retry without quote delimiters so the
+            # same command-position scan can conservatively inspect brace lists.
+            repaired = text.replace("'", "").replace('"', "")
+            tokens = _lex(repaired)
+            if tokens is None:
+                return _expands(text, prose=prose) or _brace_list(text)
+            if _expands(text, prose=prose):
+                return True
+            scan_text = repaired
+    if _backtick_command(text, prose=prose):
         return True
     if depth == 0 and len(scan_text) >= 2 and scan_text[0] in "+-" and scan_text[1] != scan_text[0]:
         rest = scan_text[1:]
@@ -2473,6 +2717,60 @@ def _unwrap_slash_codespan_option(norm: str, start: int, text: str) -> str | Non
     return head
 
 
+_LONE_DOC_OPTION_SPAN = re.compile(r"`--(?:cap|job)`", re.IGNORECASE)
+_HARD_RISK_OPTION_TEXT = re.compile(r"(?<![\w-])--(?:paid|approval|max-usd)(?![\w-])", re.IGNORECASE)
+_LITERAL_VALUE_OPT = re.compile(r"^--([a-zA-Z0-9][a-zA-Z0-9_-]{0,40})=(.*)$")
+_PROSE_BEFORE_SPAN = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?[A-Z][a-z]{1,20}[ \t]+$")
+_PROSE_AFTER_ACTION = re.compile(r"^[ \t]+[a-z]{2,}(?:[ \t]+[A-Za-z0-9_.'-]+)*[.,;:!?]*[ \t]*$")
+
+
+def _is_benign_prose_backtick_action(text: str, start: int, end: int, pos: int, *, balanced_ticks: bool) -> bool:
+    """True when a balanced non-runner Markdown code span mid-sentence is followed by a bare English action word
+    (`ask`/`approve`/`paid`) and continuing lowercase English prose (e.g., ``Does `safo-eval diff` approve changes?``),
+    never a shell runner (`which`, `echo`, `safo`) or `--` option (#1339)."""
+    if not balanced_ticks or text.startswith("--", pos):
+        return False
+    sep = text[end:pos]
+    if not sep or any(c not in " \t" for c in sep):
+        return False
+    if not _PROSE_BEFORE_SPAN.match(text[:start]):
+        return False
+    inner = text[start + 1 : end - 1].strip()
+    if not inner or not _codespan_body_safe(inner) or any(ch in inner for ch in ";&|()<>'\""):
+        return False
+    first = inner.split()[0].lower()
+    if "/" in first or first in _RUNNERS or first in _BACKTICK_PRINTERS or _is_safo(first) or _is_safo_gemini(first):
+        return False
+    if first == "gemini":
+        return False
+    action_end = pos
+    while action_end < len(text) and (text[action_end].isalpha() or text[action_end] == "-"):
+        action_end += 1
+    return _PROSE_AFTER_ACTION.fullmatch(text[action_end:]) is not None
+
+
+def _all_options_are_lone_doc_spans(norm: str, spans: list[tuple[int, int, int]]) -> bool:
+    """True when every risk option on a backtick-only line is a standalone lone `` `--cap` `` or `` `--job` ``
+    documentation code span, with balanced unescaped ticks, zero `--paid`/`--approval`/`--max-usd`, and zero shell
+    runners inside any code span (#1339)."""
+    if not spans or any(kind != -1 for _, _, kind in spans):
+        return False
+    if "\\`" in norm or norm.count("`") % 2 != 0:
+        return False
+    if _HARD_RISK_OPTION_TEXT.search(norm) or _HARD_RISK_OPTION_TEXT.search(_dequoted(norm)):
+        return False
+    for s, e, _ in spans:
+        inner = norm[s + 1 : e - 1].strip()
+        if not inner or not _codespan_body_safe(inner):
+            return False
+        first = inner.split()[0].lower()
+        if first in _RUNNERS or first in _BACKTICK_PRINTERS or _is_safo(first) or _is_safo_gemini(first):
+            return False
+    masked = _LONE_DOC_OPTION_SPAN.sub("DOCOPT", norm)
+    risk_re = re.compile(_RISK_OPTION_TEXT, re.IGNORECASE)
+    return not (risk_re.search(masked) or risk_re.search(_dequoted(masked)))
+
+
 def _adjacent_length(norm: str) -> int:
     """The length of a built word that makes the line a risk line, or 0 (#1059). Judged from the line alone, so a quote
     marker, a list bullet, a fence or a lead-in cannot hide it. Only a length is returned, never any text."""
@@ -2483,6 +2781,10 @@ def _adjacent_length(norm: str) -> int:
     body = re.compile(_ADJACENT_BODY, flags)
     risk_option = re.compile(_RISK_OPTION_TEXT, flags)
     action = re.compile(_RISK_ACTION_TEXT, flags)
+    has_escaped_tick = "\\`" in norm
+    total_ticks = norm.count("`")
+    balanced_ticks = not has_escaped_tick and total_ticks % 2 == 0
+    doc_only_options = _all_options_are_lone_doc_spans(norm, spans)
 
     def option(text: str) -> bool:
         """A risk option in the text as written or with every quote and backslash removed (`--pa"i"d` is `--paid`)."""
@@ -2491,11 +2793,11 @@ def _adjacent_length(norm: str) -> int:
     # #1177: a separator run is skipped once per offset and each end is judged once. Among the spans that share an
     # end and a kind of check, the first in order (the earliest start) holds every later one as a suffix, so it
     # matches whenever any of them would; the later ones are never sliced or searched again.
-    def adjacent_at(text: str) -> Callable[[int, bool], bool]:
+    def adjacent_at(text: str) -> Callable[[int, int, bool], bool]:
         sep_ends = _separator_ends(text)
         seen: dict[int, bool] = {}
 
-        def adjacent(end: int, backtick: bool = False) -> bool:
+        def adjacent(start: int, end: int, backtick: bool = False) -> bool:
             pos = sep_ends[end]
             if pos not in seen:
                 seen[pos] = body.match(text, pos) is not None
@@ -2508,6 +2810,8 @@ def _adjacent_length(norm: str) -> int:
                 # stay caught below.
                 if "(" in sep and not any(c in sep for c in ";|&") and not text.startswith("--", pos):
                     return False
+                if _is_benign_prose_backtick_action(text, start, end, pos, balanced_ticks=balanced_ticks):
+                    return False
             return True
 
         return adjacent
@@ -2517,7 +2821,7 @@ def _adjacent_length(norm: str) -> int:
     # search of the same kind. Still check adjacency at each distinct end.
     searched_until = {False: 0, True: 0}
     for start, end, kind in spans:
-        if adjacent(end, kind == -1):
+        if adjacent(start, end, kind == -1):
             return max(1, end - start)
         if kind == -1 or norm.startswith(("$(", "${", "$[", "$'", "{"), start):
             options_only = kind == -1
@@ -2525,6 +2829,8 @@ def _adjacent_length(norm: str) -> int:
                 continue
             searched_until[options_only] = end
             inner = norm[start:end]
+            if kind == -1 and doc_only_options and _LONE_DOC_OPTION_SPAN.fullmatch(inner):
+                continue
             if option(inner) or (kind != -1 and action.search(inner)):
                 return max(1, end - start)
     # the same adjacency on the dequoted line, for an action split by quotes (`$BIN as"k"`); adjacency only
@@ -2532,11 +2838,8 @@ def _adjacent_length(norm: str) -> int:
     if plain != norm:
         adjacent_plain = adjacent_at(plain)
         for start, end, kind in sorted(set(_built_spans(plain))):
-            if adjacent_plain(end, kind == -1):
+            if adjacent_plain(start, end, kind == -1):
                 return max(1, end - start)
-    # #1177: the backtick count and the escaped-backtick test are kept incrementally, so the scan stays linear.
-    has_escaped_tick = "\\`" in norm
-    total_ticks = norm.count("`")
     # an action word that expansions glued inside it build (`a$'s'k`, `a${E}sk`, `as$X`): the collapsed view, adjacency
     collapsed = _collapsed(norm)
     if collapsed != plain:
@@ -2569,7 +2872,7 @@ def _adjacent_length(norm: str) -> int:
                     return max(1, end - start)
     # order-free: a risk option anywhere on the line, before or after a built word (`set -- --paid; "$BIN" "$@"`)
     start, end, _ = min(spans, key=lambda span: span[1])
-    if option(norm):
+    if not doc_only_options and option(norm):
         return max(1, end - start)
     # a built or spliced `--` word is a possible option, but only beside a built word that is not that word itself
     bold_label = (
@@ -2590,16 +2893,23 @@ def _adjacent_length(norm: str) -> int:
         # Sentence punctuation or closing brackets may follow the closing backtick (`agy --help`, (`--root`)).
         # Guard against real subshell command substitution (`$BIN --pa`) by refusing closing )/] when the span
         # before the option contains shell expansion/wild characters.
-        # A bold Markdown label may end with a code span and a colon.
-        if (
-            opened
-            and bold_label
-            and "**" not in norm[bold_label.end() : word.start()]
-            and re.fullmatch(r"--[a-zA-Z0-9-]+`:?\*\*", text)
-        ):
+        # A bold Markdown label (at line start or mid-line balanced **`--flag`**) may end with a code span.
+        if opened and total_ticks % 2 == 0 and all(kind == -1 for _, _, kind in spans):
             open_idx = norm.rfind("`", 0, word.start())
-            if _codespan_body_safe(norm[open_idx + 1 : word.start()]):
+            if (
+                bold_label
+                and "**" not in norm[bold_label.end() : word.start()]
+                and re.fullmatch(r"--[a-zA-Z0-9-]+`:?\*\*", text)
+                and _codespan_body_safe(norm[open_idx + 1 : word.start()])
+            ):
                 text = text[:-2]
+            elif (
+                open_idx >= 2
+                and norm[open_idx - 2 : open_idx] == "**"
+                and re.fullmatch(r"--[a-zA-Z0-9-]+`:?\*\*[.,;:!?)\]]*", text)
+                and _codespan_body_safe(norm[open_idx + 1 : word.start()])
+            ):
+                text = text[: text.index("`") + 1]
         closing = re.fullmatch(r"(--[^`]*)`([.,;:!?)\]]*)", text)
         if closing is None and opened and total_ticks % 2 == 0 and all(kind == -1 for _, _, kind in spans):
             # A semicolon can separate a closed span from a numeric prose result with no space.
@@ -2622,6 +2932,18 @@ def _adjacent_length(norm: str) -> int:
                 text = unwrapped
         if re.fullmatch(_ANCHORED_REGEX_TEXT, text) or re.fullmatch(_CLI_FLAG_REGEX_TEXT, text):
             continue
+        # Plain non-risk `--flag=<val>` where the option name itself is literal and `<val>` has no shell expansions,
+        # quote splices, escapes, or bash brace lists (e.g., `--format="{id}"`) cannot spell a risk option (#1339).
+        val_opt = _LITERAL_VALUE_OPT.fullmatch(text)
+        if val_opt is not None:
+            flag_name = val_opt.group(1).lower()
+            flag_val = val_opt.group(2)
+            if (
+                flag_name not in ("paid", "approval", "cap", "max-usd", "job")
+                and not any(tok in flag_val for tok in ("$", "`", "\\", "''", '""'))
+                and not _brace_list(flag_val)
+            ):
+                continue
         if not re.search(_SPLICED_OPTION_TEXT, text):
             continue
         for s, e, _ in spans:
@@ -2661,16 +2983,23 @@ _RUNNERS = frozenset(
 )
 
 
+_HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?:\s|$)")
+_RISK_VALUE_WORDS = ("ask", "approve", "paid")
+
+
 def _benign_variables(stripped: list[str]) -> set[str]:
     """The assigned names whose every value in the brief is a plain literal that cannot be a piece of the Gemini
     surface (#1010): no quote, escape or expansion in any value, and no value that is, or holds, a fragment of
-    gemini, safo, the vendor host, an SDK or the paid config (a value that is a substring of one could be joined into
-    it). A name set by printf -v, a loop, read, an array or a quoted or expanded value is never in the set, and a
-    fragment in any value empties the set for all names. A name not in the set is unresolved."""
+    gemini, safo, the vendor host, an SDK, the paid config, or a risky action word (a value that is a substring of one
+    could be joined into it). A name set by printf -v, a loop, read, an array or a quoted or expanded value is never
+    in the set. A strong surface fragment (>= 4 chars or full surface word) in any value empties the set for all names;
+    a short (1-3 char) fragment taints only the specific variable holding it so unrelated numeric/plain variables like
+    `count=3` are not wiped by `flag="-s"` (#1339). A name not in the set is unresolved."""
     bad: set[str] = set()
     names: set[str] = set()
-    values: list[str] = []
     for text in stripped:
+        if _HUNK_HEADER.match(text):
+            continue
         for pattern in (_PRINTF_NAME, _LOOP_NAME, _READ_NAME):
             bad.update(m.group(1) for m in pattern.finditer(text))
         norm = re.sub(r"[\\'\"]", "", text)
@@ -2682,15 +3011,20 @@ def _benign_variables(stripped: list[str]) -> set[str]:
                 return set()  # a form not fully parsed, or any nameref option: nothing is resolved
             bad.add(parsed.group(2))
         for m in _ASSIGNED.finditer(text):
-            names.add(m.group(1))
+            var_name = m.group(1)
+            names.add(var_name)
             if _LITERAL_VALUE.match(text, m.end()) is None:
-                bad.add(m.group(1))
+                bad.add(var_name)
             rest = text[m.end() :].split(None, 1)
             raw = rest[0].lower() if rest else ""  # quoted or not, every value is checked for surface fragments
-            values.extend(piece for piece in (raw, *_PIECES.split(raw)) if piece)
-    for value in values:
-        if any(value in word or word in value for word in _SURFACE_WORDS):
-            return set()
+            pieces = [piece for piece in (raw, *_PIECES.split(raw)) if piece]
+            for value in pieces:
+                if any(word in value or (len(value) >= 4 and value in word) for word in _SURFACE_WORDS):
+                    return set()
+                if any(value in word for word in _SURFACE_WORDS) or any(
+                    value in word or word in value for word in _RISK_VALUE_WORDS
+                ):
+                    bad.add(var_name)
     return names - bad
 
 
@@ -2739,7 +3073,16 @@ def _defined_callables(stripped: list[str]) -> frozenset[str]:
         found.update(re.sub(r"\(\)|function|\s", "", m.group(0)).lower() for m in _FUNCTION.finditer(text))
         if not _ALIAS_WORD.search(re.sub(r"[\\'\"]", "", text)):
             continue
-        tokens = _lex(text)
+        scan_text = text
+        tokens = _lex(scan_text)
+        if tokens is None:
+            neutralized = _neutralize_prose_apostrophes(scan_text)
+            if neutralized is not None:
+                cleaned, _ = neutralized
+                clean_tokens = _lex(cleaned)
+                if clean_tokens is not None:
+                    scan_text = cleaned
+                    tokens = clean_tokens
         if tokens is None:
             return frozenset(found | _PROSE_STARTERS)
         in_alias = False
@@ -2756,7 +3099,7 @@ def _defined_callables(stripped: list[str]) -> frozenset[str]:
             if skip:
                 skip = False
                 continue
-            raw = text[t.start : t.end]
+            raw = scan_text[t.start : t.end]
             if t.mixed and re.sub(r"[\\'\"]", "", raw).lower() == "alias":
                 return frozenset(found | _PROSE_STARTERS)  # an alias word spelled with a quote or escape
             if _core(t.value) == "alias" and not t.mixed:
@@ -2836,6 +3179,32 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
     return marker and _expands(text)
 
 
+def _prose_action_sentence(text: str, low: str, callables: frozenset[str]) -> bool:
+    """True when `text` is an English prose sentence (capitalized alphabetic first word + English stopword, >= 4
+    words, no shell operators, no `--` Gemini options, no `safo`/`gemini` command word, and first word not a runner or
+    defined callable), including imperative English prose like `Ask the owner before changing $mode.` (#1339)."""
+    if _GEMINI_OPTION.search(low) or _has_safo_wrapper_word(low) or _has_gemini_word(low):
+        return False
+    tokens = _lex(text)
+    if tokens is None or any(t.op for t in tokens):
+        return False
+    items = [t for t in tokens if not t.op]
+    while items and _LIST_MARKER.fullmatch(items[0].value):
+        items = items[1:]
+    if len(items) < 4:
+        return False
+    first = items[0]
+    word = first.value.rstrip(":,")
+    if first.quoted or "$" in first.value or "`" in first.value or _has_concealing_escape(first.value.lower()):
+        return False
+    if re.fullmatch(r"[A-Z][a-z]+", word) is None:
+        return False
+    low_word = word.lower()
+    if low_word in callables or low_word in _RUNNERS or _NETWORK_TOOL.fullmatch(low_word) is not None:
+        return False
+    return any(t.value.lower().strip(".,:;!?") in _STOPWORDS for t in items)
+
+
 def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> list[Construct]:
     """The constructs that hide where a command comes from. Time is checked once per line; nothing is expanded.
     `prose` is True only for the text of an Agent prompt (#1059). The one line rule that needs no Gemini word on the
@@ -2853,6 +3222,8 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
             continue
         text = _strip_comment(line)
         stripped.append(text)
+        if _HUNK_HEADER.match(text):
+            continue
         for pattern in (_ASSIGNED, _PRINTF_NAME, _LOOP_NAME, _READ_NAME):
             names.update(m.group(1) for m in pattern.finditer(text))
     if len(names) > MAX_VARIABLES:
@@ -2878,13 +3249,13 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
             rest = text[m.end() : m.end() + 2]
             if rest.startswith("(") and not rest.startswith("(("):
                 found.append(("an array", number, "standalone"))
-            elif _expands(text[m.end() :].split(None, 1)[0] if text[m.end() :].strip() else ""):
+            elif _expands(text[m.end() :].split(None, 1)[0] if text[m.end() :].strip() else "", prose=prose):
                 found.append(("an assignment from an expansion", number, "standalone"))
-        at_command = _expansion_at_command(views[0])
+        at_command = _expansion_at_command(views[0], prose=prose)
         if (_adjacent_length(views[0]) > 0) if prose else _risk_line(views[0], low):
             found.append((RISK_LINE, number, "always"))
-        concealed = _has_concealing_escape(text.lower())
-        expands = _expands(text)
+        concealed = _has_concealing_escape(text.lower(), allow_control_bytes=prose)
+        expands = _expands(text, prose=prose)
         option = bool(_GEMINI_OPTION.search(low))
         # independent checks: every one that holds is recorded, and the brief-wide gating picks what counts
         if at_command and ((refers and not resolved) or concealed):
@@ -2900,7 +3271,7 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
             found.append(("a function or alias the brief defines, run on a line that names Gemini", number, "always"))
         if _gemini_expansion(text, low, names, callables):
             found.append(("a variable or expansion on a line that names Gemini", number, "flow"))
-        if refers and gemini_line:
+        if refers and gemini_line and not (resolved and not option and _prose_action_sentence(text, low, callables)):
             found.append(("a variable in a Gemini command line", number, "flow"))
         if expands and option:
             found.append(("an expansion in a Gemini command line", number, "weak"))
@@ -2926,7 +3297,14 @@ def _length_note(lines: list[str], number: int) -> str:
 
 
 def _findings(
-    prompt: str, check: ApprovalCheck | None, terms: TermsSource, deadline: float | None, prose: bool = False
+    prompt: str,
+    check: ApprovalCheck | None,
+    terms: TermsSource,
+    deadline: float | None,
+    prose: bool = False,
+    *,
+    coord_report: bool = False,
+    inventory_terms: TermsSource | None = None,
 ) -> list[tuple[str, str]]:
     def tick() -> None:
         if deadline is not None and time.monotonic() >= deadline:
@@ -2939,6 +3317,9 @@ def _findings(
     lines = joined.splitlines()
     whole = "\n".join(_views(line)[2] for line in lines)
     gemini_whole = "\n".join("" if _is_co_authored_by_gemini(line) else _views(line)[2] for line in lines)
+    sdk_whole = "\n".join(
+        "" if (coord_report and _is_readonly_sdk_inventory_line(line)) else _views(line)[2] for line in lines
+    )
     runtime_scan = _has_gemini_word(gemini_whole) and bool(
         re.search(r"(?<![\w-])(?:ask|approve|paid-dryrun|paid)(?![\w-])|--paid", whole)
     )
@@ -2947,14 +3328,15 @@ def _findings(
     materials: list[str] = []
     budget = [MAX_CANDIDATES]
     constructs = _flows(lines, tick, prose)
-    named = bool(re.search(r"\bsafo\b", whole) and _has_gemini_word(gemini_whole))
+    has_safo = _has_safo_wrapper_word(whole)
+    named = bool(has_safo and _has_gemini_word(gemini_whole))
     surface = bool(
-        re.search(r"\bsafo\b", whole)
+        has_safo
         or _has_gemini_word(gemini_whole)
         or PAID_CONFIG.search(whole)
         or VENDOR_HOST in whole
-        or SDK.search(whole)
-        or _has_concealing_escape(joined.lower())
+        or SDK.search(sdk_whole)
+        or _has_concealing_escape(joined.lower(), allow_control_bytes=prose)
     )
     weak_on = named
     standalone_on = named and bool(_PAID_TOKEN.search(whole))
@@ -2991,7 +3373,7 @@ def _findings(
                 if "generativelanguage" in line.lower() or "genai" in line.lower():
                     flags.setdefault("vendor", number)
             continue
-        _scan_line(number, line, steps, flags, materials, budget, runtime_scan, prose)
+        _scan_line(number, line, steps, flags, materials, budget, runtime_scan, prose, coord_report=coord_report)
     _scan_broker_module(lines, steps, tick)
     if "vendor" in flags:
         steps.append(
@@ -3006,6 +3388,33 @@ def _findings(
             Step(paid=True, line=flags["paid"], why="the paid secret-store config is named", matched=MATCH_CONFIG)
         )
     if not steps:
+        if coord_report and "inventory_sdk" in flags:
+            tick()
+            inv_reasons: list[str] = []
+            if has_secret_shape(prompt):
+                inv_reasons.append(
+                    "the brief holds something shaped like a secret or a private key; remove it before any Gemini step"
+                )
+            inv_terms = terms if inventory_terms is None else inventory_terms
+            if inv_terms:
+                tick()
+                try:
+                    loaded = inv_terms() if callable(inv_terms) else inv_terms
+                except Exception:
+                    inv_reasons.append("the private terms could not be loaded; fix the terms file")
+                    loaded = ()
+                if loaded:
+                    left = (deadline - time.monotonic()) if deadline is not None else TERMS_SECONDS_DEFAULT
+                    limit = min(max(left - 0.2, TERMS_MIN_SECONDS), TERMS_SECONDS_DEFAULT)
+                    try:
+                        if private_term_hit(loaded, [joined, whole], limit):
+                            inv_reasons.append(
+                                "the brief matches one of the private terms; remove it before any Gemini step"
+                            )
+                    except TermsCheckError:
+                        inv_reasons.append(TERMS_CHECK_FAILED)
+            if inv_reasons:
+                return [(GEMINI_MATERIAL, "; ".join(dict.fromkeys(inv_reasons)))]
         return []
     tick()
     reasons: dict[str, list[str]] = {}
@@ -3719,7 +4128,10 @@ def _classify(command: str, tick: Callable[[], None], soft: bool) -> str | None:
     built_text = built_command if built_command is not None else command
     built_network = network if built_command is None else bool(_NETWORK_TOOL.search(_strip(built_command).lower()))
     built_secret = secret_tool if built_command is None else bool(_SECRET_TOOL.search(_strip(built_command).lower()))
-    built = bool(CONCEAL.search(built_text.lower()) or CONCEAL.search(_join(built_text).lower()))
+    built = bool(
+        _has_concealing_escape(built_text.lower(), allow_control_bytes=False)
+        or _has_concealing_escape(_join(built_text).lower(), allow_control_bytes=False)
+    )
     if soft and found is None and built and (built_network or built_secret):
         found = SHELL_BUILT
     if soft and found is None and secret_tool and (_DOLLAR.search(command) or "`" in command):
