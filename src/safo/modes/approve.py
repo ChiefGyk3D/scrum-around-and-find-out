@@ -27,7 +27,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 
-from safo import askpass, gemini, geminisign, hooks, keyapproval
+from safo import askgate, askpass, gemini, geminisign, hooks, keyapproval
 from safo.agentsfile import approval_method_source, load_with_base
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
@@ -201,6 +201,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     gui = parser.add_mutually_exclusive_group()
     gui.add_argument("--gui", action="store_true", help="force the dialog")
     gui.add_argument("--no-gui", action="store_true", help="require terminal prompts")
+    parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="fail fast with a structured handoff instead of waiting on interactive prompts",
+    )
     add_agents_arguments(parser)
 
 
@@ -547,14 +552,34 @@ def _sudo_preflight(ctx: LocalContext, args: argparse.Namespace) -> None:
         raise ConfigError("sudo preflight failed")
     if not args.accept_passwordless_sudo:
         raise ConfigError(_PASSWORDLESS)
+    askgate.require_interactive(
+        ctx.env,
+        action="approve sudo preflight",
+        owner_command="safo approve",
+        non_interactive=bool(getattr(args, "non_interactive", False)),
+        check_streams=False,
+    )
     try:
         with open("/dev/tty", "r+", encoding="utf-8") as terminal:
             terminal.write("Type passwordless sudo accepted to confirm: ")
             terminal.flush()
-            if terminal.readline().rstrip("\n") == "passwordless sudo accepted":
+            answer = askgate.read_line_bounded(
+                terminal,
+                env=ctx.env,
+                action="approve sudo preflight",
+                owner_command="safo approve",
+            )
+            if answer.rstrip("\n") == "passwordless sudo accepted":
                 return
     except OSError:
-        pass
+        raise askgate.AskGateHandoffError(
+            askgate.HandoffNotice(
+                action="approve sudo preflight",
+                owner_command="safo approve",
+                reason="no real terminal (/dev/tty) available",
+                source="no-controlling-tty",
+            )
+        ) from None
     raise ConfigError(_PASSWORDLESS)
 
 
@@ -571,19 +596,31 @@ def _apply_script(
     if args.print_script:
         ctx.out.write(content)
         return 0
-    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
-    try:
-        terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
-    except (AttributeError, OSError, ValueError):
-        terminal = False
-    if ctx.dry_run or not terminal:
+    if ctx.dry_run:
         raise ConfigError("key changes require terminal input and output")
+    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+    askgate.require_interactive(
+        ctx.env,
+        action=f"approve key change ({label})",
+        owner_command="safo approve keys",
+        non_interactive=bool(getattr(args, "non_interactive", False)),
+        stdin=stream,
+        stdout=ctx.out,
+        require_controlling_tty=True,
+        terminal_check=_terminal_available,
+    )
     ctx.say(f"Change {label} {fingerprint} in {target}; backup: {backup}")
     ctx.out.write(content)
     ctx.out.flush()
     ctx.say("Type yes to apply:")
     ctx.out.flush()
-    if stream.readline().rstrip("\n") != "yes":
+    answer = askgate.read_line_bounded(
+        stream,
+        env=ctx.env,
+        action=f"approve key change ({label})",
+        owner_command="safo approve keys",
+    )
+    if answer.rstrip("\n") != "yes":
         raise ConfigError("key change declined")
     try:
         result = subprocess.run(["sudo", "--", "/bin/sh", "-s", "--"], input=content, text=True, check=False)  # noqa: S607
@@ -929,13 +966,20 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
         raise ConfigError("invalid key label")
     if any(key.label == label for key in roster.keys):
         raise ConfigError("duplicate label")
-    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
-    try:
-        terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
-    except (AttributeError, OSError, ValueError):
-        terminal = False
-    if ctx.dry_run or (not args.print_script and not terminal):
+    if ctx.dry_run:
         raise ConfigError("key enrollment requires a real terminal")
+    if not args.print_script:
+        stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+        askgate.require_interactive(
+            ctx.env,
+            action="approve keys add",
+            owner_command="safo approve keys add",
+            non_interactive=bool(getattr(args, "non_interactive", False)),
+            stdin=stream,
+            stdout=ctx.out,
+            require_controlling_tty=True,
+            terminal_check=_terminal_available,
+        )
     path = (
         Path(args.key)
         if args.key
@@ -1053,14 +1097,23 @@ def _guard_lockout(
         pass
     if args.i_understand_lockout:
         stream = ctx.stdin if ctx.stdin is not None else sys.stdin
-        try:
-            terminal = stream.isatty() and ctx.out.isatty()
-        except (AttributeError, OSError, ValueError):
-            terminal = False
-        if terminal:
-            ctx.say("Type lock out all keys to confirm:")
-            if stream.readline().rstrip("\n") == "lock out all keys":
-                return
+        askgate.require_interactive(
+            ctx.env,
+            action="approve key lockout confirmation",
+            owner_command="safo approve keys",
+            non_interactive=bool(getattr(args, "non_interactive", False)),
+            stdin=stream,
+            stdout=ctx.out,
+        )
+        ctx.say("Type lock out all keys to confirm:")
+        answer = askgate.read_line_bounded(
+            stream,
+            env=ctx.env,
+            action="approve key lockout confirmation",
+            owner_command="safo approve keys",
+        )
+        if answer.rstrip("\n") == "lock out all keys":
+            return
     raise ConfigError(
         "no key can approve gated models until another key is added or the token method is enabled; "
         "see docs/key-approval.md for recovery"
@@ -1739,14 +1792,34 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
     if value == "token" and current == "key" and (count is None or count > 0):
         if not args.accept_weaker:
             raise ConfigError("use --accept-weaker and confirm on the controlling terminal")
+        askgate.require_interactive(
+            ctx.env,
+            action="approve method token",
+            owner_command="safo approve method token --accept-weaker",
+            non_interactive=bool(getattr(args, "non_interactive", False)),
+            check_streams=False,
+        )
         try:
             with open("/dev/tty", "r+", encoding="utf-8") as terminal:
                 terminal.write("Type use the weaker token method: ")
                 terminal.flush()
-                if terminal.readline().rstrip("\n") != "use the weaker token method":
+                answer = askgate.read_line_bounded(
+                    terminal,
+                    env=ctx.env,
+                    action="approve method token",
+                    owner_command="safo approve method token --accept-weaker",
+                )
+                if answer.rstrip("\n") != "use the weaker token method":
                     raise ConfigError("weaker method declined")
         except OSError:
-            raise ConfigError("controlling terminal required") from None
+            raise askgate.AskGateHandoffError(
+                askgate.HandoffNotice(
+                    action="approve method token",
+                    owner_command="safo approve method token --accept-weaker",
+                    reason="no real terminal (/dev/tty) available",
+                    source="no-controlling-tty",
+                )
+            ) from None
     if floor == "none":
         ctx.say(NO_FLOOR_NOTE)
     if value == "key" and not count:
@@ -1854,6 +1927,13 @@ FLOOR_GUIDANCE = (
 
 
 def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
+    askgate.require_interactive(
+        ctx.env,
+        action="approve setup",
+        owner_command="safo approve setup",
+        non_interactive=bool(getattr(args, "non_interactive", False)),
+        check_streams=False,
+    )
     stream = ctx.stdin if ctx.stdin is not None else sys.stdin
     try:
         terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
@@ -1886,7 +1966,16 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say("token: a typed word; the weakest method, a forged token can pass when it is enabled")
         ctx.say("key: a hardware security key needs your PIN and a touch; recommended")
         ctx.say("Method [key/token] (enter for key):")
-        choice = stream.readline().strip().lower()
+        choice = (
+            askgate.read_line_bounded(
+                stream,
+                env=ctx.env,
+                action="approve setup",
+                owner_command="safo approve setup",
+            )
+            .strip()
+            .lower()
+        )
         if choice not in ("", "key", "token"):
             raise ConfigError("choose key or token")
         options.key_command = choice or "key"
@@ -1929,7 +2018,16 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
                 "Apply the key policy floor now? With one enrolled key a lost or broken key locks approvals. "
                 "[yes/no] (enter for no):"
             )
-            answer = stream.readline().strip().lower()
+            answer = (
+                askgate.read_line_bounded(
+                    stream,
+                    env=ctx.env,
+                    action="approve setup policy floor",
+                    owner_command="safo approve setup",
+                )
+                .strip()
+                .lower()
+            )
             if answer in ("yes", "y"):
                 policy_options = argparse.Namespace(**vars(options))
                 policy_options.challenge = "policy"
@@ -1944,7 +2042,16 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
                 raise ConfigError("choose yes or no")
         while count < 2:
             ctx.say("Enroll another key now? [yes/no] (enter for no):")
-            answer = stream.readline().strip().lower()
+            answer = (
+                askgate.read_line_bounded(
+                    stream,
+                    env=ctx.env,
+                    action="approve setup spare key",
+                    owner_command="safo approve setup",
+                )
+                .strip()
+                .lower()
+            )
             if answer in ("", "no", "n"):
                 break
             if answer not in ("yes", "y"):
@@ -1992,15 +2099,21 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
                 raise ConfigError("approval roster is unreadable")
             if not ready:
                 raise ConfigError("no enrolled key has a usable local private handle")
-        stream = ctx.stdin if ctx.stdin is not None else sys.stdin
-        try:
-            terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
-        except (AttributeError, OSError, ValueError):
-            terminal = False
-        if ctx.dry_run or not terminal:
+        if ctx.dry_run:
             raise ConfigError(
                 "policy changes require terminal input and output; the lockout override is --i-understand-lockout"
             )
+        stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+        askgate.require_interactive(
+            ctx.env,
+            action="approve policy --floor key",
+            owner_command="safo approve policy --floor key",
+            non_interactive=bool(getattr(args, "non_interactive", False)),
+            stdin=stream,
+            stdout=ctx.out,
+            require_controlling_tty=True,
+            terminal_check=_terminal_available,
+        )
         if not args.i_understand_lockout:
 
             def trust_digests() -> tuple[str, str]:
@@ -2027,13 +2140,29 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.out.flush()
         ctx.say("Type yes to apply:")
         ctx.out.flush()
-        if stream.readline().rstrip("\n") != "yes":
+        if (
+            askgate.read_line_bounded(
+                stream,
+                env=ctx.env,
+                action="approve policy --floor key",
+                owner_command="safo approve policy --floor key",
+            ).rstrip("\n")
+            != "yes"
+        ):
             raise ConfigError("policy change declined")
         if args.i_understand_lockout:
             phrase = "every gated dispatch will be denied until root removes the policy"
             ctx.say(f"Type {phrase} to continue:")
             ctx.out.flush()
-            if stream.readline().rstrip("\n") != phrase:
+            if (
+                askgate.read_line_bounded(
+                    stream,
+                    env=ctx.env,
+                    action="approve policy --floor key",
+                    owner_command="safo approve policy --floor key",
+                ).rstrip("\n")
+                != phrase
+            ):
                 raise ConfigError("policy change declined")
         _sudo_preflight(ctx, args)
         try:
@@ -2192,13 +2321,19 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             age = f" {int((now - created - lifetime).total_seconds() // 60)} minutes ago" if created else ""
             ctx.say(f"{item.id} {item.model} expired{age}")
         return 0
-    try:
-        stream = ctx.stdin if ctx.stdin is not None else sys.stdin
-        terminal = stream.isatty() and ctx.out.isatty()
-    except (AttributeError, OSError, ValueError):
-        terminal = False
-    if not terminal:
-        raise ConfigError("model approval requires terminal input and output")
+    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+    safe_challenge = (
+        args.challenge if isinstance(args.challenge, str) and re.fullmatch(r"[0-9a-fA-F]{1,64}", args.challenge) else ""
+    )
+    owner_cmd = f"safo approve {shlex.quote(safe_challenge)}" if safe_challenge else "safo approve --latest"
+    askgate.require_interactive(
+        ctx.env,
+        action="model approval",
+        owner_command=owner_cmd,
+        non_interactive=bool(getattr(args, "non_interactive", False)),
+        stdin=stream,
+        stdout=ctx.out,
+    )
     if ctx.dry_run:
         raise ConfigError("model approval cannot run in dry-run mode")
     if args.latest:
@@ -2252,10 +2387,25 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say(f"    {line}")
     ctx.say(challenge.issue)
     ctx.say("Approve this dispatch? [y/N]")
-    if stream.readline().strip().lower() != "y":
+    if (
+        askgate.read_line_bounded(
+            stream,
+            env=ctx.env,
+            action="model approval",
+            owner_command=owner_cmd,
+        )
+        .strip()
+        .lower()
+        != "y"
+    ):
         raise ConfigError("model approval declined")
     ctx.say("Reason:")
-    reason = stream.readline().strip()
+    reason = askgate.read_line_bounded(
+        stream,
+        env=ctx.env,
+        action="model approval reason",
+        owner_command=owner_cmd,
+    ).strip()
     if not reason:
         raise ConfigError("a nonempty reason is required")
     now = _clock()

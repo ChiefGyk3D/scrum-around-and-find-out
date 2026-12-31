@@ -8,11 +8,12 @@ import datetime as dt
 import hashlib
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
 
-from safo import agentsfile, gemini, geminisign, repo_add
+from safo import agentsfile, askgate, gemini, geminisign, repo_add
 from safo.approvalbroker import client as broker_client
 from safo.context import LocalContext
 from safo.errors import EXIT_OK, ConfigError
@@ -199,7 +200,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _interactive_stream(ctx: LocalContext) -> Any | None:
-    if repo_add.is_agent_session(ctx.env):
+    if repo_add.is_agent_session(ctx.env) or askgate.env_unattended(ctx.env) is not None:
         return None
     stream = ctx.stdin if ctx.stdin is not None else sys.stdin
     try:
@@ -295,11 +296,23 @@ def _authorize_inband_hardware_key(
     if plan.is_downgrade:
         expected = f"downgrade {plan.action.repo}"
         ctx.say(f"Type '{expected}' to sign with your enrolled hardware security key:")
-        if stream.readline().strip() != expected:
+        answer = askgate.read_line_bounded(
+            stream,
+            env=ctx.env,
+            action=f"safo repo add {plan.action.repo}",
+            owner_command=f"safo repo add {plan.action.repo}",
+        )
+        if answer.strip() != expected:
             raise repo_add.ApprovalError("reclassification declined; nothing was written")
     else:
         ctx.say("Type y to sign with your enrolled hardware security key:")
-        if stream.readline().strip().lower() != "y":
+        answer = askgate.read_line_bounded(
+            stream,
+            env=ctx.env,
+            action=f"safo repo add {plan.action.repo}",
+            owner_command=f"safo repo add {plan.action.repo}",
+        )
+        if answer.strip().lower() != "y":
             raise repo_add.ApprovalError("registration declined; nothing was written")
 
     token, payload = repo_add.build_receipt_payload(plan.action, now=ctx.now, ttl_seconds=ttl)
@@ -450,6 +463,22 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
             stream = _interactive_stream(ctx)
             if stream is not None:
                 return _authorize_inband_hardware_key(ctx, args, plan, stream, state_dir, trust_cfg)
+        marker = askgate.env_unattended(ctx.env)
+        if args.non_interactive or marker is not None:
+            reason = (
+                "explicit --non-interactive flag" if args.non_interactive else (marker[1] if marker else "unattended")
+            )
+            source = "flag" if args.non_interactive else (f"env:{marker[0]}" if marker else "unattended")
+            notice = askgate.HandoffNotice(
+                action=f"safo repo add {args.repo}",
+                owner_command=copy_paste,
+                reason=reason,
+                source=source,
+            )
+            raise repo_add.ApprovalError(
+                f"owner authorization required (run at your terminal with an enrolled hardware key, "
+                f"or pass --approval-token / --use-broker); {notice.format_text()}"
+            )
         raise repo_add.ApprovalError(
             f"owner authorization required (run at your terminal with an enrolled hardware key, "
             f"or pass --approval-token / --use-broker): {copy_paste}"
@@ -493,6 +522,22 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
 def _run_approve(ctx: LocalContext, args: argparse.Namespace) -> int:
     stream = _interactive_stream(ctx)
     if stream is None or ctx.dry_run:
+        marker = askgate.env_unattended(ctx.env)
+        if marker is not None and not repo_add.is_agent_session(ctx.env) and not ctx.dry_run:
+            owner_name, repo_name = repo_add.validate_repo_slug(args.repo)
+            validated_repo = f"{owner_name}/{repo_name}"
+            validated_dc = repo_add.validate_data_class(args.data_class)
+            validated_stage = repo_add.validate_stage(args.stage)
+            notice = askgate.HandoffNotice(
+                action=f"safo repo approve {validated_repo}",
+                owner_command=(
+                    f"safo repo approve {shlex.quote(validated_repo)} "
+                    f"--data-class {shlex.quote(validated_dc)} --stage {shlex.quote(validated_stage)}"
+                ),
+                reason=marker[1],
+                source=f"env:{marker[0]}",
+            )
+            raise repo_add.ApprovalError(notice.format_text())
         raise repo_add.ApprovalError(
             "safo repo approve requires a real owner terminal outside an agent session (and no --dry-run)"
         )
@@ -545,7 +590,13 @@ def _run_approve(ctx: LocalContext, args: argparse.Namespace) -> int:
     for line in plan.combined_diff.splitlines():
         ctx.say(line)
     ctx.say("Type y to sign with your enrolled hardware security key:")
-    if stream.readline().strip().lower() != "y":
+    answer = askgate.read_line_bounded(
+        stream,
+        env=ctx.env,
+        action=f"safo repo approve {plan.action.repo}",
+        owner_command=f"safo repo approve {plan.action.repo}",
+    )
+    if answer.strip().lower() != "y":
         raise repo_add.ApprovalError("approval declined; nothing was signed")
 
     token, payload = repo_add.build_receipt_payload(plan.action, now=ctx.now, ttl_seconds=ttl)
@@ -617,13 +668,34 @@ def _run_recover(ctx: LocalContext, args: argparse.Namespace) -> int:
                 ctx.say(f"  journal_hash:  {recover_action.journal_sha256[:16]}")
                 ctx.say(f"  digest:        {recover_action.digest()[:16]}")
                 ctx.say("Type y to sign recovery with your enrolled hardware security key:")
-                if stream.readline().strip().lower() != "y":
+                answer = askgate.read_line_bounded(
+                    stream,
+                    env=ctx.env,
+                    action="safo repo recover",
+                    owner_command="safo repo recover",
+                )
+                if answer.strip().lower() != "y":
                     raise repo_add.ApprovalError("recovery declined; nothing was modified")
                 token, payload = repo_add.build_receipt_payload(recover_action, now=ctx.now, ttl_seconds=ttl)
                 signature = _sign_with_hardware_key(ctx, args, payload, "repo-recover", ttl, trust_cfg)
                 store = repo_add.ApprovalReceiptStore(state_dir)
                 store.put_signed_receipt(payload, signature, trust_cfg=trust_cfg, now=ctx.now)
                 return store.verify_and_consume_token(token, recover_action, trust_cfg=trust_cfg, now=ctx.now)
+        marker = askgate.env_unattended(ctx.env)
+        if args.non_interactive or marker is not None:
+            reason = (
+                "explicit --non-interactive flag" if args.non_interactive else (marker[1] if marker else "unattended")
+            )
+            source = "flag" if args.non_interactive else (f"env:{marker[0]}" if marker else "unattended")
+            notice = askgate.HandoffNotice(
+                action="safo repo recover",
+                owner_command="safo repo recover",
+                reason=reason,
+                source=source,
+            )
+            raise repo_add.ApprovalError(
+                f"owner authorization required to recover pending transaction; {notice.format_text()}"
+            )
         raise repo_add.ApprovalError(
             "owner authorization required to recover pending transaction "
             "(run `safo repo recover` at your terminal with an enrolled hardware key, or pass --use-broker)"

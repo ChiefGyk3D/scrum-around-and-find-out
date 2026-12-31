@@ -48,7 +48,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
-from safo import gemini, geminisign, output, wrapper
+from safo import askgate, gemini, geminisign, output, wrapper
 from safo.bounded import loads, read_bounded
 from safo.broker import protocol
 from safo.broker.errors import Refused
@@ -1028,7 +1028,15 @@ def _run(params: PaidParams, cfg: ClientConfig, deps: Deps, out: TextIO, err: Te
             )
         deps.check_dir(cfg.image_dir)  # before the call is asked for: a full disk must not discard a paid image
     if not deps.interactive:
-        raise ClientError("approval needs a person at a terminal: standard input and output must both be one")
+        notice = askgate.HandoffNotice(
+            action="paid Gemini broker approval",
+            owner_command="safo gemini paid",
+            reason="no interactive terminal or unattended execution",
+            source="noninteractive",
+        )
+        raise ClientError(
+            "approval needs a person at a terminal: standard input and output must both be one; " + notice.format_text()
+        )
     deps.terms(c.prompt)
     offer = _begin(c, deps)
     text = build_payload(c, offer, cfg.principal, gemini.plain_time(deps.now(), "now"))
@@ -1096,7 +1104,16 @@ def run_dryrun(cfg: ClientConfig, deps: Deps, out: TextIO, err: TextIO, job: str
         if not cfg.signing_key or not cfg.principal or deps.dry_sign is None:
             raise ClientError(SIGNING_MISSING)
         if not deps.interactive:
-            raise ClientError("the dry run needs a person at a terminal: standard input and output must both be one")
+            notice = askgate.HandoffNotice(
+                action="paid Gemini broker dry-run",
+                owner_command="safo gemini paid-dryrun",
+                reason="no interactive terminal or unattended execution",
+                source="noninteractive",
+            )
+            raise ClientError(
+                "the dry run needs a person at a terminal: standard input and output must both be one; "
+                + notice.format_text()
+            )
         text = geminisign.canonical({"dry_run": True, "job": job})
         say(out, f"dry run: you are about to sign this throw-away text, which approves nothing: {text}")
         phrase = f"dryrun {job}"
@@ -1206,7 +1223,12 @@ def _tty(stream: object) -> bool:
 def default_deps(cfg: ClientConfig, env: Mapping[str, str], stdin: TextIO, out: TextIO, home: Path) -> Deps:
     def confirm(prompt: str) -> str:
         say(out, prompt)
-        return stdin.readline()
+        return askgate.read_line_bounded(
+            stdin,
+            env=env,
+            action="paid Gemini broker approval",
+            owner_command="safo gemini paid",
+        )
 
     return Deps(
         connect=lambda: connect_unix(cfg.socket),
@@ -1219,7 +1241,7 @@ def default_deps(cfg: ClientConfig, env: Mapping[str, str], stdin: TextIO, out: 
         check_dir=check_image_dir,
         terms=default_terms(cfg, home / ".config" / "safo" / "privacy-terms.txt"),
         confirm=confirm,
-        interactive=_tty(stdin) and _tty(out),
+        interactive=_tty(stdin) and _tty(out) and askgate.env_unattended(env) is None,
     )
 
 
