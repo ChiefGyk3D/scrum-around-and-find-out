@@ -22,7 +22,18 @@ SCOPE = "kimi-api-overflow"
 MAX_PROMPT = 65536
 MAX_ATTEMPTS = 3
 MILLION = 1_000_000
+# Uncached input, cached input, output (including reasoning). Reserve all input
+# at the higher rate because cache hits are unknown before authorization.
+VERIFIED_MODEL_PRICE_FLOORS_MICROUSD_PER_1M = {
+    "kimi-k2.5": (600_000, 100_000, 3_000_000),
+    "kimi-k2-thinking": (600_000, 150_000, 2_500_000),
+    "kimi-k2-0905-preview": (600_000, 150_000, 2_500_000),
+}
 EMAIL = re.compile(r"[\w.+%-]{1,128}@[\w.-]{1,253}\.\w+")
+
+
+class UnverifiedPricing(ValueError):
+    """The selected model has no verified floor or its configured rates are unsafe."""
 
 
 @dataclass(frozen=True)
@@ -33,6 +44,18 @@ class Config:
     input_rate: int
     output_rate: int
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.model, str) or self.model not in VERIFIED_MODEL_PRICE_FLOORS_MICROUSD_PER_1M:
+            raise UnverifiedPricing
+        uncached, cached, output = VERIFIED_MODEL_PRICE_FLOORS_MICROUSD_PER_1M[self.model]
+        if (
+            type(self.input_rate) is not int
+            or type(self.output_rate) is not int
+            or not max(uncached, cached) <= self.input_rate <= 10**12
+            or not output <= self.output_rate <= 10**12
+        ):
+            raise UnverifiedPricing
+
     def cost(self, inputs: int, outputs: int) -> int:
         return (self.input_rate * inputs + self.output_rate * outputs + MILLION - 1) // MILLION
 
@@ -42,11 +65,12 @@ def _config(directory: Path, model: str | None) -> Config:
     if not isinstance(data, dict) or data.keys() - {"model", "prices", "base", "allowed_bases", "doppler_project"}:
         raise ValueError
     selected = data["model"] if model is None else model
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", selected):
-        raise ValueError
-    prices = data["prices"][selected]
-    if set(prices) != {"input", "output"} or any(type(n) is not int or not 0 < n <= 10**12 for n in prices.values()):
-        raise ValueError
+    if not isinstance(selected, str):
+        raise UnverifiedPricing
+    rates = data.get("prices")
+    prices = rates.get(selected) if isinstance(rates, dict) else None
+    if not isinstance(prices, dict) or set(prices) != {"input", "output"}:
+        raise UnverifiedPricing
     base = data.get("base", kimi_transport.DEFAULT_BASE)
     allowed = data.get("allowed_bases", [kimi_transport.DEFAULT_BASE])
     if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
@@ -59,19 +83,22 @@ def _config(directory: Path, model: str | None) -> Config:
 
 
 def _check_class(directory: Path, issue: str, trusted: str | None, prompt: str) -> None:
-    policy = dlp_policy.DlpPolicy()
-    base, local = directory / "agents.yaml", directory / "agents.local.yaml"
-    if os.path.lexists(base) or os.path.lexists(local):
-        agents = agentsfile.load_agents_merged(base, local)
-        policy = agents.dlp
-        setting = agents.repo_setting(issue.split("#")[0])
-        if trusted is None:
-            trusted = setting.data_class
-        elif setting.data_class_explicit:
-            if not policy.provider_allowed(setting.data_class, SCOPE):
-                raise ValueError
-            trusted = dlp_policy.stricter_class(trusted, setting.data_class)
-    if trusted not in agentsfile.CLOUD_DATA_CLASSES or not policy.provider_allowed(trusted, SCOPE):
+    base = directory / "agents.yaml"
+    merged, raw = agentsfile.load_with_base(base, directory / "agents.local.yaml")
+    # Validate the same base snapshot independently so an overlay cannot supply or repair a binding.
+    original = agentsfile.parse_agents(raw, str(base), base_dir=directory)
+    repo = issue.split("#")[0]
+    effective = original.repo_setting(repo).data_class
+    if trusted is not None:
+        effective = dlp_policy.stricter_class(effective, trusted)
+    for config in (original, merged):
+        setting = config.repo_setting(repo)
+        if not setting.data_class_explicit or not config.dlp.provider_allowed(setting.data_class, SCOPE):
+            raise ValueError
+        effective = dlp_policy.stricter_class(effective, setting.data_class)
+    if effective not in agentsfile.CLOUD_DATA_CLASSES or not all(
+        config.dlp.provider_allowed(effective, SCOPE) for config in (original, merged)
+    ):
         raise ValueError
     if any(dlp_policy.prompt_downgrade_class(form) for form in draftscan.forms(prompt)):
         raise ValueError
@@ -145,8 +172,7 @@ def _complete(args: argparse.Namespace, config: Config, body: bytes, terms: tupl
     for attempt in range(MAX_ATTEMPTS):
         retry = attempt > 0
         tokens, actual = inputs + outputs, None
-        with kimi_budget.serialized(args.issue):
-            kimi_budget.check(args.issue, tokens, retry)
+        with kimi_budget.serialized(args.issue), kimi_budget.reserve(args.issue, tokens, retry) as reservation:
             receipt = broker.authorize_brokered_action(SCOPE, args.issue, usd, lease_id=args.lease_id)
             if receipt["lease_id"] != args.lease_id:
                 raise ValueError
@@ -154,14 +180,17 @@ def _complete(args: argparse.Namespace, config: Config, body: bytes, terms: tupl
                 key = kimi_transport.get_key(config.project)
                 if not key:
                     raise ValueError
+                reservation.sent = True
                 status, raw = kimi_transport.post(config.base, body, key)
                 if status == 200:
                     text, tokens, actual = _reply(raw, key, terms, inputs, outputs, config)
+                    reservation.tokens = tokens
                     return text
                 if status not in (429, 503) or attempt + 1 == MAX_ATTEMPTS:
                     raise ValueError
             finally:
-                kimi_budget.record(args.issue, tokens, retry, estimated, actual, args.lease_id)
+                units = tokens if reservation.sent else 0
+                kimi_budget.record(args.issue, units, retry, estimated, actual, args.lease_id)
         time.sleep(2**attempt)
     raise ValueError
 
@@ -171,7 +200,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--lease-id", help="required for every paid request")
     parser.add_argument("--print-budget-id", action="store_true", help="print the task budget ID and exit offline")
     parser.add_argument(
-        "--data-class", choices=agentsfile.DATA_CLASSES, help="trusted classification, defaults to agents.yaml"
+        "--data-class", choices=agentsfile.DATA_CLASSES, help="may only restrict the agents.yaml classification"
     )
     parser.add_argument("--model", help="model with configured rates in kimi.json")
     parser.add_argument("--max-tokens", type=int, default=4096, help="maximum output tokens (default 4096)")
@@ -192,6 +221,9 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         for line in _complete(args, config, body, terms).splitlines():
             ctx.say(line)
         return 0
+    except UnverifiedPricing:
+        ctx.warn("Kimi request refused: unknown model or rates missing, invalid or below verified price floors")
+        return 2
     except Exception:
         # Neither vendor errors nor malformed configuration may reach the terminal.
         ctx.warn("Kimi request refused or failed")

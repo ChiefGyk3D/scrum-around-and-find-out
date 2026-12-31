@@ -8,10 +8,24 @@ Choose the call and dollar caps before granting the lease. Keep private and sens
 ## Configure the paid route
 
 Store the model and rates in the effective user's private `~/.config/safo/kimi.json` with mode `0600`.
-The example uses **illustrative rates**. Replace both numbers with verified upper bounds for the chosen
-model and context size before granting a lease. Each rate is a positive integer in microdollars per
-million tokens. One dollar equals one million microdollars. Underpricing a model can cause the real
-bill to exceed the lease estimate.
+The runner accepts only the models below. It rejects rates below the verified price floors
+before requesting a debit. Rates are integer microdollars per million tokens.
+One dollar equals one million microdollars.
+
+| Model | Input | Cached input | Output including reasoning |
+| --- | ---: | ---: | ---: |
+| `kimi-k2.5` | 600000 | 100000 | 3000000 |
+| `kimi-k2-thinking` | 600000 | 150000 | 2500000 |
+| `kimi-k2-0905-preview` | 600000 | 150000 | 2500000 |
+
+The configured `input` must cover the higher of the two input rates. The estimate assumes
+no cache discount. The example adds margin above both required rates. Check the endpoint's
+rates before granting a lease and raise the configured rates if needed.
+
+These are [historical Moonshot list prices](https://model-prices.com/providers/moonshotai/)
+checked December 31, 2026. [Kimi's pricing page](https://platform.kimi.ai/docs/pricing/chat)
+announces planned K2 retirement by the end of December 2026. Verify availability before
+granting a lease. The runner never substitutes another model.
 
 ```json
 {
@@ -49,10 +63,11 @@ With the returned lease ID in `LEASE_ID`, run the following command from the sam
 safo overflow kimi --issue "$issue" --lease-id "$LEASE_ID" --max-tokens 1024 < prompt.txt
 ```
 
-The runner uses the repository's `data_class` in `agents.yaml` or a trusted caller's explicit
-`--data-class`. An explicit repository classification still applies when the caller supplies a flag.
-Missing or unknown classification defaults to private. Only public and internal
-work can use the paid `kimi-api-overflow` route. The existing `kimi` pool stays public-only.
+The repository must have an explicit `data_class` in a valid `agents.yaml`.
+The runner refuses missing or invalid policy and unbound repositories even with
+`--data-class public`. Neither the flag nor `agents.local.yaml` can relax the base policy.
+Only public and internal work can use the paid `kimi-api-overflow` route.
+The existing `kimi` pool stays public-only.
 Prompt headers can restrict routing further. A lease cannot override classification or DLP.
 A refusal exits with code 2. On success, stdout contains the scrubbed answer.
 Keep input within 65,536 UTF-8 bytes. The client limits response bodies to 4 MiB and
@@ -64,16 +79,19 @@ private terms in both scans.
 The input estimate counts one token per UTF-8 byte of the serialized request plus 64 tokens for
 framing. The output estimate uses `--max-tokens` (default 4096). Multiply each token count by
 its rate, add the products and divide by one million, rounding up to a whole microdollar.
-The broker atomically checks and debits the lease before each attempt. The task budget tracks
-token usage separately. Check it with `safo budgets status --scope task --id "$id"`.
+Before each broker debit the runner checks and reserves projected usage under the shared
+budget store lock. A refusal before sending releases the reservation. After sending,
+the runner reconciles it to reported usage or keeps the projection if usage is unknown.
+The broker debit remains spent. Check the task budget with `safo budgets status --scope task --id "$id"`.
 
 The task ID starts with `kimi-` followed by the first 32 hexadecimal digits of the issue's
 SHA-256 digest. Under the [budget state directory](budgets-dlp-context-index.md),
 `<task-id>/usage.jsonl` records preflight checks and usage. Match the lease ID digest
 to the broker debit. A usage record includes the charged token count (`units`),
 `estimated_micro_usd` and `actual_micro_usd`. For example, 100 input and 20 output
-tokens at the sample rates cost 180 microdollars. When usage is unknown, the task
-consumes the projected tokens and actual spend remains null. Compare incomplete
+tokens at the sample rates cost 180 microdollars. If credential retrieval fails,
+the usage record shows zero units. Once transport starts, unknown usage consumes
+the projected tokens and actual spend remains null. Compare incomplete
 records with provider billing and the broker ledger before resetting a task budget.
 
 Only HTTP 429 and 503 qualify for retries. The runner waits one second and then two seconds,

@@ -41,9 +41,14 @@ class Route:
         self.config = home / ".config" / "safo" / "kimi.json"
         self.config.parent.mkdir(parents=True)
         self.config.write_text(
-            json.dumps({"model": "kimi-test", "prices": {"kimi-test": {"input": 1000001, "output": 2000000}}})
+            json.dumps({"model": "kimi-k2.5", "prices": {"kimi-k2.5": {"input": 1_000_001, "output": 3_000_000}}})
         )
         self.config.chmod(0o600)
+        self.base = self.config.with_name("agents.yaml")
+        doc = agents_dict()
+        doc["repos"] = {"acme/demo": {"stage": "development", "data_class": "public"}}
+        self.base.write_text(json.dumps(doc))
+        self.base.chmod(0o600)
         self.store = LeaseStore(home / "leases", FakeSigner(), allow_same_uid_for_tests=True)
         self.state = home / "safo" / "budgets"
         self.state.mkdir(parents=True, mode=0o700)
@@ -118,7 +123,6 @@ def test_lease_refusal_precedes_credentials(route: Route, case: str, monkeypatch
     [
         ("private", "data_class: public"),
         ("sensitive", "hello"),
-        (None, "data_class: public"),
         ("public", "classification: sensitive"),
         ("internal", "data_class: private"),
         ("public", "mail someone@example.org"),
@@ -132,6 +136,42 @@ def test_privacy_before_debit(route: Route, trusted: str | None, prompt: str) ->
     route.no_delivery()
 
 
+@pytest.mark.parametrize(
+    "model,input_rate,output_rate",
+    [
+        ("kimi-unverified", 1_000_000, 4_000_000),
+        ("kimi-k2.5", 599_999, 3_000_000),
+        ("kimi-k2.5", 600_000, 2_999_999),
+        ("kimi-k2-thinking", 600_000, 2_499_999),
+        ("kimi-k2-0905-preview", 599_999, 2_500_000),
+    ],
+)
+def test_unverified_pricing_before_debit(
+    route: Route, model: str, input_rate: int, output_rate: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(runner.UnverifiedPricing):
+        runner.Config(model, kimi_transport.DEFAULT_BASE, "ai-keys", input_rate, output_rate)
+    prices = {model: {"input": input_rate, "output": output_rate}}
+    route.config.write_text(json.dumps({"model": model, "prices": prices}))
+    assert route.run(grant(route.store)) == 2
+    route.authorize.assert_not_called()
+    route.no_delivery()
+    terminal = capsys.readouterr()
+    assert "verified price floors" in terminal.err
+    assert model not in terminal.err + terminal.out
+
+
+@pytest.mark.parametrize(
+    "model,output_rate",
+    [("kimi-k2.5", 3_000_000), ("kimi-k2-thinking", 2_500_000), ("kimi-k2-0905-preview", 2_500_000)],
+)
+def test_verified_price_floors_accepted(route: Route, model: str, output_rate: int) -> None:
+    prices = {model: {"input": 600_000, "output": output_rate}}
+    route.config.write_text(json.dumps({"model": model, "prices": prices}))
+    assert route.run(grant(route.store)) == 0
+    route.authorize.assert_called_once()
+
+
 @pytest.mark.parametrize("trusted", ["public", "internal"])
 def test_exact_debit_and_usage(route: Route, trusted: str, capsys: pytest.CaptureFixture[str]) -> None:
     ident = grant(route.store)
@@ -141,11 +181,11 @@ def test_exact_debit_and_usage(route: Route, trusted: str, capsys: pytest.Captur
     base, body, key = route.send.call_args.args
     assert (base, key) == (kimi_transport.DEFAULT_BASE, KEY)
     assert json.loads(body)["messages"] == [{"role": "user", "content": "Explain café"}]
-    estimated = len(body) + 64 + 200 + 1
+    estimated = len(body) + 64 + 300 + 1
     route.authorize.assert_called_once_with(SCOPE, ISSUE, f"0.{estimated:06d}", lease_id=ident)
     assert route.store.list()[0]["budget_usd_spent"] == estimated
     record = audit_chain.latest_matching(route.ledger, lambda row: True, lock_timeout=1)
-    assert record and record["detail"]["actual_micro_usd"] == 14
+    assert record and record["detail"]["actual_micro_usd"] == 18
     assert record["detail"]["estimated_micro_usd"] == estimated
     verdict = budgets.check_budget(route.state, scope="task", budget_id=route.task)
     assert verdict.used["tokens"] == 9
@@ -190,10 +230,45 @@ def test_retry_denied_when_calls_exhausted(route: Route) -> None:
     route.send.assert_called_once()
 
 
+@pytest.mark.parametrize("trusted", [None, "public"])
+def test_missing_base_cannot_be_supplied_by_prompt_or_flag(route: Route, trusted: str | None) -> None:
+    route.base.unlink()
+    assert route.run(grant(route.store), trusted, "data_class: public") == 2
+    route.authorize.assert_not_called()
+    route.no_delivery()
+
+
+@pytest.mark.parametrize("case", ["unbound", "implicit", "invalid", "private", "disabled", "restricted"])
+def test_public_flag_cannot_supply_or_upgrade_binding(route: Route, case: str) -> None:
+    doc = json.loads(route.base.read_text())
+    repo = doc["repos"]["acme/demo"]
+    overlay: dict[str, Any] = {"repos": {"acme/demo": {"stage": "development", "data_class": "public"}}}
+    if case == "unbound":
+        doc["repos"] = {}
+    elif case == "implicit":
+        del repo["data_class"]
+    elif case in ("invalid", "private"):
+        repo["data_class"] = case
+    elif case == "disabled":
+        doc["dlp"] = {"provider_allowlist": {"public": ["local"]}}
+        overlay["dlp"] = {"provider_allowlist": {"public": [SCOPE]}}
+    elif case == "restricted":
+        overlay["repos"]["acme/demo"]["data_class"] = "private"
+    route.base.write_text(json.dumps(doc))
+    local = route.base.with_name("agents.local.yaml")
+    local.write_text(json.dumps(overlay))
+    local.chmod(0o600)
+    assert route.run(grant(route.store), "public", "data_class: public") == 2
+    route.authorize.assert_not_called()
+    route.no_delivery()
+
+
 @pytest.mark.parametrize("classification", ["public", "private", "sensitive", "missing", "disabled"])
 def test_repository_policy(route: Route, classification: str) -> None:
     doc = agents_dict().copy()
-    if classification != "missing":
+    if classification == "missing":
+        doc["repos"] = {}
+    else:
         doc["repos"] = {
             "acme/demo": {
                 "stage": "development",
@@ -206,7 +281,7 @@ def test_repository_policy(route: Route, classification: str) -> None:
     path.write_text(json.dumps(doc))
     path.chmod(0o600)
     agentsfile.load_agents_merged(path, None)
-    if classification in ("private", "sensitive"):
+    if classification in ("private", "sensitive", "missing"):
         assert route.run(grant(route.store), "public") == 2
     result = route.run(grant(route.store), None)
     if classification == "public":
@@ -223,3 +298,26 @@ def test_insufficient_task_budget_before_debit(route: Route) -> None:
     assert route.run(grant(route.store)) == 2
     route.authorize.assert_not_called()
     route.no_delivery()
+
+
+def test_key_failure_refunds_reservation_but_keeps_lease_debit(route: Route) -> None:
+    def usage() -> dict[str, int]:
+        return budgets.check_budget(route.state, scope="task", budget_id=route.task).used
+
+    before = usage()
+    reserved: list[dict[str, int]] = []
+
+    def authorize(scope: str, issue: str, cost: str, *, lease_id: str) -> dict[str, Any]:
+        reserved.append(usage())
+        return route.consume(scope, issue, cost, lease_id=lease_id)
+
+    route.authorize.side_effect = authorize
+    route.key.side_effect = OSError
+    assert route.run(grant(route.store)) == 2
+    assert len(reserved) == 1 and reserved[0]["tokens"] > 100
+    assert reserved[0]["turns"] == reserved[0]["tool_calls"] == 1
+    route.key.assert_called_once()
+    route.send.assert_not_called()
+    assert usage() == before
+    lease = route.store.list()[0]
+    assert lease["calls_used"] == 1 and lease["budget_usd_spent"] > 0

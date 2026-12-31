@@ -45,33 +45,24 @@ def _audit(task: str, event: str, **details: object) -> None:
         raise budgets.BudgetError("Kimi usage audit failed") from None
 
 
-def check(issue: str, tokens: int, retry: bool) -> None:
-    """Reject a projected overshoot before the broker spends a lease call."""
+@contextmanager
+def reserve(issue: str, tokens: int, retry: bool) -> Iterator[budgets.RequestReservation]:
+    """Reserve worst-case usage and validate audit storage before requesting approval."""
     task = budget_id(issue)
-    delta = _delta(tokens, retry)
-    verdict = budgets.check_budget(default_state_dir(os.environ), scope="task", budget_id=task)
-    if verdict.tripped:
-        raise budgets.BudgetError("Kimi task budget tripped")
-    if not tokens or verdict.limits["max_tokens"] is None:
-        raise budgets.BudgetError("Kimi requires a positive projection and a max_tokens task limit")
-    for metric, key, _ in budgets.METRIC_SPECS:
-        cap = verdict.limits[key]
-        if cap is not None and verdict.used[metric] + getattr(delta, metric) > cap:
-            raise budgets.BudgetError(f"Kimi request would exceed {key}")
-    # Validate writable, intact audit storage before requesting approval. This is not a debit.
-    _audit(task, "kimi-preflight", projected_units=tokens, retry=retry)
+    with budgets.reserve_request(default_state_dir(os.environ), task, _delta(tokens, retry)) as reservation:
+        _audit(task, "kimi-preflight", projected_units=tokens, retry=retry)
+        yield reservation
 
 
 def record(issue: str, tokens: int, retry: bool, estimated: int, actual: int | None, lease_id: str) -> None:
     """Record one approved attempt. For unknown usage pass the projection and actual=None."""
     task = budget_id(issue)
-    delta = _delta(tokens, retry)
+    _delta(tokens, retry)
     if type(lease_id) is not str or not leases._ID.fullmatch(lease_id):
         raise budgets.BudgetError("invalid Kimi lease ID")
     for amount in (estimated,) if actual is None else (estimated, actual):
         if type(amount) is not int or not 0 <= amount <= 2**53 - 1:
             raise budgets.BudgetError("invalid Kimi spend")
-    budgets.record_usage(default_state_dir(os.environ), scope="task", budget_id=task, delta=delta)
     _audit(
         task,
         "kimi-usage",
