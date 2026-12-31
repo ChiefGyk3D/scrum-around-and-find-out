@@ -53,6 +53,9 @@ BACKEND_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 INLINE = re.compile(r"`([^`\n]+)`")
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# A command that names either heavy-work override can change where `safo-suite` runs (a config file, or the per-machine
+# mode, #1356): any mention makes the suite not count as remote-routed, the same fail-closed rule as `--local`.
+HEAVY_OVERRIDE_MENTION = re.compile(r"\bSAFO_HEAVY_(?:CONFIG|MODE)\b")
 SCP_LIKE = re.compile(r"^(?:[^@/:\s]+@)?([^@/:\s]+):([^/\s][^\s]*)$")
 REMOTE_LINE = re.compile(r"^(\S+)\t(.+) \((?:fetch|push)\)$")
 PUBLIC_HOST = "github.com"
@@ -501,7 +504,7 @@ def _classify_words(words: Sequence[str], depth: int, *, safo_suite_remote: bool
         opts, inner = rest[:sep], rest[sep + 1 :]
         found = _classify_words(inner, depth + 1, safo_suite_remote=safo_suite_remote) if inner else None
         has_config_override = any(opt == "--config" or opt.startswith("--config=") for opt in opts) or any(
-            w.startswith("SAFO_HEAVY_CONFIG=") for w in words
+            w.startswith(("SAFO_HEAVY_CONFIG=", "SAFO_HEAVY_MODE=")) for w in words
         )
         if not safo_suite_remote or "--local" in opts or has_config_override:
             return found
@@ -521,7 +524,7 @@ def _classify_words(words: Sequence[str], depth: int, *, safo_suite_remote: bool
 
 
 def classify(command: str, depth: int = 0, *, safo_suite_remote: bool = True) -> list[Finding]:
-    effective_suite_remote = safo_suite_remote and not bool(re.search(r"\bSAFO_HEAVY_CONFIG\b", command))
+    effective_suite_remote = safo_suite_remote and not bool(HEAVY_OVERRIDE_MENTION.search(command))
     try:
         segs, unsafe = _split(command)
     except _TooDeep:
@@ -1849,7 +1852,7 @@ def _hook_target_dirs(
     """Return candidate directories where unwrapped findings in `command` execute."""
     if depth > SHELL_DEPTH_LIMIT:
         return [base]
-    effective_suite_remote = safo_suite_remote and not bool(re.search(r"\bSAFO_HEAVY_CONFIG\b", command))
+    effective_suite_remote = safo_suite_remote and not bool(HEAVY_OVERRIDE_MENTION.search(command))
     vars_map = dict(shell_vars) if shell_vars is not None else {}
     events = _split_scoped(command)
     active: list[Path] = [base]

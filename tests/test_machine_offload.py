@@ -13,6 +13,7 @@ import pytest
 
 from machineoffloaddata import BAD_BODIES, LOCAL_DISABLED, LOCAL_TARGET, REMOTE, env_for, put_heavy
 from safo import heavy
+from safo.errors import ConfigError
 from safo.modes import doctor as doctor_mode
 
 # -- the shared helper --------------------------------------------------------------------------------------------
@@ -174,7 +175,50 @@ def test_doctor_report_local_remote_and_invalid(_private_home: Path) -> None:
     lines, ok = doctor_mode.heavy_mode_report(env_for(_private_home))
     assert not ok and lines[0].startswith("FAIL: heavy-work config:") and "not applied" in lines[0]
     lines, ok = doctor_mode.heavy_mode_report(env_for(_private_home), limited=True)
-    assert ok and "unverified" in lines[0]
+    assert not ok and lines[0].startswith("FAIL: heavy-work config:"), "a known-bad file is a failure even in a sandbox"
+
+
+def test_doctor_only_a_permission_denied_lookup_may_stay_unverified_in_a_sandbox(
+    _private_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def denied(target: Path) -> bool:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(heavy, "_default_config_present", denied)
+    found = heavy.machine_offload(env_for(_private_home))
+    assert found.invalid and found.unreadable and not found.local
+    lines, ok = doctor_mode.heavy_mode_report(env_for(_private_home), limited=True)
+    assert ok and lines[0].startswith("Heavy-work offload: unverified in this sandbox")
+    lines, ok = doctor_mode.heavy_mode_report(env_for(_private_home))
+    assert not ok and lines[0].startswith("FAIL: heavy-work config:")
+
+
+@pytest.mark.parametrize("shape", ["dangling-safo-link", "config-is-a-file", "safo-is-a-file", "dangling-config-link"])
+def test_a_hidden_default_config_is_invalid_not_the_remote_default(_private_home: Path, shape: str) -> None:
+    config = _private_home / ".config"
+    if shape == "dangling-safo-link":
+        config.mkdir(mode=0o700)
+        (config / "safo").symlink_to(_private_home / "nowhere")
+    elif shape == "config-is-a-file":
+        config.write_text("x")
+    elif shape == "safo-is-a-file":
+        config.mkdir(mode=0o700)
+        (config / "safo").write_text("x")
+    else:
+        config.symlink_to(_private_home / "nowhere")
+    found = heavy.machine_offload(env_for(_private_home))
+    assert found.invalid and not found.local and not found.remote, shape
+    with pytest.raises(OSError if shape.endswith("-file") or shape == "config-is-a-file" else ConfigError):
+        heavy.load_config_for_env(env_for(_private_home))
+
+
+def test_a_genuinely_missing_config_folder_is_still_the_remote_default(_private_home: Path) -> None:
+    assert heavy.machine_offload(env_for(_private_home)).mode == "remote"
+    (_private_home / ".config").mkdir(mode=0o700)
+    assert heavy.machine_offload(env_for(_private_home)).mode == "remote"
+    (_private_home / ".config" / "safo").mkdir(mode=0o700)
+    assert heavy.machine_offload(env_for(_private_home)).mode == "remote"
+    assert heavy.load_config(None) == heavy.HeavyConfig()
 
 
 def test_doctor_report_survives_a_crashing_check(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -380,9 +380,27 @@ def config_path(explicit: str | Path | None) -> tuple[Path, bool]:
 def load_config(path: str | Path | None) -> HeavyConfig:
     """The config at `path`, SAFO_HEAVY_CONFIG or the default file; the defaults when the default file is absent."""
     target, required = config_path(path)
-    if not required and not target.exists() and not target.is_symlink():
+    if not required and not _default_config_present(target):
         return HeavyConfig()
     return _read_config_file(target)
+
+
+def _default_config_present(target: Path) -> bool:
+    """True when the default heavy.yaml exists (a link counts: the reader then refuses it); False only when it is
+    cleanly absent. An absence that cannot be trusted (a link or a plain file where the config folder should be, a
+    dangling link, any other lookup error) raises, so a hidden config is never read as the remote default."""
+    try:
+        os.lstat(target)
+    except FileNotFoundError:
+        for folder in (target.parent.parent, target.parent):  # ~/.config, then ~/.config/safo
+            try:
+                info = os.lstat(folder)
+            except FileNotFoundError:
+                return False  # genuinely missing from here down
+            if not stat.S_ISDIR(info.st_mode):
+                raise ConfigError("heavy-work config: a config folder is a link or not a directory") from None
+        return False
+    return True
 
 
 def _read_config_file(target: Path) -> HeavyConfig:
@@ -421,6 +439,7 @@ class MachineOffload:
     source: str
     detail: str = ""  # one sanitized line explaining an invalid mode; empty otherwise
     config: HeavyConfig | None = None  # the validated file settings; None when invalid
+    unreadable: bool = False  # invalid only because the config could not be looked up (permission denied)
 
     @property
     def local(self) -> bool:
@@ -462,11 +481,8 @@ def load_config_for_env(env: Mapping[str, str]) -> HeavyConfig:
     target, required = config_path_for_env(env)
     if target is None:
         return HeavyConfig()
-    if not required:
-        try:
-            os.lstat(target)
-        except (FileNotFoundError, NotADirectoryError):
-            return HeavyConfig()
+    if not required and not _default_config_present(target):
+        return HeavyConfig()
     return _read_config_file(target)
 
 
@@ -489,7 +505,10 @@ def machine_offload(env: Mapping[str, str]) -> MachineOffload:
         cfg = load_config_for_env(env)
     except OSError as err:
         return MachineOffload(
-            MODE_INVALID, MODE_SOURCE_FILE, _mode_detail(f"heavy-work config: {err.strerror or type(err).__name__}")
+            MODE_INVALID,
+            MODE_SOURCE_FILE,
+            _mode_detail(f"heavy-work config: {err.strerror or type(err).__name__}"),
+            unreadable=isinstance(err, PermissionError),
         )
     except (SafoError, UnicodeError, ValueError, RecursionError) as err:
         return MachineOffload(MODE_INVALID, MODE_SOURCE_FILE, _mode_detail(str(err) or type(err).__name__))

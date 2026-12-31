@@ -120,7 +120,7 @@ def heavy_mode_report(env: Mapping[str, str], *, limited: bool = False) -> tuple
     except Exception:
         return ["FAIL: heavy-work mode: the check itself failed to run"], False
     if found.invalid:
-        if limited:
+        if limited and found.unreadable:  # only a permission-denied lookup inside a sandbox may stay unverified
             return [f"Heavy-work offload: unverified in this sandbox ({found.detail})"], True
         return [f"FAIL: heavy-work config: {found.detail} (local mode is not applied)"], False
     if found.local:

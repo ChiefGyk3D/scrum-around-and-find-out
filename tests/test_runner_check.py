@@ -2737,3 +2737,47 @@ def test_runner_configured_and_routes_remote_follow_the_machine_mode(tmp_path: P
     _machine_heavy(tmp_path, "version: 1\nheavy_work:\n  enabled: [false\n")
     assert rc._runner_configured(base), "a malformed file is never read as local"
     assert not rc._safo_suite_routes_remote(base)
+
+
+_MODE_PREFIXED = (
+    "SAFO_HEAVY_MODE=local safo-suite . -- pytest",
+    "env SAFO_HEAVY_MODE=local safo-suite . -- pytest",
+    "env SAFO_HEAVY_MODE=remote safo-suite . -- pytest",
+    "export SAFO_HEAVY_MODE=local; safo-suite . -- pytest",
+    "bash -c 'SAFO_HEAVY_MODE=local safo-suite . -- pytest'",
+)
+
+
+def test_an_inline_heavy_mode_override_is_never_counted_as_remote_routed() -> None:
+    plain = rc.classify("safo-suite . -- pytest")
+    assert len(plain) == 1 and plain[0].wrapped is True
+    for command in _MODE_PREFIXED:
+        hits = rc.classify(command)
+        assert len(hits) == 1 and hits[0].klass == rc.FULL and not hits[0].wrapped, command
+
+
+def test_hook_denies_an_inline_heavy_mode_override_on_a_remote_machine_like_local(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    _backends_order(home)
+    wt = home / ".local" / "share" / "sample-dev" / "wt-test"
+    wt.mkdir(parents=True)
+    _git(wt, "init", "-q")
+    _git(wt, "remote", "add", "origin", "https://github.com/example-org/sample.git")
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "SAFO_PUBLIC_OWNERS": "example-org",
+        "SAFO_EXTRA_DEV_FOLDERS": "sample-dev",
+    }
+    assert rc._safo_suite_routes_remote(env)
+    for command in ("safo-suite --local -- pytest", *_MODE_PREFIXED):
+        event = json.dumps({"tool_name": "Bash", "cwd": str(wt), "tool_input": {"command": command}})
+        out = io.StringIO()
+        code = rc.main(["--hook", "--enforce"], env=env, out=out, err=io.StringIO(), stdin=io.StringIO(event))
+        assert code == 2, command
+        assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny", command
+    event = json.dumps({"tool_name": "Bash", "cwd": str(wt), "tool_input": {"command": "safo-suite . -- pytest"}})
+    quiet = io.StringIO()
+    assert rc.main(["--hook", "--enforce"], env=env, out=quiet, err=io.StringIO(), stdin=io.StringIO(event)) == 0
+    assert quiet.getvalue() == ""

@@ -112,12 +112,17 @@ Fail closed, visibly:
   `safo doctor` prints `FAIL: heavy-work config` and exits non-zero, and `safo-suite` refuses. A valid
   `SAFO_HEAVY_MODE` does not mask a broken file.
 - Only the process's own environment and your home folder are consulted; nothing a repository contains can switch the
-  mode.
+  mode. A config folder (`~/.config` or `~/.config/safo`) that is a link, a dangling link or a plain file is invalid too,
+  never "no file". Inside a restricted sandbox, `safo doctor` reports only a permission-denied lookup as unverified; a
+  file it can see and rejects still fails.
+- `safo-runner-check` never counts a `safo-suite` command that names `SAFO_HEAVY_MODE` or `SAFO_HEAVY_CONFIG` (inline,
+  `env`, `export`, inside `bash -c`) as remote-routed, exactly like `--local`: the hook judges it with its own
+  environment and cannot know what the prefixed command will do.
 - The mode changes only where heavy work runs. `data_class` is untouched: private and sensitive repositories stay local
   whatever the machine mode, and the runner's own allow and deny lists still decide what may leave.
 
-The portable edition (SHIT) keeps parity: the same local-versus-remote heavy-work toggle is configurable there, with no
-host names, accounts or other maintainer-specific values built in (tracked in the port ledger).
+The portable edition (SHIT) port is planned, not done (see the port ledger): it will ship the same configurable
+local-versus-remote heavy-work toggle with no host names, accounts or other maintainer-specific values built in.
 
 ## Non-package Python repositories (`--no-editable`)
 
