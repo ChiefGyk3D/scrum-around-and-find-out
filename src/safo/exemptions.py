@@ -120,6 +120,39 @@ FILE_WRITE_DENIAL = (
     "terminal, with safo exempt, so the call is denied"
 )
 DENIAL_CODE = "exemption-write"  # the guard diagnostic of that denial
+BOARD_DENIAL_CODE = "board-config-write"
+AGENTS_DENIAL_CODE = "agents-config-write"
+REPO_CONFIG_DENIAL_CODE = "repo-config-write"
+REPO_ADD_COMMAND = (
+    "safo repo add OWNER/REPO --data-class <public|internal|private|sensitive> --stage <development|production>"
+)
+BOARD_WRITE_DENIAL = (
+    "safo config: this call would change the owner's board configuration (board.yaml); direct edits are denied. "
+    f"To onboard a repository into board.yaml and agents.yaml with owner approval, run: {REPO_ADD_COMMAND}"
+)
+AGENTS_WRITE_DENIAL = (
+    "safo config: this call would change the owner's agents.yaml policy (data_class and guard rules); direct edits "
+    f"are strictly denied. To onboard a repository atomically with owner approval, run: {REPO_ADD_COMMAND}"
+)
+REPO_CONFIG_WRITE_DENIAL = (
+    "safo config: this call would change the owner's repository configuration (agents.yaml and board.yaml); "
+    "data_class and guard policy are strictly protected from direct edits, so the call is denied. To onboard a "
+    f"repository atomically with owner approval, run: {REPO_ADD_COMMAND}"
+)
+_REPO_CONFIG_KINDS: dict[str, str] = {
+    "board.yaml": "board",
+    "agents.yaml": "agents",
+    "agents.local.yaml": "agents",
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class WriteRefusal:
+    """Structured denial for a tool call that would write protected SAFO config or exemption files."""
+
+    code: str
+    reason: str
+    target_kind: str  # "exemptions" | "board" | "agents" | "repo-config"
 
 
 class ExemptionFileError(ValueError):
@@ -2112,6 +2145,70 @@ def protected_paths(env: Mapping[str, str]) -> tuple[list[Path], Path | None]:
     return files, backup_dir(target)
 
 
+def repo_config_paths(env: Mapping[str, str]) -> tuple[list[Path], list[Path]]:
+    """Return `(board_paths, agents_paths)` for owner-managed SAFO repo config files (`board.yaml` vs `agents.yaml`
+    and `agents.local.yaml`). Never includes exemptions files."""
+    board_paths: list[Path] = []
+    agents_paths: list[Path] = []
+    dirs: list[Path] = []
+    folder = config_dir(env)
+    if folder is not None:
+        dirs.append(folder)
+    target = default_path(env)
+    if target is not None and target.parent not in dirs:
+        dirs.append(target.parent)
+    for base in dirs:
+        board_paths.append(base / "board.yaml")
+        agents_paths.append(base / "agents.yaml")
+        agents_paths.append(base / "agents.local.yaml")
+    for env_key, dest in (
+        ("SAFO_BOARD", board_paths),
+        ("SAFO_AGENTS", agents_paths),
+        ("SAFO_AGENTS_LOCAL", agents_paths),
+    ):
+        given = env.get(env_key, "")
+        if given and "\x00" not in given:
+            cand = Path(given)
+            if cand.is_absolute() and cand not in dest:
+                dest.append(cand)
+    return board_paths, agents_paths
+
+
+def write_refusal(payload: Mapping[str, Any], env: Mapping[str, str]) -> WriteRefusal | None:
+    """Return a structured `WriteRefusal` when `payload` would modify protected exemptions, `agents.yaml`, or
+    `board.yaml`, separating `board.yaml` and `agents.yaml` diagnostics (with the exact 1-line `safo repo add`
+    command) from guard exemptions files. Fails closed to `FILE_WRITE_DENIAL` on any ambiguity or symlink into
+    exemptions files."""
+    files, folder = protected_paths(env)
+    name = payload.get("tool_name")
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    if name in WRITE_TOOLS:
+        candidates = [tool_input.get(key) for key in ("file_path", "notebook_path", "path")]
+        if any(_same(cand, files, folder) for cand in candidates):
+            return WriteRefusal(DENIAL_CODE, FILE_WRITE_DENIAL, "exemptions")
+        board_paths, agents_paths = repo_config_paths(env)
+        hits_agents = any(_same(cand, agents_paths, None) for cand in candidates)
+        hits_board = any(_same(cand, board_paths, None) for cand in candidates)
+        if hits_agents and hits_board:
+            return WriteRefusal(REPO_CONFIG_DENIAL_CODE, REPO_CONFIG_WRITE_DENIAL, "repo-config")
+        if hits_agents:
+            return WriteRefusal(AGENTS_DENIAL_CODE, AGENTS_WRITE_DENIAL, "agents")
+        if hits_board:
+            return WriteRefusal(BOARD_DENIAL_CODE, BOARD_WRITE_DENIAL, "board")
+        return None
+    if name != hooks.BASH_TOOL:
+        return None
+    command = tool_input.get("command")
+    if not isinstance(command, str):
+        return None
+    cwd = payload.get("cwd")
+    return command_write_refusal(
+        command, files, folder, env.get("HOME", "~"), cwd=cwd if isinstance(cwd, str) else None
+    )
+
+
 def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> bool:
     """True when this tool call would change the exemptions file, its state file or its backup directory. Edit-style
     tools are judged by the resolved path (a symlink to a file counts). A Bash command is judged by its text, with
@@ -3917,6 +4014,107 @@ def command_writes(
     return False
 
 
+_EXEMPTIONS_REFUSAL = WriteRefusal(DENIAL_CODE, FILE_WRITE_DENIAL, "exemptions")
+_BOARD_REFUSAL = WriteRefusal(BOARD_DENIAL_CODE, BOARD_WRITE_DENIAL, "board")
+_AGENTS_REFUSAL = WriteRefusal(AGENTS_DENIAL_CODE, AGENTS_WRITE_DENIAL, "agents")
+_REPO_CONFIG_REFUSAL = WriteRefusal(REPO_CONFIG_DENIAL_CODE, REPO_CONFIG_WRITE_DENIAL, "repo-config")
+_REPO_CONFIG_CHILD = re.compile(r"/(board\.yaml|agents\.yaml|agents\.local\.yaml)\Z")
+
+
+def _classify_denied_command(command: str, files: list[Path], folder: Path | None, home: str = "~") -> WriteRefusal:
+    """Classify an already-denied Bash command into `board`, `agents`, `repo-config`, or (fail-closed default)
+    `exemptions`. Any mention of exemptions, dynamic expansion, glob, parent traversal, `cd` into `.config`,
+    interpreter/ancestor verb, bare config dir, unknown child, or symlink resolving to exemptions falls back to
+    `FILE_WRITE_DENIAL`."""
+    stripped = _strip_quoted_heredoc_body(command)
+    loose = _loose_command(stripped)
+    squeezed = _CONCAT.sub("", loose)
+    if (
+        "exempt" in loose
+        or "exempt" in squeezed
+        or _glob_under_config(loose)
+        or _cd_into_config(loose)
+        or _exempt_glob(loose)
+        or _INTERPRETER.search(loose) is not None
+        or _ANCESTOR_VERB.search(loose) is not None
+    ):
+        return _EXEMPTIONS_REFUSAL
+    words = {"XDG_CONFIG_HOME", ENV_PATH, *_PROTECTED_NAMES}
+    if files and folder is not None:
+        words |= {files[0].name, files[1].name, folder.name}
+        words |= {str(p) for p in (*files, folder)}
+    if any(word in squeezed or _CONCAT.sub("", word) in squeezed or word in loose for word in words):
+        return _EXEMPTIONS_REFUSAL
+    # Reject expansions (other than literal $HOME / ${HOME}), command substitutions, globs, braces, and `..`.
+    if "`" in stripped or "$(" in stripped or ".." in loose.split("/"):
+        return _EXEMPTIONS_REFUSAL
+    if "$" in _READONLY_HOME_TOKEN.sub("", loose):
+        return _EXEMPTIONS_REFUSAL
+    unquoted_globs = _unquoted_glob_tokens(stripped)
+    if unquoted_globs is None or any(_GLOB.search(tok.replace("${HOME}", "HOME")) for tok in unquoted_globs):
+        return _EXEMPTIONS_REFUSAL
+    directories = {".config/safo"}
+    if folder is not None and folder.parent.name:
+        directories.add(str(folder.parent))
+    for d in directories:
+        compact = _CONCAT.sub("", d)
+        if squeezed.count(compact) > loose.count(d):
+            return _EXEMPTIONS_REFUSAL
+    matched_kinds: set[str] = set()
+    config_bases: list[Path] = []
+    if folder is not None and folder.parent.name:
+        config_bases.append(folder.parent)
+    if home and os.path.isabs(home):
+        default_cfg = Path(home) / ".config" / "safo"
+        if default_cfg not in config_bases:
+            config_bases.append(default_cfg)
+    for token in set(_PROTECTED_TOK.findall(loose)):
+        clean_tok = token.rstrip(",;:)")
+        if "=" in clean_tok:
+            clean_tok = clean_tok.split("=", 1)[1]
+        for d in directories:
+            prefix, match, suffix = clean_tok.partition(d)
+            if not match:
+                continue
+            if prefix and not (
+                prefix.endswith(os.sep)
+                or prefix in ("~", "$HOME", "${HOME}")
+                or prefix.endswith(("/", "~/", "$HOME/", "${HOME}/"))
+            ):
+                return _EXEMPTIONS_REFUSAL
+            child = _REPO_CONFIG_CHILD.fullmatch(suffix)
+            if child is None or ".." in clean_tok or _USER_HOME.search(clean_tok):
+                return _EXEMPTIONS_REFUSAL
+            child_name = child.group(1)
+            # Fail closed to exemptions if the referenced path resolves via symlink to any protected exemption file.
+            expanded = _HOME_PREFIX.sub(lambda _: home.rstrip("/") + "/", clean_tok) if home else clean_tok
+            if expanded.startswith(os.sep) and _same(expanded, files, folder):
+                return _EXEMPTIONS_REFUSAL
+            if any(_same(str(cfg_base / child_name), files, folder) for cfg_base in config_bases):
+                return _EXEMPTIONS_REFUSAL
+            kind = _REPO_CONFIG_KINDS.get(child_name)
+            if kind is None:
+                return _EXEMPTIONS_REFUSAL
+            matched_kinds.add(kind)
+    if matched_kinds == {"board"}:
+        return _BOARD_REFUSAL
+    if matched_kinds == {"agents"}:
+        return _AGENTS_REFUSAL
+    if matched_kinds == {"board", "agents"}:
+        return _REPO_CONFIG_REFUSAL
+    return _EXEMPTIONS_REFUSAL
+
+
+def command_write_refusal(
+    command: str, files: list[Path], folder: Path | None, home: str = "~", *, cwd: str | None = None
+) -> WriteRefusal | None:
+    """Run `command_writes` and, when denied, return a structured `WriteRefusal` distinguishing `board.yaml`,
+    `agents.yaml`, and guard exemptions files. Never allows a command that `command_writes` refuses."""
+    if not command_writes(command, files, folder, home, cwd=cwd):
+        return None
+    return _classify_denied_command(command, files, folder, home)
+
+
 _BASH_EVENT = re.compile(r'"tool_name"\s*:\s*"Bash"')
 _U_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
@@ -3929,14 +4127,17 @@ TOO_LARGE_DENIAL = (
 
 def oversized_event_refusal(raw: bytes, env: Mapping[str, str]) -> str:
     """The denial text for an event over the size cap, or "". A Bash event naming the protected files is denied as a
-    write. Any other oversized Bash event is denied outright while an exemptions file or its state file exists, because
-    only the first megabyte can be read and the rest may name them."""
-    if oversized_event_writes(raw, env):
-        return FILE_WRITE_DENIAL
+    write (with `board.yaml` and `agents.yaml` separated from guard exemptions files when unambiguous). Any other
+    oversized Bash event is denied outright while an exemptions file or its state file exists, because only the first
+    megabyte can be read and the rest may name them."""
     text = raw.decode("utf-8", "replace")
     if _BASH_EVENT.search(text) is None:
         return ""
-    files, _ = protected_paths(env)
+    unescaped = _U_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    files, folder = protected_paths(env)
+    refusal = command_write_refusal(unescaped, files, folder, env.get("HOME", "~"))
+    if refusal is not None:
+        return refusal.reason
     if any(os.path.lexists(path) for path in files[:2]):
         return TOO_LARGE_DENIAL
     return ""

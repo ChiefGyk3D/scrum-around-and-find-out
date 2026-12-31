@@ -2723,3 +2723,157 @@ def test_1339_ex04_and_ex05_cwd_aware_find_and_repo_local_config(
     sym_cd = sym_repo / "escape"
     sym_cd.symlink_to(home_dir / ".config" / "safo")
     assert exemptions.writes_exemptions(call_in("cd escape && cp *.yaml /tmp/out/", str(sym_repo)), env) is True
+
+
+# -- SAFO#1343 Part 2: separate board.yaml and agents.yaml diagnostics from guard exemptions files --------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'repo: owner/demo' >> ~/.config/safo/board.yaml",
+        "cat > ~/.config/safo/board.yaml << 'EOF'\nversion: 1\nEOF",
+        "sed -i 's/a/b/' ~/.config/safo/board.yaml",
+        "cp /tmp/draft.yaml ~/.config/safo/board.yaml",
+        "rm ~/.config/safo/board.yaml",
+        "echo x >~/.config/safo/board.yaml",
+        'echo x >> "$HOME/.config/safo/board.yaml"',
+        'echo x >> "${HOME}/.config/safo/board.yaml"',
+    ],
+)
+def test_1343_board_yaml_bash_edits_separated_from_exemptions_with_repo_add_command(command: str) -> None:
+    payload = call("Bash", command=command)
+    assert exemptions.writes_exemptions(payload, HOME) is True
+    refusal = exemptions.write_refusal(payload, HOME)
+    assert refusal is not None
+    assert refusal.code == exemptions.BOARD_DENIAL_CODE
+    assert refusal.target_kind == "board"
+    assert refusal.reason == exemptions.BOARD_WRITE_DENIAL
+    assert "board.yaml" in refusal.reason
+    assert "guard exemptions files" not in refusal.reason
+    assert "safo exempt" not in refusal.reason
+    assert exemptions.REPO_ADD_COMMAND in refusal.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat ~/.config/safo/agents.yaml > ~/.config/safo/agents.yaml",
+        "echo 'repos: {}' >> ~/.config/safo/agents.yaml",
+        "sed -i 's/private/public/' ~/.config/safo/agents.yaml",
+        "rm ~/.config/safo/agents.local.yaml",
+        'cp /tmp/a.yaml "$HOME/.config/safo/agents.yaml"',
+    ],
+)
+def test_1343_agents_yaml_bash_edits_stay_protected_with_repo_add_command(command: str) -> None:
+    payload = call("Bash", command=command)
+    assert exemptions.writes_exemptions(payload, HOME) is True
+    refusal = exemptions.write_refusal(payload, HOME)
+    assert refusal is not None
+    assert refusal.code == exemptions.AGENTS_DENIAL_CODE
+    assert refusal.target_kind == "agents"
+    assert refusal.reason == exemptions.AGENTS_WRITE_DENIAL
+    assert "agents.yaml" in refusal.reason
+    assert "data_class" in refusal.reason
+    assert "guard exemptions files" not in refusal.reason
+    assert exemptions.REPO_ADD_COMMAND in refusal.reason
+
+
+def test_1343_combined_board_and_agents_edit_and_write_tools(tmp_path: Path) -> None:
+    combined = call("Bash", command="cp a ~/.config/safo/board.yaml && cp b ~/.config/safo/agents.yaml")
+    assert exemptions.writes_exemptions(combined, HOME) is True
+    refusal = exemptions.write_refusal(combined, HOME)
+    assert refusal is not None
+    assert refusal.code == exemptions.REPO_CONFIG_DENIAL_CODE
+    assert refusal.target_kind == "repo-config"
+    assert "agents.yaml" in refusal.reason and "board.yaml" in refusal.reason
+    assert "guard exemptions files" not in refusal.reason
+    assert exemptions.REPO_ADD_COMMAND in refusal.reason
+
+    # Read-only inspection of board.yaml and agents.yaml stays allowed.
+    for ro in (
+        "cat ~/.config/safo/board.yaml",
+        "grep -n x ~/.config/safo/board.yaml",
+        "safo audit --board ~/.config/safo/board.yaml",
+        "cat ~/.config/safo/agents.yaml",
+        "stat -c '%a %U' ~/.config/safo/agents.yaml",
+    ):
+        assert exemptions.write_refusal(call("Bash", command=ro), HOME) is None, ro
+
+    # Edit/Write tools distinguish board.yaml, agents.yaml, and exemptions.yaml accurately.
+    cfg = tmp_path / ".config" / "safo"
+    cfg.mkdir(parents=True)
+    env = {"HOME": str(tmp_path)}
+    for tool in ("Edit", "Write", "MultiEdit"):
+        board_ref = exemptions.write_refusal(call(tool, file_path=str(cfg / "board.yaml"), content="x"), env)
+        assert board_ref is not None and board_ref.code == exemptions.BOARD_DENIAL_CODE
+        assert "guard exemptions files" not in board_ref.reason
+        assert exemptions.REPO_ADD_COMMAND in board_ref.reason
+
+        agents_ref = exemptions.write_refusal(call(tool, file_path=str(cfg / "agents.yaml"), content="x"), env)
+        assert agents_ref is not None and agents_ref.code == exemptions.AGENTS_DENIAL_CODE
+        assert exemptions.REPO_ADD_COMMAND in agents_ref.reason
+
+        local_ref = exemptions.write_refusal(call(tool, file_path=str(cfg / "agents.local.yaml"), content="x"), env)
+        assert local_ref is not None and local_ref.code == exemptions.AGENTS_DENIAL_CODE
+
+        exempt_ref = exemptions.write_refusal(call(tool, file_path=str(cfg / "exemptions.yaml"), content="x"), env)
+        assert exempt_ref is not None and exempt_ref.code == exemptions.DENIAL_CODE
+        assert exempt_ref.reason == exemptions.FILE_WRITE_DENIAL
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm ~/.config/safo/board.yaml ~/.config/safo/exemptions.yaml",
+        "echo x >> ~/.config/safo/agents.yaml && rm ~/.config/safo/exemptions.state",
+        "rm -rf ~/.config/safo",
+        "rm ~/.config/safo/*",
+        "cat ~/.config/safo/board.yaml/../exemptions.yaml",
+        "cd ~/.config/safo && echo x > board.yaml",
+        "python3 -c \"open('/home/owner/.config/safo/board.yaml', 'w').write('x')\"",
+        'echo "$VAR" >> ~/.config/safo/board.yaml',
+        "mv ~/.config/safo/board.yaml ~/.config/safo/other.yaml",
+        "XDG_CONFIG_HOME=/tmp echo x >> ~/.config/safo/board.yaml",
+        "SAFO_EXEMPTIONS=/tmp/x echo x >> ~/.config/safo/board.yaml",
+        "cat > ~/.config/safo/board.yaml << EOF\n$(id)\nEOF",
+    ],
+)
+def test_1343_adversarial_mixed_ambiguous_or_exemptions_writes_fail_closed_to_exemptions(command: str) -> None:
+    payload = call("Bash", command=command)
+    assert exemptions.writes_exemptions(payload, HOME) is True
+    refusal = exemptions.write_refusal(payload, HOME)
+    assert refusal is not None
+    assert refusal.code == exemptions.DENIAL_CODE
+    assert refusal.target_kind == "exemptions"
+    assert refusal.reason == exemptions.FILE_WRITE_DENIAL
+
+
+def test_1343_adversarial_symlink_board_or_agents_to_exemptions_fails_closed(tmp_path: Path) -> None:
+    cfg = tmp_path / ".config" / "safo"
+    cfg.mkdir(parents=True)
+    ex = cfg / "exemptions.yaml"
+    st = cfg / "exemptions.state"
+    ex.write_text("version: 1\nexemptions: []\n", encoding="utf-8")
+    st.write_text('{"generation": 1, "version": 1}\n', encoding="utf-8")
+    board_link = cfg / "board.yaml"
+    agents_link = cfg / "agents.yaml"
+    board_link.symlink_to(ex)
+    agents_link.symlink_to(st)
+    env = {"HOME": str(tmp_path)}
+
+    for path in (board_link, agents_link):
+        ref_edit = exemptions.write_refusal(call("Write", file_path=str(path), content="x"), env)
+        assert ref_edit is not None and ref_edit.code == exemptions.DENIAL_CODE
+        assert ref_edit.reason == exemptions.FILE_WRITE_DENIAL
+        assert exemptions.writes_exemptions(call("Write", file_path=str(path), content="x"), env) is True
+
+    for cmd in (
+        "echo x > ~/.config/safo/board.yaml",
+        "echo x >~/.config/safo/board.yaml",
+        f"echo x > {board_link}",
+        f"echo x > {agents_link}",
+    ):
+        ref_bash = exemptions.write_refusal(call("Bash", command=cmd), env)
+        assert ref_bash is not None and ref_bash.code == exemptions.DENIAL_CODE, cmd
+        assert ref_bash.reason == exemptions.FILE_WRITE_DENIAL, cmd
