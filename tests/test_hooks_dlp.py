@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 from pathlib import Path
@@ -277,6 +278,67 @@ def test_session_message_reflects_configured_default_data_class_when_unbound(def
     doc = _doc_with(dlp={"default_data_class": default_cls})
     msg = hooks.session_message(doc, {"reachable": True})
     assert f"Repo policy: unbound (fail-closed data_class={default_cls})" in msg
+    assert "Cloud dispatch blocked" in msg
+    assert "read_file, read-only git or llm-local directly" in msg
+
+
+@pytest.mark.parametrize("data_class", ["public", "internal", "private", "sensitive"])
+def test_session_message_guides_local_work_only_when_cloud_blocked(data_class: str) -> None:
+    doc = _doc_with(repos={"acme/app": {"stage": "development", "data_class": data_class}})
+    msg = hooks.session_message(doc, {"reachable": True}, bound_repo="acme/app")
+    blocked = data_class in ("private", "sensitive")
+    assert ("Cloud dispatch blocked" in msg) is blocked
+    assert ("read_file, read-only git or llm-local directly" in msg) is blocked
+
+
+@pytest.mark.parametrize(
+    ("data_class", "providers", "blocked"),
+    [
+        ("internal", ["local"], True),
+        ("private", ["local", "claude"], False),
+    ],
+)
+def test_session_message_respects_provider_policy(data_class: str, providers: list[str], blocked: bool) -> None:
+    doc = _doc_with(
+        dlp={"provider_allowlist": {data_class: providers}},
+        repos={"acme/app": {"stage": "development", "data_class": data_class}},
+    )
+    msg = hooks.session_message(doc, {"reachable": True}, bound_repo="acme/app")
+    assert ("Cloud dispatch blocked" in msg) is blocked
+    assert "read_file, read-only git or llm-local directly" in msg
+    assert ("Prefer local inspection" in msg) is not blocked
+
+
+@pytest.mark.parametrize("repo", [None, "acme/app"])
+def test_local_only_reason_is_short_and_actionable(repo: str | None) -> None:
+    doc = _doc_with(repos={"acme/app": {"stage": "development", "data_class": "private"}})
+    verdict = hooks.check_dispatch(doc, {"model": "sonnet", "prompt": CLEAN_PROMPT}, True, repo=lambda: repo)
+    reason = verdict.reasons[verdict.rules.index(hooks.LOCAL_ONLY)]
+    assert len(reason) <= 200
+    assert ("unbound" if repo is None else "claude") in reason
+    assert "data_class=private" in reason and "stay local" in reason
+    assert "read_file, read-only git or llm-local directly" in reason
+    assert "agents.yaml" in reason and "--data-class" in reason and "prompt headers cannot upgrade" in reason.lower()
+
+
+@pytest.mark.parametrize("model", ["sonnet", "unknown-model"])
+def test_combined_denial_displays_local_route_and_read_only_marker_before_clipping(model: str) -> None:
+    doc = _doc_with(repos={"acme/app": {"stage": "development", "data_class": "private"}})
+    verdict = hooks.check_dispatch(
+        doc,
+        {"model": model, "subagent_type": "Explore", "prompt": "issue: n/a\nInspect the parser."},
+        True,
+        repo=lambda: "acme/app",
+        resolve=lambda _: "open",
+        client="claude-code",
+    )
+    assert {hooks.LOCAL_ONLY, hooks.NO_LOCAL_STEP, hooks.NO_ISSUE}.issubset(verdict.rules)
+    assert (hooks.UNKNOWN_MODEL in verdict.rules) is (model == "unknown-model")
+    output = json.loads(hooks.guard_output(hooks.decide(verdict, "block"), verdict))
+    reason = output["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "llm-local directly" in reason[:500]
+    assert "issue: n/a - read-only inspection" in reason[:500]
+    assert all(part in reason for part in verdict.reasons)
 
 
 def test_f1_unmapped_agent_kind_and_restricted_unknown_model_fail_closed_in_warn_mode() -> None:

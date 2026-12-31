@@ -2579,6 +2579,57 @@ def test_real_session_start_probe_binds_repo_before_invoke_subagent(
 
 
 @pytest.mark.parametrize(
+    ("data_class", "kind", "valid_marker", "expected_rules"),
+    [
+        ("public", "research", True, set()),
+        ("public", "research", False, {"no-issue"}),
+        ("private", "research", False, {"local-only", "no-issue"}),
+        ("private", "research", True, {"local-only"}),
+        ("public", "self", True, {"no-issue"}),
+    ],
+)
+def test_read_only_dispatch_guidance(data_class: str, kind: str, valid_marker: bool, expected_rules: set[str]) -> None:
+    """Check trusted host and agent identity, then the bounded denial the CLI actually displays."""
+    from safo import hooks
+    from safo.agentsfile import parse_agents
+
+    data = agents_dict()
+    data["hooks"]["tracking_exempt_repos"] = []
+    data["repos"] = {"acme/widgets": {"stage": "development", "data_class": data_class}}
+    marker = "issue: n/a - read-only inspection"
+    issue = marker if valid_marker else "issue: n/a"
+    brief = f"{issue}\nlocal-llm: n/a - read-only local inspection\nInspect the parser."
+    event = pre_tool_payload("invoke_subagent", {"TypeName": kind, "Prompt": brief, "Model": "gemini-2.5-flash"})
+    translated = agyhook.translate_payload("pre-tool", event, {})
+    assert translated is not None
+    verdict = hooks.check_dispatch(
+        parse_agents(data),
+        translated["tool_input"],
+        reachable=True,
+        resolve=lambda _: "open",
+        repo=lambda: "acme/widgets",
+        client="antigravity-cli",
+    )
+    decision = hooks.decide(verdict, "block")
+    assert decision == ("deny" if expected_rules else "allow")
+    assert set(verdict.rules) == expected_rules
+    assert verdict.read_only_issue_exempt is (kind == "research" and valid_marker)
+    if not expected_rules:
+        return
+    output = json.loads(hooks.guard_output(decision, verdict))
+    reason = agyhook.sanitize_reason(output["hookSpecificOutput"]["permissionDecisionReason"])
+    assert len(reason) <= agyhook.MAX_REASON_CHARS
+    if data_class == "private":
+        assert "data_class=private" in reason and "llm-local" in reason
+    if kind == "research" and not valid_marker:
+        assert marker in reason
+        if data_class == "public":
+            assert reason.index(marker) < reason.index("safo-file issue")
+    else:
+        assert marker not in reason
+
+
+@pytest.mark.parametrize(
     "overrides",
     [
         {"conversationId": "invalid"},
