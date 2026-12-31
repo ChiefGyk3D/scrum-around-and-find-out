@@ -8,6 +8,8 @@ safo-pace                                          # default Claude weekly pace 
 safo-pace --client codex                           # Codex 5h/weekly rate limits (rollout tail or --codex-cache)
 safo-pace --client codex --codex-cache PATH        # dedicated prompt-free strict-0600 Codex quota cache
 safo-pace --client antigravity                     # Antigravity dual buckets (agy-gemini, agy-sonnet-3p)
+safo-pace --sync-agy --json                        # ingest local FAFO/agy snapshot into strict-0600 cache + history
+safo-pace --client antigravity --balance --task-class implementer --data-class public --json
 safo-pace --balance --task-class implementer-specified --data-class public --json
 safo-pace --balance --task-class security-review --data-class public --author-family google --json
 safo-pace --balance --task-class security-review --data-class public --author-family openai --json
@@ -29,7 +31,50 @@ used percentage already implies `shift` or higher, in which case the lower-bound
 
 Antigravity reports two independent pools (`agy-gemini` from the Gemini 5h/weekly buckets, and `agy-sonnet-3p` from the
 third-party 5h/weekly buckets). Buckets are validated independently per pool: pressure or a malformed bucket on one pool
-never masks headroom or discards a valid reading on the other.
+never masks headroom or discards a valid reading on the other. An untouched idle Antigravity bucket at `0.0%` used with
+`resets_at=null` is treated as fresh `normal` (`available=True`, Tier 0 cool 5h) only when its capture timestamp is fresh
+and no active unexpired non-zero high-water entry exists for that pool; stale, non-zero undated readings, or active
+high-water lockdown entries continue to fail closed.
+
+## Live Antigravity quota feeder and proactive load balancer (#1351)
+
+`src/safo/agy_quota.py` provides a prompt-free, strict-`0600` local quota feeder and proactive load balancer:
+
+- **Strict-`0600` cache sync (`safo-pace --sync-agy`)**: ingests documented local quota snapshots (FAFO `snapshot.json`,
+  raw `agy usage --json`, or FAFO `views.json`) with component-wise `O_NOFOLLOW`, `O_NONBLOCK`, `fstat` regular-file and
+  permission checks, advisory `flock`, and atomic temp-file + `fsync` + rename into
+  `~/.cache/safo/antigravity-usage.json` inside a `0700` directory (refusing without modifying permissions if an existing
+  leaf directory has group/other bits). Read-only `read_antigravity_usage` probes never write disk state unless
+  explicitly invoked with `sync=True` and a non-`None` `state_dir`. Zero network access, zero subprocesses, zero
+  undocumented host probing, and zero prompt or secret text.
+- **Monotonic burn-rate history**: retains up to 96 strictly monotonic samples per pool (`agy-gemini`, `agy-sonnet-3p`)
+  within the active weekly cycle and resets cleanly on a new cycle reset timestamp.
+- **Proactive burn-rate spillover with early-window damping and hysteresis**:
+  - `safo-pace --client antigravity --balance --task-class <CLASS> --data-class <...> --json` returns the deterministic
+    recommended pool and Antigravity model string (`gemini-4-neon-high` vs `claude-sonnet-5-5-high`) plus structured
+    diagnostics.
+  - `lead` always stays pinned to `agy-gemini` (`gemini-4-neon-high`).
+  - Worker dispatches prefer `agy-gemini` until either an unconditional limit triggers (`5h >= 80%` or lockdown `>= 95%`)
+    or a damped trigger fires (`damped_pace >= 1.0x`, rolling EMA `burn_ratio >= 1.15x`, `projected_end_used_pct >= 95%`,
+    or `weekly >= 80%`) AFTER both early-window floors are met (`elapsed >= 24h` AND `weekly >= 15%`).
+  - A cool-down hysteresis return band (`pace < 0.85x`, `burn_ratio < 0.90x`, `weekly < 75%`, `5h < 65%` held for
+    `>= 600s`, or an immediate weekly cycle reset) shifts workers cleanly back to `agy-gemini`.
+  - Cross-family review (`reviewer` / `second-review`) prefers `agy-sonnet-3p` (`claude-sonnet-5-5-high`) for Google-
+    authored work when healthy and `agy-gemini` (`gemini-4-neon-high`) for Anthropic-authored work.
+  - Missing, stale, symlinked, or bad-mode caches never fabricate healthy telemetry; they fail visibly with `unknown`
+    and explicit reason diagnostics.
+- **Antigravity 3P Claude dispatch and `swarm action="model"`**:
+  - Antigravity 3P Claude dispatches (`claude-sonnet-5-5-*` / `claude-haiku-*` inside `antigravity-cli`) are governed by
+    the Antigravity `agy-gemini`/`agy-sonnet-3p` pool policy (`safo-pool-guard`) rather than the retired Claude Code
+    pace cache (`~/.cache/safo/claude-usage.json`), while Opus and policy-gated models remain strictly approval-gated.
+  - `src/safo/envelope_adapters/antigravity.py` maps `swarm action="model"` for concrete approved Gemini and concrete
+    ungated Antigravity 3P Sonnet/Haiku models to `kind="model_switch"` (`SwarmModel`), while continuing to fail closed
+    on `inherit`, bare symbolic aliases, Opus, cyber-tier names, policy-gated models, or unknown keys.
+
+Code: `src/safo/agy_quota.py`, `src/safo/multipool.py`, `src/safo/pace.py`, `src/safo/poolguard.py`,
+`src/safo/envelope_adapters/antigravity.py`, `src/safo/hooks.py`, `src/safo/paceroute.py`. Tests:
+`tests/test_agy_load_balancer_1351.py`, `tests/test_multipool.py`, `tests/test_pace.py`, `tests/test_poolguard.py`,
+`tests/test_envelope_antigravity.py`, `tests/test_hooks.py`.
 
 `collect_pool_readings` also populates `codex-cyber` from `--codex-cyber-cache` when provided, or from the
 freshness-validated Codex reading (since Codex Daybreak shares the Codex rate-limit envelope unless a separate cache is

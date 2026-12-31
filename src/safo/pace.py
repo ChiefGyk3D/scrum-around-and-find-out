@@ -442,6 +442,17 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
         help="Antigravity strict-0600 usage JSON cache (default ~/.cache/safo/antigravity-usage.json)",
     )
     parser.add_argument(
+        "--agy-snapshot",
+        type=Path,
+        default=None,
+        help="local documented Antigravity/FAFO quota snapshot JSON for --sync-agy",
+    )
+    parser.add_argument(
+        "--sync-agy",
+        action="store_true",
+        help="ingest a documented local Antigravity quota snapshot into ~/.cache/safo/antigravity-usage.json (0600)",
+    )
+    parser.add_argument(
         "--kimi-cache",
         type=Path,
         default=None,
@@ -475,6 +486,10 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
     try:
         args = parser.parse_args(argv)
         json_output = args.json
+        if args.sync_agy:
+            from safo import agy_quota
+
+            return agy_quota.run_sync_cli(args, now=now)
         if args.balance:
             from safo import multipool
 

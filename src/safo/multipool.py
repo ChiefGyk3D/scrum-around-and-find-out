@@ -306,16 +306,43 @@ def _unknown_reading(pool: str, provider: str, reason: str, *, age: float | None
     )
 
 
-def _clamp_window(directory: Path, pool: str, label: str, window: WindowUsage, now: float) -> WindowUsage:
-    used = highwater.clamp(
-        directory,
-        pool,
-        label,
-        window.used_percent,
-        window.resets_at,
-        now,
-        captured_at=None if window.inferred_time else window.captured_at,
-    )
+def _active_highwater(directory: Path, pool: str, label: str, now: float) -> tuple[float, float] | None:
+    """Return active unexpired (used_pct, resets_at) from usage-highwater.json, or None when absent/expired/zero.
+
+    Raises ValueError on any present entry that is malformed or out of bounds so undated 0.0% readings fail closed.
+    """
+    with contextlib.ExitStack() as stack:
+        try:
+            parent = highwater._directory(stack, directory, False)
+        except FileNotFoundError:
+            return None
+        data, _, _ = highwater._load(parent, now=now)
+    key = f"{pool}:{label}"
+    if key not in data:
+        return None
+    row = data[key]
+    if not isinstance(row, Mapping):
+        raise ValueError("invalid highwater entry")
+    used = bounded.number(row.get("used_pct"))
+    reset = bounded.number(row.get("resets_at"))
+    max_span = pace.WEEK_SECONDS if label == "weekly" else FIVE_HOUR_SECONDS
+    if used is None or reset is None or not 0.0 <= used <= 100.0 or reset - now > max_span:
+        raise ValueError("invalid highwater entry")
+    if reset <= now or used == 0.0:
+        return None
+    return used, reset
+
+
+def _clamp_window(
+    directory: Path, pool: str, label: str, window: WindowUsage, now: float, *, persist: bool = True
+) -> WindowUsage:
+    captured = None if window.inferred_time else window.captured_at
+    if persist:
+        used = highwater.clamp(directory, pool, label, window.used_percent, window.resets_at, now, captured_at=captured)
+    else:
+        used = highwater.clamp(
+            directory, pool, label, window.used_percent, window.resets_at, now, persist=False, captured_at=captured
+        )
     return replace(window, used_percent=used)
 
 
@@ -329,6 +356,7 @@ def evaluate_pool_reading(
     captured_at: float | None = None,
     extra_full: bool = False,
     state_dir: Path | None = None,
+    persist: bool = True,
 ) -> PoolReading:
     """Compute a PoolReading (mode, weekly pace, staleness) from validated 5h/weekly windows."""
     if not math.isfinite(now):
@@ -349,12 +377,14 @@ def evaluate_pool_reading(
         return _unknown_reading(pool, provider, "used-out-of-range", age=max(age, 0.0))
 
     resets = weekly.resets_at
-    if resets is None or not math.isfinite(resets):
-        return _unknown_reading(pool, provider, "bad-field", age=max(age, 0.0))
-    if now >= resets:
-        return _unknown_reading(pool, provider, "rolled-over", age=max(age, 0.0))
-    if resets - now > pace.WEEK_SECONDS:
-        return _unknown_reading(pool, provider, "resets-too-far", age=max(age, 0.0))
+    idle_antigravity_zero = provider == "antigravity" and resets is None and weekly.used_percent == 0.0
+    if not idle_antigravity_zero:
+        if resets is None or not math.isfinite(resets):
+            return _unknown_reading(pool, provider, "bad-field", age=max(age, 0.0))
+        if now >= resets:
+            return _unknown_reading(pool, provider, "rolled-over", age=max(age, 0.0))
+        if resets - now > pace.WEEK_SECONDS:
+            return _unknown_reading(pool, provider, "resets-too-far", age=max(age, 0.0))
 
     # Validate 5h window expiry and independent freshness. Drop expired, future, or stale 5h rows so they are never
     # treated as confirmed cool; a stale unexpired 100% 5h row still enforces lockdown via the lower-bound rule.
@@ -376,11 +406,34 @@ def evaluate_pool_reading(
     stale = age > pace.STALE_SECONDS
     # File readers opt in after validation. Pure parsers and stale snapshots never update history.
     if state_dir is not None and not stale:
-        weekly = _clamp_window(state_dir, pool, "weekly", weekly, now)
-        if active_5h is not None and active_5h.resets_at is not None:
-            active_5h = _clamp_window(state_dir, pool, "five_hour", active_5h, now)
-    elapsed = min(max(100.0 * (now - (resets - pace.WEEK_SECONDS)) / pace.WEEK_SECONDS, 0.0), 100.0)
-    weekly_pace = round(weekly.used_percent / max(elapsed, pace.ELAPSED_FLOOR_PCT), 9)
+        if resets is not None:
+            weekly = _clamp_window(state_dir, pool, "weekly", weekly, now, persist=persist)
+        elif idle_antigravity_zero:
+            # An undated 0.0% reading carries no cycle-reset proof and must never clear an active high-water mark.
+            try:
+                hw = _active_highwater(state_dir, pool, "weekly", now)
+            except (ConfigError, OSError, ValueError):
+                return _unknown_reading(pool, provider, "unreadable-highwater", age=clamped_age)
+            if hw is not None:
+                hw_used, hw_reset = hw
+                weekly = replace(weekly, used_percent=hw_used, resets_at=hw_reset)
+                resets = hw_reset
+        if active_5h is not None:
+            if active_5h.resets_at is not None:
+                active_5h = _clamp_window(state_dir, pool, "five_hour", active_5h, now, persist=persist)
+            elif provider == "antigravity" and active_5h.used_percent == 0.0:
+                try:
+                    hw_5h = _active_highwater(state_dir, pool, "five_hour", now)
+                except (ConfigError, OSError, ValueError):
+                    return _unknown_reading(pool, provider, "unreadable-highwater", age=clamped_age)
+                if hw_5h is not None:
+                    active_5h = replace(active_5h, used_percent=hw_5h[0], resets_at=hw_5h[1])
+    if resets is None:
+        elapsed = 0.0
+        weekly_pace = 0.0
+    else:
+        elapsed = min(max(100.0 * (now - (resets - pace.WEEK_SECONDS)) / pace.WEEK_SECONDS, 0.0), 100.0)
+        weekly_pace = round(weekly.used_percent / max(elapsed, pace.ELAPSED_FLOOR_PCT), 9)
     any_full = (
         extra_full
         or weekly.used_percent >= pace.CAP_PCT
@@ -1003,6 +1056,7 @@ def parse_antigravity_usage(
     captured_at: float | None = None,
     state_dir: Path | None = None,
     file_mtime: float | None = None,
+    persist: bool = True,
 ) -> dict[str, PoolReading]:
     """Parse independent Antigravity readings, tracking usage only when a state directory is supplied."""
     if not math.isfinite(now):
@@ -1108,8 +1162,16 @@ def parse_antigravity_usage(
             weekly=wins.get("weekly"),
             now=now,
             state_dir=state_dir,
+            persist=persist,
         )
     return result
+
+
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
 
 
 def read_antigravity_usage(
@@ -1117,15 +1179,29 @@ def read_antigravity_usage(
     *,
     now: float | None = None,
     env: Mapping[str, str] | None = None,
+    sync: bool = False,
+    persist: bool | None = None,
+    state_dir: Path | _UnsetType | None = _UNSET,
 ) -> dict[str, PoolReading]:
-    """Read a strict 0600 Antigravity JSON cache file into `agy-gemini` and `agy-sonnet-3p` readings."""
+    """Read a strict 0600 Antigravity JSON cache file into `agy-gemini` and `agy-sonnet-3p` readings.
+
+    Strictly read-only by default (`sync=False`, `persist=False`): reads and clamps against any existing
+    high-water file without creating directories, lock files, caches, or high-water state. Pass `sync=True`
+    or `persist=True` to opt in to disk persistence.
+    """
     clock = time.time() if now is None else now
+    resolved_state_dir = pace.default_state_path(env).parent if isinstance(state_dir, _UnsetType) else state_dir
+    should_persist = bool(sync) if persist is None else bool(persist)
+    if cache is None and sync and resolved_state_dir is not None:
+        from safo import agy_quota
+
+        agy_quota.maybe_sync_default_cache(now=clock, env=env)
     target = cache if cache is not None else default_agy_cache_path(env)
     try:
         raw, mtime = _read_strict_0600_file(target, limit=AGY_MAX_BYTES)
     except _FileReadError as err:
         return _agy_unknown_pair(err.reason)
-    return parse_antigravity_usage(raw, clock, file_mtime=mtime, state_dir=pace.default_state_path(env).parent)
+    return parse_antigravity_usage(raw, clock, file_mtime=mtime, state_dir=resolved_state_dir, persist=should_persist)
 
 
 # -- Multi-pool collection and balancer -------------------------------------------------------------------------------
@@ -1160,7 +1236,7 @@ def collect_pool_readings(
         "claude-code": read_claude_usage(claude_cache, now=clock, env=env),
         "codex-general": codex_general,
         "codex-cyber": codex_cyber,
-        **read_antigravity_usage(agy_cache, now=clock, env=env),
+        **read_antigravity_usage(agy_cache, now=clock, env=env, persist=True),
         "kimi": kimi,
         "llm-local": PoolReading(
             pool="llm-local",
@@ -1189,12 +1265,14 @@ def _is_lockdown(reading: PoolReading) -> bool:
 
 
 def _five_hour_tier(reading: PoolReading, hot_pct: float) -> int:
-    """3-tier 5h headroom classification: 0 confirmed cool (with resets_at), 1 unknown, 2 hot."""
+    """3-tier 5h headroom classification: 0 confirmed cool (with resets_at or idle 0% agy), 1 unknown, 2 hot."""
     if reading.five_hour is None:
         return 1
     if reading.five_hour.used_percent >= hot_pct:
         return 2
     if reading.five_hour.resets_at is None:
+        if reading.provider == "antigravity" and reading.five_hour.used_percent == 0.0:
+            return 0
         return 1
     return 0
 
@@ -1713,6 +1791,10 @@ def run_balance_cli(args: argparse.Namespace, *, now: float | None = None) -> in
     if not args.task_class:
         raise ValueError("--balance requires --task-class")
     clock = time.time() if now is None else now
+    if getattr(args, "client", None) == "antigravity":
+        from safo import agy_quota
+
+        return agy_quota.run_antigravity_balance_cli(args, now=clock)
     readings = collect_pool_readings(
         claude_cache=args.cache,
         codex_home=args.codex_home,
