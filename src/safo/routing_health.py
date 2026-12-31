@@ -444,9 +444,10 @@ def _check_antigravity_hooks(path: Path, env: Mapping[str, str] | None = None) -
                         if not ok:
                             return False, msg
                         verified_guards += 1
-                    elif Path(options.guard_argv[0]).name == "safo-pool-guard":
-                        if not _executable_exists(options.guard_argv[0], env=env):
-                            return False, "ROUTING FAIL: installed pool-guard executable unavailable or untrusted"
+                    elif Path(options.guard_argv[0]).name == "safo-pool-guard" and not _executable_exists(
+                        options.guard_argv[0], env=env
+                    ):
+                        return False, "ROUTING FAIL: installed pool-guard executable unavailable or untrusted"
                 else:
                     form = hooks.guard_form(command)
                     if form is None:
