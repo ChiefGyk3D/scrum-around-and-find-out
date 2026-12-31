@@ -49,6 +49,7 @@ VALID_PROVIDERS: tuple[str, ...] = (
     "antigravity",
     "gemini-free",
     "kimi",
+    "kimi-api-overflow",
     "subq",
     "copilot",
     "chatgpt",
@@ -56,7 +57,7 @@ VALID_PROVIDERS: tuple[str, ...] = (
 PUBLIC_ONLY_PROVIDERS: frozenset[str] = frozenset({"gemini-free", "kimi", "subq"})
 DEFAULT_PROVIDER_ALLOWLIST: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("public", VALID_PROVIDERS),
-    ("internal", ("local", "claude", "codex", "antigravity", "copilot", "chatgpt")),
+    ("internal", ("local", "claude", "codex", "antigravity", "copilot", "chatgpt", "kimi-api-overflow")),
     ("private", ("local",)),
     ("sensitive", ("local",)),
 )
@@ -218,6 +219,8 @@ class DlpPolicy:
         if data_class == "sensitive":
             return provider == "local"
         if data_class != "public" and provider in PUBLIC_ONLY_PROVIDERS:
+            return False
+        if provider == "kimi-api-overflow" and data_class not in ("public", "internal"):
             return False
         return provider in self.allowed_providers(data_class)
 
@@ -417,6 +420,8 @@ def _parse_provider_allowlist(r: Reader, value: object) -> tuple[tuple[str, tupl
                 raise r.fail(f"{path}[{idx}]", f"provider {show(provider)} is listed twice")
             if cls_name == "sensitive" and provider != "local":
                 raise r.fail(f"{path}[{idx}]", "sensitive data_class allows only 'local' providers")
+            if cls_name == "private" and provider == "kimi-api-overflow":
+                raise r.fail(f"{path}[{idx}]", "Kimi overflow requires public or internal data")
             if cls_name != "public" and provider in PUBLIC_ONLY_PROVIDERS:
                 raise r.fail(
                     f"{path}[{idx}]",

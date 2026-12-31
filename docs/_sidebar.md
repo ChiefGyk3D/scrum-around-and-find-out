@@ -87,6 +87,7 @@
 - [Gemini broker](gemini-broker.md)
 - [Gemini broker threat model](gemini-broker-threat-model.md)
 - [SubQ overflow](overflow-subq.md)
+- [Brokered Kimi overflow](kimi-overflow.md)
 
 ## Ship
 
