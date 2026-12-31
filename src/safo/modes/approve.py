@@ -29,7 +29,6 @@ from pathlib import Path
 
 from safo import askgate, askpass, gemini, geminisign, hooks, keyapproval
 from safo.agentsfile import approval_method_source, load_with_base
-from safo.approvalbroker import lease_cli
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
 from safo.errors import ConfigError
@@ -179,6 +178,8 @@ def bootstrap_problem(trust_dir: Path, roster: Path, revoked: Path, owner_uid: i
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
+    from safo.approvalbroker import lease_cli
+
     lease_cli.add_arguments(parser)
     parser.add_argument("challenge", nargs="?")
     parser.add_argument(
@@ -2069,6 +2070,8 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
 
 
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
+    from safo.approvalbroker import lease_cli
+
     if (status := lease_cli.dispatch(ctx, args)) is not None:
         return status
     # Subcommand words cannot be challenge IDs: challenge IDs are hexadecimal.

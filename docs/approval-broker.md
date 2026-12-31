@@ -18,11 +18,17 @@ Replace `ID` with the 32-character hexadecimal lease ID. Run `safo approve revok
 
 ### Mandatory approval for brokered actions
 
-The approval decision in `src/safo/approvalbroker/server.py` requires a task lease
-for `kimi-api-overflow` (the first integration in [SAFO#1358](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1358))
-and `branch-push`. The broker takes the scope from the route and the issue from
-`caller.issue`. There is no configuration switch to skip the check. A missing,
-expired, revoked, mismatched or exhausted lease blocks approval.
+| Scope or action | Caller and approval requirement |
+| --- | --- |
+| `branch-push` | The approve CLI dispatches `safo approve consume ID --scope branch-push --issue REF` as a standalone debit. A brokered push requires its own approval request. |
+| `kimi-api-overflow` | The Kimi overflow caller requires a lease. [SAFO #1358](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1358) tracks that integration. |
+| `repo-add` | The repository add command requires single-use hardware-key approval for the exact parameters. It cannot use a lease. |
+| Merges, guard edits and production secrets | No caller can authorize these actions with a lease. |
+
+The broker takes the scope from the route and the issue from the `issue` field
+of the `caller` object. For either leased route, a missing, expired, revoked,
+mismatched or exhausted lease blocks approval. No configuration switch skips
+this check.
 
 Pass the exact issue, lease ID and estimated cost in decimal dollars with the
 approval request. For example, use `route="kimi-api-overflow"`,
@@ -33,8 +39,11 @@ bound including provider overhead. The broker cannot measure the actual bill.
 The broker debits one call and the estimated cost before returning approval.
 Proceed only on an approved decision for that request. A later provider failure
 does not refund the debit. Check the ledger before retrying if the reply is lost.
-`verify` reserves nothing. A standalone `consume` spends a call without approving
-a request, so do not run it before requesting approval.
+`verify` reserves nothing. In the standalone command, replace `REF` with an exact
+issue reference such as `acme/demo#12`. The `dispatch` function in
+`src/safo/approvalbroker/lease_cli.py` handles `consume`. It spends one call
+without approving or executing a push. Skip this step for brokered approvals
+to avoid a second debit.
 
 The broker does not execute the provider call or Git push. Direct commands and
 host sessions are outside its control. Remote suites intentionally run without
@@ -42,7 +51,7 @@ a lease. The suite launcher never checks or debits one.
 
 ### Broker storage
 
-The broker uses `/run/safo-approval-broker.sock` and a private `/var/lib/safo-approval-broker` directory (0700) owned by the broker account. The caller and broker must have separate user IDs. The broker checks the signed user ID against `SO_PEERCRED` and selects the matching subdirectory for records, revocations, the audit ledger and its checkpoint. The client checks socket ownership and accepts only the root activation listener or the broker service as its peer. Each reply binds to the exact request and a fresh nonce. A receipt cannot be submitted as permission for a later call. The CLI has no local storage fallback. Existing user-owned records do not authorize actions. The `LeaseStore` option `allow_same_uid_for_tests=True` is for isolated tests only.
+The client connects to the Unix socket specified by `DEFAULT_SOCKET` in `src/safo/approvalbroker/client.py`. The broker uses a private `/var/lib/safo-approval-broker` directory (0700) owned by the broker account. The caller and broker must have separate user IDs. The broker checks the signed user ID against `SO_PEERCRED` and selects the matching subdirectory for records, revocations, the audit ledger and its checkpoint. The client checks socket ownership and accepts only the root activation listener or the broker service as its peer. Each reply binds to the exact request and a fresh nonce. A receipt cannot be submitted as permission for a later call. The CLI has no local storage fallback. Existing user-owned records do not authorize actions. The `LeaseStore` option `allow_same_uid_for_tests=True` is for isolated tests only.
 
 Each lease has a JSON file and a separate lock file. The canonical signed payload includes the purpose, random ID, caller user ID, scopes, issues, creation and expiry in Unix seconds, call limit, budget in integer microdollars and optional SHA-256 note digest. Signer metadata includes the key fingerprint, firmware generation, signature and canonical payload digest. Mutable state tracks calls used, microdollars spent and the revocation time. Every read checks the signature and matches the record against the latest state digest in `audit.jsonl`. Refusals do not supersede that digest.
 
