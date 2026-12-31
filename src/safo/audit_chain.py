@@ -7,13 +7,14 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
 import stat
 import sys
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -74,8 +75,27 @@ def _decode(raw: bytes) -> Record:
     return data
 
 
+def lock_exclusive(fd: int, timeout: float | None) -> None:
+    """Acquire until descriptor close. Existing audit clients wait indefinitely."""
+    if timeout is None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    if not math.isfinite(timeout) or timeout < 0:
+        raise AuditChainError("invalid lock timeout")
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AuditChainError("lock busy") from None
+            time.sleep(min(remaining, 0.01))
+
+
 @contextmanager
-def _locked(path: Path) -> Iterator[int]:
+def _locked(path: Path, lock_timeout: float | None = None) -> Iterator[int]:
     """Pin the entire path and serialize the scan and mutation under one directory lock."""
     try:
         with ExitStack() as stack:
@@ -93,7 +113,7 @@ def _locked(path: Path) -> Iterator[int]:
                 or (mode in (0o750, 0o770) and info.st_gid == os.getegid() and trust.private_group(info.st_gid))
             ):
                 raise AuditChainError("ledger directory must be private")
-            fcntl.flock(directory, fcntl.LOCK_EX)
+            lock_exclusive(directory, lock_timeout)
             yield directory
     except (ConfigError, OSError, ValueError, TypeError, RecursionError, OverflowError) as exc:
         raise AuditChainError("unsafe or unreadable audit storage or invalid JSON") from exc
@@ -141,6 +161,7 @@ def _scan(
     expected_hash: str | None = None,
     *,
     recover: bool = False,
+    latest: Callable[[Record], bool] | None = None,
 ) -> tuple[Record, list[Record]]:
     if not recover and anchor is None:
         raise AuditChainError("missing checkpoint")
@@ -176,7 +197,9 @@ def _scan(
             anchor_seen = True
         if seq == expected_seq and tip != expected_hash:
             raise AuditChainError("external anchor mismatch")
-        if after is not None and seq > after and len(records) < limit:
+        if latest is not None and latest(record):
+            records[:] = [record]
+        elif after is not None and seq > after and len(records) < limit:
             records.append(record)
     if seq < 1:
         raise AuditChainError("empty or rolled back ledger")
@@ -202,10 +225,22 @@ def _summary(seq: int, tip: str) -> Record:
     return {"entry_count": seq, "tip_seq": seq, "tip_hash": tip}
 
 
-def append(ledger_path: Path | str, event: str, actor: str, detail: Record | None = None) -> Record:
+def latest_matching(
+    ledger_path: Path | str, predicate: Callable[[Record], bool], *, lock_timeout: float
+) -> Record | None:
+    """Verify the entire chain while retaining only the latest matching entry."""
+    path = Path(ledger_path)
+    with _locked(path, lock_timeout) as directory, _open(directory, path.name) as stream:
+        _, matches = _scan(stream, _anchor(directory, path.name), latest=predicate)
+        return matches[0] if matches else None
+
+
+def append(
+    ledger_path: Path | str, event: str, actor: str, detail: Record | None = None, *, lock_timeout: float | None = None
+) -> Record:
     """Verify the existing prefix before extending it."""
     path = Path(ledger_path)
-    with _locked(path) as directory, ExitStack() as stack:
+    with _locked(path, lock_timeout) as directory, ExitStack() as stack:
         anchor = _anchor(directory, path.name)
         flags = os.O_RDWR | os.O_APPEND
         seq, prev = 1, _GENESIS

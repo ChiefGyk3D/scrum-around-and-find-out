@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import os
 import pwd
 import re
+import secrets
 import socket
 import stat
 import struct
@@ -18,6 +20,7 @@ from typing import Any, Protocol
 
 from safo import bounded
 from safo.approvalbroker import canonical, transport
+from safo.approvalbroker.leases import ALLOWED_LEASE_SCOPES, LeaseError, Record, validate_record
 
 DEFAULT_SOCKET = "/run/safo-approval-broker.sock"
 DEFAULT_PEER_USER = "safo-approval-broker"
@@ -66,6 +69,8 @@ def build_request(
     top_p_milli: int = 1000,
     now: dt.datetime | None = None,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    lease_id: str | None = None,
+    cost_usd: str | None = None,
 ) -> bytes:
     """Build, canonicalize (RFC 8785 JCS integer profile), and locally validate a v1 BrokerRequest."""
     created_dt = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC).replace(microsecond=0)
@@ -93,6 +98,8 @@ def build_request(
         "tools": [],
         "version": canonical.SCHEMA_VERSION,
     }
+    if lease_id is not None or cost_usd is not None:
+        payload["lease"] = {"lease_id": lease_id, "cost_usd": cost_usd, "nonce": secrets.token_hex(16)}
     encoded = canonical._encode(payload).encode("utf-8")
     # Self-validate through the exact server parser so malformed/non-NFC/oversize requests never leave the client.
     canonical.parse_request(encoded)
@@ -152,7 +159,7 @@ def socket_available(socket_path: str | Path = DEFAULT_SOCKET, *, expected_uid: 
     return True
 
 
-def _parse_reply(raw: bytes) -> BrokerDecision:
+def _parse_reply(raw: bytes, *, leased_body: bytes | None = None) -> BrokerDecision:
     if not raw or len(raw) > MAX_REPLY_BYTES or not raw.endswith(b"\n"):
         return BrokerDecision(False, "unavailable", "bad-reply", "reply-framing")
     line = raw[:-1]
@@ -162,6 +169,13 @@ def _parse_reply(raw: bytes) -> BrokerDecision:
         parsed = bounded.loads(line, MAX_REPLY_BYTES)
     except (ValueError, UnicodeError):
         return BrokerDecision(False, "unavailable", "bad-reply", "reply-json")
+    if (
+        leased_body is not None
+        and isinstance(parsed, dict)
+        and parsed.get("status") == "approved"
+        and parsed.pop("request_sha256", None) != hashlib.sha256(leased_body).hexdigest()
+    ):
+        return BrokerDecision(False, "unavailable", "bad-reply", "reply-mismatch")
     if not isinstance(parsed, dict) or set(parsed.keys()) != {"status", "code"}:
         return BrokerDecision(False, "unavailable", "bad-reply", "reply-shape")
     status = parsed.get("status")
@@ -192,12 +206,30 @@ def send_request_on_socket(
 ) -> BrokerDecision:
     """Send one canonical request frame and read one bounded reply line within a single deadline."""
     try:
-        canonical.parse_request(body)
+        request = canonical.parse_request(body)
+        leased = request["route"] in ALLOWED_LEASE_SCOPES
+        if leased != ("lease" in request):
+            raise canonical.Refusal("lease-denied")
+        if leased:
+            if not isinstance(sock, socket.socket):
+                raise canonical.Refusal("socket-untrusted")
+            try:
+                _, peer_uid, _ = transport.peer_credentials(sock)
+                if not _lease_peer_allowed(peer_uid):
+                    raise canonical.Refusal("peer-uid-mismatch")
+            except OSError:
+                raise canonical.Refusal("socket-untrusted") from None
     except canonical.Refusal as exc:
         return BrokerDecision(False, "refused", exc.code, "request-invalid")
     if timeout <= 0 or timeout > MAX_TIMEOUT_SECONDS:
         timeout = min(MAX_TIMEOUT_SECONDS, max(0.5, DEFAULT_TIMEOUT_SECONDS))
-    end = clock() + timeout
+    raw = _exchange(sock, body, clock() + timeout, clock, MAX_REPLY_BYTES)
+    return raw if isinstance(raw, BrokerDecision) else _parse_reply(raw, leased_body=body if leased else None)
+
+
+def _exchange(
+    sock: StreamSocket, body: bytes, end: float, clock: Callable[[], float], limit: int
+) -> bytes | BrokerDecision:
     frame = struct.pack(">I", len(body)) + body
     view = memoryview(frame)
     try:
@@ -218,18 +250,18 @@ def send_request_on_socket(
             if left <= 0:
                 return BrokerDecision(False, "unavailable", "timeout", "recv-timeout")
             sock.settimeout(left)
-            chunk = sock.recv(min(4096, (MAX_REPLY_BYTES + 1) - total))
+            chunk = sock.recv(min(4096, (limit + 1) - total))
             if not chunk:
                 break
             chunks.append(chunk)
             total += len(chunk)
-            if total > MAX_REPLY_BYTES:
+            if total > limit:
                 return BrokerDecision(False, "unavailable", "bad-reply", "reply-oversize")
     except TimeoutError:
         return BrokerDecision(False, "unavailable", "timeout", "socket-timeout")
     except OSError:
         return BrokerDecision(False, "unavailable", "unavailable", "socket-error")
-    return _parse_reply(b"".join(chunks))
+    return b"".join(chunks)
 
 
 def _resolve_peer_uids(
@@ -272,6 +304,8 @@ def request_approval(
     expected_peer_user: str | None = DEFAULT_PEER_USER,
     now: dt.datetime | None = None,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    lease_id: str | None = None,
+    cost_usd: str | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> BrokerDecision:
     """Validate, submit, and evaluate one approval broker request. Always fails closed on any error."""
@@ -286,6 +320,8 @@ def request_approval(
             system=system,
             now=now,
             ttl_seconds=ttl_seconds,
+            lease_id=lease_id,
+            cost_usd=cost_usd,
         )
     except canonical.Refusal as exc:
         return BrokerDecision(False, "refused", exc.code, "request-invalid")
@@ -293,7 +329,10 @@ def request_approval(
         return BrokerDecision(False, "unavailable", "request-error", "request-error")
 
     try:
-        verified_path = _verify_socket_path(socket_path, expected_uid=expected_uid)
+        leased = route in ALLOWED_LEASE_SCOPES
+        if leased != (lease_id is not None):
+            return BrokerDecision(False, "refused", "lease-denied", "request-invalid")
+        verified_path = _verify_socket_path(socket_path, expected_uid=0 if leased else expected_uid)
     except FileNotFoundError:
         return BrokerDecision(False, "unavailable", "unavailable", "socket-missing")
     except (PermissionError, ValueError, OSError):
@@ -311,7 +350,8 @@ def request_approval(
             return BrokerDecision(False, "unavailable", "timeout", "connect-timeout")
         sock.settimeout(left)
         sock.connect(verified_path)
-        allowed_peer_uids = _resolve_peer_uids(expected_uid, expected_peer_uid, expected_peer_user)
+        # Leased requests use the mandatory broker identity check in send_request_on_socket.
+        allowed_peer_uids = None if leased else _resolve_peer_uids(expected_uid, expected_peer_uid, expected_peer_user)
         if allowed_peer_uids is not None:
             _, peer_uid, _ = transport.peer_credentials(sock)
             if peer_uid not in allowed_peer_uids:
@@ -343,6 +383,8 @@ def request_action_approval(
     expected_peer_user: str | None = DEFAULT_PEER_USER,
     now: dt.datetime | None = None,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    lease_id: str | None = None,
+    cost_usd: str | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> BrokerDecision:
     """Submit an exact-parameter canonical action payload to the approval broker (fail-closed)."""
@@ -362,8 +404,109 @@ def request_action_approval(
         expected_peer_user=expected_peer_user,
         now=now,
         ttl_seconds=ttl_seconds,
+        lease_id=lease_id,
+        cost_usd=cost_usd,
         clock=clock,
     )
+
+
+def _lease_socket_path() -> str:
+    return _verify_socket_path(DEFAULT_SOCKET, expected_uid=0)
+
+
+def _lease_peer_allowed(uid: int) -> bool:
+    # An activated socket can identify the root listener instead of the service.
+    if uid in {os.getuid(), os.geteuid()}:
+        return False
+    return uid == 0 or uid in (_resolve_peer_uids(0, None, DEFAULT_PEER_USER) or ())
+
+
+def _lease_result(raw: bytes, body: bytes, action: str, params: Record) -> Record | list[Record]:
+    if not raw.endswith(b"\n") or raw.count(b"\n") != 1 or b"\r" in raw:
+        raise LeaseError("invalid broker reply")
+    reply = bounded.loads(raw[:-1], transport.MAX_FRAME_BYTES)
+    if (
+        type(reply) is not dict
+        or reply.keys() != {"status", "code", "request_sha256", "result"}
+        or reply["status"] != "approved"
+        or reply["code"] != "ok"
+        or reply["request_sha256"] != hashlib.sha256(body).hexdigest()
+    ):
+        raise LeaseError("broker refused lease request or returned an invalid reply")
+    result = reply["result"]
+    if action == "lease_list":
+        if not isinstance(result, list):
+            raise LeaseError("invalid broker list")
+        for record in result:
+            validate_record(record)
+        return result
+    if not isinstance(result, dict):
+        raise LeaseError("invalid broker record")
+    validate_record(result)
+    if action == "lease_grant":
+        if result != params["record"]:
+            raise LeaseError("broker grant mismatch")
+    elif result["lease_id"] != params["lease_id"]:
+        raise LeaseError("broker lease ID mismatch")
+    elif action == "lease_revoke":
+        if result["revoked_at"] is None:
+            raise LeaseError("broker revocation missing")
+    elif (
+        result["revoked_at"] is not None
+        or params["scope"] not in result["scope"]
+        or params["issue"] not in result["issues"]
+        or (action != "lease_verify" and result["calls_used"] < 1)
+    ):
+        raise LeaseError("broker lease mismatch")
+    return result
+
+
+def lease_request(action: str, *, socket_path: str | None = None, **params: Any) -> Record | list[Record]:
+    """One fresh connection per request. Never retry an ambiguous debit or fall back locally."""
+    try:
+        request = {"version": 1, "action": action, "params": params, "nonce": secrets.token_hex(16)}
+        body = canonical._encode(request).encode()
+        canonical.parse_lease_request(body)
+        path = _lease_socket_path() if socket_path is None else _verify_socket_path(socket_path, expected_uid=0)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            end = time.monotonic() + DEFAULT_TIMEOUT_SECONDS
+            sock.settimeout(DEFAULT_TIMEOUT_SECONDS)
+            sock.connect(path)
+            _, uid, _ = transport.peer_credentials(sock)
+            if not _lease_peer_allowed(uid):
+                raise LeaseError("a separate privileged lease broker is required")
+            raw = _exchange(sock, body, end, time.monotonic, transport.MAX_FRAME_BYTES)
+        if isinstance(raw, BrokerDecision):
+            raise LeaseError("lease broker unavailable or invalid reply")
+        return _lease_result(raw, body, action, params)
+    except LeaseError:
+        raise
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise LeaseError("privileged lease broker required or invalid lease request") from None
+
+
+def authorize_brokered_action(
+    scope: str, issue: str, estimated_cost_usd: str, *, lease_id: str, socket_path: str | None = None
+) -> Record:
+    """Debit exactly once immediately before dispatch. The receipt is never an input credential."""
+    options = {} if socket_path is None else {"socket_path": socket_path}
+    result = lease_request(
+        "lease_consume", lease_id=lease_id, scope=scope, issue=issue, cost_usd=estimated_cost_usd, **options
+    )
+    if not isinstance(result, dict):
+        raise LeaseError("invalid broker authorization")
+    return result
+
+
+@dataclass(frozen=True)
+class ApprovalBrokerClient:
+    """Lease client bound to the default broker or an explicitly selected trusted socket."""
+
+    socket_path: str | None = None
+
+    def authorize_brokered_action(self, scope: str, issue: str, estimated_cost_usd: str, *, lease_id: str) -> Record:
+        options = {} if self.socket_path is None else {"socket_path": self.socket_path}
+        return authorize_brokered_action(scope, issue, estimated_cost_usd, lease_id=lease_id, **options)
 
 
 __all__ = [
@@ -375,8 +518,11 @@ __all__ = [
     "REPO_ADD_CLIENT",
     "REPO_ADD_MODEL",
     "REPO_ADD_ROUTE",
+    "ApprovalBrokerClient",
     "BrokerDecision",
+    "authorize_brokered_action",
     "build_request",
+    "lease_request",
     "request_action_approval",
     "request_approval",
     "send_request_on_socket",
