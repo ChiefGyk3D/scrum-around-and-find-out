@@ -969,3 +969,69 @@ def test_r1_05_poolguard_respects_xdg_cache_home_for_antigravity_usage(
     other_home = tmp_path / "other-home"
     other_home.mkdir()
     assert poolguard.read_pool_usage(cfg, t0, str(other_home)) == {}
+
+
+# -- 7. Round 2 review regression tests (both findings) ---------------------------------------------------------------
+
+
+def test_r2_01_active_highwater_fails_closed_on_out_of_bounds_entry(tmp_path: Path) -> None:
+    """Out-of-bounds resets_at in usage-highwater.json MUST fail closed rather than returning normal."""
+    state_dir = tmp_path / "safo-state"
+    state_dir.mkdir(mode=0o700)
+    now = at_elapsed(3 * DAY)
+    hw_file = state_dir / "usage-highwater.json"
+    hw_file.write_text(
+        json.dumps(
+            {
+                "agy-sonnet-3p:weekly": {
+                    "used_pct": 100.0,
+                    "resets_at": now + pace.WEEK_SECONDS + 60.0,
+                    "updated_at": now - 5.0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    hw_file.chmod(0o600)
+
+    out_of_bounds = multipool.evaluate_pool_reading(
+        "agy-sonnet-3p",
+        "antigravity",
+        five_hour=multipool.WindowUsage(0.0, None, multipool.FIVE_HOUR_SECONDS, now),
+        weekly=multipool.WindowUsage(0.0, None, pace.WEEK_SECONDS, now),
+        now=now + 10.0,
+        captured_at=now,
+        state_dir=state_dir,
+    )
+    assert (out_of_bounds.mode, out_of_bounds.reason, out_of_bounds.available) == (
+        "unknown",
+        "unreadable-highwater",
+        False,
+    )
+
+
+def test_r2_02_default_read_antigravity_usage_with_existing_cache_does_not_write_highwater(tmp_path: Path) -> None:
+    """Default read_antigravity_usage(sync=False) on an existing dated cache must create zero state files."""
+    now = at_elapsed(2 * DAY)
+    home = tmp_path / "home"
+    cache = home / ".cache" / "safo" / "antigravity-usage.json"
+    snap = tmp_path / "snap.json"
+    snap.write_text(
+        json.dumps(fafo_snapshot_doc(now=now, gem_wk=35.0, gem_5h=20.0, tp_wk=10.0, tp_5h=5.0, tp_resets_at=RESETS))
+    )
+    snap.chmod(0o600)
+    agy_quota.sync_cache(cache, source_path=snap, now=now)
+
+    state_root = home / ".local" / "state" / "safo"
+    assert not state_root.exists()
+
+    readings = multipool.read_antigravity_usage(now=now, env={"HOME": str(home)})
+    assert readings["agy-gemini"].available is True
+    assert readings["agy-gemini"].weekly is not None and readings["agy-gemini"].weekly.used_percent == pytest.approx(
+        35.0
+    )
+    assert not state_root.exists()
+
+    # Passing persist=True explicitly DOES persist usage-highwater.json.
+    multipool.read_antigravity_usage(now=now, env={"HOME": str(home)}, persist=True)
+    assert (state_root / "usage-highwater.json").is_file()

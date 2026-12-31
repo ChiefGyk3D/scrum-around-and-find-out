@@ -1818,9 +1818,13 @@ def run_antigravity_balance_cli(args: argparse.Namespace, *, now: float | None =
     no_state = bool(getattr(args, "no_state", False))
     cache_path = args.agy_cache if args.agy_cache is not None else default_cache_path()
     if no_state:
-        readings = multipool.read_antigravity_usage(args.agy_cache, now=clock, sync=False, state_dir=None)
+        readings = multipool.read_antigravity_usage(
+            args.agy_cache, now=clock, sync=False, persist=False, state_dir=None
+        )
     else:
-        readings = multipool.read_antigravity_usage(args.agy_cache, now=clock, sync=(args.agy_cache is None))
+        readings = multipool.read_antigravity_usage(
+            args.agy_cache, now=clock, sync=(args.agy_cache is None), persist=True
+        )
     history = read_cache_history(cache_path)
 
     state_path: Path | None = None
