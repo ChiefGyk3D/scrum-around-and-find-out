@@ -8,11 +8,12 @@ import json
 import os
 import pwd
 import re
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
 
-from safo import credentials, leadmerge, trust
+from safo import askgate, credentials, leadmerge, trust
 from safo.agentsfile import RepoSetting, load_agents_merged
 from safo.context import LocalContext
 from safo.errors import ConfigError
@@ -52,6 +53,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help=f"poll for at most this many seconds while the gate is pending (0 to {leadmerge.MAX_WAIT}; default 0)",
     )
     parser.add_argument("--delete-branch", action="store_true", help="also delete the head branch after the merge")
+    parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="fail fast with a structured handoff on any interactive or owner-gated merge without blocking",
+    )
+    parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="require an explicit interactive owner confirmation prompt before merging (bounded timeout)",
+    )
     parser.add_argument("--json", action="store_true", help="one JSON object instead of the one-line result")
 
 
@@ -110,29 +121,71 @@ def setting_for(repo: str) -> RepoSetting:
     return load_agents_merged(base, local, trusted=True).repo_setting(repo)
 
 
-def emit(ctx: LocalContext, args: argparse.Namespace, outcome: leadmerge.Outcome, setting: RepoSetting) -> int:
+def emit(
+    ctx: LocalContext,
+    args: argparse.Namespace,
+    outcome: leadmerge.Outcome,
+    setting: RepoSetting,
+    *,
+    handoff: askgate.HandoffNotice | None = None,
+) -> int:
     if args.json:
-        ctx.say(
-            json.dumps(
-                {
-                    "result": outcome.result,
-                    "reason": outcome.reason,
-                    "repo": args.repo,
-                    "pr": args.pr,
-                    "head": args.head,
-                    "stage": setting.stage,
-                    "gate": setting.gate,
-                    "gate_app_id": setting.gate_app_id,
-                    "merge_commit": outcome.merge_commit,
-                    "detail": outcome.detail,
-                    "exit": outcome.code,
-                },
-                sort_keys=True,
-            )
-        )
+        payload: dict[str, object] = {
+            "result": outcome.result,
+            "reason": outcome.reason,
+            "repo": args.repo,
+            "pr": args.pr,
+            "head": args.head,
+            "stage": setting.stage,
+            "gate": setting.gate,
+            "gate_app_id": setting.gate_app_id,
+            "merge_commit": outcome.merge_commit,
+            "detail": outcome.detail,
+            "exit": outcome.code,
+        }
+        if handoff is not None:
+            payload["handoff"] = handoff.to_dict()
+        ctx.say(json.dumps(payload, sort_keys=True))
     else:
         ctx.say(outcome.line(args.repo, args.pr))
     return outcome.code
+
+
+def _owner_command(args: argparse.Namespace) -> str:
+    return leadmerge.owner_merge_command(args.repo, args.pr, args.head, delete_branch=bool(args.delete_branch))
+
+
+def _confirm_interactive_merge(ctx: LocalContext, args: argparse.Namespace, setting: RepoSetting) -> int | None:
+    """Enforce unattended fail-fast handoff and bounded interactive confirmation when `--confirm` is requested."""
+    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+    owner_cmd = _owner_command(args)
+    state = askgate.detect_unattended(
+        ctx.env,
+        non_interactive=bool(getattr(args, "non_interactive", False)),
+        stdin=stream,
+        stdout=ctx.out,
+    )
+    if state.unattended:
+        notice = askgate.HandoffNotice(
+            action=f"safo merge {args.pr} --repo {args.repo} --head {args.head[:12]}",
+            owner_command=owner_cmd,
+            reason=state.reason,
+            source=state.source,
+        )
+        return emit(ctx, args, leadmerge.refuse("unattended", notice.format_text()), setting, handoff=notice)
+    ctx.say(f"Confirm squash merge of {args.repo}#{args.pr} at {args.head[:12]}? [y/N]")
+    try:
+        answer = askgate.read_line_bounded(
+            stream,
+            env=ctx.env,
+            action=f"safo merge {args.pr} --repo {args.repo} --head {args.head[:12]}",
+            owner_command=owner_cmd,
+        )
+    except (askgate.AskGateHandoffError, askgate.PromptTimeoutError) as err:
+        return emit(ctx, args, leadmerge.refuse("unattended", str(err)), setting)
+    if answer.strip().lower() not in ("y", "yes"):
+        return emit(ctx, args, leadmerge.refuse("blocked", "merge confirmation declined by owner"), setting)
+    return None
 
 
 def run_with(
@@ -150,21 +203,42 @@ def run_with(
     if not leadmerge.SHA.fullmatch(args.head):
         raise ConfigError("--head must be the full 40-character lower-case commit sha")
     setting = setting_for(args.repo)
+    unattended_env = askgate.detect_unattended(
+        ctx.env,
+        non_interactive=bool(getattr(args, "non_interactive", False)),
+        check_streams=False,
+    )
+    if setting.stage != "development":
+        owner_cmd = _owner_command(args)
+        where = "production" if setting.listed else "not listed, so production"
+        notice = askgate.HandoffNotice(
+            action=f"safo merge {args.pr} --repo {args.repo} --head {args.head[:12]}",
+            owner_command=owner_cmd,
+            reason=unattended_env.reason if unattended_env.unattended else f"{setting.repo} is {where}",
+            source=unattended_env.source if unattended_env.unattended else "production-gate",
+        )
+        detail = (
+            f"{setting.repo} is {where}; an owner merge is needed; {notice.format_text()}"
+            if unattended_env.unattended
+            else f"{setting.repo} is {where}; an owner merge is needed; run: {owner_cmd}"
+        )
+        return emit(ctx, args, leadmerge.refuse("production", detail), setting, handoff=notice)
+    if getattr(args, "confirm", False):
+        denied = _confirm_interactive_merge(ctx, args, setting)
+        if denied is not None:
+            return denied
     if setting.stage == "development" and setting.gate_app_id is None:
         ctx.warn(
             f"warning: the gate `{setting.gate}` is not pinned to an app: any app that can write checks could post it "
             "(set gate_app_id for this repo in agents.yaml; see docs/merge.md)"
         )
-    if setting.stage == "development":  # production never reads a token, a gh, or the network
-        gh_path = trust.trusted_executable("gh")
-        if gh_path is None:
-            raise ConfigError(
-                f"gh not found in trusted system directories: {os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS)}; "
-                "install gh in a system directory"
-            )
-        gh = Gh(gh_path, gh_environment(ctx, gh_path), ctx.run)
-    else:
-        gh = Gh("", {}, ctx.run)
+    gh_path = trust.trusted_executable("gh")
+    if gh_path is None:
+        raise ConfigError(
+            f"gh not found in trusted system directories: {os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS)}; "
+            "install gh in a system directory"
+        )
+    gh = Gh(gh_path, gh_environment(ctx, gh_path), ctx.run)
     outcome = leadmerge.merge(
         gh, setting, args.pr, args.head, wait=args.wait, delete_branch=args.delete_branch, clock=clock, sleep=sleep
     )

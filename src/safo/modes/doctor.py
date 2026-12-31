@@ -158,7 +158,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     results = [prereqs.check_python()]
     limited = prereqs.sandbox_hides_config(ctx.env)
     if limited:
-        ctx.say("Hint: SAFO config unavailable in this sandbox. Verify Claude and Codex on the host.")
+        ctx.say("Hint: SAFO config unavailable in this sandbox. Verify Antigravity, Codex, and Claude on the host.")
     agents_doc, agents_failed = _load_agents_safe(ctx, args)
     explicit_agents = bool(getattr(args, "agents", "") or getattr(args, "agents_local", ""))
     strict_flag = bool(getattr(args, "strict_data_class", False))

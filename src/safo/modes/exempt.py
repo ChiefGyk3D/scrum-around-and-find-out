@@ -26,7 +26,7 @@ from typing import Any
 
 import yaml
 
-from safo import exemptions, gemini, geminisign
+from safo import askgate, exemptions, gemini, geminisign
 from safo.bounded import read_bounded
 from safo.context import LocalContext
 from safo.errors import ConfigError
@@ -173,15 +173,20 @@ def _refuse_agent(ctx: LocalContext) -> None:
         raise ConfigError(AGENT_REFUSAL)
 
 
-def _terminal(ctx: LocalContext) -> Any:
+def _terminal(ctx: LocalContext, *, owner_command: str = "safo exempt") -> Any:
     _refuse_agent(ctx)
-    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
-    try:
-        ok = stream.isatty() and ctx.out.isatty() and approve._terminal_available()
-    except (AttributeError, OSError, ValueError):
-        ok = False
-    if not ok or ctx.dry_run:
+    if ctx.dry_run:
         raise ConfigError("safo exempt add and remove need a real terminal for input and output (and no --dry-run)")
+    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+    askgate.require_interactive(
+        ctx.env,
+        action="safo exempt change",
+        owner_command=owner_command,
+        stdin=stream,
+        stdout=ctx.out,
+        require_controlling_tty=True,
+        terminal_check=approve._terminal_available,
+    )
     return stream
 
 
@@ -459,7 +464,17 @@ def _add(ctx: LocalContext, args: argparse.Namespace) -> int:
     ctx.say(f"  never exemptable: {', '.join(exemptions.NEVER_EXEMPT)}")
     _show_kept(ctx, live, len(loaded.everything) - len(live))
     ctx.say("Type y to sign with your approval key:")
-    if stream.readline().strip().lower() != "y":
+    if (
+        askgate.read_line_bounded(
+            stream,
+            env=ctx.env,
+            action="safo exempt add",
+            owner_command="safo exempt add",
+        )
+        .strip()
+        .lower()
+        != "y"
+    ):
         raise ConfigError("exemption declined")
     entries = [*live, entry]
     what = _prompt_label(entry, args.days)
@@ -531,7 +546,17 @@ def _remove(ctx: LocalContext, args: argparse.Namespace) -> int:
     ctx.say(f"Remove {_summary(found[0])}?")
     _show_kept(ctx, [e for e in live if e is not found[0]], len(loaded.everything) - len(live))
     ctx.say("Type y to confirm with your approval key:")
-    if stream.readline().strip().lower() != "y":
+    if (
+        askgate.read_line_bounded(
+            stream,
+            env=ctx.env,
+            action="safo exempt remove",
+            owner_command="safo exempt remove",
+        )
+        .strip()
+        .lower()
+        != "y"
+    ):
         raise ConfigError("removal declined")
     entries = [e for e in live if e is not found[0]]
     manifest = _manifest_for(

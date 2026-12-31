@@ -20,6 +20,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
+from safo import askgate
+
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
@@ -107,6 +109,9 @@ def main(
 ) -> int:
     """Implement the OpenSSH askpass output contract."""
     try:
+        if askgate.env_unattended(environ) is not None:
+            stderr.write("SAFO askpass refused: unattended/non-interactive session.\n")
+            return 1
         raw = argv[1]
         if raw == "--selftest":
             backend = choose_backend(platform, which, sys.stdin.isatty())

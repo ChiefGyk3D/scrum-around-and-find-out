@@ -48,7 +48,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
-from safo import gemini, geminisign, output, wrapper
+from safo import askgate, gemini, geminisign, output, wrapper
 from safo.bounded import loads, read_bounded
 from safo.broker import protocol
 from safo.broker.errors import Refused
@@ -1206,7 +1206,12 @@ def _tty(stream: object) -> bool:
 def default_deps(cfg: ClientConfig, env: Mapping[str, str], stdin: TextIO, out: TextIO, home: Path) -> Deps:
     def confirm(prompt: str) -> str:
         say(out, prompt)
-        return stdin.readline()
+        return askgate.read_line_bounded(
+            stdin,
+            env=env,
+            action="paid Gemini broker approval",
+            owner_command="safo gemini paid",
+        )
 
     return Deps(
         connect=lambda: connect_unix(cfg.socket),
@@ -1219,7 +1224,7 @@ def default_deps(cfg: ClientConfig, env: Mapping[str, str], stdin: TextIO, out: 
         check_dir=check_image_dir,
         terms=default_terms(cfg, home / ".config" / "safo" / "privacy-terms.txt"),
         confirm=confirm,
-        interactive=_tty(stdin) and _tty(out),
+        interactive=_tty(stdin) and _tty(out) and askgate.env_unattended(env) is None,
     )
 
 

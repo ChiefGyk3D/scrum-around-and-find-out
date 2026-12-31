@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from safo import agentsfile, gemini, geminisign, repo_add
+from safo import agentsfile, askgate, gemini, geminisign, repo_add
 from safo.approvalbroker import client as broker_client
 from safo.context import LocalContext
 from safo.errors import EXIT_OK, ConfigError
@@ -199,7 +199,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _interactive_stream(ctx: LocalContext) -> Any | None:
-    if repo_add.is_agent_session(ctx.env):
+    if repo_add.is_agent_session(ctx.env) or askgate.env_unattended(ctx.env) is not None:
         return None
     stream = ctx.stdin if ctx.stdin is not None else sys.stdin
     try:
@@ -295,11 +295,23 @@ def _authorize_inband_hardware_key(
     if plan.is_downgrade:
         expected = f"downgrade {plan.action.repo}"
         ctx.say(f"Type '{expected}' to sign with your enrolled hardware security key:")
-        if stream.readline().strip() != expected:
+        answer = askgate.read_line_bounded(
+            stream,
+            env=ctx.env,
+            action=f"safo repo add {plan.action.repo}",
+            owner_command=f"safo repo add {plan.action.repo}",
+        )
+        if answer.strip() != expected:
             raise repo_add.ApprovalError("reclassification declined; nothing was written")
     else:
         ctx.say("Type y to sign with your enrolled hardware security key:")
-        if stream.readline().strip().lower() != "y":
+        answer = askgate.read_line_bounded(
+            stream,
+            env=ctx.env,
+            action=f"safo repo add {plan.action.repo}",
+            owner_command=f"safo repo add {plan.action.repo}",
+        )
+        if answer.strip().lower() != "y":
             raise repo_add.ApprovalError("registration declined; nothing was written")
 
     token, payload = repo_add.build_receipt_payload(plan.action, now=ctx.now, ttl_seconds=ttl)
@@ -545,7 +557,13 @@ def _run_approve(ctx: LocalContext, args: argparse.Namespace) -> int:
     for line in plan.combined_diff.splitlines():
         ctx.say(line)
     ctx.say("Type y to sign with your enrolled hardware security key:")
-    if stream.readline().strip().lower() != "y":
+    answer = askgate.read_line_bounded(
+        stream,
+        env=ctx.env,
+        action=f"safo repo approve {plan.action.repo}",
+        owner_command=f"safo repo approve {plan.action.repo}",
+    )
+    if answer.strip().lower() != "y":
         raise repo_add.ApprovalError("approval declined; nothing was signed")
 
     token, payload = repo_add.build_receipt_payload(plan.action, now=ctx.now, ttl_seconds=ttl)
@@ -617,7 +635,13 @@ def _run_recover(ctx: LocalContext, args: argparse.Namespace) -> int:
                 ctx.say(f"  journal_hash:  {recover_action.journal_sha256[:16]}")
                 ctx.say(f"  digest:        {recover_action.digest()[:16]}")
                 ctx.say("Type y to sign recovery with your enrolled hardware security key:")
-                if stream.readline().strip().lower() != "y":
+                answer = askgate.read_line_bounded(
+                    stream,
+                    env=ctx.env,
+                    action="safo repo recover",
+                    owner_command="safo repo recover",
+                )
+                if answer.strip().lower() != "y":
                     raise repo_add.ApprovalError("recovery declined; nothing was modified")
                 token, payload = repo_add.build_receipt_payload(recover_action, now=ctx.now, ttl_seconds=ttl)
                 signature = _sign_with_hardware_key(ctx, args, payload, "repo-recover", ttl, trust_cfg)
