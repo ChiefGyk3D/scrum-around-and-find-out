@@ -176,6 +176,8 @@ _FAILURE_CODES = {
     "missing coordination text": "coord-missing",
     "coordination text check failed": "coord-error",
     "coordination text blocked": "coord-blocked",
+    "3p concurrency limit": "router-concurrency",
+    "dispatch routing state unavailable": "router-unavailable",
     "unsupported guard command": "guard-command",
     "expected absolute guard path": "guard-path",
     "untrusted guard owner": "guard-owner",
