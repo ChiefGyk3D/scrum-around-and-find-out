@@ -2535,3 +2535,70 @@ def test_a_malformed_config_is_still_refused_with_the_override_set(
     code, _, err = suite(capsys, "--probe", config=write_config(home, "version: 1\nheavy_work:\n  bogus: 1\n"))
     assert code == 2 and "refused" in err
     assert all_calls(fake) == []
+
+
+def _default_heavy(home: Path, body: str) -> None:
+    folder = home / ".config" / "safo"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "heavy.yaml"
+    path.write_text(body)
+    path.chmod(0o600)
+
+
+def test_env_selected_config_cannot_move_a_remote_routed_machine_off_the_runner(
+    home: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Stateful-shell shape: call 1 exports SAFO_HEAVY_CONFIG=<a valid local-routing file> (invisible to the PreToolUse
+    # guard), call 2 runs plain `safo-suite`. The executor must refuse, never run local, never call the runner.
+    _default_heavy(home, CONFIG)
+    local_file = home / "local.yaml"
+    local_file.write_text("version: 1\nheavy_work:\n  enabled: false\n")
+    local_file.chmod(0o600)
+    monkeypatch.setenv("SAFO_HEAVY_CONFIG", str(local_file))
+    code, out, err = suite(capsys, "--probe")
+    assert code == 2 and "target=local" not in out
+    assert "SAFO_HEAVY_CONFIG cannot move safo-suite off the runner" in err
+    assert "default trusted heavy.yaml" in err and "--local" in err
+    assert all_calls(fake) == []
+    code_run, _, err_run = suite(capsys, "--no-preflight", "--", "true")
+    assert code_run == 2 and "cannot move safo-suite off the runner" in err_run
+    assert all_calls(fake) == []
+    # the argv-visible switches still work (--local, --config FILE)
+    code_local, out_local, _ = suite(capsys, "--local", "--probe")
+    assert code_local == 0 and "target=local state=ready" in out_local
+    code_cfg, out_cfg, _ = suite(capsys, "--probe", config=local_file)
+    assert code_cfg == 0 and "target=local state=ready" in out_cfg
+    assert all_calls(fake) == []
+
+
+def test_env_selected_config_is_fine_when_the_default_is_local_or_the_env_config_routes_remote(
+    home: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local_file = home / "local.yaml"
+    local_file.write_text("version: 1\nheavy_work:\n  enabled: false\n")
+    local_file.chmod(0o600)
+    monkeypatch.setenv("SAFO_HEAVY_CONFIG", str(local_file))
+    _default_heavy(home, "version: 1\nheavy_work:\n  target: local\n")
+    code, out, _ = suite(capsys, "--probe")
+    assert code == 0 and "target=local state=ready" in out
+    remote_file = home / "remote.yaml"
+    remote_file.write_text(CONFIG)
+    remote_file.chmod(0o600)
+    monkeypatch.setenv("SAFO_HEAVY_CONFIG", str(remote_file))
+    _default_heavy(home, CONFIG)
+    code_remote, out_remote, _ = suite(capsys, "--probe", "--backend", "laptop")
+    assert code_remote == 0 and "backend=laptop state=ready" in out_remote
+    assert [c["argv"] for c in backend_probes(fake)] == [["--backend", "laptop", "--probe"]]
+
+
+def test_a_broken_default_stays_a_refusal_when_the_env_config_routes_local(
+    home: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local_file = home / "local.yaml"
+    local_file.write_text("version: 1\nheavy_work:\n  enabled: false\n")
+    local_file.chmod(0o600)
+    monkeypatch.setenv("SAFO_HEAVY_CONFIG", str(local_file))
+    _default_heavy(home, "version: 1\nheavy_work:\n  bogus: 1\n")
+    code, _, err = suite(capsys, "--probe")
+    assert code == 2 and "refused" in err
+    assert all_calls(fake) == []

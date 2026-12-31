@@ -93,6 +93,10 @@ where `local` can only reduce alarms and advice. It overrides a valid file for t
 shell exported in an earlier call, so `SAFO_HEAVY_MODE=local` against a remote-routed configuration makes `safo-suite`
 refuse (exit 2) and say so; use `heavy_work.enabled: false` in the trusted `heavy.yaml` (the desktop mechanism) or
 `--local` for one run. `SAFO_HEAVY_MODE=remote` may still force offload for a session on a machine whose file says local.
+The same holds for `SAFO_HEAVY_CONFIG`: a file selected through the environment is validated (a broken one is still
+invalid) and may route work to the runner, but it cannot make `safo-suite` run locally (it refuses, exit 2) and it
+cannot make the machine count as local for the probe, doctor and runner-check; only the default `~/.config/safo/heavy.yaml`
+does. `--config FILE` and `--local` are on the command line, where the guard sees them, so they still work.
 The planned `pytest-offload-guard` (#1268) should treat the file, not the environment, as the way to turn offload off.
 
 One helper answers "does this machine offload?" for everything below: `heavy.machine_offload(env)` (the mode, where it

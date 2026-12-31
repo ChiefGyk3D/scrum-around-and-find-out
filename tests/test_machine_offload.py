@@ -133,14 +133,25 @@ def test_a_foreign_owned_file_is_invalid(_private_home: Path, monkeypatch: pytes
     assert found.invalid and not found.local
 
 
-def test_a_named_config_must_exist_and_may_select_local(_private_home: Path, tmp_path: Path) -> None:
+def test_a_named_config_must_exist_and_validate_but_cannot_make_the_machine_local(
+    _private_home: Path, tmp_path: Path
+) -> None:
     missing = env_for(_private_home, SAFO_HEAVY_CONFIG=str(tmp_path / "nope.yaml"))
     assert heavy.machine_offload(missing).invalid
     named = _private_home / "named.yaml"
     named.write_text(LOCAL_TARGET)
     named.chmod(0o600)
-    found = heavy.machine_offload(env_for(_private_home, SAFO_HEAVY_CONFIG=str(named)))
-    assert found.local
+    named_env = env_for(_private_home, SAFO_HEAVY_CONFIG=str(named))
+    # An exported SAFO_HEAVY_CONFIG is invisible to the PreToolUse guard: it may not move the machine to local.
+    assert heavy.machine_offload(named_env).mode == "remote"
+    put_heavy(_private_home, LOCAL_DISABLED)
+    assert heavy.machine_offload(named_env).local, "the default trusted file already says local"
+    named.write_text(BAD_BODIES[0])
+    assert heavy.machine_offload(named_env).invalid, "an invalid named file wins"
+    named.write_text(REMOTE)
+    assert heavy.machine_offload(named_env).local, "a remote-direction named file does not undo the default file"
+    put_heavy(_private_home, BAD_BODIES[3])
+    assert heavy.machine_offload(named_env).invalid, "a broken default is never skipped"
 
 
 def test_the_process_environment_is_never_consulted(_private_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
