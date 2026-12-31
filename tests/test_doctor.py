@@ -553,6 +553,37 @@ def test_preflight_rejects_unlisted_helpers_and_redacts_all_sources(preflight_wo
     assert not marker.exists() and config.read_bytes() == before
 
 
+@pytest.mark.parametrize("key", ["include.path", f"includeIf.gitdir:/{SECRET}/.path", "INCLUDE.PATH"])
+def test_preflight_warns_on_env_include(preflight_world: tuple[Path, Path], key: str) -> None:
+    bindir, home = preflight_world
+    target = home / SECRET
+    target.write_text("[credential]\nhelper = unlisted\n")
+    env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": str(target)}
+    _, out = doctor(bindir, home, env=env)
+    assert "WARN Git credential.helper unverified via env include" in out
+    assert "Git credential.helper preflight: PASS" not in out
+    assert SECRET not in out and str(home) not in out and key not in out
+
+
+@pytest.mark.parametrize("parameters", ["", f"'include.path=/{SECRET}'"])
+def test_preflight_warns_on_git_parameters(preflight_world: tuple[Path, Path], parameters: str) -> None:
+    bindir, home = preflight_world
+    _, out = doctor(bindir, home, env={"GIT_CONFIG_PARAMETERS": parameters})
+    assert "WARN Git credential.helper unverified via GIT_CONFIG_PARAMETERS" in out
+    assert "Git credential.helper preflight: PASS" not in out and SECRET not in out
+
+
+@pytest.mark.parametrize("source", ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"])
+def test_preflight_checks_env_config_includes(preflight_world: tuple[Path, Path], source: str) -> None:
+    bindir, home = preflight_world
+    config = home / "override"
+    config.write_text(f"[include]\npath = {SECRET}\n")
+    (home / SECRET).write_text("[credential]\nhelper = unlisted\n")
+    _, out = doctor(bindir, home, env={source: str(config)})
+    assert f"{source} include credential.helper rejected" in out
+    assert "Git credential.helper preflight: PASS" not in out and SECRET not in out and str(home) not in out
+
+
 def test_preflight_honors_configured_global_and_rejects_untrusted_path(preflight_world: tuple[Path, Path]) -> None:
     bindir, home = preflight_world
     global_config = home / SECRET

@@ -34,6 +34,10 @@ def _git(env: Mapping[str, str], home: Path) -> list[str]:
     def helper_ok(value: str) -> bool:
         return rmguard.credential_helper_ok(value, zones=checker.zones, search_path=env.get("PATH", ""))
 
+    # Git's quoted parameter list can supply both includes and helpers.
+    if "GIT_CONFIG_PARAMETERS" in env:
+        findings.append("unverified via GIT_CONFIG_PARAMETERS")
+
     try:
         count = int(env.get("GIT_CONFIG_COUNT", "0"))
         if not 0 <= count <= 64:
@@ -41,7 +45,9 @@ def _git(env: Mapping[str, str], home: Path) -> list[str]:
         for index in range(count):
             key = env[f"GIT_CONFIG_KEY_{index}"].lower()
             value = env[f"GIT_CONFIG_VALUE_{index}"]
-            if key.startswith("credential.") and key.endswith(".helper") and not helper_ok(value):
+            if key == "include.path" or (key.startswith("includeif.") and key.endswith(".path")):
+                findings.append("unverified via env include")
+            elif key.startswith("credential.") and key.endswith(".helper") and not helper_ok(value):
                 findings.append(f"Git environment {_HELPER}")
     except (KeyError, ValueError):
         findings.append("check GIT_CONFIG_COUNT and its numbered keys and values")
