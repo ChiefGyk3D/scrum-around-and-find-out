@@ -2657,6 +2657,31 @@ def test_router_proof_checked_after_guard_allow(monkeypatch: pytest.MonkeyPatch,
         assert json.loads(out.getvalue())["decision"] == decision, out.getvalue()
 
 
+def test_lead_hint_silent_on_conflicting_models(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from safo import lead_advice, multipool, router
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("SAFO_MODEL", "gemini-4-neon-high")
+    settings = router.settings(tmp_path)
+    monkeypatch.setattr(router, "settings", lambda: settings)
+    reading = multipool.PoolReading(
+        "agy-gemini", "antigravity", "google", "normal", "", weekly_pace=0.7, available=True
+    )
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-gemini": reading})
+    monkeypatch.setattr(agyhook, "_validate_guard_argv", lambda event, args, env: args)
+    monkeypatch.setattr(agyhook, "run_guard", lambda *a, **kw: agyhook.GuardResult(0, b"", b""))
+    out = io.StringIO()
+    agyhook.main(
+        ["--event", "session-start", "--", "safo", "hooks", "probe"],
+        stdin=io.StringIO(json.dumps(session_start_payload())),
+        stdout=out,
+    )
+    assert json.loads(out.getvalue()) == {}
+    assert not lead_advice.advise_lead(ROOT_ID, model="gemini-4-hydrogen-low")
+    monkeypatch.delenv("SAFO_MODEL")
+    assert "/model gemini-4-neon-medium" in lead_advice.advise_lead(ROOT_ID, model="gemini-4-hydrogen-low")
+
+
 def test_lead_hint_is_advisory_and_deduplicated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from safo import lead_advice, multipool, router
 

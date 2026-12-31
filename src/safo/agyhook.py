@@ -1690,7 +1690,8 @@ def main(
                         return advise_lead(
                             translated.get("session_id", ""),
                             proc_env.get("SAFO_TASK_CLASS", ""),
-                            model=antigravity.build(payload, proc_env).model or "",
+                            model=payload.get("modelName", ""),
+                            env=proc_env,
                         )
 
                     _, hint = _run_bounded_db(lead_hint, min(0.5, deadline - time.monotonic()))

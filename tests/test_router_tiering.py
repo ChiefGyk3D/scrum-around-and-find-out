@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from agentsdata import agents_dict
-from safo import cyber_tier, multipool, router
+from safo import cyber_tier, multipool, router, router_guard, router_telemetry
 from safo.agentsfile import parse_agents
 from safo.errors import ConfigError
 
@@ -36,7 +36,7 @@ def test_scope() -> None:
 
 def test_paths() -> None:
     assert router.route_task("docs", target_paths=["docs/index.md"]).tier == "T0_MECHANICAL"
-    assert router.route_task("docs", target_paths=["src/geminibrief.py"]).tier == "T1_SMALL"
+    assert router.route_task("docs", target_paths=["src/geminibrief.py"]).tier == "T2_STANDARD"
     assert router.route_task("review-wrapper", target_paths=["auth.py"]).tier == "T2_STANDARD"
     assert router.route_task("implementer", "M", target_paths=["auth.py"]).tier == "T3_COMPLEX"
 
@@ -81,7 +81,11 @@ def test_trusted_config(tmp_path: Path) -> None:
         {"tiers": {"T0_MECHANICAL": "unapproved"}},
         {"third_party_weekly_pct": 101},
         {"max_concurrent_3p": True},
-        {"lead_pace": float("nan")},
+        *(
+            {field: value}
+            for field in ("lead_pace", "third_party_weekly_pct", "max_concurrent_3p")
+            for value in (-1, float("nan"), float("inf"), float("-inf"))
+        ),
         {"unknown": True},
     ),
 )
@@ -128,14 +132,15 @@ def test_weekly_policy() -> None:
         "src/safo/guard.py",
         "src/safo/exemptions.py",
         "src/safo/approvalbroker.py",
+        ".github/workflows",
         ".github/workflows/ci.yaml",
         "src/safo/geminibrief.py",
     ),
 )
 def test_sensitive_task_floor(path: str) -> None:
     small = router.route_task("docs", target_paths=[path])
-    assert small.tier == "T1_SMALL"
-    assert small.model == "gemini-helium-high"
+    assert small.tier == "T2_STANDARD"
+    assert small.model == "gemini-4-hydrogen-medium"
     assert small.overflow[-1] == "claude-sonnet-5-5-medium"
     assert router.route_task("implementer", "S", target_paths=[path]).tier == "T2_STANDARD"
     assert router.route_task("implementer", "M", target_paths=[path]).tier == "T3_COMPLEX"
@@ -146,3 +151,49 @@ def test_configurable_alternatives() -> None:
     config = {"tiers": dict(zip(router.TIERS, models, strict=True)), "third_party_weekly_pct": 40.0}
     for task, expected in zip(("docs", "review-wrapper", "implementer", "architecture"), models, strict=True):
         assert router.route_task(task, config=config).model == expected
+
+
+def _dispatch(agent: str, prompt: str, **scope: object) -> dict[str, object]:
+    args = {"TypeName": agent, "Prompt": prompt, "Model": "gemini-4-hydrogen-medium", **scope}
+    return {"hookEventName": "PreToolUse", "toolCall": {"name": "invoke_subagent", "args": args}}
+
+
+@pytest.mark.parametrize("agent", ["security", "adversarial-reviewer", "security-reviewer", "cyber", "Security_Review"])
+def test_security_dispatch(agent: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(router, "settings", lambda: {})
+    monkeypatch.setattr(router_telemetry, "record", lambda **kw: None)
+    assert "Codex" in router_guard.admit(_dispatch(agent, "review"), {})
+    assert "conflict" in router_guard.admit(_dispatch(agent, "class: mechanical"), {})
+    assert "conflict" in router_guard.admit(_dispatch(agent, "review"), {"SAFO_TASK_CLASS": "implementer"})
+
+
+def test_conflicting_launcher_class(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(router, "settings", lambda: {})
+    monkeypatch.setattr(router_telemetry, "record", lambda **kw: None)
+    for marker in ("security-review", "mechanical"):
+        payload = _dispatch("generalist", f"class: {marker}")
+        assert "conflict" in router_guard.admit(payload, {"SAFO_TASK_CLASS": "implementer"})
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        {"Prompt": "Scope: `src/safo/hooks.py`"},
+        {"TargetPaths": ["approvalbroker.py"]},
+        {"Paths": [".github/workflows/ci.yml"]},
+    ],
+)
+def test_dispatch_scope_floor(scope: dict[str, object], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(router, "settings", lambda: {})
+    event: dict[str, object] = {}
+    monkeypatch.setattr(router_telemetry, "record", lambda **kw: event.update(kw))
+    env = {"SAFO_TASK_CLASS": "mechanical", "SAFO_TASK_PATHS": "docs/index.md"}
+    assert not router_guard.admit(_dispatch("worker", "edit", **scope), env)
+    assert event["deterministic_tier"] == "T2_STANDARD"
+
+
+def test_brief_paths_do_not_authorize_high_effort(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(router, "settings", lambda: {})
+    monkeypatch.setattr(router_telemetry, "record", lambda **kw: None)
+    payload = _dispatch("worker", "Edit hooks.py", Model="gemini-4-neon-high")
+    assert "escalation proof" in router_guard.admit(payload, {})

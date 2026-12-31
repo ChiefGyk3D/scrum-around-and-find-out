@@ -80,7 +80,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NoReturn
 
-from safo import clauderun, codexrun, dispatchcheck, envelope, output, poolguard, tracking
+from safo import clauderun, codexrun, dispatchcheck, envelope, output, poolguard, router_activity, tracking
 from safo.agentsfile import DATA_CLASSES
 from safo.bounded import loads
 from safo.context import LocalContext
@@ -843,7 +843,13 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             output.write(sys.stderr, "safo-agy-run: terminated by SIGTERM before starting agy")
             return EXIT_TERMINATED
         try:  # no row, no run: the audit trail is written BEFORE agy starts
-            append_row(ledger, ledger_row(cls, prompt, None, None, 0.0, now, run=run_id, status="started", args=args))
+            start_row = ledger_row(cls, prompt, None, None, 0.0, now, run=run_id, status="started", args=args)
+            if sonnet:
+                denial = router_activity.launch_3p(home, lambda: append_row(ledger, start_row))
+                if denial:
+                    raise AgyRunError(f"{denial} Nothing was run.")
+            else:
+                append_row(ledger, start_row)
         except OSError:
             raise AgyRunError("the ledger row could not be written; nothing was run") from None
         if stop_flag[0]:

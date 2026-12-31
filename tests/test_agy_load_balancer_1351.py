@@ -1089,3 +1089,53 @@ def test_cli_ordinary_overflow_order(monkeypatch: pytest.MonkeyPatch, capsys: py
     assert kimi["pool"] == "kimi" and kimi["lease_required"] is True
     assert choose("internal")["model"] == "claude-sonnet-5-5-medium"
     assert choose("private")["pool"] is None
+
+
+@pytest.mark.parametrize(
+    ("script", "expected", "slots"),
+    [
+        ("parallel([agent('a'), invoke_subagent('b')])", "", 2),
+        ("agent('a'); invoke_subagent('b'); swarm('c')", "3p concurrency limit", 0),
+        ("agent('a'); agent('b', model='gemini-2.5-flash')", "", 1),
+        ("for item in items: agent(item)", "statically", 0),
+        ("parallel([agent(item) for item in items])", "statically", 0),
+        ("def run(): agent('a')\nrun(); run()", "statically", 0),
+        ("parallel(jobs)", "statically", 0),
+        ("parallel([agent('a')] * workers)", "statically", 0),
+        ("agent('a', model='claude-sonnet-5-5-medium'); agent('b')", "", 2),
+        ("swarm(n=workers)", "statically", 0),
+    ],
+)
+def test_workflow_3p_reservations(
+    script: str, expected: str, slots: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo import router, router_activity, router_guard, router_telemetry
+
+    reading = make_reading("agy-sonnet-3p", weekly_used=3)
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-sonnet-3p": reading})
+    monkeypatch.setattr(router, "settings", lambda: {"max_concurrent_3p": 2})
+    monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
+    monkeypatch.setattr(router_telemetry, "record", lambda **kwargs: None)
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
+    payload = {
+        "hookEventName": "PreToolUse",
+        "modelName": "claude-sonnet-5-5-medium",
+        "toolCall": {"name": "run_workflow", "args": {"Script": script, "Description": "Dispatch children"}},
+    }
+    denial = router_guard.admit(payload, {})
+    assert expected in denial if expected else denial == ""
+    assert router_activity.active_3p() == slots
+
+
+def test_workflow_script_path_counts_implicit_children(monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo import router_guard
+
+    sources = iter(["agent('a'); agent('b')"])
+    monkeypatch.setattr(antigravity, "_read_script_path", lambda path: next(sources))
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
+    args = {"ScriptPath": "/workflow.py", "Description": "Dispatch children"}
+    payload = {"hookEventName": "PreToolUse", "toolCall": {"name": "run_workflow", "args": args}}
+    host = "claude-sonnet-5-5-medium"
+    act = antigravity.action(payload, host)
+    models = router_guard._models(act, args, host, workflow=True)
+    assert models is not None and sum(map(router_guard.third_party, models)) == 2

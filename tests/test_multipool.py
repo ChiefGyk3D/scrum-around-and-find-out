@@ -1523,3 +1523,29 @@ def test_tight_gemini_prefers_ready_codex_then_opted_in_kimi_before_3p() -> None
     assert choose("public") == "kimi"
     assert choose("internal") == "agy-sonnet-3p"
     assert choose("private") is None
+
+
+@pytest.mark.parametrize(
+    ("used", "active", "reason"),
+    [(10, 0, ""), (20, 0, "3p weekly limit"), (10, 1, "3p concurrency limit"), (10, -1, "3p concurrency limit")],
+)
+def test_standalone_3p_admission(tmp_path: Path, used: int, active: int, reason: str) -> None:
+    from safo import guardlog, router, router_activity
+
+    config = {"third_party_weekly_pct": 20, "max_concurrent_3p": 1}
+    reading = make_reading("agy-sonnet-3p", weekly_used=used)
+    recorded = []
+
+    def record() -> None:
+        with pytest.raises(TimeoutError), guardlog.file_lock(tmp_path / "router-slots.lock", timeout=0):
+            pytest.fail("reservation lock released before ledger write")
+        recorded.append(True)
+
+    with (
+        patch.object(router_activity, "_folder", return_value=tmp_path),
+        patch.object(router_activity, "active_3p", return_value=active),
+        patch.object(router, "settings", return_value=config),
+        patch.object(multipool, "read_antigravity_usage", return_value={"agy-sonnet-3p": reading}),
+    ):
+        assert router_activity.launch_3p(str(tmp_path), record) == reason
+    assert bool(recorded) == (not reason)

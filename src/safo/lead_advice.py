@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+from collections.abc import Mapping
 
 from safo import bounded, guardlog, multipool, router
 
@@ -17,10 +18,17 @@ _MODELS = {_ORCHESTRATOR, "gemini-helium-low", "gemini-helium-high"} | {
 }
 
 
-def advise_lead(session_id: str = "", task_class: str = "", *, model: str = "") -> str:
+def advise_lead(
+    session_id: str = "", task_class: str = "", *, model: str = "", env: Mapping[str, str] | None = None
+) -> str:
     """Read a launcher or host attestation. A stale or incomplete signal means silence."""
     try:
-        current = (os.environ.get("SAFO_MODEL") or model).strip().lower()
+        env = os.environ if env is None else env
+        host = model.strip().lower()
+        launcher = env.get("SAFO_MODEL", "").strip().lower()
+        if host and launcher and host != launcher:
+            return ""
+        current = host or launcher
         if current not in _MODELS:
             return ""
         reading = multipool.read_antigravity_usage()["agy-gemini"]
@@ -38,10 +46,10 @@ def advise_lead(session_id: str = "", task_class: str = "", *, model: str = "") 
         if target == current or target not in _MODELS:
             return ""
         hint = f"Gemini weekly pace {pace:.2f}x{', ' + tier if tier else ''}. Consider /model {target}."
-        session_id = session_id or os.environ.get("SAFO_SESSION_ID", "")
+        session_id = session_id or env.get("SAFO_SESSION_ID", "")
         if not session_id:
             return hint
-        folder = guardlog.state_dir(os.environ)
+        folder = guardlog.state_dir(env)
         if folder is None:
             return ""
         key = hashlib.sha256(session_id.encode()).hexdigest()

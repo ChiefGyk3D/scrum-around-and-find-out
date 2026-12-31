@@ -19,7 +19,9 @@ def _path() -> Path:
     return highwater.default_path().with_name("router-telemetry.jsonl")
 
 
-def _validate(row: dict[str, Any]) -> None:
+def _validate(row: object) -> None:
+    if not isinstance(row, dict):
+        raise ValueError("invalid telemetry row")
     if set(row) != {"deterministic_tier", "model", "effort", "escalated", "rounds_to_clear", "quota_pct_delta"}:
         raise ValueError("invalid telemetry fields")
     for field in ("deterministic_tier", "model", "effort"):

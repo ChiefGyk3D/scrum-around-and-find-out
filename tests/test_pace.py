@@ -877,6 +877,18 @@ def test_router_telemetry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsy
         )
 
 
+@pytest.mark.parametrize("row", [None, [{}], "string", 42])
+def test_telemetry_non_object(row: object, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from safo import agy_quota, router_telemetry
+
+    raw = (json.dumps(row) + "\n").encode()
+    monkeypatch.setattr(agy_quota, "_read_trusted_file", lambda *a, **kw: (raw, 0.0))
+    assert pace.run(["--report", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "telemetry-unavailable"}
+    with pytest.raises(ValueError, match="invalid telemetry"):
+        router_telemetry._validate(row)
+
+
 def test_lead_no_advice_silent(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from safo import lead_advice
 

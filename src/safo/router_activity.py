@@ -93,3 +93,18 @@ def reserve(session: str, count: int, denial: Callable[[int], str]) -> str:
                 return ""
         guardlog.write_text(folder / "router-slots.json", json.dumps(slots))
     return ""
+
+
+def launch_3p(home: str, record_start: Callable[[], None]) -> str:
+    """Use the started ledger row as the reservation, visible before native or standalone admission resumes."""
+    from safo import multipool, router
+
+    try:
+        with guardlog.file_lock(_folder() / "router-slots.lock"):
+            reading = multipool.read_antigravity_usage(env={"HOME": home})["agy-sonnet-3p"]
+            reason = router.third_party_denial(reading, active_3p(), router.settings(home))
+            if not reason:
+                record_start()
+            return reason
+    except (ConfigError, KeyError, OSError, TypeError, ValueError, OverflowError):
+        return "Third-party admission or ledger unavailable."

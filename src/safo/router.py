@@ -42,7 +42,7 @@ def parse_settings(r: Reader, raw: object) -> dict[str, Any]:
     return {
         "tiers": models,
         "third_party_weekly_pct": weekly,
-        "max_concurrent_3p": r.integer(cfg.get("max_concurrent_3p", 2), "router.max_concurrent_3p"),
+        "max_concurrent_3p": r.integer(cfg.get("max_concurrent_3p", 2), "router.max_concurrent_3p", minimum=0),
         "lead_model": r.choice_bounded(cfg.get("lead_model", _LEADS[0]), "router.lead_model", _LEADS),
         "lead_pace": pace,
     }
@@ -76,6 +76,16 @@ def sonnet_model(tier: str) -> str:
     return "claude-sonnet-5-5-low" if tier == TIERS[0] else "claude-sonnet-5-5-medium"
 
 
+def security_class(task: str) -> bool:
+    name = task.strip().lower().replace("_", "-")
+    return name in cyber_tier.CYBER_CLASSES or name in {
+        "cyber",
+        "cyber-security",
+        "security-reviewer",
+        "adversarial-reviewer",
+    }
+
+
 def route_task(
     task_class: str,
     effort: str = "",
@@ -91,7 +101,7 @@ def route_task(
     """Score trusted task metadata. Never derive proof from a prompt, issue label or filename."""
     task = task_class.strip().lower().replace("_", "-")
     size = effort.strip().upper()
-    if task in cyber_tier.CYBER_CLASSES or task == "cyber-security":
+    if security_class(task):
         return Route(
             "CYBER_SECURITY",
             cyber_tier.CYBER_MODEL,
@@ -117,7 +127,7 @@ def route_task(
     if size not in ("XS", "S", "M", "L", "XL"):
         size = ("XS", "S", "M", "L")[score]
     if target_paths and frameworks.required_frameworks(target_paths) != ("CIA",):
-        score = min(3, score + 1)
+        score = max(2, min(3, score + 1))
         reason += ", security-sensitive path"
     escalated = score < 3 and (
         escalation_proof == "owner-override" or (round_number >= 2 and escalation_proof in _FAILURES)
