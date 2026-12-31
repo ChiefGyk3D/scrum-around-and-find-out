@@ -4,8 +4,8 @@
 target instead of on the workstation. Today the target is the CI runner, reached with the `ra-remote` tool. The target is
 an adapter, so a cluster pool can replace or join it later without changing how the command is called.
 
-It is optional. With `enabled: false` in the config, `safo-suite` runs the command on this machine (niced, one at a
-time) and never calls `ra-remote`; an operator without a runner loses nothing.
+Offload is optional. Set `heavy_work.enabled: false` in the trusted default `~/.config/safo/heavy.yaml` to run
+commands on this machine by default (niced, one at a time).
 
 ## Use
 
@@ -93,10 +93,16 @@ where `local` can only reduce alarms and advice. It overrides a valid file for t
 shell exported in an earlier call, so `SAFO_HEAVY_MODE=local` against a remote-routed configuration makes `safo-suite`
 refuse (exit 2) and say so; use `heavy_work.enabled: false` in the trusted `heavy.yaml` (the desktop mechanism) or
 `--local` for one run. `SAFO_HEAVY_MODE=remote` may still force offload for a session on a machine whose file says local.
-The same holds for `SAFO_HEAVY_CONFIG`: a file selected through the environment is validated (a broken one is still
-invalid) and may route work to the runner, but it cannot make `safo-suite` run locally (it refuses, exit 2) and it
-cannot make the machine count as local for the probe, doctor and runner-check; only the default `~/.config/safo/heavy.yaml`
-does. `--config FILE` and `--local` are on the command line, where the guard sees them, so they still work.
+
+When `SAFO_HEAVY_CONFIG` selects a file, `safo-suite` validates both that file and the trusted default
+`~/.config/safo/heavy.yaml`, even for remote runs or with `--local`. An invalid file causes exit 2.
+A missing default means remote mode. The selected file may route work to the runner, but if it selects
+local execution while the default is remote, `safo-suite` refuses with exit 2 before starting a job or
+contacting the runner, including for `--probe`. For one local run, pass `--local` or select a local file
+explicitly with `--config FILE` so the guard can see the choice.
+
+The probe, doctor and runner-check validate the file named by `SAFO_HEAVY_CONFIG` but use the default file
+to determine machine mode unless `SAFO_HEAVY_MODE` overrides it.
 The planned `pytest-offload-guard` (#1268) should treat the file, not the environment, as the way to turn offload off.
 
 One helper answers "does this machine offload?" for everything below: `heavy.machine_offload(env)` (the mode, where it

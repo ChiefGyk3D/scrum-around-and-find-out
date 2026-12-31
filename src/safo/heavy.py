@@ -2605,13 +2605,14 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
     if args.local and args.backend is not None:
         refuse("--local cannot be combined with --backend")
     cfg = load_config(args.config)
-    if args.config is None and os.environ.get("SAFO_HEAVY_CONFIG") and not args.local and routes_local(cfg):
-        # Same reason as SAFO_HEAVY_MODE: an exported SAFO_HEAVY_CONFIG is invisible to the PreToolUse guard, so it may
-        # offload more but never move a remote-routed machine to local work. A broken default stays a refusal.
-        if not routes_local(load_config_for_env({"HOME": str(Path.home())}, ignore_named=True)):
+    # Same reason as SAFO_HEAVY_MODE: an exported SAFO_HEAVY_CONFIG is invisible to the PreToolUse guard, so it may
+    # offload more but never move a remote-routed machine to local work. A broken default stays a refusal.
+    if args.config is None and os.environ.get("SAFO_HEAVY_CONFIG"):
+        default_cfg = load_config_for_env({"HOME": str(Path.home())}, ignore_named=True)
+        if routes_local(cfg) and not routes_local(default_cfg) and not args.local:
             refuse(
                 "SAFO_HEAVY_CONFIG cannot move safo-suite off the runner: set heavy_work.enabled: false in the "
-                "default trusted heavy.yaml, or pass --local (or --config FILE) for this run"
+                "default trusted heavy.yaml, or pass --local"
             )
     override = mode_override(os.environ)  # a bad SAFO_HEAVY_MODE is a refusal, never a silent default
     if override == MODE_LOCAL and cfg.enabled and cfg.target != TARGET_LOCAL and not args.local:
