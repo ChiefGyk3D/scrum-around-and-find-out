@@ -94,12 +94,14 @@ shell exported in an earlier call, so `SAFO_HEAVY_MODE=local` against a remote-r
 refuse (exit 2) and say so; use `heavy_work.enabled: false` in the trusted `heavy.yaml` (the desktop mechanism) or
 `--local` for one run. `SAFO_HEAVY_MODE=remote` may still force offload for a session on a machine whose file says local.
 
-When `SAFO_HEAVY_CONFIG` selects a file, `safo-suite` validates both that file and the trusted default
-`~/.config/safo/heavy.yaml`, even for remote runs or with `--local`. An invalid file causes exit 2.
-A missing default means remote mode. The selected file may route work to the runner, but if it selects
-local execution while the default is remote, `safo-suite` refuses with exit 2 before starting a job or
-contacting the runner, including for `--probe`. For one local run, pass `--local` or select a local file
-explicitly with `--config FILE` so the guard can see the choice.
+`safo-suite` finds the trusted default `.config/safo/heavy.yaml` under the home directory listed in
+the passwd database for the process's real UID. A missing default means remote mode. If the default
+routes work to the runner, exporting `HOME`, `SAFO_HEAVY_CONFIG`, or both to select a local configuration
+causes exit 2 before any job starts or the runner is contacted, including for `--probe`.
+
+For one local run, pass `--local` or select a local file explicitly with `--config FILE` so the guard
+can see the choice. When `SAFO_HEAVY_CONFIG` selects a file, `safo-suite` validates both that file and
+the trusted default even for remote runs or with `--local`. An invalid file causes exit 2.
 
 The probe, doctor and runner-check validate the file named by `SAFO_HEAVY_CONFIG` but use the default file
 to determine machine mode unless `SAFO_HEAVY_MODE` overrides it.

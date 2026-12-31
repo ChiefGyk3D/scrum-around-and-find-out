@@ -26,6 +26,7 @@ import fcntl
 import hashlib
 import math
 import os
+import pwd
 import re
 import secrets
 import shlex
@@ -374,7 +375,12 @@ def config_path(explicit: str | Path | None) -> tuple[Path, bool]:
     named = os.environ.get("SAFO_HEAVY_CONFIG")
     if named:
         return Path(named), True
-    return Path.home() / ".config" / "safo" / "heavy.yaml", False
+    try:
+        home = Path.home()
+    except RuntimeError:
+        # With HOME unset, Path.home() itself needs a working passwd lookup.
+        refuse("cannot determine the home directory for the heavy-work config")
+    return home / ".config" / "safo" / "heavy.yaml", False
 
 
 def load_config(path: str | Path | None) -> HeavyConfig:
@@ -2601,19 +2607,46 @@ def run_backend_probe(adapter: Adapter, backend: str, *, exclude_roots: Sequence
     return rc
 
 
+def _passwd_home() -> Path:
+    """Get the invoking account's home independently of the shell environment."""
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _check_environment_route(cfg: HeavyConfig, *, explicit_local: bool) -> None:
+    # A stateful shell can export either variable between PreToolUse checks.
+    named = os.environ.get("SAFO_HEAVY_CONFIG")
+    if explicit_local and not named:
+        return
+    implicit_local = not explicit_local and routes_local(cfg)
+    message = (
+        "exported HOME or SAFO_HEAVY_CONFIG cannot move safo-suite off the runner: "
+        "set heavy_work.enabled: false in the trusted heavy.yaml, or pass --local"
+    )
+    try:
+        home = _passwd_home()
+        if not home.is_absolute():
+            refuse(message)
+        if not named and Path.home().resolve() == home.resolve():
+            return
+    except (KeyError, OSError, RuntimeError, ValueError):
+        refuse(message)
+    # A named config must still pass the default file's validation, even with --local.
+    try:
+        default_cfg = load_config_for_env({"HOME": str(home)}, ignore_named=True)
+    except (OSError, ConfigError):
+        if not implicit_local:
+            raise
+        refuse(message)
+    if implicit_local and not routes_local(default_cfg):
+        refuse(message)
+
+
 def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
     if args.local and args.backend is not None:
         refuse("--local cannot be combined with --backend")
     cfg = load_config(args.config)
-    # Same reason as SAFO_HEAVY_MODE: an exported SAFO_HEAVY_CONFIG is invisible to the PreToolUse guard, so it may
-    # offload more but never move a remote-routed machine to local work. A broken default stays a refusal.
-    if args.config is None and os.environ.get("SAFO_HEAVY_CONFIG"):
-        default_cfg = load_config_for_env({"HOME": str(Path.home())}, ignore_named=True)
-        if routes_local(cfg) and not routes_local(default_cfg) and not args.local:
-            refuse(
-                "SAFO_HEAVY_CONFIG cannot move safo-suite off the runner: set heavy_work.enabled: false in the "
-                "default trusted heavy.yaml, or pass --local"
-            )
+    if args.config is None:
+        _check_environment_route(cfg, explicit_local=args.local)
     override = mode_override(os.environ)  # a bad SAFO_HEAVY_MODE is a refusal, never a silent default
     if override == MODE_LOCAL and cfg.enabled and cfg.target != TARGET_LOCAL and not args.local:
         # The process environment is invisible to the PreToolUse guard (a stateful shell can export it in one call and

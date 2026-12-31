@@ -6,6 +6,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import pwd
 import re
 import stat
 import subprocess
@@ -81,6 +82,8 @@ def git(cwd: Path, *args: str) -> str:
 @pytest.fixture
 def home(_private_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     h = _private_home  # conftest: HOME and Path.home() are an empty temporary directory in every test
+    user = pwd.struct_passwd(("tester", "x", os.getuid(), os.getgid(), "", str(h), "/bin/sh"))
+    monkeypatch.setattr(pwd, "getpwuid", lambda _uid: user)
     (h / ".local" / "share" / "safo-dev" / "agents").mkdir(parents=True)
     monkeypatch.delenv("SAFO_HEAVY_CONFIG", raising=False)
     return h
@@ -2545,6 +2548,51 @@ def _default_heavy(home: Path, body: str) -> None:
     path.chmod(0o600)
 
 
+ENV_ROUTE_REFUSAL = (
+    "exported HOME or SAFO_HEAVY_CONFIG cannot move safo-suite off the runner: set heavy_work.enabled: false in the "
+    "trusted heavy.yaml, or pass --local"
+)
+
+
+def test_local_routing_is_refused_when_the_account_home_is_unknown(
+    home: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing_user(uid: int) -> None:
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", missing_user)
+    _default_heavy(home, "version: 1\nheavy_work:\n  enabled: false\n")
+    code, out, err = suite(capsys, "--probe")
+    assert code == 2 and "target=local" not in out
+    assert err.rstrip().endswith(ENV_ROUTE_REFUSAL)
+    assert all_calls(fake) == []
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["HOME", "HOME-and-SAFO_HEAVY_CONFIG"])
+def test_exported_home_cannot_move_a_remote_routed_machine_off_the_runner(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, named: bool
+) -> None:
+    _default_heavy(home, CONFIG)
+    exported = home / "exported"
+    _default_heavy(exported, "version: 1\nheavy_work:\n  enabled: false\n")
+    monkeypatch.setenv("HOME", str(exported))
+    # conftest pins Path.home() independently of HOME. Model the exported value for both lookups.
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: exported))
+    if named:
+        selected = write_config(exported, "version: 1\nheavy_work:\n  target: local\n")
+        selected.chmod(0o600)
+        monkeypatch.setenv("SAFO_HEAVY_CONFIG", str(selected))
+
+    marker = exported / "ran-local"
+    code, out, err = suite(capsys, "--probe")
+    assert code == 2 and "target=local" not in out
+    assert err.rstrip().endswith(ENV_ROUTE_REFUSAL)
+    code_run, _, err_run = suite(capsys, str(repo), "--", "touch", str(marker))
+    assert code_run == 2 and err_run.rstrip().endswith(ENV_ROUTE_REFUSAL)
+    assert not marker.exists()
+    assert all_calls(fake) == []
+
+
 @pytest.mark.parametrize("setting", ["enabled: false", "target: local"])
 def test_env_selected_config_cannot_move_a_remote_routed_machine_off_the_runner(
     home: Path,
@@ -2566,16 +2614,12 @@ def test_env_selected_config_cannot_move_a_remote_routed_machine_off_the_runner(
     stub = fake.parent / "bin" / "pytest"
     stub.write_text('#!/bin/sh\ntouch "$HOME/ran-local"\n')
     stub.chmod(0o700)
-    refusal = (
-        "SAFO_HEAVY_CONFIG cannot move safo-suite off the runner: set heavy_work.enabled: false in the "
-        "default trusted heavy.yaml, or pass --local"
-    )
     code, out, err = suite(capsys, "--probe")
     assert code == 2 and "target=local" not in out
-    assert err.rstrip().endswith(refusal)
+    assert err.rstrip().endswith(ENV_ROUTE_REFUSAL)
     assert all_calls(fake) == []
     code_run, _, err_run = suite(capsys, ".", "--", "pytest")
-    assert code_run == 2 and err_run.rstrip().endswith(refusal)
+    assert code_run == 2 and err_run.rstrip().endswith(ENV_ROUTE_REFUSAL)
     assert not marker.exists()
     assert all_calls(fake) == []
     # the argv-visible switches still work (--local, --config FILE)
