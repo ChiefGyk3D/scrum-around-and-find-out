@@ -113,7 +113,7 @@ fully configurable, zero-dependency enterprise edition. Its P0 Beta gate is 100%
 - [Instruction scan](instruction-scan.md): `safo-instruction-scan`, a report-only scan of agent instruction files in an untrusted checkout, run before an agent loads them.
 - [safo-remerge](remerge.md): merge `origin/main` into a branch, keep both sides of changelog, home and README list conflicts, hand anything else to an agent.
 - [Runner-first](runner-first.md): `safo-runner-check`, which keeps heavy work on a public repo for the runner and prints the ra-remote command.
-- [Heavy-work offload](heavy-offload.md) explains per-machine settings for running heavy public suites remotely with `safo-suite`. Private suites stay local.
+- [Heavy-work offload](heavy-offload.md) explains per-machine settings for running heavy public suites remotely with `safo-suite`. Because `safo-suite` selects remote vs local from config/flags rather than repository `data_class`, pass `--local` for private repository test suites.
 - [Pre-clone check](precheck.md): a git-bouncer wrapper that clones only the commit it attested and refuses on anything but a clean pass, off by default.
 - [Shared GitHub API budget and card edits](ratebudget.md): `ghw`, `safo-ratebudget` and `safo-card`: one budget view for every session, one REST call per card edit.
 - [Write surface](write-surface.md): `safo write-surface` lists the client write tools SAFO can read as one path, old, new shape and the ones reported unsupported.

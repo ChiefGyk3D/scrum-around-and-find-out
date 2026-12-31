@@ -232,7 +232,8 @@ shows the task shapes in `agents.yaml` that `safo route` uses for recommendation
 Before launching a worker, `safo doctor` checks hook binaries and Git credential helpers.
 [`safo worktree add`](docs/worktree.md) reserves a private directory with mode `0700` before checkout.
 [`safo-suite`](docs/heavy-offload.md) can offload heavy public test suites to a runner. Set the offload mode
-per machine. Private suites stay local.
+per machine; it selects remote vs local from config/flags rather than repository `data_class`, so pass `--local`
+for private repository test suites.
 
 The maintainer approves spending, public copy and each public or production merge.
 
