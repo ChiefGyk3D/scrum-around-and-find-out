@@ -28,14 +28,17 @@ Every roadmap item follows the CIA triad ([Design principles](design-principles.
 
 ## Shipped (merged on `main`)
 
-SAFO is at release `v0.2.0` with substantial security, multi-client, and isolation work already merged on `main`:
+SAFO is at release `v0.2.0` with substantial security, multi-client, and isolation work already merged on `main`.
+
+Recent additions:
+
+- **Task routing**: complexity scoring from T0 to T3, lead advisory, and third-party usage caps (#1360); ordinary overflow lists OpenAI Codex, leased Kimi, and third-party Sonnet while security review stays on Daybreak. See [Dispatch](dispatch.md).
+- **Paid overflow and approvals**: task leases support YubiKey 5.7 and 5.8 (#1359), and each Kimi attempt consumes a call and an estimated cost from the lease (#1358). See [Task leases](approval-broker.md#task-leases) and [Kimi overflow](kimi-overflow.md).
+- **Worker setup**: `safo doctor` checks hook binaries and Git credential helpers (#1190), `safo worktree add` reserves a `0700` directory (#1191), and each machine can set its own heavy test offload mode (#1356). See [Worktrees](worktree.md) and [Heavy-work offload](heavy-offload.md).
+- **Policy and diagnostics**: three-axis DLP policy and repository classification drift checks (#1291), installed hook tests with `safo doctor --hooks-e2e` (#1310), tool checks (#1311), and local observability (#1307). See [Configuration](configuration.md), [Hook tests](hooks-e2e.md), [Tools](tools.md), and [Observability](observability.md).
 
 | Area | Shipped capabilities on `main` | Reference |
 | --- | --- | --- |
-| **Task routing** | The Antigravity Gemini router scores complexity from T0 to T3, advises the lead and caps third-party usage (#1360). Ordinary overflow lists OpenAI Codex, leased Kimi and Antigravity 3P Sonnet. Security review stays on Daybreak. | [Dispatch](dispatch.md) |
-| **Paid overflow and approvals** | Task leases support YubiKey 5.7 and 5.8 (#1359). Each Kimi attempt consumes a call and an estimated cost from the lease (#1358). | [Task leases](approval-broker.md#task-leases), [Kimi overflow](kimi-overflow.md) |
-| **Worker setup** | `safo doctor` checks hook binaries and Git credential helpers (#1190). `safo worktree add` reserves a `0700` directory (#1191). Each machine can set its own heavy test offload mode (#1356). | [Worktrees](worktree.md), [Heavy-work offload](heavy-offload.md) |
-| **Policy and diagnostics** | Three-axis DLP policy and repository classification drift checks (#1291), installed hook tests with `safo doctor --hooks-e2e` (#1310), tool checks (#1311) and local observability (#1307). | [Configuration](configuration.md), [Hook tests](hooks-e2e.md), [Tools](tools.md), [Observability](observability.md) |
 | **Board as code & Action** | `board.yaml` schema, `validate`, `bootstrap`, `audit`, `reconcile`, `sync`, `status --post`, `kind`, `cards`, `card`, `ratebudget`/`ghw`, `protection --all`, hash-pinned GitHub Action (`action.yml`) | [The board](board.md), [The Action](action.md) |
 | **Multi-client hooks & guards** | `safo-guard` (explicit model, approval gate, local-first + `LOCAL_ONLY` `data_class` boundary, no hidden work, lead-never-waits, provider spend and material rules), `safo-agy-hook` fail-closed Antigravity CLI shim + envelope adapter + swarm/`run_workflow` mapping + SessionStart repo binding (`#1103`, `#1184`, `#1185`, `#1294`), `safo-pool-guard`, `safo-pace-guard`, `safo-rmguard`, `safo-detachguard`, `safo-merge-hint`, `safo-idle-check`, `safo-clone-guard` (`git-bouncer` v1.1.2, `#736`), owner-signed `safo exempt` (`#1084`) | [safo hooks](hooks.md), [safo-agy-hook](antigravity-hooks.md), [Configuration](configuration.md) |
 | **Multi-pool routing & worker runners** | `safo route`, `safo-pace` + multi-pool provider-qualified usage meters (`#1105`, `#1153`, `#1270`), `safo-codex-run` (with strict Daybreak cyber-tier isolation), `safo-agy-run` (`#1073`), legacy `safo-claude-run` (`#1102`), `safo dispatch-check`, `safo write-surface` (`#1104`), `safo-review-gate` (`#1223`), multi-framework review Stages 1 and 2 (`#1164`, `#1303`) | [Routing](routing.md), [Multi-pool pace](multipool-pace.md), [safo-review-gate](review-gate.md) |
