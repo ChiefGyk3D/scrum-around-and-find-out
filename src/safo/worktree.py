@@ -94,7 +94,7 @@ def add(repo: str, project: str, name: str, branch: str) -> Path:
         fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             original = os.fstat(fd)
-            os.fchmod(fd, 0o700)
+            os.fchmod(fd, stat.S_IRWXU)
             _verify(target, original)
             result = safegit.run(
                 source, "worktree", "add", "-b", branch, str(target), "HEAD", timeout=120, private=True

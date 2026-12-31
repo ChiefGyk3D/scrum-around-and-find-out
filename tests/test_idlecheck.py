@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from safo import bounded, idlecheck
+from safo import bounded, idlecheck, trust
 from safo.ready import Item, Result
 
 SESSION = "sess1"
@@ -746,6 +746,25 @@ def test_new_state_directory_is_private(tmp_path: Path) -> None:
     fresh = tmp_path / "a" / "b"
     _, blocked = idlecheck.apply_policy(_result(1), {"mode": "block", "cap": 6}, fresh, 1000, True)
     assert blocked and fresh.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("private", [True, False], ids=["user-private-group", "shared-group"])
+def test_state_below_group_writable_parent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, private: bool) -> None:
+    parent = tmp_path / "worktree"
+    parent.mkdir()
+    parent.chmod(0o775)
+    gid = parent.stat().st_gid
+    monkeypatch.setattr(os, "getegid", lambda: gid)
+    monkeypatch.setattr(trust, "private_group", lambda group: group == gid and private)
+    state = parent / "state"
+    out, blocked = idlecheck.apply_policy(_result(1), {"mode": "block", "cap": 6}, state, 1000, True)
+    assert parent.stat().st_mode & 0o777 == 0o775
+    if private:
+        assert blocked and state.stat().st_mode & 0o777 == 0o700
+        assert (state / "idle-policy.json").is_file()
+    else:
+        assert not blocked and "policy directory unsafe" in out["systemMessage"]
+        assert not state.exists()
 
 
 def test_symlinked_state_directory_is_refused(tmp_path: Path) -> None:
