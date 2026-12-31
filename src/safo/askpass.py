@@ -109,8 +109,16 @@ def main(
 ) -> int:
     """Implement the OpenSSH askpass output contract."""
     try:
-        if askgate.env_unattended(environ) is not None:
-            stderr.write("SAFO askpass refused: unattended/non-interactive session.\n")
+        marker = askgate.env_unattended(environ)
+        if marker is not None:
+            var_name, reason = marker
+            notice = askgate.HandoffNotice(
+                action="safo-askpass",
+                owner_command="run at an interactive terminal with a hardware key",
+                reason=reason,
+                source=f"env:{var_name}",
+            )
+            stderr.write(notice.format_text() + "\n")
             return 1
         raw = argv[1]
         if raw == "--selftest":

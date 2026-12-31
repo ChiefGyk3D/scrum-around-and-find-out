@@ -572,7 +572,14 @@ def _sudo_preflight(ctx: LocalContext, args: argparse.Namespace) -> None:
             if answer.rstrip("\n") == "passwordless sudo accepted":
                 return
     except OSError:
-        pass
+        raise askgate.AskGateHandoffError(
+            askgate.HandoffNotice(
+                action="approve sudo preflight",
+                owner_command="safo approve",
+                reason="no real terminal (/dev/tty) available",
+                source="no-controlling-tty",
+            )
+        ) from None
     raise ConfigError(_PASSWORDLESS)
 
 
@@ -1090,22 +1097,23 @@ def _guard_lockout(
         pass
     if args.i_understand_lockout:
         stream = ctx.stdin if ctx.stdin is not None else sys.stdin
-        state = askgate.detect_unattended(
+        askgate.require_interactive(
             ctx.env,
+            action="approve key lockout confirmation",
+            owner_command="safo approve keys",
             non_interactive=bool(getattr(args, "non_interactive", False)),
             stdin=stream,
             stdout=ctx.out,
         )
-        if not state.unattended:
-            ctx.say("Type lock out all keys to confirm:")
-            answer = askgate.read_line_bounded(
-                stream,
-                env=ctx.env,
-                action="approve key lockout confirmation",
-                owner_command="safo approve keys",
-            )
-            if answer.rstrip("\n") == "lock out all keys":
-                return
+        ctx.say("Type lock out all keys to confirm:")
+        answer = askgate.read_line_bounded(
+            stream,
+            env=ctx.env,
+            action="approve key lockout confirmation",
+            owner_command="safo approve keys",
+        )
+        if answer.rstrip("\n") == "lock out all keys":
+            return
     raise ConfigError(
         "no key can approve gated models until another key is added or the token method is enabled; "
         "see docs/key-approval.md for recovery"
@@ -1804,7 +1812,14 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
                 if answer.rstrip("\n") != "use the weaker token method":
                     raise ConfigError("weaker method declined")
         except OSError:
-            raise ConfigError("controlling terminal required") from None
+            raise askgate.AskGateHandoffError(
+                askgate.HandoffNotice(
+                    action="approve method token",
+                    owner_command="safo approve method token --accept-weaker",
+                    reason="no real terminal (/dev/tty) available",
+                    source="no-controlling-tty",
+                )
+            ) from None
     if floor == "none":
         ctx.say(NO_FLOOR_NOTE)
     if value == "key" and not count:
@@ -2307,7 +2322,10 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             ctx.say(f"{item.id} {item.model} expired{age}")
         return 0
     stream = ctx.stdin if ctx.stdin is not None else sys.stdin
-    owner_cmd = f"safo approve {args.challenge}" if args.challenge else "safo approve --latest"
+    safe_challenge = (
+        args.challenge if isinstance(args.challenge, str) and re.fullmatch(r"[0-9a-fA-F]{1,64}", args.challenge) else ""
+    )
+    owner_cmd = f"safo approve {shlex.quote(safe_challenge)}" if safe_challenge else "safo approve --latest"
     askgate.require_interactive(
         ctx.env,
         action="model approval",

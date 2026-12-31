@@ -8,6 +8,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -462,6 +463,22 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
             stream = _interactive_stream(ctx)
             if stream is not None:
                 return _authorize_inband_hardware_key(ctx, args, plan, stream, state_dir, trust_cfg)
+        marker = askgate.env_unattended(ctx.env)
+        if args.non_interactive or marker is not None:
+            reason = (
+                "explicit --non-interactive flag" if args.non_interactive else (marker[1] if marker else "unattended")
+            )
+            source = "flag" if args.non_interactive else (f"env:{marker[0]}" if marker else "unattended")
+            notice = askgate.HandoffNotice(
+                action=f"safo repo add {args.repo}",
+                owner_command=copy_paste,
+                reason=reason,
+                source=source,
+            )
+            raise repo_add.ApprovalError(
+                f"owner authorization required (run at your terminal with an enrolled hardware key, "
+                f"or pass --approval-token / --use-broker); {notice.format_text()}"
+            )
         raise repo_add.ApprovalError(
             f"owner authorization required (run at your terminal with an enrolled hardware key, "
             f"or pass --approval-token / --use-broker): {copy_paste}"
@@ -505,6 +522,22 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
 def _run_approve(ctx: LocalContext, args: argparse.Namespace) -> int:
     stream = _interactive_stream(ctx)
     if stream is None or ctx.dry_run:
+        marker = askgate.env_unattended(ctx.env)
+        if marker is not None and not repo_add.is_agent_session(ctx.env) and not ctx.dry_run:
+            owner_name, repo_name = repo_add.validate_repo_slug(args.repo)
+            validated_repo = f"{owner_name}/{repo_name}"
+            validated_dc = repo_add.validate_data_class(args.data_class)
+            validated_stage = repo_add.validate_stage(args.stage)
+            notice = askgate.HandoffNotice(
+                action=f"safo repo approve {validated_repo}",
+                owner_command=(
+                    f"safo repo approve {shlex.quote(validated_repo)} "
+                    f"--data-class {shlex.quote(validated_dc)} --stage {shlex.quote(validated_stage)}"
+                ),
+                reason=marker[1],
+                source=f"env:{marker[0]}",
+            )
+            raise repo_add.ApprovalError(notice.format_text())
         raise repo_add.ApprovalError(
             "safo repo approve requires a real owner terminal outside an agent session (and no --dry-run)"
         )
@@ -648,6 +681,21 @@ def _run_recover(ctx: LocalContext, args: argparse.Namespace) -> int:
                 store = repo_add.ApprovalReceiptStore(state_dir)
                 store.put_signed_receipt(payload, signature, trust_cfg=trust_cfg, now=ctx.now)
                 return store.verify_and_consume_token(token, recover_action, trust_cfg=trust_cfg, now=ctx.now)
+        marker = askgate.env_unattended(ctx.env)
+        if args.non_interactive or marker is not None:
+            reason = (
+                "explicit --non-interactive flag" if args.non_interactive else (marker[1] if marker else "unattended")
+            )
+            source = "flag" if args.non_interactive else (f"env:{marker[0]}" if marker else "unattended")
+            notice = askgate.HandoffNotice(
+                action="safo repo recover",
+                owner_command="safo repo recover",
+                reason=reason,
+                source=source,
+            )
+            raise repo_add.ApprovalError(
+                f"owner authorization required to recover pending transaction; {notice.format_text()}"
+            )
         raise repo_add.ApprovalError(
             "owner authorization required to recover pending transaction "
             "(run `safo repo recover` at your terminal with an enrolled hardware key, or pass --use-broker)"

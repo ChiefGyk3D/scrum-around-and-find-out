@@ -593,3 +593,36 @@ def test_python_module_probe_strips_pythonpath_and_ignores_cwd_module(
     monkeypatch.chdir(poison_dir)
     routing_health._probe_guard_launcher(["python3", "-m", "safo.guard"], env=env)
     assert not marker.exists()
+
+
+def test_codex_home_symlink_ancestor_and_explicit_pool_config_block_legacy_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """PR #1353 Copilot fixes: symlinked CODEX_HOME fails O_NOFOLLOW; explicit pool-guard.json blocks fallback."""
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(mode=0o700)
+    now = time.time()
+
+    real_codex = tmp_path / "real-codex"
+    (real_codex / "sessions").mkdir(parents=True, mode=0o700)
+    sym_codex = home / ".codex"
+    sym_codex.symlink_to(real_codex)
+    reading = routing_health._read_codex_rollout_readonly({"HOME": str(home)}, now)
+    assert reading.reason == "untrusted-path"
+    sym_codex.unlink()
+
+    # Explicit pool-guard.json with only active pools refuses legacy Claude fallback when active caches are missing.
+    _write_private_json(
+        home / ".config" / "safo" / "pool-guard.json",
+        {"worker_pools": ["agy-gemini", "agy-sonnet-3p", "codex-general"]},
+    )
+    _write_private_json(
+        cache_dir / "safo" / "claude-usage.json",
+        {"windows": [{"label": "weekly", "used_percent": 10, "resets_at": now + 6 * 86400, "captured_at": now}]},
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_dir))
+    ok, msg = routing_health.current_routing_status()
+    assert not ok and msg.startswith("ROUTING FAIL: active pool telemetry unavailable")

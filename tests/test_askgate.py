@@ -415,7 +415,8 @@ def test_askpass_unattended_refuses_without_running_dialog() -> None:
     )
     assert code == 1
     assert out.getvalue() == ""
-    assert "unattended" in err.getvalue().lower()
+    assert "ASK_GATE_HANDOFF:" in err.getvalue()
+    assert "OWNER_APPROVAL_REQUIRED:" in err.getvalue()
     assert not called
 
 
@@ -430,3 +431,82 @@ def test_broker_client_unattended_marks_session_noninteractive(tmp_path: Path) -
     assert deps_unattended.interactive is False
     deps_interactive = broker_client.default_deps(cfg, {}, Terminal("yes\n"), Terminal(), tmp_path)
     assert deps_interactive.interactive is True
+
+    # Broker run_dryrun emits structured ASK_GATE_HANDOFF when non-interactive.
+    err_dry = io.StringIO()
+    cfg_dry = broker_client.ClientConfig(
+        socket=str(tmp_path / "broker.sock"),
+        signing_key=str(tmp_path / "key"),
+        principal="owner",
+    )
+    rc_dry = broker_client.run_dryrun(cfg_dry, deps_unattended, io.StringIO(), err_dry)
+    assert rc_dry != 0
+    assert "ASK_GATE_HANDOFF:" in err_dry.getvalue()
+    assert "OWNER_APPROVAL_REQUIRED: safo gemini paid-dryrun" in err_dry.getvalue()
+
+
+def test_approve_lockout_and_repo_approve_unattended_emit_structured_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #1353 Copilot fixes: approve --i-understand-lockout and repo approve emit ASK_GATE_HANDOFF when unattended."""
+    from safo.modes import repo as repo_mode
+
+    err_repo = io.StringIO()
+    rc_repo = cli.main(
+        ["repo", "approve", "own/repo", "--data-class", "public", "--stage", "development"],
+        env={"HOME": str(tmp_path), "SAFO_NONINTERACTIVE": "1"},
+        out=Terminal(),
+        err=err_repo,
+        stdin=Terminal("y\n"),
+    )
+    assert rc_repo != 0
+    assert "ASK_GATE_HANDOFF:" in err_repo.getvalue()
+    assert "OWNER_APPROVAL_REQUIRED: safo repo approve own/repo" in err_repo.getvalue()
+
+    # Adversarial shell-injection repo slug must be rejected BEFORE building HandoffNotice.
+    err_inj = io.StringIO()
+    rc_inj = cli.main(
+        ["repo", "approve", "own/repo$(id)", "--data-class", "public", "--stage", "development"],
+        env={"HOME": str(tmp_path), "SAFO_NONINTERACTIVE": "1"},
+        out=Terminal(),
+        err=err_inj,
+        stdin=Terminal("y\n"),
+    )
+    assert rc_inj != 0
+    assert "invalid repository slug" in err_inj.getvalue()
+    assert "ASK_GATE_HANDOFF:" not in err_inj.getvalue()
+    assert "OWNER_APPROVAL_REQUIRED:" not in err_inj.getvalue()
+
+    # Verify _run_approve does not misclassify an agent session as a plain unattended handoff.
+    err_agent = io.StringIO()
+    ctx_agent = LocalContext(
+        Terminal(),
+        {"HOME": str(tmp_path), "CLAUDECODE": "1", "SAFO_NONINTERACTIVE": "1"},
+        dt.datetime.now(dt.UTC),
+        stdin=Terminal("y\n"),
+    )
+    with pytest.raises(Exception, match="outside an agent session"):
+        repo_mode._run_approve(
+            ctx_agent,
+            argparse.Namespace(
+                repo="own/repo",
+                data_class="public",
+                stage="development",
+                config_dir="",
+                agents="",
+                agents_local="",
+                repo_board="",
+                backup_dir="",
+                approval_ttl=300,
+                approval_state_dir="",
+                gate="CI green",
+                gate_app_id=None,
+                area=None,
+                allow_reclassify=False,
+                gui=False,
+                no_gui=False,
+                key=None,
+                json=False,
+            ),
+        )
+    assert err_agent.getvalue() == ""

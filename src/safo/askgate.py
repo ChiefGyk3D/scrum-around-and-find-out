@@ -29,6 +29,7 @@ MIN_PROMPT_TIMEOUT_SECONDS = 0.05
 MAX_PROMPT_TIMEOUT_SECONDS = 300.0
 MAX_PROMPT_LINE_BYTES = 4096
 MAX_FIELD_CHARS = 240
+MAX_COMMAND_CHARS = 1024
 
 UNATTENDED_ENV_VARS: tuple[str, ...] = (
     "SAFO_NONINTERACTIVE",
@@ -76,7 +77,7 @@ class HandoffNotice:
     def sanitized(self) -> HandoffNotice:
         return HandoffNotice(
             action=_clean_field(self.action, 120) or "owner approval",
-            owner_command=_clean_field(self.owner_command, MAX_FIELD_CHARS),
+            owner_command=_clean_field(self.owner_command, MAX_COMMAND_CHARS),
             reason=_clean_field(self.reason, 160) or "non-interactive execution",
             source=_clean_field(self.source, 64) or "unattended",
         )
@@ -114,7 +115,7 @@ class PromptTimeoutError(ConfigError):
 
     def __init__(self, action: str, timeout: float, owner_command: str = "") -> None:
         clean_action = _clean_field(action, 120) or "owner approval"
-        clean_cmd = _clean_field(owner_command, MAX_FIELD_CHARS)
+        clean_cmd = _clean_field(owner_command, MAX_COMMAND_CHARS)
         detail = f"ASK_GATE_TIMEOUT: action={clean_action} timed out after {timeout:g}s (denied fail-closed)"
         if clean_cmd:
             detail = f"{detail}; OWNER_APPROVAL_REQUIRED: {clean_cmd}"

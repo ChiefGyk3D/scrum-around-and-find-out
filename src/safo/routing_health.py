@@ -579,6 +579,36 @@ def installed_rules() -> tuple[bool, str]:
         return False, "ROUTING FAIL: installed guard hook or executable unavailable"
 
 
+def _open_trusted_dir_nofollow(path: Path) -> int:
+    """Open an absolute directory path component-by-component with O_NOFOLLOW and verify trusted ancestors."""
+    raw = os.fspath(path)
+    if not raw or "\x00" in raw or not os.path.isabs(raw):
+        raise _HookTrustError("untrusted path")
+    parts = Path(raw).parts
+    if not parts or any(part in ("", ".", "..") for part in parts[1:]):
+        raise _HookTrustError("untrusted path")
+    dir_fd = -1
+    try:
+        try:
+            dir_fd = os.open(parts[0], _O_DIR)
+            trust._check_directory(dir_fd, allow_private_group=True)
+            for part in parts[1:]:
+                nxt = os.open(part, _O_DIR, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = nxt
+                trust._check_directory(dir_fd, allow_private_group=True)
+            return dir_fd
+        except FileNotFoundError:
+            raise
+        except (ConfigError, OSError):
+            raise _HookTrustError("untrusted path") from None
+    except BaseException:
+        if dir_fd != -1:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+        raise
+
+
 def _read_codex_rollout_readonly(env: Mapping[str, str], now: float) -> multipool.PoolReading:
     """Strictly read-only bounded Codex rollout reader (never writes highwater/state files)."""
     base = multipool.default_codex_home(env)
@@ -586,11 +616,10 @@ def _read_codex_rollout_readonly(env: Mapping[str, str], now: float) -> multipoo
     sessions_fd = -1
     try:
         try:
-            resolved_home = base.resolve(strict=True)
-            home_fd = os.open(os.fspath(resolved_home), multipool._DIR_FLAGS)
-        except OSError as exc:
-            if exc.errno == errno.ENOENT:
-                return multipool._unknown_reading("codex-general", "codex", "no-cache")
+            home_fd = _open_trusted_dir_nofollow(base)
+        except FileNotFoundError:
+            return multipool._unknown_reading("codex-general", "codex", "no-cache")
+        except _HookTrustError:
             return multipool._unknown_reading("codex-general", "codex", "untrusted-path")
         home_st = os.fstat(home_fd)
         if home_st.st_uid != multipool._euid() or (home_st.st_mode & _GROUP_OR_OTHER_WRITE):
@@ -892,8 +921,10 @@ def current_routing_status() -> tuple[bool, str]:
     env = os.environ
     home = str(_home_path(env))
     now = time.time()
+    cfg_path = f"{home}/.config/safo/pool-guard.json"
+    explicit_pool_cfg = os.path.lexists(cfg_path)
     try:
-        cfg = poolguard.load_config(f"{home}/.config/safo/pool-guard.json")
+        cfg = poolguard.load_config(cfg_path)
     except poolguard.ConfigError as err:
         return False, f"ROUTING FAIL: pool-guard config invalid ({err})"
 
@@ -902,9 +933,14 @@ def current_routing_status() -> tuple[bool, str]:
     if source_errors or fresh:
         return active_pools_status(active_pools, fresh, reasons, hooks.RULES, source_errors=source_errors)
 
-    # Fallback to legacy Claude pace decision ONLY when no active pool telemetry source exists on disk
-    # and claude-code has not been disabled (supports legacy Claude-only setups and isolated test fixtures).
-    if not saw_active_source and poolguard.POOL_CLAUDE not in cfg.disabled_pools:
+    # Fallback to legacy Claude pace decision ONLY when no active pool telemetry source exists on disk,
+    # claude-code has not been disabled, and no explicit pool-guard.json excluded claude-code.
+    legacy_allowed = (
+        not saw_active_source
+        and poolguard.POOL_CLAUDE not in cfg.disabled_pools
+        and (not explicit_pool_cfg or poolguard.POOL_CLAUDE in cfg.worker_pools)
+    )
+    if legacy_allowed:
         decision = pace.current_decision(read_only=True)
         if (
             decision is not None
