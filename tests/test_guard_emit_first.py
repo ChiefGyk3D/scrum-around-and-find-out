@@ -2699,6 +2699,11 @@ def test_idlealarm_is_a_top_level_command_for_the_guard() -> None:
     assert "idlealarm" in mod.TOP_LEVEL_COMMANDS
 
 
+def test_overflow_with_hooks_as_board_name_stays_with_argparse() -> None:
+    assert "overflow" in mod.TOP_LEVEL_COMMANDS
+    assert mod.guard_words(["--board", "hooks", "overflow", "--help"]) is None
+
+
 def test_the_static_top_level_commands_match_the_real_registry() -> None:
     """The guard never reads the registry; this is the only place it is compared against it."""
     from safo.modes import load_all  # local: the test, never the guard path, enumerates the modes
@@ -3144,3 +3149,13 @@ def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.Fix
     from safo.modes import hooks as guard_mode
 
     monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)
+
+
+def test_empty_exit_two_fails_closed_even_with_silent_allow() -> None:
+    from safo import agyhook
+
+    result = agyhook.GuardResult(2, b"", b"PRIVATE_TOKEN=PRIVATE")
+    assert agyhook.translate_pre_tool_result(result, silent_allow=True) == {
+        "decision": "deny",
+        "reason": "safo-agy-hook: denied by guard [category=guard-deny]",
+    }

@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from safo import dlp_policy, guardcapture, netguard, tracking
+from safo import dlp_policy, guardcapture, netguard, router, tracking
 from safo.cyber_tier import check_agents_document
 from safo.errors import ConfigError
 from safo.leadwait import MAX_SLEEP_THRESHOLD_SECONDS, MIN_REASON_ALNUM, MIN_REASON_CHARS, real_reason
@@ -309,6 +310,7 @@ class AgentsFile:
     guard_capture: guardcapture.Config = field(default_factory=guardcapture.Config)
     repos: tuple[RepoSetting, ...] = ()  # the per-repo stage marker; a repo not listed is production
     dlp: dlp_policy.DlpPolicy = field(default_factory=dlp_policy.DlpPolicy)
+    router: Mapping[str, Any] = field(default_factory=dict, hash=False)
 
     def repo_setting(self, repo: str) -> RepoSetting:
         """The setting of `owner/name` (no case); a repo that is not listed is production with the default gate."""
@@ -793,6 +795,7 @@ def parse_agents(
             "guard_capture",
             "repos",
             "dlp",
+            "router",
         },
         {"version", "agents", "shapes"},
     )
@@ -955,6 +958,7 @@ def parse_agents(
         _guard_capture(r, top.get("guard_capture")),
         _repos(r, top.get("repos"), dlp.default_data_class),
         dlp,
+        router.parse_settings(r, top.get("router", {})),
     )
 
 

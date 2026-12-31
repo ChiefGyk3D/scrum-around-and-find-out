@@ -365,6 +365,7 @@ def test_raw_stdin_stops_at_first_excess_byte(
         assert stream.tell() == bounded.MAX_BYTES + 1
     answer = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
     assert answer["permissionDecision"] == "deny"
+    assert "[category=event-size]" in answer["permissionDecisionReason"]
     assert "too large" in answer["permissionDecisionReason"]
 
 
@@ -393,6 +394,7 @@ def test_stalled_stdin_denied(
             fallback.join(timeout=2)
     answer = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
     assert answer["permissionDecision"] == "deny"
+    assert "[category=event-timeout]" in answer["permissionDecisionReason"]
     assert "timed out" in answer["permissionDecisionReason"]
 
 
@@ -425,7 +427,8 @@ def test_hook_ignores_other_tools_and_missing_commands(capsys: pytest.CaptureFix
 def test_hook_fails_closed_on_an_unreadable_event_with_a_delete_word(
     raw: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert "could not be read" in run_hook(raw, capsys)
+    reason = run_hook(raw, capsys)
+    assert "could not be read" in reason and "[category=event-unreadable]" in reason
 
 
 @pytest.mark.parametrize("raw", ["", "not json", "[1, 2]", "\x00"])
@@ -440,10 +443,11 @@ def test_hook_fails_closed_on_an_internal_error_with_a_delete_word(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def boom(*_: object) -> None:
-        raise RuntimeError("bug")
+        raise RuntimeError("PRIVATE_INPUT")
 
     monkeypatch.setattr(rmguard, "check", boom)
-    assert "internal error" in run_hook(event("rm -rf x"), capsys)
+    reason = run_hook(event("rm -rf x"), capsys)
+    assert "[category=check-error]" in reason and "PRIVATE_INPUT" not in reason
 
 
 def test_hook_allows_and_logs_a_crash_when_there_is_no_delete_word(
@@ -467,7 +471,7 @@ def test_hook_blocks_on_a_timeout_with_a_delete_word_and_never_parses_without_on
 
     monkeypatch.setattr(rmguard, "check", slow)
     monkeypatch.setattr(rmguard, "TIMEOUT_SECONDS", 0.05)
-    assert "internal error" in run_hook(event("rm -rf x"), capsys)
+    assert "[category=check-timeout]" in run_hook(event("rm -rf x"), capsys)
     assert run_hook(event("echo hi", "/work"), capsys) == ""  # check() is not even called
 
 

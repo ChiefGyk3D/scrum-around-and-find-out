@@ -109,7 +109,7 @@ _IAC = re.compile(
     r"docker-compose|compose\.ya?ml"
 )
 _CICD = re.compile(
-    r"\.github/(?:actions|workflows)/|gitlab-ci|\.circleci/|azure-pipelines|jenkinsfile|bitbucket-pipelines|"
+    r"\.github/(?:actions|workflows)(?:/|$)|gitlab-ci|\.circleci/|azure-pipelines|jenkinsfile|bitbucket-pipelines|"
     r"\.buildkite/|\.travis\.yml|makefile|dockerfile|containerfile|justfile|release|deploy|"
     r"pyproject\.toml|package(?:-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|cargo\.lock|go\.sum|"
     r"(?:^|/)requirements[^/]*\.txt|dependabot\.ya?ml"

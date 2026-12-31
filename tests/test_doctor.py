@@ -514,3 +514,202 @@ def test_doctor_checks_runtime_and_dev_tools_and_never_runs_presence_only_binari
     assert code == 0
     assert line_for(out, "safo").startswith("too old")
     assert "package is" in line_for(out, "safo")
+
+
+@pytest.fixture
+def preflight_world(world: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    from safo import rmguard
+
+    bindir, home = world
+    stock(bindir)
+    # Sandbox ancestors may be unmapped. Check every directory in the fixture.
+    ancestors = {(p.stat().st_dev, p.stat().st_ino) for p in home.parent.parents}
+    check = trust._check_directory
+
+    def check_directory(fd: int, allow_private_group: bool = False) -> None:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) not in ancestors:
+            check(fd, allow_private_group)
+
+    monkeypatch.setattr(trust, "_check_directory", check_directory)
+    monkeypatch.setattr(rmguard, "SYSTEM_GITCONFIG", str(home / "system"))
+    return bindir, home
+
+
+def test_preflight_rejects_unlisted_helpers_and_redacts_all_sources(preflight_world: tuple[Path, Path]) -> None:
+    bindir, home = preflight_world
+    marker = home / "ran"
+    config = home / ".gitconfig"
+    config.write_text(f'[credential "https://{SECRET}"]\nhelper = !touch {marker}\n[include]\npath = other\n')
+    (home / "other").write_text(f"[credential]\nhelper = cache --arg={SECRET}\n")
+    (home / ".git").mkdir()
+    (home / ".git/config").write_text("[credential]\nhelper = cache\n")
+    env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": SECRET}
+    before = config.read_bytes()
+    code, out = doctor(bindir, home, env=env)
+    assert code == 0 and SECRET not in out and str(home) not in out
+    assert "~/.gitconfig credential.helper rejected" in out and "~/.gitconfig include credential.helper rejected" in out
+    assert "remove repository credential.helper" in out and "Git environment credential.helper rejected" in out
+    assert not marker.exists() and config.read_bytes() == before
+
+
+@pytest.mark.parametrize("key", ["include.path", f"includeIf.gitdir:/{SECRET}/.path", "INCLUDE.PATH"])
+def test_preflight_warns_on_env_include(preflight_world: tuple[Path, Path], key: str) -> None:
+    bindir, home = preflight_world
+    target = home / SECRET
+    target.write_text("[credential]\nhelper = unlisted\n")
+    env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": str(target)}
+    _, out = doctor(bindir, home, env=env)
+    assert "WARN Git credential.helper unverified via env include" in out
+    assert "Git credential.helper preflight: PASS" not in out
+    assert SECRET not in out and str(home) not in out and key not in out
+
+
+@pytest.mark.parametrize("parameters", ["", f"'include.path=/{SECRET}'"])
+def test_preflight_warns_on_git_parameters(preflight_world: tuple[Path, Path], parameters: str) -> None:
+    bindir, home = preflight_world
+    _, out = doctor(bindir, home, env={"GIT_CONFIG_PARAMETERS": parameters})
+    assert "WARN Git credential.helper unverified via GIT_CONFIG_PARAMETERS" in out
+    assert "Git credential.helper preflight: PASS" not in out and SECRET not in out
+
+
+@pytest.mark.parametrize("source", ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"])
+def test_preflight_checks_env_config_includes(preflight_world: tuple[Path, Path], source: str) -> None:
+    bindir, home = preflight_world
+    config = home / "override"
+    config.write_text(f"[include]\npath = {SECRET}\n")
+    (home / SECRET).write_text("[credential]\nhelper = unlisted\n")
+    _, out = doctor(bindir, home, env={source: str(config)})
+    assert f"{source} include credential.helper rejected" in out
+    assert "Git credential.helper preflight: PASS" not in out and SECRET not in out and str(home) not in out
+
+
+def test_preflight_honors_configured_global_and_rejects_untrusted_path(preflight_world: tuple[Path, Path]) -> None:
+    bindir, home = preflight_world
+    global_config = home / SECRET
+    global_config.write_text("[credential]\nhelper = cache\n")
+    fake(bindir, "git-credential-cache", SECRET, log=home / "called")
+    (bindir / "git-credential-cache").chmod(0o777)
+    _, out = doctor(bindir, home, env={"GIT_CONFIG_GLOBAL": str(global_config)})
+    assert "GIT_CONFIG_GLOBAL credential.helper rejected" in out
+    assert SECRET not in out and not (home / "called").exists()
+
+
+@pytest.mark.parametrize(
+    "path", [".agents/hooks.json", ".claude/settings.json", ".codex/hooks.json", ".config/safo/hooks.json"]
+)
+def test_preflight_checks_direct_and_wrapped_binaries(preflight_world: tuple[Path, Path], path: str) -> None:
+    bindir, home = preflight_world
+    hooks = home / path
+    hooks.parent.mkdir(parents=True)
+    log = home / "launched"
+    fake(bindir, "safo-agy-hook", SECRET, log=log)
+    fake(bindir, "target", SECRET, log=log)
+    commands = [
+        {"command": f"safo-agy-hook --event stop -- {bindir}/target {SECRET}"},
+        {"command": f"{bindir}/target {SECRET}"},
+    ]
+    hooks.write_text(json.dumps({"hooks": {"Stop": [{"hooks": commands}]}}))
+    (home / ".gitconfig").write_text('[credential]\nhelper = ""\n')
+    code, out = doctor(bindir, home)
+    assert code == 0 and "Git credential.helper preflight: PASS" in out and "Hook binaries preflight: PASS" in out
+    assert not log.exists() and SECRET not in out
+    (bindir / "target").chmod(0o600)
+    _, out = doctor(bindir, home)
+    assert "command 1 binary 2" in out and "command 2 binary 1" in out and "+x" in out
+    assert SECRET not in out and str(bindir) not in out and not log.exists()
+
+
+@pytest.mark.parametrize("problem", ["missing", "directory", "unsafe-parent", "link", "shared", "private"])
+def test_preflight_verifies_hook_trust(
+    preflight_world: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    bindir, home = preflight_world
+    hooks = home / ".codex/hooks.json"
+    hooks.parent.mkdir()
+    folder = home / "tools"
+    folder.mkdir()
+    target = folder / SECRET
+    command = target
+    if problem == "directory":
+        target.mkdir()
+    elif problem != "missing":
+        target.touch(mode=0o700)
+    if problem in ("unsafe-parent", "link"):
+        folder.chmod(0o777)
+    if problem == "link":
+        command = home / "link"
+        command.symlink_to(target)
+    if problem in ("private", "shared"):
+        folder.chmod(0o770)
+        monkeypatch.setattr(trust, "private_group", lambda gid: problem == "private")
+    hooks.write_text(json.dumps({"hooks": {"Stop": [{"command": str(command)}]}}))
+    _, out = doctor(bindir, home)
+    expected = {
+        "private": "Hook binaries preflight: PASS",
+        "shared": "unsafe directory",
+        "unsafe-parent": "unsafe directory",
+        "link": "unsafe link target directory",
+        "directory": "not a regular file",
+        "missing": "binary 1 missing",
+    }
+    assert expected[problem] in out
+    assert SECRET not in out
+
+
+def test_preflight_reports_bad_entries_and_continues(preflight_world: tuple[Path, Path]) -> None:
+    bindir, home = preflight_world
+    hooks = home / ".codex/hooks.json"
+    hooks.parent.mkdir()
+    hooks.write_text(json.dumps({"Stop": [{"command": "'" + SECRET}, {"command": SECRET}]}))
+    (home / ".gitconfig").write_text("[" + SECRET)
+    _, out = doctor(bindir, home)
+    assert "~/.gitconfig check Git config syntax" in out
+    assert "command 1 unverified" in out and "command 2 binary 1" in out
+    assert SECRET not in out
+
+
+def test_preflight_timeout_and_error_do_not_expose_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo import doctor_preflight
+    from safo.modes import hooks
+
+    def bounded(work: object, timeout: float) -> tuple[bool, None]:
+        assert 0 < timeout <= 3
+        return False, None
+
+    monkeypatch.setattr(hooks, "run_bounded", bounded)
+    env = {"HOME": "/" + SECRET}
+    lines = list(doctor_preflight.report(env))
+    assert len(lines) == 2 and all("timed out" in line and SECRET not in line for line in lines)
+
+    def failed(work: object, timeout: float) -> None:
+        raise OSError(SECRET)
+
+    monkeypatch.setattr(hooks, "run_bounded", failed)
+    lines = list(doctor_preflight.report(env))
+    assert len(lines) == 2 and all("check failed" in line and SECRET not in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"hooks": SECRET},
+        {"hooks": None},
+        {"hooks": []},
+        {"hooks": {"Stop": SECRET}},
+        {"hooks": {"Stop": [{"hooks": SECRET}]}},
+        {"hooks": {"Stop": [{"hooks": [SECRET]}]}},
+    ],
+)
+def test_preflight_warns_on_malformed_hook_containers(
+    preflight_world: tuple[Path, Path], document: dict[str, object]
+) -> None:
+    bindir, home = preflight_world
+    hooks = home / ".codex/hooks.json"
+    hooks.parent.mkdir()
+    hooks.write_text(json.dumps(document))
+    code, out = doctor(bindir, home)
+    assert code == 0
+    assert "WARN Hook binaries Codex check hook command syntax" in out
+    assert "Hook binaries preflight: PASS" not in out
+    assert SECRET not in out

@@ -57,8 +57,8 @@ MAX_GUARD_TIMEOUT_ENV = 60
 MAX_REASON_CHARS = 500
 MAX_INJECT_CHARS = 4_000
 BG_WAIT_MS_THRESHOLD = 500
-FIXED_DENY_REASON = "safo-agy-hook: denied by guard"
-FIXED_STOP_BLOCK_REASON = "safo-agy-hook: stop blocked by guard"
+FIXED_DENY_REASON = "safo-agy-hook: denied by guard [category=guard-deny]"
+FIXED_STOP_BLOCK_REASON = "safo-agy-hook: stop blocked by guard [category=guard-block]"
 
 _LINE_BREAKS = frozenset({"\r", "\n", "\t", "\u2028", "\u2029"})
 _PRE_TOOL_TOP_KEYS = frozenset(
@@ -153,20 +153,91 @@ def emit_json(stream: TextIO, obj: dict[str, Any], *, pretty: bool = False) -> N
         output.write(stream, ln)
 
 
+# Both the text and the diagnostic code come from a closed vocabulary. Never
+# interpolate a payload, exception, child process output or filesystem path.
+_FAILURE_CODES = {
+    "invalid hook arguments": "invalid-arguments",
+    "stdin timed out": "stdin-timeout",
+    "stdin exceeds size limit": "stdin-oversize",
+    "unreadable stdin": "stdin-unreadable",
+    "malformed stdin JSON": "stdin-json",
+    "stdin is not a JSON object": "stdin-shape",
+    "unexpected hookEventName": "event-mismatch",
+    "missing toolCall object": "missing-tool-call",
+    "missing toolCall name": "missing-tool-name",
+    "invalid toolCall args": "invalid-tool-args",
+    "missing CommandLine": "missing-command",
+    "ambiguous write target paths": "ambiguous-write",
+    "conflicting or missing write_file content": "invalid-write",
+    "conflicting or missing write_to_file content": "invalid-write",
+    "unmapped write tool": "unmapped-write",
+    "unmapped tool": "unmapped-tool",
+    "ScriptPath needs a protected root-owned file and parents. Pass inline Script instead.": "unsafe-script",
+    "missing coordination text": "coord-missing",
+    "coordination text check failed": "coord-error",
+    "coordination text blocked": "coord-blocked",
+    "3p concurrency limit": "router-concurrency",
+    "dispatch routing state unavailable": "router-unavailable",
+    "unsupported guard command": "guard-command",
+    "expected absolute guard path": "guard-path",
+    "untrusted guard owner": "guard-owner",
+    "unsafe guard directory": "guard-directory",
+    "unsafe guard binary": "guard-binary",
+    "guard binary is not executable": "guard-not-executable",
+    "guard binary unavailable": "guard-missing",
+    "execution failed": "guard-exec",
+    "guard timed out": "guard-timeout",
+    "timed out": "guard-timeout",
+    "guard output exceeded size limit": "guard-oversize",
+    "output exceeded size limit": "guard-oversize",
+    "guard did not exit cleanly": "guard-abnormal",
+    "abnormal exit": "guard-abnormal",
+    "guard terminated by signal": "guard-signal",
+    "terminated by signal": "guard-signal",
+    "guard exited with error": "guard-exit",
+    "non-zero exit": "guard-exit",
+    "empty guard output": "guard-empty",
+    "invalid guard JSON": "guard-json",
+    "invalid JSON": "guard-json",
+    "unrecognized guard JSON shape": "guard-shape",
+    "unrecognized JSON": "guard-shape",
+    "unrecognized guard decision": "guard-decision",
+    "unrecognized decision": "guard-decision",
+    "internal error": "internal-error",
+}
+for _source in ("Edits", "ReplacementChunks", "edit_file", "replace_file_content"):
+    for _template in ("invalid {}", "invalid {} entry", "invalid {} fields", "conflicting {} fields"):
+        _FAILURE_CODES[_template.format(_source)] = "invalid-edit"
+
+
+def _diagnostic(reason: str) -> str:
+    if reason not in _FAILURE_CODES:
+        reason = "internal error"
+    return f"{reason} [category={_FAILURE_CODES[reason]}]"
+
+
 def _fail_closed_pre_tool(reason: str) -> dict[str, Any]:
-    return {"decision": "deny", "reason": sanitize_reason(f"safo-agy-hook fail-closed: {reason}")}
+    return {"decision": "deny", "reason": f"safo-agy-hook fail-closed: {_diagnostic(reason)}"}
 
 
 def _degraded_session_start(reason: str) -> dict[str, Any]:
-    msg = sanitize_reason(f"safo-agy-hook degraded: {reason}")
+    msg = f"safo-agy-hook degraded: {_diagnostic(reason)}"
     return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
 
 def _fail_closed_stop(category: str, *, continuation_active: bool) -> dict[str, Any]:
     if continuation_active:
         return {}
-    reason = sanitize_reason(f"safo-agy-hook fail-closed: stop guard failed ({category})")
+    reason = f"safo-agy-hook fail-closed: stop guard failed ({_diagnostic(category)})"
     return {"decision": "continue", "reason": reason}
+
+
+def _record_failure(diagnostic: str | None) -> str:
+    if not diagnostic:
+        return "record-timeout"
+    if diagnostic in ("state-corrupt", "session-invalid", "state-unavailable", "state-capacity", "decision-unknown"):
+        return diagnostic
+    return "record-error"
 
 
 def _parse_timeout(raw: str) -> float:
@@ -325,9 +396,13 @@ def _trusted_dir(info: os.stat_result) -> bool:
     return trust.trusted_directory(info, allow_sticky_root=False)
 
 
-def _trusted_executable(path: Path) -> bool:
+def _executable_issue(path: Path) -> str | None:
     info = path.lstat()
-    return stat.S_ISREG(info.st_mode) and _trusted(info) and os.access(path, os.X_OK)
+    if not stat.S_ISREG(info.st_mode) or not _trusted(info):
+        return "unsafe guard binary"
+    if not os.access(path, os.X_OK):
+        return "guard binary is not executable"
+    return None
 
 
 def _trusted_ancestors(path: Path) -> bool:
@@ -355,7 +430,7 @@ def _verified_command_dir(directory: str | None) -> str:
         if (
             shim.lstat().st_uid not in (0, os.geteuid())
             or not _trusted_ancestors(shim)
-            or not _trusted_executable(target)
+            or _executable_issue(target) is not None
         ):
             raise CliError("unsafe safo-agy-hook binary")
     except (OSError, RuntimeError) as err:
@@ -378,7 +453,7 @@ def _verified_tools_dir(directory: str | None) -> str:
             if (
                 tool_path.lstat().st_uid not in (0, os.geteuid())
                 or not _trusted_ancestors(tool_path)
-                or not _trusted_executable(target)
+                or _executable_issue(target) is not None
             ):
                 raise CliError(f"unsafe parity tool: {name}")
         except (OSError, RuntimeError) as err:
@@ -666,8 +741,7 @@ def _screen_coord_text(
     except Exception as err:
         raise PayloadError("coordination text check failed") from err
     if found:
-        summary = "; ".join(f"{rule}: {why}" for rule, why in found)
-        raise PayloadError(f"coordination text blocked ({summary})")
+        raise PayloadError("coordination text blocked")
 
 
 def translate_payload(
@@ -779,6 +853,12 @@ def translate_payload(
         if tool_name == "run_workflow" and args.get("ScriptPath") is not None:
             raise PayloadError("ScriptPath needs a protected root-owned file and parents. Pass inline Script instead.")
         raise PayloadError("unmapped tool")
+    if act.kind == "model_switch":
+        target = str(args.get("name") or "").strip().casefold()
+        if target in ("", "coordinator", "self", "lead", "root"):
+            approval = f"{envelope.session_id}:{act.dispatch_model}"
+            if not envelope.session_id or env.get("SAFO_OWNER_COORDINATOR_MODEL") != approval:
+                raise PayloadError("Coordinator model changes require explicit owner approval. Use /model manually.")
     if pool_guard and tool_name in ("swarm", "run_workflow"):
         translated["tool_name"] = tool_name
         translated["tool_input"] = args
@@ -857,8 +937,8 @@ def _validate_guard_argv(event: EventMode, argv: tuple[str, ...], env: Mapping[s
         for parent in set(path.parents).union(target.parents):
             if not _trusted_dir(parent.lstat()):
                 raise PayloadError("unsafe guard directory")
-        if not _trusted_executable(target):
-            raise PayloadError("unsafe guard binary")
+        if issue := _executable_issue(target):
+            raise PayloadError(issue)
     except (OSError, RuntimeError) as err:
         raise PayloadError("guard binary unavailable") from err
     return (str(target), *args)
@@ -1195,7 +1275,7 @@ def _extract_context_texts(data: dict[str, Any]) -> list[str]:
 
 def translate_pre_tool_result(result: GuardResult, *, silent_allow: bool) -> dict[str, Any]:
     if result.exec_error is not None:
-        return _fail_closed_pre_tool(result.exec_error)
+        return _fail_closed_pre_tool("execution failed")
     if result.timed_out:
         return _fail_closed_pre_tool("guard timed out")
     if result.oversize:
@@ -1291,7 +1371,7 @@ def translate_pre_tool_result(result: GuardResult, *, silent_allow: bool) -> dic
 
 def translate_session_start_result(result: GuardResult) -> dict[str, Any]:
     if result.exec_error is not None:
-        return _degraded_session_start(result.exec_error)
+        return _degraded_session_start("execution failed")
     if result.timed_out:
         return _degraded_session_start("guard timed out")
     if result.oversize:
@@ -1493,6 +1573,7 @@ def main(
                         {
                             "decision": "deny",
                             "reason": sanitize_reason(
+                                "[category=breaker-session-invalid] "
                                 "Denial circuit breaker: missing or invalid session_id in enforce mode; call refused."
                             ),
                         },
@@ -1505,6 +1586,7 @@ def main(
                         {
                             "decision": "deny",
                             "reason": sanitize_reason(
+                                "[category=breaker-state-unavailable] "
                                 "Denial circuit breaker: state folder unavailable in enforce mode; call refused."
                             ),
                         },
@@ -1534,6 +1616,7 @@ def main(
                             {
                                 "decision": "deny",
                                 "reason": sanitize_reason(
+                                    "[category=breaker-check-timeout] "
                                     "Denial circuit breaker: state check timed out in enforce mode; call refused."
                                 ),
                             },
@@ -1546,7 +1629,7 @@ def main(
                         or db_verdict.diagnostic == "state-corrupt"
                         or (enforce and db_verdict.diagnostic in ("session-invalid", "state-unavailable"))
                     ):
-                        reason = db_verdict.message or denialbreaker.TRIP_MESSAGE
+                        reason = denialbreaker.TRIP_MESSAGE
                         if db_verdict.diagnostic == "state-corrupt":
                             reason = f"{reason} (state-corrupt)"
                         elif enforce and db_verdict.diagnostic in ("session-invalid", "state-unavailable"):
@@ -1554,7 +1637,10 @@ def main(
                                 f"Denial circuit breaker: cannot verify state in enforce mode "
                                 f"({db_verdict.diagnostic}); call refused."
                             )
-                        emit_json(out_stream, {"decision": "deny", "reason": sanitize_reason(reason)})
+                        code = db_verdict.diagnostic
+                        if code not in ("state-corrupt", "session-invalid", "state-unavailable", "state-capacity"):
+                            code = "tripped"
+                        emit_json(out_stream, {"decision": "deny", "reason": f"[category=breaker-{code}] {reason}"})
                         return 0
                     if db_verdict.tripped:
                         diag_ref = db_verdict.diagnostic
@@ -1603,6 +1689,18 @@ def main(
             if event == "pre-tool":
                 response = translate_pre_tool_result(result, silent_allow=options.silent_allow)
                 if (
+                    requested_name == "safo-guard"
+                    and translated.get("tool_name") in ("Agent", "SwarmModel", "run_workflow")
+                    and response.get("decision") == "allow"
+                ):
+                    from safo import router_guard
+
+                    checked, refusal = _run_bounded_db(
+                        lambda: router_guard.admit(payload, proc_env), deadline - time.monotonic()
+                    )
+                    if not checked or refusal:
+                        response = _fail_closed_pre_tool(refusal or "dispatch routing state unavailable")
+                if (
                     db_folder is not None
                     and db_cfg is not None
                     and db_session is not None
@@ -1619,7 +1717,7 @@ def main(
                             _db_budget(deadline),
                         )
                         if rec_cfg.mode == "enforce" and (not rec_done or rec_diag != ""):
-                            fail_diag = rec_diag if rec_done and rec_diag else "record-timeout"
+                            fail_diag = _record_failure(rec_diag if rec_done else None)
                             trip_persisted = fail_diag in ("state-corrupt", "session-invalid")
                             if not trip_persisted:
                                 trip_done, trip_ok = _run_bounded_db(
@@ -1627,7 +1725,6 @@ def main(
                                     min(denialbreaker.LOCK_SECONDS, 0.25),
                                 )
                                 trip_persisted = bool(trip_done and trip_ok)
-                            existing_reason = str(response.get("reason", "")).strip()
                             if trip_persisted:
                                 note = (
                                     f"Denial circuit breaker: failed to persist denial in enforce mode ({fail_diag}); "
@@ -1638,9 +1735,7 @@ def main(
                                     f"Denial circuit breaker: failed to persist denial in enforce mode ({fail_diag}); "
                                     "fail-closed trip could not be persisted."
                                 )
-                            response["reason"] = sanitize_reason(
-                                f"{existing_reason} {note}" if existing_reason else note
-                            )
+                            response["reason"] = f"[category=breaker-deny-{fail_diag}] {note}"
                     elif response.get("decision") == "allow":
                         rec_done, rec_diag = _run_bounded_db(
                             lambda: denialbreaker.record(
@@ -1649,7 +1744,7 @@ def main(
                             _db_budget(deadline),
                         )
                         if rec_cfg.mode == "enforce" and (not rec_done or rec_diag != ""):
-                            fail_diag = rec_diag if rec_done and rec_diag else "record-timeout"
+                            fail_diag = _record_failure(rec_diag if rec_done else None)
                             if fail_diag not in ("state-corrupt", "session-invalid"):
                                 _run_bounded_db(
                                     lambda: denialbreaker.trip_fail_closed(rec_folder, rec_session),
@@ -1658,14 +1753,52 @@ def main(
                             response = {
                                 "decision": "deny",
                                 "reason": sanitize_reason(
-                                    "Denial circuit breaker: failed to persist allow state in enforce mode "
+                                    f"[category=breaker-allow-{fail_diag}] Denial circuit breaker: "
+                                    "failed to persist allow state in enforce mode "
                                     f"({fail_diag}); call refused."
                                 ),
                             }
             elif event == "session-start":
                 response = translate_session_start_result(result)
+                if requested_name == "safo" and "agent_id" not in translated:
+
+                    def lead_hint() -> str:
+                        from safo.lead_advice import advise_lead
+
+                        return advise_lead(
+                            translated.get("session_id", ""),
+                            proc_env.get("SAFO_TASK_CLASS", ""),
+                            model=payload.get("modelName", ""),
+                            env=proc_env,
+                        )
+
+                    _, hint = _run_bounded_db(lead_hint, min(0.5, deadline - time.monotonic()))
+                    if hint:
+                        response.setdefault("injectSteps", []).append({"systemMessage": {"systemMessage": hint}})
             else:
                 response = translate_stop_result(result, continuation_active=continuation_active)
+                if (
+                    requested_name == "safo"
+                    and not response
+                    and not continuation_active
+                    and payload.get("fullyIdle") is True
+                    and translated.get("session_id")
+                    and validated(payload.get("conversationId"), SESSION_ID)
+                ):
+
+                    def release_slot() -> str:
+                        from safo import router_activity, router_guard, router_telemetry
+
+                        session = translated["session_id"]
+                        if payload["conversationId"] == session:
+                            router_activity.release_session(session)
+                        elif router_guard.third_party(str(payload.get("modelName", ""))):
+                            router_activity.release_child(session, payload["conversationId"])
+                        if session != payload["conversationId"] and not payload.get("error"):
+                            router_telemetry.complete(session, payload["conversationId"], payload.get("modelName", ""))
+                        return ""
+
+                    _run_bounded_db(release_slot, min(0.5, deadline - time.monotonic()))
         if (
             event == "pre-tool"
             and db_verdict is not None
@@ -1692,6 +1825,13 @@ def main(
         else:
             response = _fail_closed_stop("internal error", continuation_active=continuation_active)
 
+    # Only identify the configured executable, never a resolved path or an
+    # arbitrary basename supplied to the CLI. Leave policy messages alone.
+    failure_reason = response.get("reason")
+    if isinstance(failure_reason, str) and failure_reason.startswith("safo-agy-hook fail-closed:"):
+        name = Path(options.guard_argv[0]).name
+        if (name, *options.guard_argv[1:]) in _GUARD_COMMANDS[event]:
+            response["reason"] = sanitize_reason(f"{failure_reason} [guard={name}]")
     emit_json(out_stream, response)
     return 0
 

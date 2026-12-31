@@ -34,7 +34,15 @@ def test_default_dlp_policy_preserves_fail_closed_behavior() -> None:
     doc = parse_agents(_doc())
     assert doc.dlp.default_data_class == "private"
     assert doc.dlp.allowed_providers("public") == dlp_policy.VALID_PROVIDERS
-    assert doc.dlp.allowed_providers("internal") == ("local", "claude", "codex", "antigravity", "copilot", "chatgpt")
+    assert doc.dlp.allowed_providers("internal") == (
+        "local",
+        "claude",
+        "codex",
+        "antigravity",
+        "copilot",
+        "chatgpt",
+        "kimi-api-overflow",
+    )
     assert doc.dlp.allowed_providers("private") == ("local",)
     assert doc.dlp.allowed_providers("sensitive") == ("local",)
     assert doc.dlp.rule_strictness == ()
@@ -46,6 +54,23 @@ def test_default_dlp_policy_preserves_fail_closed_behavior() -> None:
 def test_shipped_agents_yaml_loads_with_default_dlp() -> None:
     shipped = load_agents(ROOT / "agents.yaml")
     assert shipped.dlp == dlp_policy.DlpPolicy()
+
+
+def test_paid_kimi_is_distinct_from_public_only_kimi_and_respects_policy() -> None:
+    provider = "kimi-api-overflow"
+    policy = dlp_policy.DlpPolicy()
+    assert policy.provider_allowed("public", provider)
+    assert policy.provider_allowed("internal", provider)
+    assert not policy.provider_allowed("internal", "kimi")
+    assert not policy.provider_allowed("public", provider, unclassified=True)
+    data = _doc()
+    data["dlp"] = {"provider_allowlist": {"internal": ["local"]}}
+    assert not parse_agents(data).dlp.provider_allowed("internal", provider)
+    data["dlp"] = {"provider_allowlist": {"private": [provider]}}
+    with pytest.raises(ConfigError, match="requires public or internal"):
+        parse_agents(data)
+    override = dlp_policy.DlpPolicy(provider_allowlist=(("private", (provider,)),))
+    assert not override.provider_allowed("private", provider)
 
 
 # -- Axis 1: Provider allowlist schema validation ------------------------------------------------

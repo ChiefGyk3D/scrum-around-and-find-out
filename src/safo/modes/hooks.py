@@ -1323,6 +1323,7 @@ TOP_LEVEL_COMMANDS = (
     "merge",
     "merge-queue",
     "outcome",
+    "overflow",
     "profiles",
     "protection",
     "query",

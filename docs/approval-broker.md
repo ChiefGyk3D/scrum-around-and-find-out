@@ -30,7 +30,12 @@ of the `caller` object. For either leased route, a missing, expired, revoked,
 mismatched or exhausted lease blocks approval. No configuration switch skips
 this check.
 
-Pass the exact issue, lease ID and estimated cost in decimal dollars with the
+The [Kimi runner](kimi-overflow.md) calls `ApprovalBrokerClient.authorize_brokered_action`
+immediately before each attempt. The broker verifies the grant and debits it in one
+`lease_consume` operation. Only the invoking runner uses the result for that attempt.
+Do not run a separate consume command or request a second debit.
+
+For clients using the full-brief approval path, pass the exact issue, lease ID and estimated cost in decimal dollars with the
 approval request. For example, use `route="kimi-api-overflow"`,
 `issue="acme/demo#12"`, `lease_id=lease_id` and `cost_usd="0.25"` with
 `request_approval` alongside the model, prompt and client. Supply a trusted upper

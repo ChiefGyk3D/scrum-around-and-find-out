@@ -217,7 +217,39 @@ def test_the_deny_answer_is_valid_json_and_goes_out_through_the_output_module(
     answer = json.loads(capsys.readouterr().out)
     reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
     assert answer["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "a::b" in reason  # the double colon survives intact inside the JSON string
+    assert "a::b" not in reason and str(tmp_path) not in reason
+    assert "[category=shared-zone]" in reason
+    encoded = rmguard.deny_json("a::b")
+    assert "::" not in encoded
+    assert json.loads(encoded)["hookSpecificOutput"]["permissionDecisionReason"] == "a::b"
+
+
+def test_find_denial_keeps_arguments_and_path_private(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    token = "SECRET_TOKEN_XYZ_999"
+    dev = tmp_path / ".local/share/reach-around-dev"
+    dev.mkdir(parents=True)
+    target = dev / f"{token}.log"
+    target.write_text("keep")
+    command = f"find . -name {token} -fprint {target}"
+    assert rmguard.main([], io.StringIO(event(command)), str(tmp_path)) == 0
+    captured = capsys.readouterr()
+    decision = json.loads(captured.out)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    reason = decision["permissionDecisionReason"]
+    assert "[category=shared-zone]" in reason
+    assert "`find -fprint` that writes" in reason
+    assert token not in reason and str(tmp_path) not in reason
+    assert token not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("hint", ["", "git-context", "SECRET_TOKEN_XYZ_999", "git-SECRET_TOKEN_XYZ_999"])
+def test_message_rejects_untrusted_diagnostic_text(hint: str) -> None:
+    token = "SECRET_TOKEN_XYZ_999"
+    reason = rmguard.message(rmguard.Finding(f"git pager environment {token}", f"/{token}", hint))
+    assert "safo rmguard: blocked" in reason
+    assert token not in reason
+    if token in hint:
+        assert "[category=shared-zone]" in reason
 
 
 def test_the_docs_cite_only_hosts_and_file_names_the_privacy_scan_accepts() -> None:

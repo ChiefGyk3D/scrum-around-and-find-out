@@ -86,11 +86,23 @@ The shim allows `post_message`, `read_board`, and `swarm_wait` as `read_only`. F
 | `status`, `models` | Read-only. |
 | `title`, `kill` | Treated as read-only for dispatch checks. Setting a title requires a nonblank `title`. Stopping a worker requires a nonblank `name`. |
 | `add` | Dispatches as `Agent`. Requires nonblank `name` and `brief`. The shim appends each task to the brief on a separate line. |
-| `model` | Translates to `SwarmModel` (`model_switch`). Supply a `model` and optionally a nonblank worker `name`. Omitting the name targets the lead. The guard checks the model without requiring a brief. |
+| `model` | Translates to `SwarmModel` (`model_switch`). Supply a `model` and a nonblank worker `name`. An omitted name or a coordinator, lead, root, or self target requires explicit owner approval. The guard checks the model without requiring a brief. |
 
 The only optional fields for `add` are `model`, `tasks` (1 to 32 nonblank strings), `n` (integer from 1 to 16), `fork` (nonblank string), and `workspace` (`inherit`, `share`, or `branch`). Omitting `model` or specifying `inherit` uses the lead model from `SAFO_MODEL` or, as a fallback, `modelName`. If the host model is missing, blank, or still `inherit`, the guard denies inherited dispatches even in warn mode with an empty approval policy. This also applies to `invoke_subagent` with `Model="inherit"` and to the lead model for `run_workflow`. An unrecognized Gemini name remains subject to the unknown-model check.
 
-Model switches and explicit model choices inside workflows require a concrete, allowlisted Gemini model. The guard denies `inherit`, cyber-tier models, models requiring approval under the policy or `agents.yaml`, and requests it cannot evaluate because the approval policy is invalid.
+An owner can approve a coordinator switch through the trusted launcher environment by setting `SAFO_OWNER_COORDINATOR_MODEL` to the exact `<root-session-id>:<model-id>` pair for the session. A tool argument or brief cannot grant that approval. The normal model and quota checks still apply.
+
+### Dispatch limits and lead advice
+
+After the main guard allows a dispatch or model switch, the shim checks third-party quota and active workers. A missing or unreadable quota reading, weekly use at the configured ceiling (40% by default), or damped weekly pace at 1.0x or higher blocks third-party work. The default limit is two concurrent workers, dropping to one at 25% weekly use. Use a fresh reviewer for each PR. The shim refuses forked third-party reviews and reviews naming multiple distinct PR numbers.
+
+Native dispatches and standalone `safo-agy-run` Sonnet launches share the same reservation lock, weekly ceiling (`router.third_party_weekly_pct`) and concurrency cap (`router.max_concurrent_3p`). The launcher checks the account's cached `3p-weekly` usage and counts native reservations and active launcher runs before recording its start under the lock. It exits 2 without starting a worker if a limit is reached or admission cannot be verified. A completed third-party child Stop releases one slot for its root session. Missing Stop events, including a later guard refusing a dispatch, can leave a conservative reservation for up to 61 minutes. A workflow counts literal model uses and implicit child calls statically. The hook denies third-party workflows when it cannot bound the number of workers.
+
+The launcher may supply `SAFO_TASK_CLASS`, `SAFO_TASK_EFFORT`, comma-separated `SAFO_TASK_LABELS`, newline-separated `SAFO_TASK_PATHS`, `SAFO_TASK_FILE_COUNT` and `SAFO_TASK_DIFF_LINES`. Conflicting launcher and brief task classes block dispatch. Sensitive target paths require at least T2. T0 through T2 require proof for Neon High or Sonnet High. Only the launcher can attest `SAFO_ESCALATION_PROOF`. Round one requires `owner-override`. From `SAFO_ATTEMPT=2`, the router also recognizes `high-findings`, `repeated-test-failure` and `failed-revert-proof`. Sonnet normally uses Low or Medium.
+
+Root SessionStart uses `SAFO_MODEL` or the host's `modelName` and fresh Gemini pace. It may suggest `/model` once per session and task change. Light work or pace at the configured threshold favors Neon Medium. Complex work below that threshold favors the Neon orchestrator. Other work uses `router.lead_model`. This advice never switches a model or denies a call. Missing signals or conflicting host model identifiers produce no hint.
+
+Model switches and explicit model choices inside workflows require a concrete, allowlisted Gemini or supported third-party model. The guard denies `inherit`, cyber-tier models, models requiring approval under the policy or `agents.yaml`, and requests it cannot evaluate because the approval policy is invalid.
 
 ### Workflow dispatch
 

@@ -10,11 +10,51 @@ safo-pace --client codex --codex-cache PATH        # dedicated prompt-free stric
 safo-pace --client antigravity                     # Antigravity dual buckets (agy-gemini, agy-sonnet-3p)
 safo-pace --sync-agy --json                        # ingest local FAFO/agy snapshot into strict-0600 cache + history
 safo-pace --client antigravity --balance --task-class implementer --data-class public --json
+safo-pace --sync-agy --balance --task-class implementer --data-class public --effort S --json
 safo-pace --balance --task-class implementer-specified --data-class public --json
+safo-pace --advise-lead --session-id SESSION --task-class mechanical
+safo-pace --report --json
 safo-pace --balance --task-class security-review --data-class public --author-family google --json
 safo-pace --balance --task-class security-review --data-class public --author-family openai --json
 safo-pace --balance --task-class public-copy --data-class public --allow-kimi --kimi-cache PATH --json
 ```
+
+## Task routing and measurements (#1360)
+
+With `--sync-agy --balance`, synchronization runs first. Success prints just the balance decision. A failed
+sync prints the failure and returns 1 without balancing against old data. Scope inputs include `--effort`
+(XS through XL), `--file-count`, `--diff-lines`, repeatable `--label` and repeatable `--target-path`.
+The router uses these inputs to choose the tier and model. The lead can request a suggestion with
+`--advise-lead` and a session ID. It emits nothing when no change is indicated and never switches models.
+
+For ordinary offline workers under Gemini pressure, prefer an eligible Codex implementer, then Kimi
+with a lease, then Sonnet Low for T0 or Medium for T1 through T3. General balancing preserves the best 5h
+headroom tier. Kimi recommendations require an explicit public opt-in and a fresh cache. The CLI labels
+the lease requirement and never buys or grants a lease. A weekly usage of 40% or a damped pace of 1.0x
+stops 3P by default. The default concurrent limit drops from two to one at 25% weekly usage.
+
+A native child Stop counts as a completion when exactly one pending dispatch matches its root session and
+model. The router uses hashed identifiers to match events and ignore duplicate Stops. It measures the weekly
+quota change from fresh FAFO snapshots when the second reading is newer, both readings have the same
+known reset time and usage has not decreased. This measures pool usage during the interval, including any
+concurrent work. A Stop alone provides no evidence of review clearance.
+
+Record a separate measured review outcome with
+`safo-pace --record-outcome --tier T1_SMALL --model gemini-4-hydrogen-low --effort S --rounds 2 --escalated --quota-delta 0.5`.
+Omit `--escalated` when the task stayed at its original tier. Omit `--quota-delta` when usage is unknown
+or already counted by Stop. Each manual entry adds one observation. The report shows the mean
+`rounds_to_clear` for cleared reviews and counts matched native Stops separately under `completions`.
+
+`safo-pace --report` groups observations by tier and model. A positive round count through three means
+cleared. Zero means uncleared. Missing outcomes are excluded from the pass rate. The escalation rate covers
+all observations and the quota delta sums measured percentage points. An unmeasured result is null in JSON.
+
+- Confidentiality. Keep the prompt and session ID out of the local 0600 JSONL file under
+  `$XDG_STATE_HOME/safo/router-telemetry.jsonl` (default `~/.local/state/safo`).
+- Integrity. Validate each record and lock the file before appending. Reject malformed reports.
+- Availability. Limit the log to 4 MiB and use a bounded lock wait. Measurement failures cannot block dispatch.
+- Hardening. Use owner-only storage and fail closed on unavailable 3P quota or activity, at the cost of
+  fewer available workers during a telemetry outage.
 
 ## Provider-qualified usage sources
 
@@ -51,16 +91,16 @@ high-water lockdown entries continue to fail closed.
   within the active weekly cycle and resets cleanly on a new cycle reset timestamp.
 - **Proactive burn-rate spillover with early-window damping and hysteresis**:
   - `safo-pace --client antigravity --balance --task-class <CLASS> --data-class <...> --json` returns the deterministic
-    recommended pool and Antigravity model string (`gemini-4-neon-high` vs `claude-sonnet-5-5-high`) plus structured
+    recommended pool and task-specific model plus structured
     diagnostics.
-  - `lead` always stays pinned to `agy-gemini` (`gemini-4-neon-high`).
+  - `lead` always stays pinned to `agy-gemini` (default `gemini-4-neon-medium`).
   - Worker dispatches prefer `agy-gemini` until either an unconditional limit triggers (`5h >= 80%` or lockdown `>= 95%`)
     or a damped trigger fires (`damped_pace >= 1.0x`, rolling EMA `burn_ratio >= 1.15x`, `projected_end_used_pct >= 95%`,
     or `weekly >= 80%`) AFTER both early-window floors are met (`elapsed >= 24h` AND `weekly >= 15%`).
   - A cool-down hysteresis return band (`pace < 0.85x`, `burn_ratio < 0.90x`, `weekly < 75%`, `5h < 65%` held for
     `>= 600s`, or an immediate weekly cycle reset) shifts workers cleanly back to `agy-gemini`.
-  - Cross-family review (`reviewer` / `second-review`) prefers `agy-sonnet-3p` (`claude-sonnet-5-5-high`) for Google-
-    authored work when healthy and `agy-gemini` (`gemini-4-neon-high`) for Anthropic-authored work.
+  - Cross-family review (`reviewer` / `second-review`) prefers `agy-sonnet-3p` (default `claude-sonnet-5-5-medium`) for Google-
+    authored work when healthy and `agy-gemini` (default `gemini-4-hydrogen-medium`) for Anthropic-authored work.
   - Missing, stale, symlinked, or bad-mode caches never fabricate healthy telemetry; they fail visibly with `unknown`
     and explicit reason diagnostics.
 - **Antigravity 3P Claude dispatch and `swarm action="model"`**:
@@ -113,9 +153,8 @@ Selection rules:
      availability, freshness, and lockdown checks. Missing, stale, or unavailable `codex-cyber` fails closed with
      `reason=cyber-pool-unavailable`; locked-down `codex-cyber` fails closed with `reason=cyber-pool-lockdown`. Non-OpenAI
      security review is never downgraded silently to another pool.
-   - When `author_family == "openai"`: `codex-cyber` and `codex-general` are refused for cross-family adversarial
-     independence, and the balancer picks the best available non-OpenAI pool among `agy-gemini`, `agy-sonnet-3p`, and
-     `claude-code` (failing closed with `mode=unknown` and `reason=no-independent-reviewer` if none are available).
+   - With `author_family == "openai"`, the only approved cyber tier belongs to the author's family. Defer with
+     `mode=unknown` and `reason=no-independent-cyber-reviewer`. General workers cannot take this review.
 4. **Network-requiring classes (`implementer-network`, `live-host`, `web-read`)**: never select a pool with
    `allows_network=False`. If no network-capable pool is available, `select_pool` fails closed with
    `reason=no-eligible-pool`.
