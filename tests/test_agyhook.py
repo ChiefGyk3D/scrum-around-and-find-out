@@ -25,7 +25,7 @@ import pytest
 import yaml
 
 from agentsdata import agents_dict
-from safo import agyhook, bounded, stophook
+from safo import agyhook, bounded, denialbreaker, stophook
 from safo.agentsfile import Research
 
 ROOT = Path(__file__).parent.parent
@@ -385,7 +385,7 @@ def test_pre_tool_deny_via_json_and_block_and_exit_2(tmp_path: Path) -> None:
         'import sys; output.write(sys.stderr, "API_TOKEN=supersecret\\npolicy refused command\\n"); sys.exit(2)',
     )
     out3 = parse_out(run_shim(["--event", "pre-tool", "--", str(deny_exit2_secret)], json.dumps(pre_tool_payload())))
-    assert out3 == {"decision": "deny", "reason": "safo-agy-hook: denied by guard"}
+    assert out3 == {"decision": "deny", "reason": "safo-agy-hook: denied by guard [category=guard-deny]"}
     assert "supersecret" not in out3["reason"] and "API_TOKEN" not in out3["reason"]
 
     # Exit 2 with non-JSON stdout + stderr still uses fixed safe fallback and never leaks stderr.
@@ -395,7 +395,7 @@ def test_pre_tool_deny_via_json_and_block_and_exit_2(tmp_path: Path) -> None:
         'import sys; emit("raw error"); output.write(sys.stderr, "API_TOKEN=supersecret\\n"); sys.exit(2)',
     )
     out3b = parse_out(run_shim(["--event", "pre-tool", "--", str(deny_exit2_nonjson)], json.dumps(pre_tool_payload())))
-    assert out3b == {"decision": "deny", "reason": "safo-agy-hook: denied by guard"}
+    assert out3b == {"decision": "deny", "reason": "safo-agy-hook: denied by guard [category=guard-deny]"}
     assert "supersecret" not in out3b["reason"]
 
     # Exit 2 with structured JSON stdout DOES forward the sanitized structured denial reason.
@@ -573,7 +573,10 @@ def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard
         'import json; emit(json.dumps({"hookSpecificOutput": {"permissionDecision": "allow"}}))',
     )
     unmapped_argv = ["--event", "pre-tool", "--silent-allow", "--", str(allow_all)]
-    denied = {"decision": "deny", "reason": "safo-agy-hook fail-closed: unmapped tool"}
+    denied = {
+        "decision": "deny",
+        "reason": "safo-agy-hook fail-closed: unmapped tool [category=unmapped-tool] [guard=safo-guard]",
+    }
     for tool_name in (
         "run_workflow",
         "swarm",
@@ -588,7 +591,10 @@ def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard
         out = parse_out(run_shim(unmapped_argv, json.dumps(pre_tool_payload(tool_name, {}))))
         assert out == denied, tool_name
     focus = pre_tool_payload("update_focus", {})
-    invalid_args = {"decision": "deny", "reason": "safo-agy-hook fail-closed: invalid toolCall args"}
+    invalid_args = {
+        "decision": "deny",
+        "reason": "safo-agy-hook fail-closed: invalid toolCall args [category=invalid-tool-args] [guard=safo-guard]",
+    }
     malformed_args: object
     for malformed_args in (False, [], "focus"):
         focus["toolCall"]["args"] = malformed_args
@@ -1864,9 +1870,9 @@ def test_pre_tool_basic_memory_read_allowed_and_writes_denied(tmp_path: Path) ->
     assert parse_out(run_shim(argv, json.dumps(read))) == {"decision": "allow"}
 
     for args, reason in (
-        ({"path": "notes/a"}, "unmapped write tool"),
-        ({}, "ambiguous write target paths"),
-        ({"path": "notes/a", "file_path": "notes/b"}, "ambiguous write target paths"),
+        ({"path": "notes/a"}, "unmapped write tool [category=unmapped-write]"),
+        ({}, "ambiguous write target paths [category=ambiguous-write]"),
+        ({"path": "notes/a", "file_path": "notes/b"}, "ambiguous write target paths [category=ambiguous-write]"),
     ):
         write = pre_tool_payload("mcp__basic-memory__write_note", args)
         assert parse_out(run_shim(argv, json.dumps(write))) == {
@@ -2575,3 +2581,145 @@ def test_real_session_start_probe_binds_repo_before_invoke_subagent(
 def test_session_start_does_not_infer_startup_for_invalid_or_child_identity(overrides: dict[str, str]) -> None:
     translated = agyhook.translate_payload("session-start", {**session_start_payload(), **overrides}, {})
     assert translated is not None and "source" not in translated
+
+
+@pytest.mark.parametrize(
+    ("result", "code"),
+    [
+        (agyhook.GuardResult(None, b"", b"", exec_error="PRIVATE"), "guard-exec"),
+        (agyhook.GuardResult(None, b"", b"", timed_out=True), "guard-timeout"),
+        (agyhook.GuardResult(None, b"", b"", oversize=True), "guard-oversize"),
+        (agyhook.GuardResult(None, b"", b""), "guard-abnormal"),
+        (agyhook.GuardResult(-1, b"", b""), "guard-signal"),
+        (agyhook.GuardResult(1, b"", b""), "guard-exit"),
+        (agyhook.GuardResult(0, b"PRIVATE", b""), "guard-json"),
+        (agyhook.GuardResult(0, b'{"PRIVATE":"x"}', b""), "guard-shape"),
+        (agyhook.GuardResult(0, b'{"decision":"PRIVATE"}', b""), "guard-decision"),
+    ],
+)
+def test_shim_failures_are_categorized_without_child_output(result: agyhook.GuardResult, code: str) -> None:
+    from dataclasses import replace
+
+    result = replace(result, stderr=b"PRIVATE" * 1000)
+    pre = agyhook.translate_pre_tool_result(result, silent_allow=False)
+    stop = agyhook.translate_stop_result(result)
+    assert pre["decision"] == "deny"
+    assert stop["decision"] == "continue"
+    for response in (pre, stop):
+        assert f"[category={code}]" in response["reason"]
+        assert "PRIVATE" not in response["reason"]
+        assert len(response["reason"]) <= agyhook.MAX_REASON_CHARS
+    assert agyhook.translate_stop_result(result, continuation_active=True) == {}
+
+
+def test_shim_diagnostics_use_only_configured_guard_names(tmp_path: Path) -> None:
+    private = tmp_path / "PRIVATE"
+    for guard, suffix in (
+        (private / "safo-guard", "[category=guard-missing] [guard=safo-guard]"),
+        (private / "PRIVATE", "[category=guard-command]"),
+    ):
+        proc = run_shim(
+            ["--event", "pre-tool", "--", str(guard)],
+            json.dumps(pre_tool_payload(args={"CommandLine": "PRIVATE"})),
+            extra_env={"PRIVATE_TOKEN": "PRIVATE"},
+        )
+        out = parse_out(proc)
+        assert out["decision"] == "deny"
+        assert out["reason"].endswith(suffix)
+        assert b"PRIVATE" not in proc.stdout + proc.stderr
+
+
+def test_unknown_payload_and_breaker_diagnostics_stay_private() -> None:
+    private = "PRIVATE" * 1000
+    assert agyhook._record_failure(private) == "record-error"
+    for response in (
+        agyhook._fail_closed_pre_tool(private),
+        agyhook._degraded_session_start(private),
+        agyhook._fail_closed_stop(private, continuation_active=False),
+    ):
+        assert "[category=internal-error]" in str(response)
+        assert "PRIVATE" not in str(response)
+
+
+@pytest.mark.parametrize(
+    ("payload", "code"),
+    [
+        ([], "stdin-shape"),
+        ({"hookEventName": "PRIVATE"}, "event-mismatch"),
+        ({"hookEventName": "PreToolUse"}, "missing-tool-call"),
+        ({"hookEventName": "PreToolUse", "toolCall": {}}, "missing-tool-name"),
+        (pre_tool_payload("PRIVATE"), "unmapped-tool"),
+        (pre_tool_payload("run_workflow", {"ScriptPath": "/PRIVATE"}), "unsafe-script"),
+        (pre_tool_payload("write_file", {"Path": "PRIVATE"}), "invalid-write"),
+        (pre_tool_payload("edit_file", {"Path": "PRIVATE", "Edits": []}), "invalid-edit"),
+        (pre_tool_payload("write_file", {"Content": "PRIVATE"}), "ambiguous-write"),
+    ],
+)
+def test_payload_failure_categories(payload: object, code: str) -> None:
+    out = io.StringIO()
+    err = io.StringIO()
+    assert (
+        agyhook.main(
+            ["--event", "pre-tool", "--", "/PRIVATE/safo-guard"],
+            stdin=io.StringIO(json.dumps(payload)),
+            stdout=out,
+            stderr=err,
+            env={},
+        )
+        == 0
+    )
+    result = json.loads(out.getvalue())
+    assert result["decision"] == "deny"
+    assert f"[category={code}]" in result["reason"]
+    assert "PRIVATE" not in out.getvalue() + err.getvalue()
+
+
+def test_non_executable_guard_diagnostic(tmp_path: Path) -> None:
+    guard = write_fake_guard(tmp_path, "PRIVATE", "raise SystemExit(0)")
+    guard.chmod(0o600)
+    out = io.StringIO()
+    err = io.StringIO()
+    # Exercise the file mode check independently of the runner's ancestor ownership.
+    with patch.object(agyhook, "_trusted_dir", return_value=True):
+        assert (
+            agyhook.main(
+                ["--event", "pre-tool", "--", str(guard)],
+                stdin=io.StringIO(json.dumps(pre_tool_payload())),
+                stdout=out,
+                stderr=err,
+                env={},
+            )
+            == 0
+        )
+    result = json.loads(out.getvalue())
+    assert result["decision"] == "deny"
+    assert result["reason"].endswith("[category=guard-not-executable] [guard=safo-guard]")
+    assert "PRIVATE" not in out.getvalue() + err.getvalue()
+
+
+@pytest.mark.parametrize("decision", ["allow", "deny"])
+def test_breaker_persistence_failure_discards_guard_and_record_text(tmp_path: Path, decision: str) -> None:
+    body = {"hookSpecificOutput": {"permissionDecision": decision, "permissionDecisionReason": "PRIVATE"}}
+    child = agyhook.GuardResult(0, json.dumps(body).encode(), b"PRIVATE")
+    out = io.StringIO()
+    err = io.StringIO()
+    with (
+        patch.object(agyhook, "_validate_guard_argv", return_value=("safo-rmguard",)),
+        patch.object(agyhook, "run_guard", return_value=child),
+        patch.object(denialbreaker, "record", return_value="PRIVATE"),
+        patch.object(denialbreaker, "trip_fail_closed", return_value=True),
+    ):
+        assert (
+            agyhook.main(
+                ["--event", "pre-tool", "--", "safo-rmguard"],
+                stdin=io.StringIO(json.dumps(pre_tool_payload())),
+                stdout=out,
+                stderr=err,
+                env={"XDG_STATE_HOME": str(tmp_path), "HOME": str(tmp_path), "SAFO_DENIAL_BREAKER": "enforce"},
+            )
+            == 0
+        )
+    result = json.loads(out.getvalue())
+    assert result["decision"] == "deny"
+    assert f"[category=breaker-{decision}-record-error]" in result["reason"]
+    assert "PRIVATE" not in out.getvalue() + err.getvalue()

@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from safo import dlp_policy, hooks_e2e, prereqs, routing_health, routing_selftest
+from safo import dlp_policy, doctor_preflight, hooks_e2e, prereqs, routing_health, routing_selftest
 from safo.agentsfile import AgentsFile
 from safo.context import LocalContext
 from safo.errors import EXIT_DRIFT, EXIT_OK, ConfigError
@@ -172,6 +172,8 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     results += prereqs.check_extras(home)
     for r in results:
         ctx.say(describe(r))
+    for line in doctor_preflight.report(ctx.env):
+        ctx.say(line)
     try:
         routing_ok, routing_line = routing_health.current_routing_status()
     except Exception:

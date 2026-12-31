@@ -619,7 +619,7 @@ class UnknownCommand(Unparseable):
 class Finding(NamedTuple):
     reason: str  # fixed wording per kind
     target: str  # the offending path as written (shortened), "" when none
-    hint: str = ""  # "agent-root" when the target is an agents/<name> folder root
+    hint: str = ""  # fixed diagnostic category, including "agent-root" for agent folder roots
 
 
 class Timeout(Exception):
@@ -1521,6 +1521,7 @@ def _trusted_path_executable(
     zones: Zones | None = None,
     blocked_base: str | None = None,
     created: set[str] | None = None,
+    search_path: str | None = None,
 ) -> bool:
     """Resolve bare `command` along PATH, rejecting any untrusted directory before or at the binary.
 
@@ -1534,7 +1535,7 @@ def _trusted_path_executable(
     """
     if not command or "/" in command or "\0" in command or command in (".", ".."):
         return False
-    raw_path = os.environ.get("PATH")
+    raw_path = os.environ.get("PATH") if search_path is None else search_path
     if not raw_path:
         return False
     if zones is None:
@@ -1599,6 +1600,31 @@ def _trusted_absolute_executable(path: str, *, allow_missing: bool = False) -> b
     if resolved_bin is None:
         return False
     return os.access(resolved_bin, os.X_OK)
+
+
+def credential_helper_ok(
+    value: str,
+    *,
+    zones: Zones | None = None,
+    blocked_base: str | None = None,
+    created: set[str] | None = None,
+    search_path: str | None = None,
+) -> bool:
+    """Check a non-repository helper against the same policy in the hook and doctor."""
+    if value not in GIT_CREDENTIAL_HELPERS:
+        return False
+    if value in ("", '""'):
+        return True
+    if value.startswith("!"):
+        return _trusted_absolute_executable(value[1:].split(None, 1)[0], allow_missing=True)
+    return _trusted_path_executable(
+        f"git-credential-{value}",
+        allow_missing=True,
+        zones=zones,
+        blocked_base=blocked_base,
+        created=created,
+        search_path=search_path,
+    )
 
 
 def names_zone_outside_agents(text: str, home: str) -> bool:
@@ -2226,6 +2252,7 @@ class Checker:
         self.mentions_zone = False
         self.zone_named = False  # the text names a zone (as written, or with quotes and backslashes removed)
         self.plain = False  # the text holds a delete word as written
+        self.git_reason = ""
         self.git_env = False  # the text sets GIT_DIR, GIT_WORK_TREE or GIT_CONFIG*
         self.exec_env = False  # the text names a program-running git variable (GIT_SSH_COMMAND, GIT_EXEC_PATH, ...)
         self.py_env = False  # the text names a PYTHON* variable
@@ -2652,6 +2679,11 @@ class Checker:
 
     # git -----------------------------------------------------------------------------------------------------
 
+    def _git_failed(self, reason: str) -> Literal[False]:
+        """Record a fixed category only. Git input, paths and environment values are private."""
+        self.git_reason = reason
+        return False
+
     def git(self, args: list[Word]) -> Finding | None:
         """Only a short list of subcommands that cannot change a work tree is passed. Anything else (clean, reset,
         checkout, rm, stash, an alias, an unknown option) is judged by the tree it would run in."""
@@ -2744,11 +2776,16 @@ class Checker:
         folder = self.agent_folder(base)
         repo_root: str | None = None
         if folder:
-            repo_root = (
-                None
-                if (lost or moved_git or c_parent or base is None or real_base != base)
-                else self.agent_repo_root(base, folder)
-            )
+            if lost or base is None:
+                return Finding("git -C directory could not be resolved", "", "git-cwd-unresolved")
+            if moved_git:
+                return Finding("git global option changes repository or configuration", "", "git-global-override")
+            if c_parent:
+                return Finding("git -C contains a parent directory segment", "", "git-cwd-parent")
+            if real_base != base:
+                return Finding("git working directory differs from its real path", "", "git-cwd-indirect")
+            self.git_reason = ""
+            repo_root = self.agent_repo_root(base, folder)
             skip_hooks = self.git_readonly_skip_hooks_ok(
                 sub,
                 rest,
@@ -2759,7 +2796,10 @@ class Checker:
                 redirected=redirected,
             )
             if repo_root is None or not self.agent_git_context_ok(repo_root, folder=folder, skip_hooks=skip_hooks):
-                return Finding(f"`git {sub}` in an agent worktree with an unverified repository or environment", "")
+                category = (
+                    "git-credential-helper" if self.git_reason.startswith("credential.helper ") else "git-context"
+                )
+                return Finding(self.git_reason or "git repository or environment unverified", "", category)
         if not unknown and (sub in GIT_SAFE or (sub == "branch" and self._git_branch_readonly(rest))):
             return self.git_safe(sub, rest, base, lost)
         if not unknown and not lost and not moved_git and self.agent_git_ok(sub, rest, base, real_base, c_parent):
@@ -2769,12 +2809,21 @@ class Checker:
             and repo_root is not None
             and (unknown or (sub not in ("clean", "worktree") and not self._agent_git_sub_ok(sub, rest, repo_root)))
         ):
-            return Finding(f"`git {sub}` in an agent worktree with unvetted subcommand or arguments", "")
+            detail = "git global option not recognized" if unknown else self.git_reason
+            return Finding(detail or "git subcommand or arguments unverified", "", "git-arguments")
         creating = sub == "worktree" and rest and rest[0].text == "add" and self.agent_folder(self.cwd) is None
         if not creating and self.escapes_agent_folder(
             lost or redirected or base != self.cwd, redirected or lost, real_base
         ):
-            return Finding("`git " + (sub or "?") + "` aimed outside its own agent folder by a redirecting option", "")
+            if lost:
+                return Finding("git -C directory could not be resolved", "", "git-cwd-unresolved")
+            if redirected:
+                return Finding("git repository redirect from a shared folder", "", "git-redirect")
+            return Finding(
+                "git -C from a shared directory requires staying within the same agent folder",
+                "",
+                "git-cwd-cross-folder",
+            )
         dry = False
         pathspecs: list[Word] = []
         if sub == "clean" and not unknown:
@@ -2807,10 +2856,10 @@ class Checker:
                 return self.judge_all(pathspecs)
             if base is None:
                 if self.near_zone():
-                    return Finding("`git " + (sub or "?") + "` in a working directory that could not be followed", "")
+                    return Finding("git command in a working directory that could not be followed", "")
                 return None
             found = self.judge_soft(Word(".", None, False, False))
-            return Finding("`git " + (sub or "?") + "` in " + found.reason, found.target, found.hint) if found else None
+            return Finding("git command in " + found.reason, found.target, found.hint) if found else None
         finally:
             self.cwd = saved
 
@@ -2936,39 +2985,49 @@ class Checker:
         """Walk upward from `base` to `folder` (inclusive) without following symlinks to find the nearest enclosing
         `.git` directory or file. Returns None (fail closed) on symlinks, escapes, pending writes, or missing `.git`."""
         if self.unknown_write:
+            self.git_reason = "earlier write has an unresolved target"
             return None
         try:
             folder_st = os.lstat(folder)
         except OSError:
+            self.git_reason = "agent folder unavailable"
             return None
         if not stat.S_ISDIR(folder_st.st_mode):
+            self.git_reason = "agent folder is not a real directory"
             return None
         real_folder = os.path.realpath(folder)
         if real_folder != folder:
+            self.git_reason = "agent folder path is indirect"
             return None
         if base == folder:
             parts: list[str] = []
         elif base.startswith(folder + "/"):
             parts = base[len(folder) + 1 :].split("/")
         else:
+            self.git_reason = "git directory outside agent folder"
             return None
         cur = folder
         for part in parts:
             if part in ("", ".", ".."):
+                self.git_reason = "invalid git directory component"
                 return None
             cur = posixpath.join(cur, part)
             try:
                 st = os.lstat(cur)
             except OSError:
+                self.git_reason = "git working directory unavailable"
                 return None
             if not stat.S_ISDIR(st.st_mode):
+                self.git_reason = "git working directory is not a real directory"
                 return None
             resolved = os.path.realpath(cur)
             if resolved != cur or not resolved.startswith(real_folder + "/"):
+                self.git_reason = "git working directory path is indirect"
                 return None
         cur = base
         while True:
             if cur != folder and not cur.startswith(folder + "/"):
+                self.git_reason = "git directory outside agent folder"
                 return None
             dot = posixpath.join(cur, ".git")
             if any(
@@ -2976,20 +3035,25 @@ class Checker:
                 for path in self.created
                 for target in (path, os.path.realpath(path))
             ):
+                self.git_reason = "earlier write touches git metadata"
                 return None
             try:
                 dot_st = os.lstat(dot)
             except FileNotFoundError:
                 if cur == folder:
+                    self.git_reason = "no .git directory or file within agent folder"
                     return None
                 cur = posixpath.dirname(cur)
                 continue
             except OSError:
+                self.git_reason = "git metadata unavailable"
                 return None
             if stat.S_ISLNK(dot_st.st_mode) or not (stat.S_ISDIR(dot_st.st_mode) or stat.S_ISREG(dot_st.st_mode)):
+                self.git_reason = "git metadata is indirect or unsupported"
                 return None
             resolved = os.path.realpath(cur)
             if resolved != cur or not (resolved == real_folder or resolved.startswith(real_folder + "/")):
+                self.git_reason = "git repository path is indirect"
                 return None
             return cur
 
@@ -3119,18 +3183,21 @@ class Checker:
 
     def _agent_git_sub_ok(self, sub: str, rest: list[Word], repo_root: str) -> bool:
         """Vet a mutating git subcommand (args, strategy, rebase state, pull remotes) against `repo_root`."""
+        self.git_reason = ""
         if sub not in GIT_AGENT_ROOT_OK:
-            return False
+            return self._git_failed("git subcommand not allowlisted")
         skip = self.git_strategy_skip(sub, rest)
         if skip is None or not self.agent_git_args(sub, rest):
-            return False
+            return self._git_failed("git strategy or arguments not allowlisted")
         if sub == "rebase":
             if (self.assigns or not self.standalone) and any(
                 self.long_is(a.text, action, 1) for a in rest for action in GIT_REBASE_RESUME
             ):
-                return False
-            return self.git_rebase_ok(repo_root)
-        return self.pull_remote_ok(repo_root, rest, skip) if sub == "pull" else True
+                return self._git_failed("git rebase resume requires a standalone command")
+            return self.git_rebase_ok(repo_root) or self._git_failed("git rebase state unverified")
+        if sub == "pull":
+            return self.pull_remote_ok(repo_root, rest, skip)
+        return True
 
     def agent_git_ok(
         self, sub: str, rest: list[Word], base: str | None, real_base: str | None = None, c_parent: bool = False
@@ -3151,8 +3218,9 @@ class Checker:
 
     def agent_git_context_ok(self, base: str, *, folder: str | None = None, skip_hooks: bool = False) -> bool:
         """Even read-only commands can invoke helpers or fetch missing objects at an agent root."""
+        self.git_reason = ""
         if self.git_env or self.exec_env:
-            return False
+            return self._git_failed("git environment override in command")
         for assign in self.assigns:
             name = assign.text.partition("=")[0]
             if (
@@ -3163,7 +3231,7 @@ class Checker:
                 or name in _GIT_EXEC_ENV
                 or _GIT_RISK_ENV.fullmatch(name)
             ):
-                return False
+                return self._git_failed("git environment assignment not allowed")
         blocked_base = folder or base
         for name, value in os.environ.items():
             if name in _GIT_EXEC_ENV or name in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR") or _GIT_ENV.fullmatch(name):
@@ -3178,20 +3246,20 @@ class Checker:
                         assigns=self.assigns,
                         allow_quotes=False,
                     ):
-                        return False
+                        return self._git_failed("git pager environment not allowlisted")
                     continue
                 allowed = _GIT_BENIGN_AMBIENT_ENV.get(name)
                 if allowed is None or value not in allowed:
-                    return False
+                    return self._git_failed("git environment value not allowlisted")
                 if value and not _trusted_path_executable(
                     value, zones=self.zones, blocked_base=blocked_base, created=self.created
                 ):
-                    return False
-        return (
-            _safe_path_env(blocked_base)
-            and self.git_home_ok()
-            and self.git_repo_ok(base, skip_hooks=skip_hooks, folder=folder)
-        )
+                    return self._git_failed("git environment executable untrusted")
+        if not _safe_path_env(blocked_base):
+            return self._git_failed("PATH unsafe for git")
+        if not self.git_home_ok():
+            return self._git_failed("git HOME or XDG_CONFIG_HOME unverified")
+        return self.git_repo_ok(base, skip_hooks=skip_hooks, folder=folder)
 
     def git_home_ok(self) -> bool:
         """git reads the global configuration from `$HOME` and `$XDG_CONFIG_HOME`; an inherited value that differs from
@@ -3360,20 +3428,7 @@ class Checker:
         if (section, key) in GIT_CONFIG_BAD_PAIRS:
             return True
         if section == "credential" and key == "helper":
-            if repo or value not in GIT_CREDENTIAL_HELPERS:
-                return True
-            if value in ("", '""'):
-                return False
-            if value.startswith("!"):
-                binary = value[1:].split(None, 1)[0]
-                return not _trusted_absolute_executable(binary, allow_missing=True)
-            return not _trusted_path_executable(
-                f"git-credential-{value}",
-                allow_missing=True,
-                zones=zones,
-                blocked_base=blocked_base,
-                created=created,
-            )
+            return repo or not credential_helper_ok(value, zones=zones, blocked_base=blocked_base, created=created)
         return repo and section == "url"
 
     def _resolve_user_git_include(self, config_path: str, raw_target: str, blocked_base: str) -> str | None:
@@ -3414,23 +3469,23 @@ class Checker:
         entries_out: list[tuple[str, str, str, str]] | None = None,
     ) -> bool:
         if depth > 2:
-            return False
+            return self._git_failed("git config include depth exceeded")
         parsed = self._read_gitconfig_with_stat(path)
         if parsed is None:
-            return False
+            return self._git_failed("git config unreadable or unsupported")
         if parsed is False:
             return True  # FileNotFoundError: missing config/include is ignored by git
         st, entries = parsed
         file_id = (st.st_dev, st.st_ino)
         if file_id in visited:
-            return False
+            return self._git_failed("git config include cycle or repeated file")
         visited.add(file_id)
         user_safe = (not repo) and _stat_user_gitconfig_safe(st, path, self.zones, blocked_base)
         for section, sub_section, key, value in entries:
             if not repo and user_safe and section in ("include", "includeif") and key == "path":
                 inc_path = self._resolve_user_git_include(path, value, blocked_base)
                 if inc_path is None:
-                    return False
+                    return self._git_failed("git config include path unverified")
                 if not self._check_gitconfig_tree(
                     inc_path,
                     False,
@@ -3455,7 +3510,23 @@ class Checker:
                 user_config_safe=user_safe,
                 assigns=self.assigns,
             ):
-                return False
+                if section == "credential" and key == "helper":
+                    if repo:
+                        return self._git_failed("credential.helper forbidden in repository config")
+                    if value not in GIT_CREDENTIAL_HELPERS:
+                        return self._git_failed("credential.helper not allowlisted")
+                    return self._git_failed("credential.helper executable or search path untrusted")
+                if section in ("include", "includeif"):
+                    return self._git_failed("git config include not allowed in this file")
+                if section == "filter":
+                    return self._git_failed("git filter or executable not allowlisted")
+                if section == "url":
+                    return self._git_failed("git URL rewrite in repository config")
+                if key in GIT_CONFIG_BAD_KEYS:
+                    return self._git_failed(f"git config key {key} not allowed")
+                if (section, key) in GIT_CONFIG_BAD_PAIRS:
+                    return self._git_failed(f"git config setting {section}.{key} not allowed")
+                return self._git_failed("git recursive configuration not allowed")
             if entries_out is not None:
                 entries_out.append((section, sub_section, key, value))
         return True
@@ -3464,21 +3535,21 @@ class Checker:
         """The checks every agent root git command gets: the hooks folders (unless strictly read-only) and every
         configuration file. `pull_remote_ok` judges the remote URLs on top of this."""
         if self.unknown_write:
-            return False
+            return self._git_failed("earlier write has an unresolved target")
         dirs = self.git_dirs(base)
         if dirs is None:
-            return False
+            return self._git_failed("git metadata layout unverified")
         if not skip_hooks and not self.git_hooks_ok(base):
-            return False
+            return self._git_failed("git hooks directory or executable hook unsafe")
         paths = self.git_config_paths(base)
         if paths is None:
-            return False
+            return self._git_failed("git configuration paths unverified")
         cfg_targets = {target for config_path, _ in paths for target in (config_path, os.path.realpath(config_path))}
         dir_targets = {target for gdir in dirs for target in (gdir, os.path.realpath(gdir))}
         for created_path in self.created:
             for target in (created_path, os.path.realpath(created_path)):
                 if target in cfg_targets or any(target == g or target.startswith(g + "/") for g in dir_targets):
-                    return False
+                    return self._git_failed("earlier write touches git configuration or metadata")
         blocked_base = folder or self.agent_folder(base) or base
         for path, repo in paths:
             if not self._check_gitconfig_tree(
@@ -3677,15 +3748,17 @@ class Checker:
         positional: list[str] = []
         for n, word in enumerate(rest):
             if word.text == "--":
-                return False  # no real pull needs it, and git would read the next word as a remote or a URL
+                return self._git_failed(
+                    "git pull argument separator not allowed"
+                )  # no real pull needs it, and git would read the next word as a remote or a URL
             if n not in skip and not word.text.startswith("-"):
                 positional.append(word.text)
         name = positional[0] if positional else ""
         if name and not _REMOTE_NAME.match(name):
-            return False
+            return self._git_failed("git pull requires a remote name")
         paths = self.git_config_paths(base)
         if paths is None:
-            return False
+            return self._git_failed("git configuration paths unverified")
         remotes: dict[str, list[str]] = {}
         branch_remotes: list[str] = []
         blocked_base = self.agent_folder(base) or base
@@ -3704,22 +3777,22 @@ class Checker:
             for section, sub_section, key, value in collected:
                 if section == "url":
                     if key not in ("insteadof", "pushinsteadof") or not sub_section.startswith(GIT_SAFE_URL_PREFIXES):
-                        return False
+                        return self._git_failed("git pull URL rewrite untrusted")
                 elif section == "remote" and key in ("url", "pushurl"):
                     if not value.startswith(GIT_SAFE_URL_PREFIXES) or any(c in value for c in '"\\#; \t\0'):
-                        return False
+                        return self._git_failed("git pull remote URL untrusted")
                     remotes.setdefault(sub_section, []).append(value)
                 elif section == "branch" and key == "remote":
                     branch_remotes.append(value)
                 elif section == "remote":
                     remotes.setdefault(sub_section, [])
         if any(not urls for urls in remotes.values()):
-            return False
+            return self._git_failed("git pull remote lacks URL")
         if name:
-            return name in remotes
+            return name in remotes or self._git_failed("git pull remote unknown")
         if any(b != "." and b not in remotes for b in branch_remotes):
-            return False
-        return "origin" in remotes or bool(branch_remotes)
+            return self._git_failed("git pull branch remote unknown")
+        return "origin" in remotes or bool(branch_remotes) or self._git_failed("git pull default remote unknown")
 
     @staticmethod
     def agent_bad_text(text: str) -> bool:
@@ -4694,7 +4767,7 @@ def home_unknown(command: str) -> bool:
 
 def too_large() -> Finding:
     """An evaluated command must fit in the scan budget in full."""
-    return Finding("a command too large to check safely (over 65,536 characters)", "")
+    return Finding("a command too large to check safely (over 65,536 characters)", "", "command-size")
 
 
 def check(command: str, home: str, cwd: str | None) -> Finding | None:
@@ -4716,30 +4789,35 @@ def check(command: str, home: str, cwd: str | None) -> Finding | None:
     try:
         return checker.scan(command)
     except UnknownCommand:
-        return Finding("a command word built from an expansion or a pattern, aimed at a shared dev directory", "")
+        return Finding(
+            "a command word built from an expansion or a pattern, aimed at a shared dev directory",
+            "",
+            "command-dynamic",
+        )
     except (Unparseable, RecursionError):
-        return Finding("a command too tangled to check (unterminated quote, nesting or a built command word)", "")
+        return Finding(
+            "a command too tangled to check (unterminated quote, nesting or a built command word)", "", "command-parse"
+        )
 
 
 # -- the hook --------------------------------------------------------------------------------------------------------
 
 
 def message(found: Finding) -> str:
-    target = f" (target: {found.target})" if found.target else ""
+    # Target text can contain arbitrary secrets, even after replacing the home prefix.
+    prefix = f"safo rmguard: blocked, [category={found.hint or 'shared-zone'}] {found.reason}."
+    if found.hint.startswith("git-"):
+        return prefix
     if found.hint == "agent-root":
         return (
-            f"safo rmguard: blocked, {found.reason}{target}. Agent folder roots are removed by the owner in a batch, "
-            "not by an agent: leave it. Inside your per-agent folder you may delete exact files and subfolders below "
-            "the root, but not the root itself. To hand the folder over, print its exact name for the owner with: "
-            f"ls -d -- {shlex.quote(found.target)}"
+            f"{prefix} Agent folder roots are removed by the owner in a batch. "
+            "Delete only exact files or subfolders below your per-agent folder root."
         )
     return (
-        f"safo rmguard: blocked, {found.reason}{target}. Shared dev directories (~/.local/share/*-dev and the "
-        "scratchpad parent /tmp/claude-*) hold other sessions' work, so nothing there is deleted, truncated or moved "
-        "by pattern, by parent or by a path outside an agent folder. Instead: work in a per-agent folder (for example "
-        "~/.local/share/<project>-dev/agents/<issue>-<role>/) and delete only the EXACT path of a file or subfolder "
-        "strictly below its root, with no wildcard and no parent. The folder root itself is removed by the owner in a "
-        "batch; to clear a pattern, list the files first and remove each by exact name."
+        f"{prefix} Shared dev directories hold other sessions' work. "
+        "Use a per-agent folder such as ~/.local/share/<project>-dev/agents/<issue>-<role>/. "
+        "Remove only the EXACT path of a file or subfolder below its root. "
+        "The owner removes folder roots in a batch."
     )
 
 
@@ -4989,7 +5067,11 @@ def evaluate(raw: str, home: str, default_cwd: str | None) -> Outcome:
     except ValueError:
         _, held, note = gate(raw)
         if held:
-            return Outcome("safo rmguard: blocked, the hook event could not be read. Retry the command.", raw, "")
+            return Outcome(
+                "safo rmguard: blocked, [category=event-unreadable] the hook event could not be read. Retry it.",
+                raw,
+                "",
+            )
         return Outcome("", raw, note or "unreadable event allowed (no delete word)")
     if event.get("tool_name") != "Bash":
         return Outcome("", "", "")
@@ -5003,8 +5085,12 @@ def evaluate(raw: str, home: str, default_cwd: str | None) -> Outcome:
         return Outcome("", command, note)
     try:
         found = run_check(command, home, cwd)
-    except Exception:  # fail closed: an evaluated command that crashes or times out is blocked
-        reason = "safo rmguard: blocked, an internal error while checking the command (fail closed). Retry it."
+    except Timeout:
+        return Outcome(
+            "safo rmguard: blocked, [category=check-timeout] internal error checking command (timed out).", command, ""
+        )
+    except Exception:  # fail closed: an evaluated command that crashes is blocked
+        reason = "safo rmguard: blocked, [category=check-error] internal error checking command. Retry it."
         return Outcome(reason, command, "")
     return Outcome(message(found) if found else "", command, "")
 
@@ -5055,11 +5141,13 @@ def main(
     try:
         raw = _read_event(stdin)
     except Timeout:
-        outcome = Outcome("safo rmguard: blocked, reading the hook event timed out.", "", "")
+        outcome = Outcome("safo rmguard: blocked, [category=event-timeout] reading the hook event timed out.", "", "")
     except OverflowError:
-        outcome = Outcome("safo rmguard: blocked, the hook event is too large.", "", "")
+        outcome = Outcome("safo rmguard: blocked, [category=event-size] the hook event is too large.", "", "")
     except (OSError, ValueError, AttributeError):
-        outcome = Outcome("safo rmguard: blocked, the hook event could not be read.", "", "")
+        outcome = Outcome(
+            "safo rmguard: blocked, [category=event-unreadable] the hook event could not be read.", "", ""
+        )
     else:
         try:
             outcome = evaluate(raw, home, os.getcwd())

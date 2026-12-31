@@ -217,7 +217,11 @@ def test_the_deny_answer_is_valid_json_and_goes_out_through_the_output_module(
     answer = json.loads(capsys.readouterr().out)
     reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
     assert answer["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "a::b" in reason  # the double colon survives intact inside the JSON string
+    assert "a::b" not in reason and str(tmp_path) not in reason
+    assert "[category=shared-zone]" in reason
+    encoded = rmguard.deny_json("a::b")
+    assert "::" not in encoded
+    assert json.loads(encoded)["hookSpecificOutput"]["permissionDecisionReason"] == "a::b"
 
 
 def test_the_docs_cite_only_hosts_and_file_names_the_privacy_scan_accepts() -> None:

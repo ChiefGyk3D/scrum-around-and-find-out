@@ -29,7 +29,7 @@ rmguard_replay = load_tool("rmguard_replay")
 
 FIXTURE_DIR = ROOT / "tests" / "data" / "rmguard_replay"
 FAKE_HOME = "/home/dev"
-FIXTURE_FLOOR = 21  # lines in the fixture; the same number is pinned in tools/guard_fix_gate.json
+FIXTURE_FLOOR = 22  # lines in the fixture; the same number is pinned in tools/guard_fix_gate.json
 
 # Private-looking text that must never be committed in a fixture. Each entry is (name, pattern).
 PRIVATE = {
@@ -113,9 +113,10 @@ def test_replay_counts_and_blocks_over_the_fixture(
 
     assert rmguard_replay.main(["--projects", str(projects)]) == 0
     out = capsys.readouterr().out
-    assert "total Bash commands: 18\n" in out
-    assert "evaluated (a delete word, a character that can build one, or a zone): 16\n" in out
-    assert "blocked: 8 (8 distinct)\n" in out
+    assert "total Bash commands: 19\n" in out
+    assert "evaluated (a delete word, a character that can build one, or a zone): 17\n" in out
+    assert "blocked: 9 (9 distinct)\n" in out
+    assert "git subcommand not allowlisted" in out
     assert "switch -c feat/test" not in out
     assert "worktree add -b feat/new" not in out
     assert "worktree add --no-track -b feat/no-track" not in out

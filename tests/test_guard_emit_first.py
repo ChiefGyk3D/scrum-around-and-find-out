@@ -3144,3 +3144,13 @@ def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.Fix
     from safo.modes import hooks as guard_mode
 
     monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)
+
+
+def test_empty_exit_two_fails_closed_even_with_silent_allow() -> None:
+    from safo import agyhook
+
+    result = agyhook.GuardResult(2, b"", b"PRIVATE_TOKEN=PRIVATE")
+    assert agyhook.translate_pre_tool_result(result, silent_allow=True) == {
+        "decision": "deny",
+        "reason": "safo-agy-hook: denied by guard [category=guard-deny]",
+    }
