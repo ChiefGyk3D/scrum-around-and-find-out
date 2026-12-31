@@ -19,6 +19,7 @@ logged. No message made here carries a value from the file, only fixed words and
 from __future__ import annotations
 
 import ast
+import contextlib
 import dataclasses
 import datetime as dt
 import fnmatch
@@ -33,7 +34,7 @@ import stat
 import sys
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -2145,6 +2146,24 @@ def protected_paths(env: Mapping[str, str]) -> tuple[list[Path], Path | None]:
     return files, backup_dir(target)
 
 
+def _custom_repo_env_paths(env: Mapping[str, str]) -> tuple[list[Path], list[Path]]:
+    """Return `(custom_board_paths, custom_agents_paths)` explicitly set via `SAFO_BOARD`, `SAFO_AGENTS`, or
+    `SAFO_AGENTS_LOCAL`."""
+    board_paths: list[Path] = []
+    agents_paths: list[Path] = []
+    for env_key, dest in (
+        ("SAFO_BOARD", board_paths),
+        ("SAFO_AGENTS", agents_paths),
+        ("SAFO_AGENTS_LOCAL", agents_paths),
+    ):
+        given = env.get(env_key, "")
+        if given and "\x00" not in given:
+            cand = Path(given)
+            if cand.is_absolute() and cand not in dest:
+                dest.append(cand)
+    return board_paths, agents_paths
+
+
 def repo_config_paths(env: Mapping[str, str]) -> tuple[list[Path], list[Path]]:
     """Return `(board_paths, agents_paths)` for owner-managed SAFO repo config files (`board.yaml` vs `agents.yaml`
     and `agents.local.yaml`). Never includes exemptions files."""
@@ -2161,16 +2180,13 @@ def repo_config_paths(env: Mapping[str, str]) -> tuple[list[Path], list[Path]]:
         board_paths.append(base / "board.yaml")
         agents_paths.append(base / "agents.yaml")
         agents_paths.append(base / "agents.local.yaml")
-    for env_key, dest in (
-        ("SAFO_BOARD", board_paths),
-        ("SAFO_AGENTS", agents_paths),
-        ("SAFO_AGENTS_LOCAL", agents_paths),
-    ):
-        given = env.get(env_key, "")
-        if given and "\x00" not in given:
-            cand = Path(given)
-            if cand.is_absolute() and cand not in dest:
-                dest.append(cand)
+    custom_board, custom_agents = _custom_repo_env_paths(env)
+    for cand in custom_board:
+        if cand not in board_paths:
+            board_paths.append(cand)
+    for cand in custom_agents:
+        if cand not in agents_paths:
+            agents_paths.append(cand)
     return board_paths, agents_paths
 
 
@@ -2204,8 +2220,15 @@ def write_refusal(payload: Mapping[str, Any], env: Mapping[str, str]) -> WriteRe
     if not isinstance(command, str):
         return None
     cwd = payload.get("cwd")
+    custom_board, custom_agents = _custom_repo_env_paths(env)
     return command_write_refusal(
-        command, files, folder, env.get("HOME", "~"), cwd=cwd if isinstance(cwd, str) else None
+        command,
+        files,
+        folder,
+        env.get("HOME", "~"),
+        cwd=cwd if isinstance(cwd, str) else None,
+        extra_board=custom_board,
+        extra_agents=custom_agents,
     )
 
 
@@ -4021,11 +4044,92 @@ _REPO_CONFIG_REFUSAL = WriteRefusal(REPO_CONFIG_DENIAL_CODE, REPO_CONFIG_WRITE_D
 _REPO_CONFIG_CHILD = re.compile(r"/(board\.yaml|agents\.yaml|agents\.local\.yaml)\Z")
 
 
-def _classify_denied_command(command: str, files: list[Path], folder: Path | None, home: str = "~") -> WriteRefusal:
+def _protected_ancestor_dirs(folder: Path | None, home: str) -> set[str]:
+    """Protected directories whose deletion or move would destroy guard exemptions (`/` through `config_dir`)."""
+    base = Path(home) / ".config"
+    config = folder.parent if folder else base / "safo"
+    ancestors: set[str] = {os.sep, str(base), str(config)}
+    if home and os.path.isabs(home):
+        ancestors.add(os.path.normpath(home))
+    for parent in config.parents:
+        parent_str = str(parent)
+        if parent_str.startswith(os.sep):
+            ancestors.add(os.path.normpath(parent_str))
+    expanded: set[str] = set()
+    for item in ancestors:
+        expanded.add(item)
+        if item.startswith(os.sep):
+            with contextlib.suppress(OSError, ValueError):
+                expanded.add(os.path.realpath(item))
+    return expanded
+
+
+def _expand_home_token(token: str, home: str) -> str:
+    if not home:
+        return token
+    if token in ("~", "$HOME", "${HOME}"):
+        return os.path.normpath(home)
+    if token.startswith(("~/", "$HOME/", "${HOME}/")):
+        return _HOME_PREFIX.sub(lambda _: home.rstrip("/") + "/", token)
+    return token
+
+
+def _custom_path_entries(extra_board: Sequence[Path], extra_agents: Sequence[Path]) -> list[tuple[str, str, str]]:
+    """Return `(norm_path, real_path, kind)` tuples for custom `SAFO_BOARD`/`SAFO_AGENTS`/`SAFO_AGENTS_LOCAL` paths."""
+    out: list[tuple[str, str, str]] = []
+    for kind, group in (("board", extra_board), ("agents", extra_agents)):
+        for path in group:
+            raw = os.path.normpath(str(path))
+            try:
+                real = os.path.realpath(raw)
+            except (OSError, ValueError):
+                real = raw
+            out.append((raw, real, kind))
+    return out
+
+
+def _matches_custom_repo_path(
+    clean_tok: str,
+    expanded: str,
+    custom_entries: list[tuple[str, str, str]],
+    check_dirs: list[str],
+    files: list[Path],
+    folder: Path | None,
+) -> tuple[str | None, bool]:
+    """Return `(kind, hits_exemptions)` if a token matches a custom `SAFO_BOARD`/`SAFO_AGENTS*` path."""
+    candidates: list[str] = []
+    if expanded.startswith(os.sep):
+        norm_exp = os.path.normpath(expanded)
+        candidates.append(norm_exp)
+        with contextlib.suppress(OSError, ValueError):
+            candidates.append(os.path.realpath(norm_exp))
+    elif clean_tok and not clean_tok.startswith(("-", "~", "$")):
+        for bdir in check_dirs:
+            joined = os.path.normpath(os.path.join(bdir, clean_tok))
+            candidates.append(joined)
+            with contextlib.suppress(OSError, ValueError):
+                candidates.append(os.path.realpath(joined))
+    for raw_p, real_p, kind in custom_entries:
+        if any(cand in (raw_p, real_p) for cand in candidates):
+            hits_ex = _same(raw_p, files, folder) or _same(real_p, files, folder)
+            return kind, hits_ex
+    return None, False
+
+
+def _classify_denied_command(
+    command: str,
+    files: list[Path],
+    folder: Path | None,
+    home: str = "~",
+    *,
+    cwd: str | None = None,
+    extra_board: Sequence[Path] = (),
+    extra_agents: Sequence[Path] = (),
+) -> WriteRefusal:
     """Classify an already-denied Bash command into `board`, `agents`, `repo-config`, or (fail-closed default)
-    `exemptions`. Any mention of exemptions, dynamic expansion, glob, parent traversal, `cd` into `.config`,
-    interpreter/ancestor verb, bare config dir, unknown child, or symlink resolving to exemptions falls back to
-    `FILE_WRITE_DENIAL`."""
+    `exemptions`. Any mention of exemptions, ancestor destruction (`~/.config`, `~`, `$HOME`, `/`), dynamic expansion,
+    glob, parent traversal, `cd` into `.config`, interpreter/ancestor verb, bare config dir, unknown child, or symlink
+    resolving to exemptions falls back to `FILE_WRITE_DENIAL`."""
     stripped = _strip_quoted_heredoc_body(command)
     loose = _loose_command(stripped)
     squeezed = _CONCAT.sub("", loose)
@@ -4060,6 +4164,17 @@ def _classify_denied_command(command: str, files: list[Path], folder: Path | Non
         compact = _CONCAT.sub("", d)
         if squeezed.count(compact) > loose.count(d):
             return _EXEMPTIONS_REFUSAL
+    ancestor_dirs = _protected_ancestor_dirs(folder, home)
+    custom_entries = _custom_path_entries(extra_board, extra_agents)
+    cd_dirs, dynamic_cd = _cd_targets(stripped, home, cwd=cwd)
+    if dynamic_cd:
+        return _EXEMPTIONS_REFUSAL
+    check_dirs: list[str] = []
+    if isinstance(cwd, str) and cwd and os.path.isabs(cwd) and "\x00" not in cwd:
+        check_dirs.append(os.path.normpath(cwd))
+    for cdir in cd_dirs:
+        if cdir not in check_dirs:
+            check_dirs.append(cdir)
     matched_kinds: set[str] = set()
     config_bases: list[Path] = []
     if folder is not None and folder.parent.name:
@@ -4072,10 +4187,27 @@ def _classify_denied_command(command: str, files: list[Path], folder: Path | Non
         clean_tok = token.rstrip(",;:)")
         if "=" in clean_tok:
             clean_tok = clean_tok.split("=", 1)[1]
+        if not clean_tok:
+            continue
+        expanded = _expand_home_token(clean_tok, home)
+        norm_tok = os.path.normpath(expanded)
+        # Fail closed to exemptions if any token targets a protected ancestor directory (~/.config, ~, $HOME, /).
+        if norm_tok in ancestor_dirs:
+            return _EXEMPTIONS_REFUSAL
+        if expanded.startswith(os.sep):
+            try:
+                if os.path.realpath(norm_tok) in ancestor_dirs:
+                    return _EXEMPTIONS_REFUSAL
+            except (OSError, ValueError):
+                return _EXEMPTIONS_REFUSAL
+        elif ".config" in norm_tok.split(os.sep) and ".config/safo/" not in norm_tok:
+            return _EXEMPTIONS_REFUSAL
+        matched_dir = False
         for d in directories:
             prefix, match, suffix = clean_tok.partition(d)
             if not match:
                 continue
+            matched_dir = True
             if prefix and not (
                 prefix.endswith(os.sep)
                 or prefix in ("~", "$HOME", "${HOME}")
@@ -4087,7 +4219,6 @@ def _classify_denied_command(command: str, files: list[Path], folder: Path | Non
                 return _EXEMPTIONS_REFUSAL
             child_name = child.group(1)
             # Fail closed to exemptions if the referenced path resolves via symlink to any protected exemption file.
-            expanded = _HOME_PREFIX.sub(lambda _: home.rstrip("/") + "/", clean_tok) if home else clean_tok
             if expanded.startswith(os.sep) and _same(expanded, files, folder):
                 return _EXEMPTIONS_REFUSAL
             if any(_same(str(cfg_base / child_name), files, folder) for cfg_base in config_bases):
@@ -4096,6 +4227,12 @@ def _classify_denied_command(command: str, files: list[Path], folder: Path | Non
             if kind is None:
                 return _EXEMPTIONS_REFUSAL
             matched_kinds.add(kind)
+        if not matched_dir and custom_entries:
+            ckind, hits_ex = _matches_custom_repo_path(clean_tok, expanded, custom_entries, check_dirs, files, folder)
+            if hits_ex:
+                return _EXEMPTIONS_REFUSAL
+            if ckind is not None:
+                matched_kinds.add(ckind)
     if matched_kinds == {"board"}:
         return _BOARD_REFUSAL
     if matched_kinds == {"agents"}:
@@ -4105,14 +4242,117 @@ def _classify_denied_command(command: str, files: list[Path], folder: Path | Non
     return _EXEMPTIONS_REFUSAL
 
 
+def _command_writes_custom_repo_paths(
+    command: str,
+    extra_board: Sequence[Path],
+    extra_agents: Sequence[Path],
+    files: list[Path],
+    folder: Path | None,
+    home: str,
+    cwd: str | None,
+) -> bool:
+    """True when `command` would modify or destructively target a custom `SAFO_BOARD`, `SAFO_AGENTS`, or
+    `SAFO_AGENTS_LOCAL` path (including symlinks, env-var references, and relative paths from `cwd`/`cd`)."""
+    custom_entries = _custom_path_entries(extra_board, extra_agents)
+    if not custom_entries:
+        return False
+    stripped = _strip_quoted_heredoc_body(command)
+    loose = _loose_command(stripped)
+    squeezed = _CONCAT.sub("", loose)
+    env_refs: list[str] = []
+    if extra_board:
+        env_refs.append("SAFO_BOARD")
+    if extra_agents:
+        env_refs.extend(("SAFO_AGENTS", "SAFO_AGENTS_LOCAL"))
+    referenced = any(name in loose or name in squeezed for name in env_refs)
+    if not referenced:
+        for raw_p, real_p, _ in custom_entries:
+            for target in (raw_p, real_p):
+                if target in loose or _CONCAT.sub("", target) in squeezed:
+                    referenced = True
+                    break
+            if referenced:
+                break
+    cd_dirs, dynamic_cd = _cd_targets(stripped, home, cwd=cwd)
+    check_dirs: list[str] = []
+    if isinstance(cwd, str) and cwd and os.path.isabs(cwd) and "\x00" not in cwd:
+        check_dirs.append(os.path.normpath(cwd))
+    for cdir in cd_dirs:
+        if cdir not in check_dirs:
+            check_dirs.append(cdir)
+    if not referenced:
+        custom_parents = {os.path.dirname(p) for raw_p, real_p, _ in custom_entries for p in (raw_p, real_p)}
+        custom_basenames = {os.path.basename(p) for raw_p, real_p, _ in custom_entries for p in (raw_p, real_p)}
+        for token in set(_PROTECTED_TOK.findall(loose)):
+            clean_tok = token.rstrip(",;:)")
+            if "=" in clean_tok:
+                clean_tok = clean_tok.split("=", 1)[1]
+            expanded = _expand_home_token(clean_tok, home)
+            ckind, _ = _matches_custom_repo_path(clean_tok, expanded, custom_entries, check_dirs, files, folder)
+            if ckind is not None:
+                referenced = True
+                break
+            norm_exp = os.path.normpath(expanded)
+            if norm_exp in custom_parents:
+                referenced = True
+                break
+            if dynamic_cd and clean_tok in custom_basenames:
+                referenced = True
+                break
+            if _GLOB.search(clean_tok):
+                for raw_p, real_p, _ in custom_entries:
+                    if _glob_component_match(expanded, raw_p) or _glob_component_match(expanded, real_p):
+                        referenced = True
+                        break
+                    if any(
+                        _glob_component_match(os.path.normpath(os.path.join(bdir, clean_tok)), target)
+                        for bdir in check_dirs
+                        for target in (raw_p, real_p)
+                    ):
+                        referenced = True
+                        break
+                if referenced:
+                    break
+    if not referenced:
+        return False
+    write_verb = _WRITE_VERB.search(loose) is not None
+    redirect = ">" in loose and ">" in _FD_REDIRECT.sub(" ", loose)
+    destructive = (
+        write_verb
+        or redirect
+        or _SPONGE.search(loose) is not None
+        or _INTERPRETER.search(loose) is not None
+        or _has_destructive_ancestor_verb(command, loose)
+        or _DELETE.search(loose) is not None
+    )
+    if destructive:
+        return True
+    if _PLAIN_READ.fullmatch(command.strip()) is not None and ".." not in loose.split("/"):
+        return False
+    return not (_is_readonly_config_inspection(command) or _config_pipeline(command))
+
+
 def command_write_refusal(
-    command: str, files: list[Path], folder: Path | None, home: str = "~", *, cwd: str | None = None
+    command: str,
+    files: list[Path],
+    folder: Path | None,
+    home: str = "~",
+    *,
+    cwd: str | None = None,
+    extra_board: Sequence[Path] = (),
+    extra_agents: Sequence[Path] = (),
 ) -> WriteRefusal | None:
-    """Run `command_writes` and, when denied, return a structured `WriteRefusal` distinguishing `board.yaml`,
-    `agents.yaml`, and guard exemptions files. Never allows a command that `command_writes` refuses."""
-    if not command_writes(command, files, folder, home, cwd=cwd):
+    """Run `command_writes` (plus custom `SAFO_BOARD`/`SAFO_AGENTS`/`SAFO_AGENTS_LOCAL` checks) and, when denied,
+    return a structured `WriteRefusal` distinguishing `board.yaml`, `agents.yaml`, and guard exemptions files. Never
+    allows a command that `command_writes` refuses."""
+    denied = command_writes(command, files, folder, home, cwd=cwd) or _command_writes_custom_repo_paths(
+        command, extra_board, extra_agents, files, folder, home, cwd
+    )
+    if not denied:
         return None
-    return _classify_denied_command(command, files, folder, home)
+    return _classify_denied_command(
+        command, files, folder, home, cwd=cwd, extra_board=extra_board, extra_agents=extra_agents
+    )
 
 
 _BASH_EVENT = re.compile(r'"tool_name"\s*:\s*"Bash"')
@@ -4127,15 +4367,18 @@ TOO_LARGE_DENIAL = (
 
 def oversized_event_refusal(raw: bytes, env: Mapping[str, str]) -> str:
     """The denial text for an event over the size cap, or "". A Bash event naming the protected files is denied as a
-    write (with `board.yaml` and `agents.yaml` separated from guard exemptions files when unambiguous). Any other
-    oversized Bash event is denied outright while an exemptions file or its state file exists, because only the first
-    megabyte can be read and the rest may name them."""
+    write (with `board.yaml` and `agents.yaml` separated from guard exemptions files when unambiguous; raw JSON over
+    the cap fails closed to `FILE_WRITE_DENIAL`). Any other oversized Bash event is denied outright while an exemptions
+    file or its state file exists, because only the first megabyte can be read and the rest may name them."""
     text = raw.decode("utf-8", "replace")
     if _BASH_EVENT.search(text) is None:
         return ""
     unescaped = _U_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
     files, folder = protected_paths(env)
-    refusal = command_write_refusal(unescaped, files, folder, env.get("HOME", "~"))
+    custom_board, custom_agents = _custom_repo_env_paths(env)
+    refusal = command_write_refusal(
+        unescaped, files, folder, env.get("HOME", "~"), extra_board=custom_board, extra_agents=custom_agents
+    )
     if refusal is not None:
         return refusal.reason
     if any(os.path.lexists(path) for path in files[:2]):

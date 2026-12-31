@@ -3987,12 +3987,20 @@ class Checker:
                 name, _, value = t[2:].partition("=")
                 if any(full.startswith(name) for full in GIT_AGENT_BAD_LONG) and name:
                     return False
+                if sub == "cherry-pick" and name and any(full.startswith(name) for full in ("edit", "gpg-sign")):
+                    return False
                 if self.agent_bad_text(value):
                     return False
                 continue
             if t.startswith("-") and t != "-":
                 if sub == "rebase" and "x" in t[1:]:
                     return False
+                if sub == "cherry-pick":
+                    for ch in t[1:]:
+                        if ch in ("e", "S"):
+                            return False
+                        if ch in ("X", "m"):
+                            break  # remaining characters in the cluster are the option value (e.g. -Xtheirs, -m1)
                 if self.agent_bad_text(t[2:]) and len(t) > 2:
                     return False
                 continue

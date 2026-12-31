@@ -2837,6 +2837,14 @@ def test_1343_combined_board_and_agents_edit_and_write_tools(tmp_path: Path) -> 
         "XDG_CONFIG_HOME=/tmp echo x >> ~/.config/safo/board.yaml",
         "SAFO_EXEMPTIONS=/tmp/x echo x >> ~/.config/safo/board.yaml",
         "cat > ~/.config/safo/board.yaml << EOF\n$(id)\nEOF",
+        # Finding 3: ancestor destruction alongside board.yaml must fail closed to exemptions.
+        "rm -rf ~/.config && printf x > ~/.config/safo/board.yaml",
+        "mv ~/.config /tmp/bak && echo x >> ~/.config/safo/board.yaml",
+        "rm -rf ~/.config/ && echo x >> ~/.config/safo/board.yaml",
+        "rm -rf ~ && echo x >> ~/.config/safo/board.yaml",
+        'rm -rf "$HOME" && echo x >> ~/.config/safo/board.yaml',
+        "rm -rf / && echo x >> ~/.config/safo/board.yaml",
+        "rm -rf .config && echo x >> ~/.config/safo/board.yaml",
     ],
 )
 def test_1343_adversarial_mixed_ambiguous_or_exemptions_writes_fail_closed_to_exemptions(command: str) -> None:
@@ -2877,3 +2885,74 @@ def test_1343_adversarial_symlink_board_or_agents_to_exemptions_fails_closed(tmp
         ref_bash = exemptions.write_refusal(call("Bash", command=cmd), env)
         assert ref_bash is not None and ref_bash.code == exemptions.DENIAL_CODE, cmd
         assert ref_bash.reason == exemptions.FILE_WRITE_DENIAL, cmd
+
+
+def test_1343_custom_env_repo_paths_enforced_for_bash_and_symlinks(tmp_path: Path) -> None:
+    cfg = tmp_path / ".config" / "safo"
+    cfg.mkdir(parents=True)
+    ex = cfg / "exemptions.yaml"
+    ex.write_text("version: 1\nexemptions: []\n", encoding="utf-8")
+    custom_dir = tmp_path / "custom"
+    custom_dir.mkdir()
+    custom_board = custom_dir / "owner-board.yml"
+    custom_agents = custom_dir / "owner-agents.yml"
+    custom_local = custom_dir / "owner-agents.local.yml"
+    custom_board.write_text("version: 1\n", encoding="utf-8")
+    custom_agents.write_text("version: 1\n", encoding="utf-8")
+    custom_local.write_text("version: 1\n", encoding="utf-8")
+    env = {
+        "HOME": str(tmp_path),
+        "SAFO_BOARD": str(custom_board),
+        "SAFO_AGENTS": str(custom_agents),
+        "SAFO_AGENTS_LOCAL": str(custom_local),
+    }
+
+    # Bash writes to custom SAFO_BOARD, SAFO_AGENTS, SAFO_AGENTS_LOCAL are denied with accurate refusal + repo add.
+    ref_board = exemptions.write_refusal(call("Bash", command=f"printf x > {custom_board}"), env)
+    assert ref_board is not None and ref_board.code == exemptions.BOARD_DENIAL_CODE
+    assert ref_board.reason == exemptions.BOARD_WRITE_DENIAL
+    assert exemptions.REPO_ADD_COMMAND in ref_board.reason
+
+    ref_agents = exemptions.write_refusal(call("Bash", command=f"printf x > {custom_agents}"), env)
+    assert ref_agents is not None and ref_agents.code == exemptions.AGENTS_DENIAL_CODE
+    assert ref_agents.reason == exemptions.AGENTS_WRITE_DENIAL
+
+    ref_local = exemptions.write_refusal(call("Bash", command=f"echo x >> {custom_local}"), env)
+    assert ref_local is not None and ref_local.code == exemptions.AGENTS_DENIAL_CODE
+
+    ref_both = exemptions.write_refusal(
+        call("Bash", command=f"printf x > {custom_board} && printf y > {custom_agents}"), env
+    )
+    assert ref_both is not None and ref_both.code == exemptions.REPO_CONFIG_DENIAL_CODE
+
+    # Relative write inside custom_dir (via cwd) and via $SAFO_BOARD env reference are also denied.
+    rel_payload = {
+        "tool_name": "Bash",
+        "tool_input": {"command": "printf x > owner-board.yml"},
+        "cwd": str(custom_dir),
+    }
+    ref_rel = exemptions.write_refusal(rel_payload, env)
+    assert ref_rel is not None and ref_rel.code == exemptions.BOARD_DENIAL_CODE
+
+    ref_var = exemptions.write_refusal(call("Bash", command='printf x > "$SAFO_BOARD"'), env)
+    assert ref_var is not None and ref_var.code == exemptions.DENIAL_CODE
+
+    # Read-only commands on custom SAFO_BOARD / SAFO_AGENTS stay allowed.
+    for ro in (
+        f"cat {custom_board}",
+        f"grep version {custom_board}",
+        f"safo audit --board {custom_board}",
+        f"cat {custom_agents}",
+    ):
+        assert exemptions.write_refusal(call("Bash", command=ro), env) is None, ro
+
+    # Unrelated file in the same custom directory stays allowed.
+    assert exemptions.write_refusal(call("Bash", command=f"printf x > {custom_dir / 'other.txt'}"), env) is None
+
+    # Custom SAFO_BOARD pointing via symlink to exemptions.yaml fails closed to exemptions.
+    sym_board = custom_dir / "sym-board.yml"
+    sym_board.symlink_to(ex)
+    sym_env = {"HOME": str(tmp_path), "SAFO_BOARD": str(sym_board)}
+    ref_sym = exemptions.write_refusal(call("Bash", command=f"printf x > {sym_board}"), sym_env)
+    assert ref_sym is not None and ref_sym.code == exemptions.DENIAL_CODE
+    assert ref_sym.reason == exemptions.FILE_WRITE_DENIAL
