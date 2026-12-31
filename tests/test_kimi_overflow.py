@@ -33,14 +33,6 @@ def reply(text: str = "answer") -> tuple[int, bytes]:
     ).encode()
 
 
-def route_agents() -> dict[str, Any]:
-    """Keep lease tests independent of the example's profile migration deadline."""
-    doc = agents_dict()
-    for name in doc.pop("profile_migration", {}).get("agents", []):
-        doc["agents"][name].setdefault("profile", {"status": "unmeasured", "brief": {"inline": "Public sources only."}})
-    return doc
-
-
 class Route:
     def __init__(self, home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(runner, "account_home", lambda: home)
@@ -54,7 +46,7 @@ class Route:
         )
         self.config.chmod(0o600)
         self.base = self.config.with_name("agents.yaml")
-        doc = route_agents()
+        doc = agents_dict()
         doc["repos"] = {"acme/demo": {"stage": "development", "data_class": "public"}}
         self.base.write_text(json.dumps(doc))
         self.base.chmod(0o600)
@@ -301,7 +293,7 @@ def test_public_flag_cannot_supply_or_upgrade_binding(route: Route, case: str) -
 
 @pytest.mark.parametrize("classification", ["public", "private", "sensitive", "missing", "disabled"])
 def test_repository_policy(route: Route, classification: str) -> None:
-    doc = route_agents()
+    doc = agents_dict()
     if classification == "missing":
         doc["repos"] = {}
     else:

@@ -93,7 +93,7 @@ def test_the_config_loads_with_its_free_limits_and_no_paid_setting(cfg: GeminiCo
     "extra",
     [
         {"caps": {"job_usd": 2}},
-        {"paid": {MODEL: {"input_per_mtok": 1, "output_per_mtok": 2, "valid_through": "2026-12-31"}}},
+        {"paid": {MODEL: {"input_per_mtok": 1, "output_per_mtok": 2, "valid_through": "2099-12-31"}}},
         {"signing": {"key": "/x", "principal": "p"}},
         {"price_source": "https://example.com"},
     ],

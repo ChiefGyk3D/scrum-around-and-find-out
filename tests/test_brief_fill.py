@@ -782,7 +782,7 @@ def test_an_agent_without_a_brief_or_a_profile_is_refused(tmp_path: Path, _priva
     agents = repo(tmp_path, d)
     code, _, err = run("profiles", "brief", "--agent", "claude-haiku", "--agents", str(agents), home=_private_home)
     assert code == 2 and "no brief" in err
-    code, _, err = run("profiles", "brief", "--agent", "claude-lead", "--agents", str(agents), home=_private_home)
+    code, _, err = run("profiles", "brief", "--agent", "maintainer", "--agents", str(agents), home=_private_home)
     assert code == 2 and "no profile" in err
 
 

@@ -9,13 +9,12 @@ from typing import Any
 import pytest
 
 from profiledata import COHORT, LESSON, MINIMAL_CLAUDE, claim, doc, loads, need, prof, profile, rejects
-from safo.agentsfile import parse_agents
+from safo.agentsfile import MIGRATION_UNTIL, parse_agents
 
 
 def test_the_two_minimal_profiles_of_the_spec_load() -> None:
     d = doc()
     d["agents"]["claude-sonnet"]["profile"] = copy.deepcopy(MINIMAL_CLAUDE)
-    d["profile_migration"]["agents"] = ["claude-lead", "claude-opus"]
     parsed = parse_agents(d)
     assert prof(parsed, "claude-sonnet").status == "unmeasured"
     codex = parsed.agent("codex").profile
@@ -25,7 +24,7 @@ def test_the_two_minimal_profiles_of_the_spec_load() -> None:
 
 
 def test_an_agent_without_a_profile_block_has_none() -> None:
-    assert parse_agents(doc()).agent("claude-lead").profile is None
+    assert parse_agents(doc()).agent("maintainer").profile is None
 
 
 def test_a_file_with_no_profile_at_all_no_longer_loads() -> None:
@@ -35,7 +34,7 @@ def test_a_file_with_no_profile_at_all_no_longer_loads() -> None:
     del d["profile_migration"]
     rejects(d, r"agents\.claude-lead: needs a profile")
     d["profile_migration"] = {"agents": list(COHORT)}
-    rejects(d, r"agents\.claude-haiku: needs a profile; only claude-lead")
+    rejects(d, r"agents\.claude-haiku: needs a profile; only claude-lead", today=MIGRATION_UNTIL)
 
 
 def test_unknown_keys_are_refused_with_the_dotted_path() -> None:
@@ -192,7 +191,6 @@ def test_the_whole_file_is_capped_at_sixty_four_entries() -> None:
     _full(d)
     parse_agents(d)  # exactly 64: four agents with 16 each
     d["agents"]["claude-sonnet"]["profile"] = {"status": "profiled", "persona": "reviewer", "do": [claim("Extra.")]}
-    d["profile_migration"]["agents"] = ["claude-lead", "claude-opus"]
     rejects(d, r"profiles: at most 64 entries in the file")
 
 

@@ -87,9 +87,8 @@ takes it for a bug that was hidden.
   text as written, with character references decoded, NFKC-normalised and after two rounds of percent-decoding. A
   confusable letter from another script in an e-mail host (a Cyrillic letter that looks Latin), or a path encoded three
   times, passes. This is a tripwire for accidents, and a person reads the generated diff.
-- **The migration deadline turns CI red on 2027-01-01.** The shipped `agents.yaml` lists three agents in
-  `profile_migration`, and a non-empty list is a load error after 2026-12-31. Prune the list (give the agents a profile)
-  before then.
+- **Older agents files with pending migrations fail to load starting 2027-01-01.** Follow the
+  [profile migration steps](profiles.md#migration) to update those files. The shipped file has no pending migrations.
 - **A repository checkout is trusted by review, not by ownership.** Its files belong to the runner, so no ownership check
   means anything there. The control is that `agents.yaml`, the persona files and the templates change only by a pull request
   with a visible diff, and that the maintainer is the code owner. A repository without that gets no protection from

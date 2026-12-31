@@ -47,10 +47,10 @@ def test_slugify_is_the_github_heading_slug(heading: str, slug: str) -> None:
     assert slugify(heading) == slug
 
 
-def test_the_cohort_agents_have_no_profile_and_the_four_measured_agents_do() -> None:
+def test_the_cohort_agents_are_unmeasured_and_the_measured_agents_keep_profiles() -> None:
     a = shipped()
     for agent_id in MIGRATION_COHORT:
-        assert a.agent(agent_id).profile is None
+        assert prof(a, agent_id).status == "unmeasured"
     for agent_id in ("claude-haiku", "copilot", "codex", "ollama", "chatgpt"):
         assert a.agent(agent_id).profile is not None, agent_id
     assert a.agent("maintainer").profile is None

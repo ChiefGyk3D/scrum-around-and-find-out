@@ -14,6 +14,10 @@ agents:
       - Holds the whole picture and the maintainer's standing rules.
     constraints:
       - Does not merge. Opus is used only with the maintainer's OK and the reason stated.
+    profile:
+      status: unmeasured
+      brief:
+        inline: Plan the work, delegate scoped tasks, review the results and update the board. Do not merge.
   claude-sonnet:
     name: Claude Sonnet
     kind: claude
@@ -26,6 +30,10 @@ agents:
       - Builds security-sensitive code; a Codex adversarial review attacks it before merge.
     constraints:
       - Needs a complete brief; does not pick its own scope.
+    profile:
+      status: unmeasured
+      brief:
+        inline: Follow the assigned implementation or review brief and report the checks you ran.
   claude-haiku:
     name: Claude Haiku
     kind: claude
@@ -59,6 +67,10 @@ agents:
       - The hardest design judgment.
     constraints:
       - Only for a more complicated named project, with the maintainer's OK per use and the reason stated; never upgraded silently.
+    profile:
+      status: unmeasured
+      brief:
+        inline: Confirm owner approval for this use and state the reason before starting the named task.
   claude-fable:
     name: Claude Fable
     kind: claude
@@ -422,11 +434,6 @@ shapes:
     fallback: []
     reviewer: []
     note: The lead frames the options and recommends; the maintainer decides. Opus only with the maintainer's OK and the reason stated.
-
-# Agents that may go without a profile until MIGRATION_UNTIL (see src/safo/agentsfile.py). The cohort and the date are
-# fixed in code; this list can only shrink, as an agent gets a profile its lessons support. docs/profiles.md says how.
-profile_migration:
-  agents: [claude-lead, claude-sonnet, claude-opus]
 
 # `safo route` skips an agent whose measured headroom is below the line and says why.
 # Meters: monthly_percent (Copilot, percent of the monthly AI-credit quota used;

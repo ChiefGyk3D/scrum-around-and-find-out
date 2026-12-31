@@ -28,6 +28,8 @@ TEMPLATE = "Work from this prompt alone.\n\n{{task}}\n\nFiles you may edit:\n\n{
 RENDER_PATHS = (
     "caller/claude/claude-fable.md",
     "caller/claude/claude-haiku.md",
+    "caller/claude/claude-lead.md",
+    "caller/claude/claude-opus.md",
     "caller/claude/claude-sonnet.md",
     "caller/codex/codex-cyber.md",
     "caller/codex/codex.md",
@@ -35,6 +37,8 @@ RENDER_PATHS = (
     "caller/local/ollama.md",
     "claude/claude-fable.md",
     "claude/claude-haiku.md",
+    "claude/claude-lead.md",
+    "claude/claude-opus.md",
     "claude/claude-sonnet.md",
     "codex/codex-cyber.prompt.md",
     "codex/codex.prompt.md",
@@ -46,7 +50,6 @@ RENDER_PATHS = (
 
 def render_doc() -> dict[str, object]:
     d = doc()
-    d["profile_migration"] = {"agents": ["claude-lead", "claude-opus"]}
     d["agents"]["claude-sonnet"]["profile"] = {"status": "unmeasured", "persona": "adversarial-reviewer"}
     profile(d, "codex")["brief"] = {"template": "templates/codex-brief.md"}
     profile(d, "codex")["do"] = [claim("Give it a self-contained prompt.", OTHER_LESSON)]

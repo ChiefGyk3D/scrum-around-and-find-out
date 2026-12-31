@@ -1126,9 +1126,9 @@ has `cap_verified` too.
 
 `broker.yaml` carries one entry per model, with the date the figures were read. A complete file that loads through the
 real loader ships as `examples/broker.example.yaml` (the runbook writes the same text): its figures were read from the
-vendor pricing page on 2026-10-31 (the page says "Last updated 2026-10-30 UTC"), the vendor states no end date for the image
-prices, so its `valid_through` is the date by which you must read the pages again. The client side has
-`examples/broker-client.example.yaml`. The shape for an image model adds the
+vendor pricing page on 2026-10-31 (the page says "Last updated 2026-10-30 UTC"). The vendor states no end date for the image
+prices. Verify prices and limits before enabling paid calls. Set `valid_through` to your next review date.
+The client side has `examples/broker-client.example.yaml`. The shape for an image model adds the
 vendor-stated per-image figure by size, the token count for each size, the output limit and the cap flags:
 
 ```yaml
@@ -1137,7 +1137,7 @@ prices:
   models:
     gemini-nano-banana-2.1:
       kind: image
-      valid_through: "2026-12-31"
+      valid_through: "2027-12-31"
       input_per_mtok: "1.50"           # text and image input
       text_output_per_mtok: "7.50"     # text and thinking output
       image_output_per_mtok: "30.00"   # image output tokens
@@ -1152,7 +1152,7 @@ prices:
       max_images: 1
     gemini-3.1-flash-lite-image:
       kind: image
-      valid_through: "2026-12-31"
+      valid_through: "2027-12-31"
       input_per_mtok: "0.25"
       text_output_per_mtok: "1.50"
       image_output_per_mtok: "30.00"

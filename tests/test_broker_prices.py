@@ -295,7 +295,7 @@ def test_the_yaml_loader_applies_the_hostile_input_rules() -> None:
         "models:\n"
         "  m:\n"
         "    kind: text\n"
-        "    valid_through: '2026-12-31'\n"
+        "    valid_through: '2099-12-31'\n"
         "    input_per_mtok: '1'\n"
         "    text_output_per_mtok: '1'\n"
         "    output_token_limit: 10\n"
