@@ -33,7 +33,8 @@ Pre-flight checks (stop at first refusal with exit 2 and NO claude call):
    checks, re-checked by device/inode right before launch.
 4. Binary config: read ONLY from private `~/.config/safo/claude-run.json` (`{"claude": "/abs/path"}` and optional
    `"claude_config_dir"`). Unknown keys are refused; ambient `PATH` is never searched; binary and every parent
-   component of both path and realpath are verified owned by uid or root and not group/world writable.
+   component of both path and realpath must be owned by this user or root. Only directories can allow writes by
+   the user's private group or use the root-owned sticky directory exception.
 5. Execution: allowlisted child environment with `SAFO_ENVELOPE_VERSION=1`, `SAFO_ROLE`, `SAFO_PROVIDER=anthropic`,
    `SAFO_MODEL`, `SAFO_RUN_ID` (32-hex) and optional validated `SAFO_PARENT_RUN_ID`, `SAFO_TASK_ID`, `SAFO_ATTEMPT`,
    and no `GH_*` or `*_API_KEY` variables. Runs `claude -p ... --` with stdin from a private copy of the exact
@@ -73,9 +74,10 @@ import time
 import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import NoReturn
 
-from safo import codexrun, dispatchcheck, envelope, output, pace, poolguard, tracking
+from safo import codexrun, dispatchcheck, envelope, output, pace, poolguard, tracking, trust
 from safo.agentsfile import DATA_CLASSES
 from safo.bounded import loads
 from safo.context import LocalContext
@@ -491,10 +493,8 @@ def configured_claude(home: str) -> RunConfig:
         f'expected {path} holding a JSON object with the key "claude" (an absolute path) '
         'and optionally "claude_config_dir"'
     )
-    try:
-        codexrun._trusted_chain(os.path.dirname(path), "claude-run config directory")
-    except codexrun.CodexRunError as err:
-        raise ClaudeRunError(f"claude is not configured: {err}") from None
+    if not trust.trusted_directory_chain(Path(path).parent):
+        raise ClaudeRunError(f"claude is not configured: {expected} in a trusted directory; nothing was run")
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:

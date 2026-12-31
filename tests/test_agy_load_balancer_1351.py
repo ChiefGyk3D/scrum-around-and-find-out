@@ -365,7 +365,7 @@ def test_early_cycle_burst_is_damped_and_stays_gemini() -> None:
         "implementer", readings, history=history, now=now, data_class="public"
     )
     assert decision.pool == "agy-gemini"
-    assert decision.model == "gemini-4-neon-high"
+    assert decision.model == "gemini-4-hydrogen-medium"
     assert decision.damped is True
     assert decision.spillover_active is False
     assert decision.reason == "early-window-damped"
@@ -411,7 +411,7 @@ def test_mid_cycle_sustained_burn_spike_triggers_proactive_spillover_before_exha
         "implementer", readings, history=history, now=now, data_class="public"
     )
     assert decision.pool == "agy-sonnet-3p"
-    assert decision.model == "claude-sonnet-5-5-high"
+    assert decision.model == "claude-sonnet-5-5-medium"
     assert decision.family == "anthropic"
     assert decision.spillover_active is True
     assert decision.damped is False
@@ -487,7 +487,7 @@ def test_hysteresis_cooldown_and_post_reset_return_to_gemini() -> None:
     )
     assert (d4.pool, d4.model, d4.spillover_active, d4.reason) == (
         "agy-gemini",
-        "gemini-4-neon-high",
+        "gemini-4-hydrogen-medium",
         False,
         "cooldown-returned-gemini",
     )
@@ -506,7 +506,7 @@ def test_hysteresis_cooldown_and_post_reset_return_to_gemini() -> None:
     )
     assert (d5.pool, d5.model, d5.spillover_active, d5.reason) == (
         "agy-gemini",
-        "gemini-4-neon-high",
+        "gemini-4-hydrogen-medium",
         False,
         "post-reset-primary-gemini",
     )
@@ -522,7 +522,7 @@ def test_lead_always_stays_gemini_and_reviewer_prefers_cross_family() -> None:
     lead, _ = agy_quota.balance_antigravity("lead", hot_readings, now=now, data_class="public")
     assert (lead.pool, lead.model, lead.spillover_active, lead.reason) == (
         "agy-gemini",
-        "gemini-4-neon-high",
+        "gemini-4-neon-medium",
         False,
         "lead-pinned-gemini",
     )
@@ -537,14 +537,18 @@ def test_lead_always_stays_gemini_and_reviewer_prefers_cross_family() -> None:
     )
     assert (rev_g.pool, rev_g.model, rev_g.reason) == (
         "agy-sonnet-3p",
-        "claude-sonnet-5-5-high",
+        "claude-sonnet-5-5-medium",
         "cross-family-reviewer",
     )
 
     rev_a, _ = agy_quota.balance_antigravity(
         "reviewer", cool_readings, now=now, author_family="anthropic", data_class="public"
     )
-    assert (rev_a.pool, rev_a.model, rev_a.reason) == ("agy-gemini", "gemini-4-neon-high", "cross-family-reviewer")
+    assert (rev_a.pool, rev_a.model, rev_a.reason) == (
+        "agy-gemini",
+        "gemini-4-hydrogen-medium",
+        "cross-family-reviewer",
+    )
 
 
 def test_3p_also_hot_and_missing_stale_telemetry_fail_visibly() -> None:
@@ -580,7 +584,13 @@ def test_3p_also_hot_and_missing_stale_telemetry_fail_visibly() -> None:
     assert (d_priv.pool, d_priv.reason) == (None, "local-only-unsupported")
 
 
-def test_cli_client_antigravity_balance_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_client_antigravity_balance_end_to_end(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo import router_activity
+
+    monkeypatch.setattr(router_activity, "active_3p", lambda: 0)
+    monkeypatch.setattr(poolguard, "pool_readiness", lambda *args: {"codex-general": poolguard.DISABLED})
     snap = tmp_path / "snapshot.json"
     cache = tmp_path / "cache" / "safo" / "antigravity-usage.json"
     state = tmp_path / "state" / "agy-balancer-state.json"
@@ -616,7 +626,8 @@ def test_cli_client_antigravity_balance_end_to_end(tmp_path: Path, capsys: pytes
     )
     out = json.loads(capsys.readouterr().out)
     assert out["pool"] == "agy-sonnet-3p"
-    assert out["model"] == "claude-sonnet-5-5-high"
+    assert out["model"] == "claude-sonnet-5-5-medium"
+    assert out["tier"] == "T2_STANDARD"
     assert out["spillover_active"] is True
     assert out["reason"] == "proactive-burn-spillover"
     assert stat.S_IMODE(state.stat().st_mode) == 0o600
@@ -1036,3 +1047,95 @@ def test_r2_02_default_read_antigravity_usage_with_existing_cache_does_not_write
     # Passing persist=True explicitly DOES persist usage-highwater.json.
     multipool.read_antigravity_usage(now=now, env={"HOME": str(home)}, persist=True)
     assert (state_root / "usage-highwater.json").is_file()
+
+
+@pytest.mark.parametrize(("used", "elapsed", "active"), [(40, 5, 0), (30, 2, 0), (25, 5, 1)])
+def test_direct_3p_admission(used: int, elapsed: int, active: int) -> None:
+    readings = {
+        "agy-gemini": make_reading("agy-gemini", weekly_used=90, five_used=96, elapsed_s=elapsed * DAY),
+        "agy-sonnet-3p": make_reading("agy-sonnet-3p", weekly_used=used, elapsed_s=elapsed * DAY),
+    }
+    decision, _ = agy_quota.balance_antigravity(
+        "implementer", readings, now=at_elapsed(elapsed * DAY), data_class="public", active_3p=active
+    )
+    assert decision.pool is None
+    assert decision.diagnostics["sonnet_3p"]["healthy"] is False
+
+
+def test_cli_ordinary_overflow_order(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from safo import router_activity
+
+    now = at_elapsed(3 * DAY)
+    readings = {
+        "agy-gemini": make_reading("agy-gemini", weekly_used=95, five_used=96),
+        "agy-sonnet-3p": make_reading("agy-sonnet-3p", weekly_used=3),
+    }
+    workers = dict.fromkeys(poolguard.WORKER_POOLS, poolguard.READY)
+    monkeypatch.setattr(router_activity, "active_3p", lambda: 0)
+    monkeypatch.setattr(poolguard, "pool_readiness", lambda *args: workers)
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda *a, **kw: readings)
+    monkeypatch.setattr(multipool, "read_codex_usage", lambda *a, **kw: make_reading("codex-general", weekly_used=10))
+    monkeypatch.setattr(multipool, "read_kimi_usage", lambda *a, **kw: make_reading("kimi", weekly_used=10))
+    monkeypatch.setattr(agy_quota, "read_cache_history", lambda path: {})
+    args = ["--balance", "--task-class", "implementer", "--no-state", "--json", "--allow-kimi", "--data-class"]
+
+    def choose(classification: str) -> dict[str, Any]:
+        assert pace.run([*args, classification], now=now) == 0
+        return dict(json.loads(capsys.readouterr().out))
+
+    assert choose("public")["pool"] == "codex-general"
+    workers["codex-general"] = poolguard.DISABLED
+    kimi = choose("public")
+    assert kimi["pool"] == "kimi" and kimi["lease_required"] is True
+    assert choose("internal")["model"] == "claude-sonnet-5-5-medium"
+    assert choose("private")["pool"] is None
+
+
+@pytest.mark.parametrize(
+    ("script", "expected", "slots"),
+    [
+        ("parallel([agent('a'), invoke_subagent('b')])", "", 2),
+        ("agent('a'); invoke_subagent('b'); swarm('c')", "3p concurrency limit", 0),
+        ("agent('a'); agent('b', model='gemini-2.5-flash')", "", 1),
+        ("for item in items: agent(item)", "statically", 0),
+        ("parallel([agent(item) for item in items])", "statically", 0),
+        ("def run(): agent('a')\nrun(); run()", "statically", 0),
+        ("parallel(jobs)", "statically", 0),
+        ("parallel([agent('a')] * workers)", "statically", 0),
+        ("agent('a', model='claude-sonnet-5-5-medium'); agent('b')", "", 2),
+        ("swarm(n=workers)", "statically", 0),
+    ],
+)
+def test_workflow_3p_reservations(
+    script: str, expected: str, slots: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo import router, router_activity, router_guard, router_telemetry
+
+    reading = make_reading("agy-sonnet-3p", weekly_used=3)
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-sonnet-3p": reading})
+    monkeypatch.setattr(router, "settings", lambda: {"max_concurrent_3p": 2})
+    monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
+    monkeypatch.setattr(router_telemetry, "record", lambda **kwargs: None)
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
+    payload = {
+        "hookEventName": "PreToolUse",
+        "modelName": "claude-sonnet-5-5-medium",
+        "toolCall": {"name": "run_workflow", "args": {"Script": script, "Description": "Dispatch children"}},
+    }
+    denial = router_guard.admit(payload, {})
+    assert expected in denial if expected else denial == ""
+    assert router_activity.active_3p() == slots
+
+
+def test_workflow_script_path_counts_implicit_children(monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo import router_guard
+
+    sources = iter(["agent('a'); agent('b')"])
+    monkeypatch.setattr(antigravity, "_read_script_path", lambda path: next(sources))
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
+    args = {"ScriptPath": "/workflow.py", "Description": "Dispatch children"}
+    payload = {"hookEventName": "PreToolUse", "toolCall": {"name": "run_workflow", "args": args}}
+    host = "claude-sonnet-5-5-medium"
+    act = antigravity.action(payload, host)
+    models = router_guard._models(act, args, host, workflow=True)
+    assert models is not None and sum(map(router_guard.third_party, models)) == 2

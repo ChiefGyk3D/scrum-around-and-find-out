@@ -23,6 +23,13 @@ class Hung(BaseException):
     """Not an Exception, so nothing under test can swallow it as an OSError."""
 
 
+def test_parent_traversal_is_refused_before_normalization(safe: Path) -> None:
+    indirect = safe.parent / "missing" / ".." / safe.name
+    assert not trust.trusted_directory_chain(indirect.parent)
+    with pytest.raises(ConfigError, match="parent traversal"):
+        trusted_regular_file(indirect)
+
+
 @pytest.fixture
 def hang_guard() -> Iterator[None]:
     def boom(signum: int, frame: Any) -> None:
@@ -146,7 +153,8 @@ def test_a_world_writable_parent_without_the_sticky_bit_is_refused(safe: Path) -
         safe.parent.chmod(0o700)
 
 
-def test_a_group_writable_parent_is_refused(safe: Path) -> None:
+def test_a_shared_group_writable_parent_is_refused(safe: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("safo.trust.private_group", lambda gid: False)
     safe.parent.chmod(0o770)
     try:
         with pytest.raises(ConfigError, match=r"directory .* writable by its group or by others"):
@@ -291,3 +299,56 @@ def test_the_trust_check_judges_the_file_that_was_parsed(tmp_path: Path, monkeyp
     monkeypatch.setattr("safo.agentsfile.read_trusted_regular_file", spy)
     load_agents_merged(path, None)
     assert calls == [path]
+
+
+@pytest.mark.parametrize(
+    ("group_name", "primary", "members", "other_primary", "expected"),
+    [
+        ("owner", 42, [], False, True),
+        ("owner", 42, ["owner"], False, True),
+        ("team", 42, [], False, False),
+        ("owner", 43, [], False, False),
+        ("owner", 42, ["other"], False, False),
+        ("owner", 42, [], True, False),
+    ],
+)
+def test_private_group_requires_the_users_own_group(
+    monkeypatch: pytest.MonkeyPatch,
+    group_name: str,
+    primary: int,
+    members: list[str],
+    other_primary: bool,
+    expected: bool,
+) -> None:
+    import grp
+    import pwd
+
+    owner = pwd.struct_passwd(("owner", "x", 41, primary, "", "", ""))
+    other = pwd.struct_passwd(("other", "x", 99, 42 if other_primary else 99, "", "", ""))
+    monkeypatch.setattr(trust, "effective_uid", lambda: 41)
+    monkeypatch.setattr(os, "getegid", lambda: 42)
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: owner)
+    monkeypatch.setattr(pwd, "getpwall", lambda: [owner, other])
+    monkeypatch.setattr(grp, "getgrgid", lambda gid: grp.struct_group((group_name, "x", gid, members)))
+    info = os.stat_result((stat.S_IFDIR | 0o775, 0, 0, 1, 41, 42, 0, 0, 0, 0))
+    assert trust.trusted_directory(info) is expected
+    assert not trust.trusted_directory(info, allow_private_group=False)
+    assert not trust.private_group(43)
+
+
+@pytest.mark.parametrize(
+    ("mode", "uid", "gid"),
+    [
+        (stat.S_IFDIR | 0o777, 41, 42),
+        (stat.S_IFDIR | 0o775, 41, 43),
+        (stat.S_IFDIR | 0o700, 99, 42),
+        (stat.S_IFLNK | 0o700, 41, 42),
+    ],
+)
+def test_unsafe_directory_even_with_private_membership(
+    monkeypatch: pytest.MonkeyPatch, mode: int, uid: int, gid: int
+) -> None:
+    monkeypatch.setattr(trust, "effective_uid", lambda: 41)
+    monkeypatch.setattr(os, "getegid", lambda: 42)
+    monkeypatch.setattr(trust, "private_group", lambda group: True)
+    assert not trust.trusted_directory(os.stat_result((mode, 0, 0, 1, uid, gid, 0, 0, 0, 0)))

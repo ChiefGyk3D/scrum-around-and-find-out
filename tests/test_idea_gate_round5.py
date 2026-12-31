@@ -123,7 +123,7 @@ def test_an_untrusted_home_stops_gh_with_exit_2(box: Box) -> None:
 
 
 def test_a_home_owned_by_another_user_stops_gh(box: Box, monkeypatch: pytest.MonkeyPatch) -> None:
-    real_stat = os.stat
+    real_stat = os.lstat
 
     def stat_(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
         info = real_stat(path, *args, **kwargs)
@@ -133,7 +133,7 @@ def test_a_home_owned_by_another_user_stops_gh(box: Box, monkeypatch: pytest.Mon
         fields[4] = os.geteuid() + 1  # only HOME itself: its parents stay trusted
         return os.stat_result(fields)
 
-    monkeypatch.setattr(os, "stat", stat_)
+    monkeypatch.setattr(os, "lstat", stat_)
     with pytest.raises(SafoError, match="HOME is not owned by this user"):
         box.deps().create_issue("o/r", "t", "b")
 

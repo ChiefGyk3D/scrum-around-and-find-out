@@ -772,11 +772,11 @@ def _check_ancestor_dir(fd: int, *, is_immediate_parent: bool, label: str) -> No
         return
     if info.st_uid not in (euid, 0):
         raise ConfigError(f"{label}: ancestor directory is not owned by current user or root")
-    sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
-    if info.st_mode & stat.S_IWOTH and not sticky_root:
+    if trust.trusted_directory(info):
+        return
+    if info.st_mode & stat.S_IWOTH:
         raise ConfigError(f"{label}: ancestor directory is world-writable")
-    if info.st_mode & stat.S_IWGRP and not sticky_root and not trust._private_group_dir(info, True):
-        raise ConfigError(f"{label}: ancestor directory is writable by a non-private group")
+    raise ConfigError(f"{label}: ancestor directory is writable by a non-private group")
 
 
 def _open_trusted_0600_file(path: Path, *, label: str) -> tuple[int, os.stat_result] | None:
@@ -2300,15 +2300,15 @@ def _check_artifact_ancestor_dir(fd: int, *, is_immediate_parent: bool, label: s
         raise ConfigError(f"{label}: ancestor is not a directory")
     if info.st_uid not in (euid, 0):
         raise ConfigError(f"{label}: ancestor directory is not owned by current user or root")
-    sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
     if is_immediate_parent:
         if info.st_mode & trust.GROUP_OR_OTHER_WRITE:
             raise ConfigError(f"{label}: parent directory is writable by group or others")
         return
-    if info.st_mode & stat.S_IWOTH and not sticky_root:
+    if trust.trusted_directory(info):
+        return
+    if info.st_mode & stat.S_IWOTH:
         raise ConfigError(f"{label}: ancestor directory is world-writable")
-    if info.st_mode & stat.S_IWGRP and not sticky_root and not trust._private_group_dir(info, True):
-        raise ConfigError(f"{label}: ancestor directory is writable by a non-private group")
+    raise ConfigError(f"{label}: ancestor directory is writable by a non-private group")
 
 
 def _open_regular_nofollow_tree(path: Path, *, label: str) -> int:

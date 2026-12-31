@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from safo import trust
 from safo.bounded import loads
 from safo.errors import ConfigError, SafoError
 
@@ -67,7 +68,6 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-_GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
 
 # (usage_key, limit_key, max_allowed_limit)
 METRIC_SPECS: tuple[tuple[str, str, int], ...] = (
@@ -313,7 +313,6 @@ def _open_state_dir(state_dir: Path, *, create: bool) -> int:
             info = os.fstat(fd)
             if not stat.S_ISDIR(info.st_mode):
                 raise BudgetTamperError("budget state path component is not a directory")
-            sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
             if info.st_uid not in (0, uid):
                 raise BudgetTamperError("budget state directory ancestor is owned by another user")
             if is_last:
@@ -321,7 +320,7 @@ def _open_state_dir(state_dir: Path, *, create: bool) -> int:
                     raise BudgetTamperError("budget state directory must be owned by this user")
                 if stat.S_IMODE(info.st_mode) != 0o700:
                     raise BudgetTamperError("budget state directory must have exact 0700 permissions")
-            elif (info.st_mode & _GROUP_OR_OTHER_WRITE) and not sticky_root:
+            elif not trust.trusted_directory(info):
                 raise BudgetTamperError("budget state directory ancestor is writable by group or others")
         return fd
     except BaseException:
@@ -631,6 +630,68 @@ def init_budget(
         return verdict
 
 
+@dataclass
+class RequestReservation:
+    """Set sent before invoking transport. Replace tokens only with verified usage."""
+
+    tokens: int
+    sent: bool = False
+
+
+@contextlib.contextmanager
+def reserve_request(state_dir: Path, budget_id: str, delta: BudgetDelta) -> Iterator[RequestReservation]:
+    """Charge projected task usage before approval, releasing the store lock during I/O."""
+    filename = _state_filename("task", validate_budget_id(budget_id))
+
+    def save(dir_fd: int, state: dict[str, Any]) -> None:
+        now = time.time()
+        state["updated_at"] = max(state["updated_at"], now)
+        verdict, _, reasons = _evaluate_state(state, now=now)
+        state["tripped"] = verdict.tripped
+        state["trip_reasons"] = reasons
+        _write_state_fd(dir_fd, filename, state)
+
+    with _locked_state_dir(state_dir, create=False) as dir_fd:
+        state = _read_state_fd(dir_fd, filename, "task", budget_id)
+        verdict, _, _ = _evaluate_state(state, now=time.time())
+        if verdict.tripped:
+            raise BudgetError("task budget tripped")
+        if not delta.tokens or verdict.limits["max_tokens"] is None:
+            raise BudgetError("request requires a positive projection and a max_tokens task limit")
+        for metric, key, _ in METRIC_SPECS:
+            projected = verdict.used[metric] + getattr(delta, metric)
+            cap = verdict.limits[key]
+            if projected > METRIC_USAGE_MAX[metric] or (cap is not None and projected > cap):
+                raise BudgetError(f"request would exceed {key}")
+            state["used"][metric] = projected
+        generation = verdict.reset_count
+        save(dir_fd, state)
+
+    reservation = RequestReservation(delta.tokens)
+    try:
+        yield reservation
+    finally:
+        if type(reservation.tokens) is not int or not 0 <= reservation.tokens <= delta.tokens:
+            raise BudgetError("invalid request settlement")
+        if not reservation.sent or reservation.tokens < delta.tokens:
+            with _locked_state_dir(state_dir, create=False) as dir_fd:
+                state = _read_state_fd(dir_fd, filename, "task", budget_id)
+                if state["reset_count"] != generation:
+                    raise BudgetError("task budget reset during request")
+                for metric in USAGE_KEYS:
+                    refund = getattr(delta, metric) if not reservation.sent else 0
+                    if reservation.sent and metric == "tokens":
+                        refund = delta.tokens - reservation.tokens
+                    if state["used"][metric] < refund:
+                        raise BudgetError("invalid reservation balance")
+                    state["used"][metric] -= refund
+                # Admission required an untripped budget. Recompute any trips since
+                # then from current counters and elapsed time after the refund.
+                state["tripped"] = False
+                state["trip_reasons"] = []
+                save(dir_fd, state)
+
+
 def record_usage(
     state_dir: Path,
     *,
@@ -808,9 +869,11 @@ __all__ = [
     "BudgetLimits",
     "BudgetTamperError",
     "BudgetVerdict",
+    "RequestReservation",
     "check_budget",
     "init_budget",
     "record_usage",
+    "reserve_request",
     "reset_budget",
     "validate_budget_id",
     "validate_reason",

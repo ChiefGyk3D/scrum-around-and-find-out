@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from safo import rmguard
+from safo import rmguard, trust
 
 GIT_ENV_NAMES = (
     "EDITOR",
@@ -1434,7 +1434,8 @@ def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(
         mp.setattr(rmguard, "_UNTRUSTED_PATH_TMP_ROOTS", ("/var/tmp",))
         mp.setattr(rmguard, "_UNTRUSTED_PATH_TMP_PREFIXES", ("/var/tmp/",))
 
-        # F1-2: group-writable PATH dir, group-writable ancestor, or missing python3 in PATH fails closed
+        # F1-2: shared group writable PATH directories and ancestors fail closed.
+        mp.setattr(trust, "private_group", lambda gid: False)
         gw_parent = test_root / "gw_parent"
         gw_bin = gw_parent / "bin"
         gw_bin.mkdir(parents=True)
@@ -1501,6 +1502,9 @@ def test_1339_rm01_readonly_python_c_in_agent_worktree_and_outside(
         evil_target.chmod(0o775)
         assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
         evil_target.chmod(0o755)
+        # A user-owned symlink remains untrusted even after both directories are repaired.
+        assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is not None
+        mp.setenv("PATH", str(evil_bin))
         assert rmguard.check("python3 -I -c 'print(1)'", ws.home, str(ws.folder)) is None
     (ws.folder / "re.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
     assert rmguard.check("python3 -c \"import json; print(json.loads('{}'))\"", ws.home, str(ws.folder)) is not None
@@ -1737,3 +1741,61 @@ def test_1339_rm04_sed_script_operand_vs_dangerous_sed(ws: AgentWorkspace) -> No
     ):
         assert rmguard.check(bad, ws.home, str(ws.folder)) is not None, bad
     assert rmguard.check("sed -f /tmp/evil.sed /tmp/input", ws.home, str(ws.dev)) is not None
+
+
+@pytest.mark.parametrize(
+    ("command", "category", "detail"),
+    [
+        ("git PRIVATE_INPUT", "git-arguments", "git subcommand not allowlisted"),
+        ("git -Z status PRIVATE_INPUT", "git-arguments", "global option not recognized"),
+        ("git -c example.key=PRIVATE_INPUT status", "git-global-override", "global option"),
+        ("git -C ../myrepo status", "git-cwd-parent", "parent directory"),
+        ("git -C /PRIVATE_INPUT checkout main", "git-cwd-cross-folder", "same agent folder"),
+        ("git pull PRIVATE_INPUT", "git-arguments", "git pull remote unknown"),
+    ],
+)
+def test_git_denial_does_not_echo_arguments(ws: AgentWorkspace, command: str, category: str, detail: str) -> None:
+    found = rmguard.check(command, ws.home, str(ws.repo))
+    assert found is not None
+    reason = rmguard.message(found)
+    assert f"[category={category}]" in reason and detail in reason
+    assert ws.home not in reason and "PRIVATE_INPUT" not in reason
+    assert len(reason) < 200
+
+
+@pytest.mark.parametrize(
+    ("repo", "config", "detail"),
+    [
+        (False, "[credential]\nhelper = !PRIVATE_INPUT", "credential.helper not allowlisted"),
+        (True, "[credential]\nhelper = PRIVATE_INPUT", "credential.helper forbidden in repository config"),
+        (False, "[include]\npath = ../PRIVATE_INPUT", "include path unverified"),
+        (True, "[core]\nfsmonitor = PRIVATE_INPUT", "config key fsmonitor not allowed"),
+        (True, '[diff "PRIVATE_INPUT"]\ntextconv = PRIVATE_INPUT', "config setting diff.textconv not allowed"),
+        (True, "[PRIVATE_INPUT", "config unreadable or unsupported"),
+    ],
+)
+def test_git_config_denial_is_specific_and_private(ws: AgentWorkspace, repo: bool, config: str, detail: str) -> None:
+    (ws.config if repo else ws.base / ".gitconfig").write_text(config + "\n", encoding="utf-8")
+    found = rmguard.check("git status", ws.home, str(ws.repo))
+    assert found is not None
+    reason = rmguard.message(found)
+    assert detail in reason
+    assert "PRIVATE_INPUT" not in reason and ws.home not in reason
+    if "credential.helper" in detail:
+        assert "[category=git-credential-helper]" in reason
+
+
+def test_git_environment_denial_does_not_echo_value(ws: AgentWorkspace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_PAGER", "PRIVATE_INPUT")
+    found = rmguard.check("git status", ws.home, str(ws.repo))
+    assert found is not None
+    assert (
+        rmguard.message(found) == "safo rmguard: blocked, [category=git-context] git pager environment not allowlisted."
+    )
+
+
+def test_doctor_credential_helper_checks_injected_path(ws: AgentWorkspace) -> None:
+    # The sandbox can map root to an untrusted UID. Compare with the same guard policy.
+    assert rmguard.credential_helper_ok("cache", search_path="/usr/bin:/bin") == rmguard.credential_helper_ok("cache")
+    assert not rmguard.credential_helper_ok("cache", search_path="")
+    assert not rmguard.credential_helper_ok("cache", search_path=str(ws.repo), blocked_base=str(ws.folder))

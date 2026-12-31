@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
-from safo import bounded
+from safo import bounded, trust
 
 _FILE_LIMIT = 8 * 1024 * 1024
 _LINE_LIMIT = 64 * 1024
@@ -134,9 +134,7 @@ def _open(path: Path) -> Iterator[tuple[int, int]]:
             directory = child
             info = os.fstat(directory)
             # Permit root-owned sticky ancestors such as /tmp.
-            if info.st_uid not in (0, os.getuid()) or (
-                info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX)
-            ):
+            if info.st_uid not in (0, os.getuid()) or not trust.trusted_directory(info):
                 raise _Unsafe
         fd = os.open(path.name, flags, dir_fd=directory)
     finally:

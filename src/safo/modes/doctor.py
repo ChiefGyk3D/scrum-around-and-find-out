@@ -12,7 +12,7 @@ import argparse
 from collections.abc import Mapping
 from pathlib import Path
 
-from safo import dlp_policy, hooks_e2e, prereqs, routing_health, routing_selftest
+from safo import dlp_policy, doctor_preflight, hooks_e2e, prereqs, routing_health, routing_selftest
 from safo.agentsfile import AgentsFile
 from safo.context import LocalContext
 from safo.errors import EXIT_DRIFT, EXIT_OK, ConfigError
@@ -189,7 +189,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     results = [prereqs.check_python()]
     limited = prereqs.sandbox_hides_config(ctx.env)
     if limited:
-        ctx.say("Hint: SAFO config unavailable in this sandbox. Verify Claude and Codex on the host.")
+        ctx.say("Hint: SAFO config unavailable in this sandbox. Verify Antigravity, Codex, and Claude on the host.")
     agents_doc, agents_failed = _load_agents_safe(ctx, args)
     explicit_agents = bool(getattr(args, "agents", "") or getattr(args, "agents_local", ""))
     strict_flag = bool(getattr(args, "strict_data_class", False))
@@ -203,6 +203,8 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     results += prereqs.check_extras(home)
     for r in results:
         ctx.say(describe(r))
+    for line in doctor_preflight.report(ctx.env):
+        ctx.say(line)
     try:
         routing_ok, routing_line = routing_health.current_routing_status()
     except Exception:

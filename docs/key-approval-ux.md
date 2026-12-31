@@ -69,3 +69,64 @@ Signing and verification always require a security key and a signed user-presenc
   Expired entries are pruned on the next successful claim. Keep clocks synchronized. Issuance up to
   30 seconds ahead is accepted. The ledger and signers file each have a
   65,536-byte limit. If active entries fill the ledger, wait for entries to expire and retry.
+
+## Hardware approval leases
+
+The [lease broker](approval-broker.md) must be available under a separate user ID.
+Only the interactive client needs access to the key. After signing, the client submits
+the grant to the broker, which verifies it and owns the usage ledger. Losing broker
+access blocks verification and consumption even when the key is connected.
+The broker rejects caller-owned stores for enforcement. It keeps counters, revocations
+and the audit checkpoint in its own private directory. The same-UID test option
+prints a warning and cannot authorize brokered actions.
+
+The broker requires a task-scoped lease for every `kimi-api-overflow` request
+([SAFO#1358](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1358))
+and every brokered `branch-push`. One touch can cover multiple requests within the
+signed issue, scope, time, call and spending limits. Each approval consumes a call
+and the estimated cost. No caller setting disables this check. Remote test suites
+run independently and do not consume a lease.
+
+Lease grants use the [model approval roster](key-approval.md) and its revocation list.
+The signer uses the configured approval handle, including an explicit `SAFO_APPROVAL_KEY`,
+or scans `~/.ssh/safo-model-approval*.pub` in enrollment order when no handle is configured.
+For a cold backup, select its handle explicitly or let the scan try the matching key.
+A missing or unusable explicit handle stops the grant. The touch window is shared across attempts.
+
+The signer uses FIDO2 through OpenSSH on all firmware generations. An enrolled Ed25519 or P-256
+security key must provide both user presence and user verification. The existing signer has no
+PIV transport. A software key cannot approve a lease, even if enabled for a different purpose.
+
+Optional inventory fields in the **root-owned roster entry's trailing comment** describe the
+individual key. For example, a test inventory might contain
+`firmware=5.8.0 versions=FIDO_2_3 algorithms=ES256,EdDSA,ES384 attestation=packed`.
+The capability selector also recognizes `extensions=previewSign`. These are operator-supplied
+hints. The signer does not discover attached devices, validate attestation, or offer a native
+CTAP 2.3 transaction preview. Additional advertised algorithms do not change the OpenSSH allowlist.
+Firmware 5.7.x records `5.7`, and 5.8.0 or later records `5.8`. Earlier or unknown firmware uses
+the `pre-5.8` compatibility label. Existing enrollments need no changes.
+
+- **Confidentiality**. Keep PIN entry in OpenSSH. Never include a PIN, serial number or private
+  key in an inventory comment or test record. The lease stores a detached signature and fingerprint.
+  Verification rebuilds the OpenSSH envelope in memory using the public key from the trusted roster.
+- **Integrity**. The `safo-approval-lease-v1` signature binds the SHA-256 digest of the canonical
+  lease, the enrolled fingerprint and the firmware label. Verification checks the current roster,
+  validity period and revocation list again. The signature protects the label against edits but
+  cannot establish the truth of a firmware hint.
+- **Availability**. Older backup keys remain usable. Missing trust data or a failed touch blocks
+  approval. The hardening choice is to require a verified touch on every grant across all tiers.
+
+### Physical key rehearsal
+
+1. Use an isolated test account, test broker and test roster with a primary and a separate backup. Run
+   `safo approve doctor` and confirm both keys are enrolled. Keep production trust files untouched.
+2. Attach only the 5.7 key. In a terminal, grant a short lease for a test issue with a single call.
+   Check the displayed scope, issue, budget, call limit and duration (`ttl`) before entering the PIN
+   and touching the key.
+   Check the recorded fingerprint and compatibility label against the test inventory.
+3. Disconnect the key. Verify the lease through the broker and consume it once. Check that a second use fails.
+   Repeat with a 5.8 or later key and with the older backup. An unannotated key should retain
+   the compatibility label even when a newer device is connected.
+4. Cancel a fresh touch and confirm no grant appears. In the isolated roster, revoke a test key
+   with an unused lease and confirm verification fails. Retain only the outcomes and firmware
+   generations in the test report. Automated fixtures cannot prove physical touch or firmware.

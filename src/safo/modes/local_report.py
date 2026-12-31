@@ -10,11 +10,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import grp
 import hashlib
 import json
 import os
-import pwd
 import re
 import stat
 from collections import Counter
@@ -22,7 +20,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from safo import guardlog
+from safo import guardlog, trust
 from safo.bounded import MAX_BYTES, loads
 from safo.context import LocalContext
 from safo.errors import EXIT_OK, ConfigError
@@ -95,25 +93,15 @@ def current_gid() -> int:
     return os.getegid()
 
 
-def private_group(gid: int) -> bool:
-    """True only when nobody but this user is in the group: no other listed member and no other account whose primary
-    group it is. Any lookup error is "not private"."""
-    try:
-        me = pwd.getpwuid(current_uid()).pw_name
-        if any(member != me for member in grp.getgrgid(gid).gr_mem):
-            return False
-        return all(entry.pw_uid == current_uid() for entry in pwd.getpwall() if entry.pw_gid == gid)
-    except (KeyError, OSError, ValueError):
-        return False
-
-
 def unsafe(info: os.stat_result) -> bool:
     """Not owned by this user, or writable by anyone else (a group write only in the user's own private group)."""
+    if stat.S_ISDIR(info.st_mode):
+        return info.st_uid != current_uid() or not trust.trusted_directory(info, allow_sticky_root=False)
     if info.st_uid != current_uid() or info.st_mode & stat.S_IWOTH:
         return True
     if not info.st_mode & stat.S_IWGRP:
         return False
-    return info.st_gid != current_gid() or not private_group(info.st_gid)
+    return info.st_gid != current_gid() or not trust.private_group(info.st_gid)
 
 
 def open_confined(anchor: Path, parts: tuple[str, ...]) -> int:
@@ -123,7 +111,7 @@ def open_confined(anchor: Path, parts: tuple[str, ...]) -> int:
     or the file is not owned by this user or is group or world writable, or the file is not a regular file. The anchor
     (the home directory) must be an absolute path, not a symlink, and pass the same ownership and mode check.
     """
-    if not anchor.is_absolute():
+    if not anchor.is_absolute() or ".." in anchor.parts or not trust.trusted_directory_chain(anchor.parent):
         raise Refused(REFUSED_HOME)
     try:
         dfd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)

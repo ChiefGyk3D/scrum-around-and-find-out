@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from safo import kvm_stage
+from safo import kvm_stage, trust
 from safo.cli import main
 from safo.errors import EXIT_DRIFT, EXIT_OK, ConfigError
 
@@ -2004,7 +2004,8 @@ def test_read_state_rejects_untrusted_ancestors_symlink_ancestors_and_toctou_swa
         grandparent.chmod(0o700)
     assert kvm_stage.read_state(state_in_gp) is not None
 
-    # 2. Group-writable grandparent ancestor MUST be rejected.
+    # 2. Shared group writable grandparents must be rejected.
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
     grandparent.chmod(0o770)
     try:
         with pytest.raises(ConfigError, match="writable by its group or by others"):

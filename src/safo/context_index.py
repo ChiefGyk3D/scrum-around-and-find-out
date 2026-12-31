@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from safo import trust
 from safo.bounded import loads
 from safo.dlp_policy import (
     CLASS_RANK,
@@ -328,7 +329,6 @@ def _open_trusted_dir(
             info = os.fstat(fd)
             if not stat.S_ISDIR(info.st_mode):
                 raise BundleIntegrityError("bundle path component is not a directory")
-            sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
             if info.st_uid not in (0, uid):
                 raise BundleIntegrityError("bundle directory ancestor is owned by another user")
             if is_last:
@@ -338,7 +338,7 @@ def _open_trusted_dir(
                     raise BundleIntegrityError("bundle directory must not be writable by group or others")
                 if private_only and (stat.S_IMODE(info.st_mode) != 0o700):
                     raise BundleIntegrityError("private bundle directory must have exact 0700 permissions")
-            elif (info.st_mode & _GROUP_OR_OTHER_WRITE) and not sticky_root:
+            elif not trust.trusted_directory(info):
                 raise BundleIntegrityError("bundle directory ancestor is writable by group or others")
         return fd, created_leaf
     except BaseException:

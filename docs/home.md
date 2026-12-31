@@ -50,12 +50,14 @@ maintainer, with the lessons that shaped it.
 - [Gemini passkeys](gemini-passkeys.md): the opt-in passkey tier: real ES256 and EdDSA verification (optional `safo[passkeys]` extra); enrollment and approval wiring not built.
 - [Gemini broker](gemini-broker.md): the design of the privileged broker that will hold the paid key, the approval records and the spend ledger, with image generation as the first case. Design only.
 - [Gemini broker threat model](gemini-broker-threat-model.md): assets, actors, ranked risks, mitigations and verifications for that design.
+- [Brokered Kimi overflow](kimi-overflow.md) covers paid requests, signed leases and task budgets.
 - [SubQ overflow](overflow-subq.md): optional, off-by-default public-only SubQ overflow client with dev-only credentials and a locked microdollar budget ledger.
 - [The Action](action.md): what it trusts from its caller: the trusted events, the bound revision the board file is read from, and what is and is not guaranteed.
 - [safo hooks](hooks.md): how Claude Code is made to hold the lead to `agents.yaml`, and what the guard cannot prove.
 - [safo-agy-hook](antigravity-hooks.md): the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards.
 - [safo doctor --hooks-e2e](hooks-e2e.md): live offline synthetic self-test harness for installed SAFO hook binaries.
 - [safo-review-gate](review-gate.md) checks local Daybreak receipts before a pull request opens.
+- [Agent worktrees](worktree.md)
 - [safo-rmguard](rmguard.md): the Bash hook that blocks wildcard and parent deletes in shared dev directories.
 - [safo-pool-guard](pool-guard.md): the PreToolUse hook that denies a worker launch aimed at a pool clearly hotter than a cooler worker pool.
 - [safo-idle-check](idle-check.md): the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists.

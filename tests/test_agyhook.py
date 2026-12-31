@@ -25,7 +25,7 @@ import pytest
 import yaml
 
 from agentsdata import agents_dict
-from safo import agyhook, bounded, stophook
+from safo import agyhook, bounded, denialbreaker, stophook
 from safo.agentsfile import Research
 
 ROOT = Path(__file__).parent.parent
@@ -309,7 +309,7 @@ def test_swarm_model_switch_reaches_the_inner_guard_not_the_read_only_shortcut(t
         "seen = json.loads(sys.stdin.read())\n"
         'emit(json.dumps({"systemMessage": seen["tool_name"] + "/" + seen["tool_input"]["model"]}))',
     )
-    payload = pre_tool_payload("swarm", {"action": "model", "model": "gemini-2.5-flash"})
+    payload = pre_tool_payload("swarm", {"action": "model", "name": "worker", "model": "gemini-2.5-flash"})
     out = parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(payload)))
     assert out["reason"] == "SwarmModel/gemini-2.5-flash"
     bad = pre_tool_payload("swarm", {"action": "model", "name": "", "model": "gemini-2.5-flash"})
@@ -332,7 +332,7 @@ def test_swarm_model_switch_enforces_agents_yaml_only(tmp_path: Path, _private_h
     config.parent.parent.mkdir(mode=0o700)
     config.parent.mkdir(mode=0o700)
     config.touch(mode=0o600)
-    payload = json.dumps(pre_tool_payload("swarm", {"action": "model", "model": "gemini-2.5-pro"}))
+    payload = json.dumps(pre_tool_payload("swarm", {"action": "model", "name": "worker", "model": "gemini-2.5-pro"}))
     data = agents_dict()
     for required in (False, True):
         data["agents"]["claude-opus"].update(model="gemini-2.5-pro", approval_required=required)
@@ -385,7 +385,7 @@ def test_pre_tool_deny_via_json_and_block_and_exit_2(tmp_path: Path) -> None:
         'import sys; output.write(sys.stderr, "API_TOKEN=supersecret\\npolicy refused command\\n"); sys.exit(2)',
     )
     out3 = parse_out(run_shim(["--event", "pre-tool", "--", str(deny_exit2_secret)], json.dumps(pre_tool_payload())))
-    assert out3 == {"decision": "deny", "reason": "safo-agy-hook: denied by guard"}
+    assert out3 == {"decision": "deny", "reason": "safo-agy-hook: denied by guard [category=guard-deny]"}
     assert "supersecret" not in out3["reason"] and "API_TOKEN" not in out3["reason"]
 
     # Exit 2 with non-JSON stdout + stderr still uses fixed safe fallback and never leaks stderr.
@@ -395,7 +395,7 @@ def test_pre_tool_deny_via_json_and_block_and_exit_2(tmp_path: Path) -> None:
         'import sys; emit("raw error"); output.write(sys.stderr, "API_TOKEN=supersecret\\n"); sys.exit(2)',
     )
     out3b = parse_out(run_shim(["--event", "pre-tool", "--", str(deny_exit2_nonjson)], json.dumps(pre_tool_payload())))
-    assert out3b == {"decision": "deny", "reason": "safo-agy-hook: denied by guard"}
+    assert out3b == {"decision": "deny", "reason": "safo-agy-hook: denied by guard [category=guard-deny]"}
     assert "supersecret" not in out3b["reason"]
 
     # Exit 2 with structured JSON stdout DOES forward the sanitized structured denial reason.
@@ -573,7 +573,10 @@ def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard
         'import json; emit(json.dumps({"hookSpecificOutput": {"permissionDecision": "allow"}}))',
     )
     unmapped_argv = ["--event", "pre-tool", "--silent-allow", "--", str(allow_all)]
-    denied = {"decision": "deny", "reason": "safo-agy-hook fail-closed: unmapped tool"}
+    denied = {
+        "decision": "deny",
+        "reason": "safo-agy-hook fail-closed: unmapped tool [category=unmapped-tool] [guard=safo-guard]",
+    }
     for tool_name in (
         "run_workflow",
         "swarm",
@@ -588,7 +591,10 @@ def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard
         out = parse_out(run_shim(unmapped_argv, json.dumps(pre_tool_payload(tool_name, {}))))
         assert out == denied, tool_name
     focus = pre_tool_payload("update_focus", {})
-    invalid_args = {"decision": "deny", "reason": "safo-agy-hook fail-closed: invalid toolCall args"}
+    invalid_args = {
+        "decision": "deny",
+        "reason": "safo-agy-hook fail-closed: invalid toolCall args [category=invalid-tool-args] [guard=safo-guard]",
+    }
     malformed_args: object
     for malformed_args in (False, [], "focus"):
         focus["toolCall"]["args"] = malformed_args
@@ -1596,10 +1602,10 @@ def test_native_orchestration_tool_translation() -> None:
         ("swarm", {"action": "title", "title": "t"}),
     ):
         assert agyhook.translate_payload("pre-tool", pre_tool_payload(name, args), {}) is None, args
-    # A model switch is never the read-only shortcut: it reaches the guards, with or without a name.
+    # A model switch is never the read-only shortcut: it reaches the guards, with a named worker.
     for switch in (
         {"action": "model", "name": "w", "model": "gemini-2.5-pro"},
-        {"action": "model", "model": "gemini-2.5-flash"},
+        {"action": "model", "name": "worker", "model": "gemini-2.5-flash"},
     ):
         event = agyhook.translate_payload("pre-tool", pre_tool_payload("swarm", switch), {})
         assert event is not None and event["tool_name"] == "SwarmModel", switch
@@ -1864,9 +1870,9 @@ def test_pre_tool_basic_memory_read_allowed_and_writes_denied(tmp_path: Path) ->
     assert parse_out(run_shim(argv, json.dumps(read))) == {"decision": "allow"}
 
     for args, reason in (
-        ({"path": "notes/a"}, "unmapped write tool"),
-        ({}, "ambiguous write target paths"),
-        ({"path": "notes/a", "file_path": "notes/b"}, "ambiguous write target paths"),
+        ({"path": "notes/a"}, "unmapped write tool [category=unmapped-write]"),
+        ({}, "ambiguous write target paths [category=ambiguous-write]"),
+        ({"path": "notes/a", "file_path": "notes/b"}, "ambiguous write target paths [category=ambiguous-write]"),
     ):
         write = pre_tool_payload("mcp__basic-memory__write_note", args)
         assert parse_out(run_shim(argv, json.dumps(write))) == {
@@ -2265,6 +2271,14 @@ def test_unsafe_guard_ancestor(tmp_path: Path, mode: int, monkeypatch: pytest.Mo
         agyhook._validate_guard_argv("pre-tool", argv, {})
 
 
+def test_guard_rejects_symlinked_ancestor(tmp_path: Path) -> None:
+    guard = write_fake_guard(tmp_path, "bin", "pass")
+    alias = tmp_path / "alias"
+    alias.symlink_to(guard.parent)
+    with pytest.raises(agyhook.PayloadError, match="unsafe guard directory"):
+        agyhook._validate_guard_argv("pre-tool", (str(alias / guard.name),), {})
+
+
 def test_upg_private_group_allowed_and_shared_group_denied(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     parent = tmp_path / "upg-parent"
     parent.mkdir(mode=0o775)
@@ -2575,3 +2589,373 @@ def test_real_session_start_probe_binds_repo_before_invoke_subagent(
 def test_session_start_does_not_infer_startup_for_invalid_or_child_identity(overrides: dict[str, str]) -> None:
     translated = agyhook.translate_payload("session-start", {**session_start_payload(), **overrides}, {})
     assert translated is not None and "source" not in translated
+
+
+@pytest.mark.parametrize(
+    ("result", "code"),
+    [
+        (agyhook.GuardResult(None, b"", b"", exec_error="PRIVATE"), "guard-exec"),
+        (agyhook.GuardResult(None, b"", b"", timed_out=True), "guard-timeout"),
+        (agyhook.GuardResult(None, b"", b"", oversize=True), "guard-oversize"),
+        (agyhook.GuardResult(None, b"", b""), "guard-abnormal"),
+        (agyhook.GuardResult(-1, b"", b""), "guard-signal"),
+        (agyhook.GuardResult(1, b"", b""), "guard-exit"),
+        (agyhook.GuardResult(0, b"PRIVATE", b""), "guard-json"),
+        (agyhook.GuardResult(0, b'{"PRIVATE":"x"}', b""), "guard-shape"),
+        (agyhook.GuardResult(0, b'{"decision":"PRIVATE"}', b""), "guard-decision"),
+    ],
+)
+def test_shim_failures_are_categorized_without_child_output(result: agyhook.GuardResult, code: str) -> None:
+    from dataclasses import replace
+
+    result = replace(result, stderr=b"PRIVATE" * 1000)
+    pre = agyhook.translate_pre_tool_result(result, silent_allow=False)
+    stop = agyhook.translate_stop_result(result)
+    assert pre["decision"] == "deny"
+    assert stop["decision"] == "continue"
+    for response in (pre, stop):
+        assert f"[category={code}]" in response["reason"]
+        assert "PRIVATE" not in response["reason"]
+        assert len(response["reason"]) <= agyhook.MAX_REASON_CHARS
+    assert agyhook.translate_stop_result(result, continuation_active=True) == {}
+
+
+def test_shim_diagnostics_use_only_configured_guard_names(tmp_path: Path) -> None:
+    private = tmp_path / "PRIVATE"
+    for guard, suffix in (
+        (private / "safo-guard", "[category=guard-missing] [guard=safo-guard]"),
+        (private / "PRIVATE", "[category=guard-command]"),
+    ):
+        proc = run_shim(
+            ["--event", "pre-tool", "--", str(guard)],
+            json.dumps(pre_tool_payload(args={"CommandLine": "PRIVATE"})),
+            extra_env={"PRIVATE_TOKEN": "PRIVATE"},
+        )
+        out = parse_out(proc)
+        assert out["decision"] == "deny"
+        assert out["reason"].endswith(suffix)
+        assert b"PRIVATE" not in proc.stdout + proc.stderr
+
+
+def test_unknown_payload_and_breaker_diagnostics_stay_private() -> None:
+    private = "PRIVATE" * 1000
+    assert agyhook._record_failure(private) == "record-error"
+    for response in (
+        agyhook._fail_closed_pre_tool(private),
+        agyhook._degraded_session_start(private),
+        agyhook._fail_closed_stop(private, continuation_active=False),
+    ):
+        assert "[category=internal-error]" in str(response)
+        assert "PRIVATE" not in str(response)
+
+
+@pytest.mark.parametrize(
+    ("payload", "code"),
+    [
+        ([], "stdin-shape"),
+        ({"hookEventName": "PRIVATE"}, "event-mismatch"),
+        ({"hookEventName": "PreToolUse"}, "missing-tool-call"),
+        ({"hookEventName": "PreToolUse", "toolCall": {}}, "missing-tool-name"),
+        (pre_tool_payload("PRIVATE"), "unmapped-tool"),
+        (pre_tool_payload("run_workflow", {"ScriptPath": "/PRIVATE"}), "unsafe-script"),
+        (pre_tool_payload("write_file", {"Path": "PRIVATE"}), "invalid-write"),
+        (pre_tool_payload("edit_file", {"Path": "PRIVATE", "Edits": []}), "invalid-edit"),
+        (pre_tool_payload("write_file", {"Content": "PRIVATE"}), "ambiguous-write"),
+    ],
+)
+def test_payload_failure_categories(payload: object, code: str) -> None:
+    out = io.StringIO()
+    err = io.StringIO()
+    assert (
+        agyhook.main(
+            ["--event", "pre-tool", "--", "/PRIVATE/safo-guard"],
+            stdin=io.StringIO(json.dumps(payload)),
+            stdout=out,
+            stderr=err,
+            env={},
+        )
+        == 0
+    )
+    result = json.loads(out.getvalue())
+    assert result["decision"] == "deny"
+    assert f"[category={code}]" in result["reason"]
+    assert "PRIVATE" not in out.getvalue() + err.getvalue()
+
+
+def test_non_executable_guard_diagnostic(tmp_path: Path) -> None:
+    guard = write_fake_guard(tmp_path, "PRIVATE", "raise SystemExit(0)")
+    guard.chmod(0o600)
+    out = io.StringIO()
+    err = io.StringIO()
+    # Exercise the file mode check independently of the runner's ancestor ownership.
+    with patch.object(agyhook, "_trusted_dir", return_value=True):
+        assert (
+            agyhook.main(
+                ["--event", "pre-tool", "--", str(guard)],
+                stdin=io.StringIO(json.dumps(pre_tool_payload())),
+                stdout=out,
+                stderr=err,
+                env={},
+            )
+            == 0
+        )
+    result = json.loads(out.getvalue())
+    assert result["decision"] == "deny"
+    assert result["reason"].endswith("[category=guard-not-executable] [guard=safo-guard]")
+    assert "PRIVATE" not in out.getvalue() + err.getvalue()
+
+
+@pytest.mark.parametrize("decision", ["allow", "deny"])
+def test_breaker_persistence_failure_discards_guard_and_record_text(tmp_path: Path, decision: str) -> None:
+    body = {"hookSpecificOutput": {"permissionDecision": decision, "permissionDecisionReason": "PRIVATE"}}
+    child = agyhook.GuardResult(0, json.dumps(body).encode(), b"PRIVATE")
+    out = io.StringIO()
+    err = io.StringIO()
+    with (
+        patch.object(agyhook, "_validate_guard_argv", return_value=("safo-rmguard",)),
+        patch.object(agyhook, "run_guard", return_value=child),
+        patch.object(denialbreaker, "record", return_value="PRIVATE"),
+        patch.object(denialbreaker, "trip_fail_closed", return_value=True),
+    ):
+        assert (
+            agyhook.main(
+                ["--event", "pre-tool", "--", "safo-rmguard"],
+                stdin=io.StringIO(json.dumps(pre_tool_payload())),
+                stdout=out,
+                stderr=err,
+                env={"XDG_STATE_HOME": str(tmp_path), "HOME": str(tmp_path), "SAFO_DENIAL_BREAKER": "enforce"},
+            )
+            == 0
+        )
+    result = json.loads(out.getvalue())
+    assert result["decision"] == "deny"
+    assert f"[category=breaker-{decision}-record-error]" in result["reason"]
+    assert "PRIVATE" not in out.getvalue() + err.getvalue()
+
+
+@pytest.mark.parametrize("name", ["coordinator", " SELF ", "lead", None])
+def test_coordinator_switch_needs_owner_marker(name: str | None) -> None:
+    args = {"action": "model", "model": "gemini-4-neon-medium"}
+    if name is not None:
+        args["name"] = name
+    payload = pre_tool_payload("swarm", args)
+    with pytest.raises(agyhook.PayloadError, match="owner approval"):
+        agyhook.translate_payload("pre-tool", payload, {})
+    wrong = {"SAFO_OWNER_COORDINATOR_MODEL": f"{CHILD_ID}:gemini-4-neon-medium"}
+    with pytest.raises(agyhook.PayloadError, match="owner approval"):
+        agyhook.translate_payload("pre-tool", payload, wrong, pool_guard=True)
+    env = {"SAFO_OWNER_COORDINATOR_MODEL": f"{ROOT_ID}:gemini-4-neon-medium"}
+    event = agyhook.translate_payload("pre-tool", payload, env)
+    assert event and event["tool_name"] == "SwarmModel"
+
+
+def test_native_router_admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from safo import multipool, router, router_activity, router_guard, router_telemetry
+
+    monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
+    settings = router.settings(tmp_path)
+    monkeypatch.setattr(router, "settings", lambda: settings)
+    monkeypatch.setattr(router_telemetry, "record", lambda **kwargs: None)
+    sonnet = "claude-sonnet-5-5-medium"
+    invoke = pre_tool_payload("invoke_subagent", {"Model": sonnet, "Prompt": "Review PR #1", "TypeName": "reviewer"})
+    switch = pre_tool_payload("swarm", {"action": "model", "name": "worker", "model": sonnet})
+    add = pre_tool_payload("swarm", {"action": "add", "name": "worker", "model": sonnet, "brief": "Review"})
+
+    def usage(pct: float) -> dict[str, multipool.PoolReading]:
+        return {
+            "agy-sonnet-3p": multipool.PoolReading(
+                "agy-sonnet-3p",
+                "antigravity",
+                "anthropic",
+                "normal",
+                "test",
+                weekly=multipool.WindowUsage(pct, None, 604800, time.time()),
+                weekly_pace=0.5,
+                available=True,
+            )
+        }
+
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: usage(40))
+    for payload in (invoke, switch, add):
+        assert "weekly limit" in router_guard.admit(payload, {})
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: usage(25))
+    assert not router_guard.admit(invoke, {})
+    assert "concurrency" in router_guard.admit(add, {})
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: usage(24))
+    assert not router_guard.admit(add, {})
+    assert not router_guard.admit(switch, {})
+    assert router_activity.active_3p() == 2
+    router_activity.release_child(ROOT_ID, CHILD_ID)
+    # invoke_subagent does not supply the child ID at admission.
+    assert router_activity.active_3p() == 2
+    invoke["toolCall"]["args"]["Prompt"] = "Review PR #1 and PR #2"
+    assert "fresh" in router_guard.admit(invoke, {})
+    add["toolCall"]["args"]["n"] = 2
+    assert "concurrency" in router_guard.admit(add, {})
+
+
+def test_router_proof_checked_after_guard_allow(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from safo import router, router_telemetry
+
+    settings = router.settings(tmp_path)
+    monkeypatch.setattr(router, "settings", lambda: settings)
+    monkeypatch.setattr(router_telemetry, "record", lambda **kwargs: None)
+    monkeypatch.setattr(agyhook, "_validate_guard_argv", lambda event, args, env: args)
+    monkeypatch.setattr(agyhook, "run_guard", lambda *a, **kw: agyhook.GuardResult(0, b"", b""))
+    payload = pre_tool_payload("invoke_subagent", {"Model": "gemini-4-neon-high", "Prompt": "owner-override"})
+    for env, decision in [({}, "deny"), ({"SAFO_ESCALATION_PROOF": "owner-override"}, "allow")]:
+        out = io.StringIO()
+        agyhook.main(
+            ["--event", "pre-tool", "--silent-allow", "--", "safo-guard"],
+            stdin=io.StringIO(json.dumps(payload)),
+            stdout=out,
+            env=env,
+        )
+        assert json.loads(out.getvalue())["decision"] == decision, out.getvalue()
+
+
+def test_lead_hint_silent_on_conflicting_models(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from safo import lead_advice, multipool, router
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("SAFO_MODEL", "gemini-4-neon-high")
+    settings = router.settings(tmp_path)
+    monkeypatch.setattr(router, "settings", lambda: settings)
+    reading = multipool.PoolReading(
+        "agy-gemini", "antigravity", "google", "normal", "", weekly_pace=0.7, available=True
+    )
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-gemini": reading})
+    monkeypatch.setattr(agyhook, "_validate_guard_argv", lambda event, args, env: args)
+    monkeypatch.setattr(agyhook, "run_guard", lambda *a, **kw: agyhook.GuardResult(0, b"", b""))
+    out = io.StringIO()
+    agyhook.main(
+        ["--event", "session-start", "--", "safo", "hooks", "probe"],
+        stdin=io.StringIO(json.dumps(session_start_payload())),
+        stdout=out,
+    )
+    assert json.loads(out.getvalue()) == {}
+    assert not lead_advice.advise_lead(ROOT_ID, model="gemini-4-hydrogen-low")
+    monkeypatch.delenv("SAFO_MODEL")
+    assert "/model gemini-4-neon-medium" in lead_advice.advise_lead(ROOT_ID, model="gemini-4-hydrogen-low")
+
+
+def test_lead_hint_is_advisory_and_deduplicated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from safo import lead_advice, multipool, router
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.delenv("SAFO_MODEL", raising=False)
+    settings = router.settings(tmp_path)
+    monkeypatch.setattr(router, "settings", lambda: settings)
+    reading = multipool.PoolReading(
+        "agy-gemini", "antigravity", "google", "normal", "", weekly_pace=0.7, available=True
+    )
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-gemini": reading})
+    assert not lead_advice.advise_lead(ROOT_ID)
+    monkeypatch.setenv("SAFO_MODEL", "gemini-4-hydrogen-medium")
+    assert "/model gemini-4-neon-medium" in lead_advice.advise_lead(ROOT_ID)
+    assert not lead_advice.advise_lead(ROOT_ID)
+    assert "/model gemini-pro-orchestrator-neon" in lead_advice.advise_lead(ROOT_ID, "architecture")
+    monkeypatch.setenv("SAFO_MODEL", "gemini-4-neon-high")
+    assert "/model gemini-4-neon-medium" in lead_advice.advise_lead(ROOT_ID, "mechanical")
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {})
+    assert not lead_advice.advise_lead(CHILD_ID)
+
+
+def test_router_models_reach_dispatch() -> None:
+    from safo import hooks, router
+
+    for task in ("docs", "small", "implementer", "architecture"):
+        assert hooks.antigravity_switch_model(router.route_task(task).model)
+    assert not hooks.antigravity_switch_model("gemini-helium-xhigh")
+
+
+def test_router_counts_launcher_activity(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from safo import router_activity
+
+    monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
+    monkeypatch.setattr(time, "time", lambda: 1700000000.0)
+    monkeypatch.setattr("safo.trust.read_trusted_regular_file", lambda path, *args, **kwargs: path.read_bytes())
+    path = tmp_path / "agy-runs.jsonl"
+    started = {"run": "a", "status": "started", "ts": "2023-11-14T22:13:20Z", "provider": "anthropic"}
+    other = dict(started, run="b", provider="google")
+    expired = dict(started, run="c", ts="2023-11-10T22:13:20Z")
+    rows = "".join(json.dumps(row) + "\n" for row in (started, other, expired))
+    path.write_text(rows)
+    path.chmod(0o600)
+    assert router_activity.active_3p() == 1
+    path.write_text(rows + json.dumps(dict(started, status="finished")) + "\n")
+    assert router_activity.active_3p() == 0
+    path.write_text("truncated")
+    assert router_activity.active_3p() == -1
+
+
+def test_router_denies_over_capacity_workflow_after_guard_allow(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from safo import hooks, multipool, router, router_activity
+
+    monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
+    monkeypatch.setattr(router, "settings", lambda: {"max_concurrent_3p": 1})
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    reading = multipool.PoolReading(
+        "agy-sonnet-3p",
+        "antigravity",
+        "anthropic",
+        "normal",
+        "test",
+        weekly=multipool.WindowUsage(5, None, 604800, 1),
+        weekly_pace=0.5,
+        available=True,
+    )
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-sonnet-3p": reading})
+    monkeypatch.setattr(agyhook, "_validate_guard_argv", lambda event, args, env: args)
+    monkeypatch.setattr(agyhook, "run_guard", lambda *a, **kw: agyhook.GuardResult(0, b"", b""))
+    payload = pre_tool_payload("run_workflow", {"Script": "parallel(agent('a'), agent('b'))"})
+    payload["modelName"] = "claude-sonnet-5-5-medium"
+    out = io.StringIO()
+    agyhook.main(
+        ["--event", "pre-tool", "--silent-allow", "--", "safo-guard"],
+        stdin=io.StringIO(json.dumps(payload)),
+        stdout=out,
+        env={},
+    )
+    response = json.loads(out.getvalue())
+    assert response["decision"] == "deny" and "concurrency" in response["reason"]
+    assert router_activity.active_3p() == 0
+
+
+def test_root_stop_releases_only_its_session_regardless_of_final_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from safo import router_activity, router_telemetry
+
+    monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
+    completions = []
+    monkeypatch.setattr(router_telemetry, "complete", lambda *args: completions.append(args))
+    monkeypatch.setattr(agyhook, "_validate_guard_argv", lambda event, args, env: args)
+    monkeypatch.setattr(agyhook, "run_guard", lambda *a, **kw: agyhook.GuardResult(0, b"", b""))
+    assert not router_activity.reserve(ROOT_ID, 1, lambda _: "", worker=CHILD_ID)
+    assert not router_activity.reserve(ROOT_ID, 1, lambda _: "")
+    assert not router_activity.reserve(ROOT_ID, 1, lambda _: "", worker="worker-one")
+    assert not router_activity.reserve(CHILD_ID, 1, lambda _: "", worker="worker-one")
+    child = dict(stop_payload(), conversationId=CHILD_ID, modelName="claude-sonnet-5-5-medium")
+    for payload, remaining in (
+        (dict(stop_payload(), fullyIdle=False), 4),
+        (dict(child, fullyIdle=False), 4),
+        (child, 3),
+        (child, 3),
+        (stop_payload(continuation_active=True), 3),
+        (stop_payload(), 1),
+        (stop_payload(), 1),
+    ):
+        out = io.StringIO()
+        agyhook.main(
+            ["--event", "stop", "--", "safo", "hooks", "stop"],
+            stdin=io.StringIO(json.dumps(payload)),
+            stdout=out,
+            env={},
+        )
+        assert json.loads(out.getvalue()) == {}
+        assert router_activity.active_3p() == remaining
+        if not payload["fullyIdle"]:
+            assert not completions

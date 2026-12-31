@@ -1482,13 +1482,35 @@ def test_binary_trust(fake: Fake) -> None:
         refused(pc.R_START, fake, config=cfg(fake, bouncer_command=(path,)))
         with pytest.raises(pc.PrecheckRefusal, match=pc.R_GIT):
             pc.check_git(path)
-    for item in (fake.script, fake.folder):
-        item.chmod(0o720)
+    assert not fake.was_run()
+
+
+@pytest.mark.parametrize(
+    ("binary_mode", "directory_mode", "private", "allowed"),
+    [
+        (0o720, 0o700, True, False),
+        (0o702, 0o700, True, False),
+        (0o700, 0o775, True, True),
+        (0o700, 0o775, False, False),
+        (0o700, 0o777, True, False),
+    ],
+)
+def test_binary_permissions(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch, binary_mode: int, directory_mode: int, private: bool, allowed: bool
+) -> None:
+    fake.script.chmod(binary_mode)
+    fake.folder.chmod(directory_mode)
+    gid = fake.folder.stat().st_gid
+    monkeypatch.setattr(os, "getegid", lambda: gid)
+    monkeypatch.setattr(trust, "private_group", lambda group: group == gid and private)
+    if allowed:
+        assert pc.check_git(str(fake.script)) == str(fake.script)
+        assert run(fake).verdict == "pass"
+    else:
         refused(pc.R_START, fake)
         with pytest.raises(pc.PrecheckRefusal, match=pc.R_GIT):
             pc.check_git(str(fake.script))
-        item.chmod(0o700)
-    assert not fake.was_run()
+        assert not fake.was_run()
 
 
 @pytest.mark.parametrize(

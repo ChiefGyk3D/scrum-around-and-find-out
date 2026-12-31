@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from safo import dlp_policy, gemini, geminisign, keyapproval, pace, paceroute, tracking
+from safo import dlp_policy, gemini, geminisign, keyapproval, pace, paceroute, tracking, trust
 from safo.agentsfile import DATA_CLASSES, REPO_SLUG, Agent, AgentsFile, Endpoint, Hooks
 from safo.approvalbroker import client as approvalbroker_client
 from safo.bounded import loads
@@ -327,12 +327,14 @@ def configured_runner_backends(env: Mapping[str, str]) -> list[str]:
     be_dir = ra_dir / "backends"
     order = be_dir / "order"
     uid = os.geteuid()
+    if not trust.trusted_directory_chain(home_path.parent):
+        return []
     for folder in (home_path, cfg_dir, ra_dir, be_dir):
         try:
-            st = os.stat(folder)
+            st = folder.lstat()
         except OSError:
             return []
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o022):
+        if st.st_uid != uid or not trust.trusted_directory(st):
             return []
     try:
         lst = os.lstat(order)
@@ -1046,6 +1048,7 @@ _GEMINI_V4_FAMILY = r"(?:neon|carbon|helium|hydrogen)"
 _GEMINI_V4_EFFORT = r"(?:low|medium|high|xhigh)"
 _GEMINI_ID = re.compile(
     r"gemini-[0-9]+(\.[0-9]+)*-(pro|flash|flash-lite)(-preview)?(-[0-9]{2}-[0-9]{2}|-[0-9]{3})?"
+    r"|gemini-helium-(?:low|medium|high)|gemini-pro-orchestrator-neon"
     rf"|gemini-[4]-{_GEMINI_V4_FAMILY}(?:-{_GEMINI_V4_EFFORT})?"
 )
 _GEMINI_NAME = re.compile(

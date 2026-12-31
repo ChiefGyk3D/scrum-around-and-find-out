@@ -75,7 +75,16 @@ EXIT: dict[str, int] = {
     "unstable": 28,
     "merge-state": 29,
     "deadline": 30,
+    "unattended": 31,
 }
+
+
+def owner_merge_command(repo: str, number: int, head: str, *, delete_branch: bool = False) -> str:
+    """Return the exact head-pinned owner merge command (zero credentials or --admin/--auto)."""
+    parts = ["gh", "pr", "merge", str(number), "-R", repo, "--squash", "--match-head-commit", head]
+    if delete_branch:
+        parts.append("--delete-branch")
+    return " ".join(parts)
 
 
 class Unreadable(Exception):
@@ -344,7 +353,8 @@ def merge(
 ) -> Outcome:
     if setting.stage != "development":
         where = "production" if setting.listed else "not listed, so production"
-        return refuse("production", f"{setting.repo} is {where}; an owner merge is needed")
+        cmd = owner_merge_command(setting.repo, number, head, delete_branch=delete_branch)
+        return refuse("production", f"{setting.repo} is {where}; an owner merge is needed; run: {cmd}")
     try:
         verdict = settle(gh, setting, number, head, wait, clock, sleep)
         if verdict is None:

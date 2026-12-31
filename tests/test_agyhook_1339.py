@@ -87,7 +87,8 @@ def test_send_message_and_schedule_block_hostile_sdk_directives_and_schedule_cit
     for tool_name, args in denied_calls:
         out = parse_out(run_shim(argv, json.dumps(pre_tool_payload(tool_name, args))))
         assert out["decision"] == "deny", (tool_name, args)
-        assert "coordination text blocked" in out["reason"], (tool_name, args, out)
+        assert "coordination text blocked [category=coord-blocked]" in out["reason"], (tool_name, args, out)
+        assert secret_token not in out["reason"]
 
 
 def test_screen_coord_text_inventory_report_enforces_private_terms(monkeypatch: pytest.MonkeyPatch) -> None:

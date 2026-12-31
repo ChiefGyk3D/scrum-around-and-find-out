@@ -809,6 +809,11 @@ def test_balancer_checks_5h_headroom_first_then_lowest_weekly_pace() -> None:
     readings["codex-general"] = make_reading("codex-general", weekly_used=80, five_used=95)
     readings["agy-gemini"] = make_reading("agy-gemini", weekly_used=15, five_used=100)
     decision_spill = multipool.select_pool("implementer-specified", readings, data_class="public")
+    # At the weekly stop (40%) 3P is excluded even under Gemini pressure.
+    assert decision_spill.pool == "codex-general"
+    assert "weekly" in dict(decision_spill.skipped)["agy-sonnet-3p"]
+    readings["agy-sonnet-3p"] = make_reading("agy-sonnet-3p", weekly_used=39, five_used=10)
+    decision_spill = multipool.select_pool("implementer-specified", readings, data_class="public")
     assert decision_spill.pool == "agy-sonnet-3p"
     assert dict(decision_spill.skipped)["agy-gemini"] == "lockdown"
 
@@ -863,7 +868,7 @@ def test_security_review_pinned_to_codex_cyber_except_openai_author() -> None:
 
     # OpenAI author triggers cross-family adversarial independence: refuse codex-cyber & codex-general!
     cross = multipool.select_pool("security-review", readings, author_family="openai", data_class="public")
-    assert (cross.pool, cross.family, cross.reason) == ("agy-sonnet-3p", "anthropic", "cross-family-security-review")
+    assert (cross.pool, cross.family, cross.reason) == (None, None, "no-independent-cyber-reviewer")
     skipped = dict(cross.skipped)
     assert skipped["codex-cyber"] == "same-author-family"
     assert skipped["codex-general"] == "same-author-family"
@@ -878,7 +883,7 @@ def test_security_review_pinned_to_codex_cyber_except_openai_author() -> None:
     closed = multipool.select_pool(
         "security-review", openai_only, author_family="openai", data_class="public", allow_kimi=True
     )
-    assert (closed.pool, closed.mode, closed.reason) == (None, "unknown", "no-independent-reviewer")
+    assert (closed.pool, closed.mode, closed.reason) == (None, "unknown", "no-independent-cyber-reviewer")
 
 
 def test_security_review_fails_closed_when_codex_cyber_missing_stale_or_lockdown() -> None:
@@ -1089,7 +1094,7 @@ def test_cli_balance_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[st
     assert out_net["pool"] == "agy-gemini"
     assert out_net["skipped"]["codex-general"] == "no-network"
 
-    # Security review with OpenAI author switches to agy-gemini (lowest non-OpenAI pace).
+    # No independent cyber pool is available for an OpenAI author.
     assert (
         pace.run(
             ["--balance", "--task-class", "security-review", "--author-family", "openai", *common, "--json"], now=now
@@ -1097,8 +1102,8 @@ def test_cli_balance_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[st
         == 0
     )
     out_sec = json.loads(capsys.readouterr().out)
-    assert out_sec["pool"] == "agy-gemini"
-    assert out_sec["reason"] == "cross-family-security-review"
+    assert out_sec["pool"] is None
+    assert out_sec["reason"] == "no-independent-cyber-reviewer"
 
     # Plain-text balance output is one clean line.
     assert pace.run(["--balance", "--task-class", "text-local", "--local-available", *common], now=now) == 0
@@ -1427,7 +1432,7 @@ def test_cross_family_cli_readiness(monkeypatch: pytest.MonkeyPatch, capsys: pyt
             [
                 "--balance",
                 "--task-class",
-                "security-review",
+                "second-review",
                 "--author-family",
                 "openai",
                 "--data-class",
@@ -1450,13 +1455,13 @@ def test_cross_family_review_requires_ready_active_pool(state: poolguard.Readine
     }
     workers = {"agy-sonnet-3p": state, "agy-gemini": poolguard.READY, "claude-code": poolguard.READY}
     decision = multipool.select_pool(
-        "security-review", readings, author_family="openai", data_class="public", readiness=workers
+        "second-review", readings, author_family="openai", data_class="public", readiness=workers
     )
     assert decision.pool == "agy-gemini" and decision.candidates == ("agy-gemini",)
     assert dict(decision.skipped)["agy-sonnet-3p"] == state.reason
     workers["agy-gemini"] = poolguard.DISABLED
     decision = multipool.select_pool(
-        "security-review", readings, author_family="openai", data_class="public", readiness=workers
+        "second-review", readings, author_family="openai", data_class="public", readiness=workers
     )
     assert decision.pool is None and decision.reason == "no-independent-reviewer"
 
@@ -1495,5 +1500,52 @@ def test_cyber_classes_respect_local_only_privacy_gate(task_class: str, data_cla
     # Explicit public and internal classes still reach cyber-tier / cross-family routing.
     for allowed_class in ("public", "internal"):
         ok = multipool.select_pool(task_class, readings, author_family=author, data_class=allowed_class)
-        expected_pool = "agy-gemini" if author == "openai" else "codex-cyber"
+        expected_pool = None if author == "openai" else "codex-cyber"
         assert ok.pool == expected_pool
+
+
+def test_tight_gemini_prefers_ready_codex_then_opted_in_kimi_before_3p() -> None:
+    readings = {
+        "agy-gemini": make_reading("agy-gemini", weekly_used=75),
+        "agy-sonnet-3p": make_reading("agy-sonnet-3p", weekly_used=1),
+        "codex-general": make_reading("codex-general", weekly_used=20),
+        "kimi": make_reading("kimi", weekly_used=10),
+    }
+    workers = dict.fromkeys(poolguard.WORKER_POOLS, poolguard.READY)
+
+    def choose(data_class: str) -> str | None:
+        return multipool.select_pool(
+            "implementer-specified", readings, data_class=data_class, allow_kimi=True, readiness=workers
+        ).pool
+
+    assert choose("public") == "codex-general"
+    workers["codex-general"] = poolguard.DISABLED
+    assert choose("public") == "kimi"
+    assert choose("internal") == "agy-sonnet-3p"
+    assert choose("private") is None
+
+
+@pytest.mark.parametrize(
+    ("used", "active", "reason"),
+    [(10, 0, ""), (20, 0, "3p weekly limit"), (10, 1, "3p concurrency limit"), (10, -1, "3p concurrency limit")],
+)
+def test_standalone_3p_admission(tmp_path: Path, used: int, active: int, reason: str) -> None:
+    from safo import guardlog, router, router_activity
+
+    config = {"third_party_weekly_pct": 20, "max_concurrent_3p": 1}
+    reading = make_reading("agy-sonnet-3p", weekly_used=used)
+    recorded = []
+
+    def record() -> None:
+        with pytest.raises(TimeoutError), guardlog.file_lock(tmp_path / "router-slots.lock", timeout=0):
+            pytest.fail("reservation lock released before ledger write")
+        recorded.append(True)
+
+    with (
+        patch.object(router_activity, "_folder", return_value=tmp_path),
+        patch.object(router_activity, "active_3p", return_value=active),
+        patch.object(router, "settings", return_value=config),
+        patch.object(multipool, "read_antigravity_usage", return_value={"agy-sonnet-3p": reading}),
+    ):
+        assert router_activity.launch_3p(str(tmp_path), record) == reason
+    assert bool(recorded) == (not reason)

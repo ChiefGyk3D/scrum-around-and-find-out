@@ -270,7 +270,8 @@ def test_refuses_a_codex_binary_others_can_write(world: World) -> None:
     refused(world, go(world, "review"))
 
 
-def test_refuses_a_codex_in_a_folder_others_can_write(world: World) -> None:
+def test_refuses_a_codex_in_a_folder_others_can_write(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
     world.bin.chmod(0o775)  # the folder holding the binary
     refused(world, go(world, "review"))
 
@@ -1322,9 +1323,37 @@ def test_a_codex_home_that_is_unsafe_is_refused(world: World, tmp_path: Path) ->
 def test_worktree_directory_permissions(
     monkeypatch: pytest.MonkeyPatch, owner: int, mode: int, parent: bool, private: bool, accepted: bool
 ) -> None:
+    monkeypatch.setattr(os, "getegid", lambda: 123)
     info = os.stat_result((stat.S_IFDIR | mode, 0, 0, 1, owner, 123, 0, 0, 0, 0))
     monkeypatch.setattr(trust, "private_group", lambda gid: gid == 123 and private)
     assert codexrun._trusted_worktree_dir(info, parent=parent) is accepted
+
+
+def test_worktree_private_membership_alone_does_not_authorize_another_gid(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: True)
+    info = os.stat_result((stat.S_IFDIR | 0o775, 0, 0, 1, os.geteuid(), os.getegid() + 1, 0, 0, 0, 0))
+    assert not codexrun._trusted_worktree_dir(info, parent=True)
+
+
+def test_runner_ancestor_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    parent.chmod(0o775)
+    binary = parent / "runner"
+    binary.touch(mode=0o700)
+    monkeypatch.setattr(trust, "private_group", lambda gid: True)
+    assert codexrun.trusted_binary(str(binary), "runner") == str(binary)
+    alias = tmp_path / "alias"
+    alias.symlink_to(parent)
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.trusted_binary(str(alias / binary.name), "runner")
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.trusted_binary(str(binary), "runner")
+    monkeypatch.setattr(trust, "private_group", lambda gid: True)
+    parent.chmod(0o777)
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.trusted_binary(str(binary), "runner")
 
 
 def test_private_group_worktree_directories_are_accepted(world: World, monkeypatch: pytest.MonkeyPatch) -> None:

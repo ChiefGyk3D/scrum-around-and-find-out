@@ -42,7 +42,7 @@ import stat
 import subprocess
 from collections.abc import Iterable, Mapping
 
-from safo import gitconfig
+from safo import gitconfig, trust
 from safo.errors import SafoError
 
 _LOG = logging.getLogger(__name__)
@@ -143,17 +143,17 @@ def _links_ok(path: str, uids: tuple[int, ...] | None = None) -> bool:
 
 def _parents_ok(path: str, below: str | None = None, uids: tuple[int, ...] | None = None) -> bool:
     """Every directory above `path` (up to the root, or up to but not including `below`) is owned by root or the
-    caller (or by `uids`) and is not writable by group or others (a sticky bit does not excuse it), so nobody else can
+    caller (or by `uids`) and is not writable outside a private group, so nobody else can
     swap the file or a link in it."""
     owners = _trusted_uids() if uids is None else uids
     folder = os.path.dirname(path)
     while True:
         if folder == below:
             return True
-        info = os.stat(folder)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners:
-            return False
-        if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        info = os.lstat(folder)
+        if info.st_uid not in owners or not trust.trusted_directory(
+            info, allow_sticky_root=False, allow_private_group=owners != (0,)
+        ):
             return False
         parent = os.path.dirname(folder)
         if parent == folder:
@@ -644,6 +644,7 @@ def _exec_git(
     text: bool,
     input: bytes | str | None,
     label: str,
+    private: bool = False,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """Run one prepared git argv in `/` with bounded time and closed stdin unless input is supplied."""
     if not command or not os.path.isabs(command[0]):
@@ -659,6 +660,7 @@ def _exec_git(
             text=text,
             timeout=timeout,
             check=False,
+            umask=0o077 if private else -1,
         )
     except subprocess.TimeoutExpired:
         raise GitUnavailable(f"git {label} timed out after {timeout:g}s", timed_out=True) from None
@@ -679,10 +681,11 @@ def run(
     expect_repo: str | None = None,
     github_host: str = DEFAULT_GITHUB_HOST,
     allow_unchecked_remote: bool = False,
+    private: bool = False,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """`git -C folder *args` with every protection above. `env` adds to the process environment before the
     filter; `extra_env` is set after it, for settings the caller names itself. A non-zero exit is returned, not raised;
-    a start failure or a timeout raises."""
+    a start failure or a timeout raises. `private` sets umask 0077 in the Git child only."""
     base = {**os.environ, **(env or {})}
     command, environment = prepare(
         folder,
@@ -711,6 +714,7 @@ def run(
         text=text,
         input=input,
         label=args[0] if args else "",
+        private=private,
     )
 
 

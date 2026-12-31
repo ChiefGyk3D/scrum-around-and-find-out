@@ -37,7 +37,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from safo import hooks
+from safo import hooks, trust
 from safo.errors import ConfigError
 from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID
 from safo.guardlog import RULE_IDS, config_dir
@@ -1429,8 +1429,8 @@ def _verify_trusted_node(
     max_hops: int = 8,
 ) -> tuple[str, bool] | None:
     """Iteratively walk every component from `/` down to `path` via `lstat`, matching kernel symlink resolution
-    without `normpath`. Rejects `/tmp`/`/var/tmp`, `cwd_real`, untrusted owners, and any group/world-writable
-    directory or binary (`0o022`, including sticky `01777` directories)."""
+    without `normpath`. Rejects `/tmp`/`/var/tmp`, `cwd_real`, untrusted owners, user-owned symlinks, directories
+    writable outside the private group and any group/world-writable binary."""
     if not path or "\x00" in path or not path.startswith("/") or path.startswith("//"):
         return None
     trimmed = path[:-1] if len(path) > 1 and path.endswith("/") else path
@@ -1474,7 +1474,7 @@ def _verify_trusted_node(
         if st.st_uid not in allowed_uids:
             return None
         if stat.S_ISLNK(st.st_mode):
-            if hops <= 0:
+            if st.st_uid != 0 or hops <= 0:
                 return None
             hops -= 1
             try:
@@ -1492,7 +1492,7 @@ def _verify_trusted_node(
             if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022) or not (st.st_mode & 0o111):
                 return None
             return nxt, True
-        if not stat.S_ISDIR(st.st_mode) or (st.st_mode & 0o022):
+        if not trust.trusted_directory(st, allow_sticky_root=False):
             return None
         cur = nxt
     return (cur, True) if expect_dir else None
@@ -1500,7 +1500,7 @@ def _verify_trusted_node(
 
 def _safe_ambient_path(cmd: str, *, cwd: str | None = None) -> bool:
     """True only when `cmd` is a bare command name (no `/`), every ambient `PATH` directory and ancestor up to the
-    resolved binary is owned by root or current user with no group/world write (`0o022`), outside `/tmp`/`/var/tmp`/
+    resolved binary is owned by root or current user without write access by others, outside `/tmp`/`/var/tmp`/
     `cwd`, and `cmd` actually resolves to a trusted regular executable in `PATH`."""
     if not cmd or "/" in cmd or "\x00" in cmd or cmd in (".", ".."):
         return False

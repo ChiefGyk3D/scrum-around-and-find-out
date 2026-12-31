@@ -7,9 +7,7 @@ Below home, trust user-owned entries writable by the user or a private primary g
 from __future__ import annotations
 
 import datetime as dt
-import grp
 import os
-import pwd
 import re
 import stat
 from collections import Counter
@@ -17,7 +15,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from safo import bounded
+from safo import bounded, trust
 
 _LIMIT = 64 * 1024 * 1024
 _WRITES = frozenset(
@@ -28,19 +26,6 @@ _WRITES = frozenset(
     }.items()
     for action in actions
 )
-
-
-def _private_primary_group() -> bool:
-    try:
-        uid, gid = os.getuid(), os.getgid()
-        user = pwd.getpwuid(uid)
-        return (
-            user.pw_gid == gid
-            and all(member == user.pw_name for member in grp.getgrgid(gid).gr_mem)
-            and all(account.pw_name == user.pw_name or account.pw_gid != gid for account in pwd.getpwall())
-        )
-    except (OSError, KeyError):
-        return False
 
 
 def _safe_user_entry(info: os.stat_result, private_group: bool) -> bool:
@@ -61,24 +46,17 @@ def _read(
         raise ValueError("unsafe path")
     dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        for index, name in enumerate(parts[:-1]):
+        for index, name in enumerate(parts):
             info = os.fstat(dfd)
             above_home = index < len(home.parts) and path.parts[: index + 1] == home.parts[: index + 1]
-            if above_home:
-                if info.st_uid not in (0, os.getuid()):
-                    raise ValueError("unsafe directory")
-            elif not _safe_user_entry(info, private_group):
+            owners = (0, os.getuid()) if above_home else (os.getuid(),)
+            if info.st_uid not in owners or not trust.trusted_directory(info, allow_sticky_root=above_home):
                 raise ValueError("unsafe directory")
+            if index == len(parts) - 1:
+                break
             next_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
             os.close(dfd)
             dfd = next_fd
-        info = os.fstat(dfd)
-        index = len(parts) - 1
-        above_home = index < len(home.parts) and path.parts[: index + 1] == home.parts[: index + 1]
-        if (above_home and info.st_uid not in (0, os.getuid())) or (
-            not above_home and not _safe_user_entry(info, private_group)
-        ):
-            raise ValueError("unsafe directory")
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
     finally:
         os.close(dfd)
@@ -164,7 +142,7 @@ def local_usage(env: Mapping[str, str], today: dt.date | None = None) -> tuple[l
     """Report daily counts, or no data if either input cannot be trusted."""
     try:
         home = Path(env["HOME"])
-        private_group = _private_primary_group()
+        private_group = trust.private_group(os.getgid())
         calls, unattributed = _read(
             Path(env.get("SAFO_LOCAL_CALLS_LOG", str(home / ".local/share/llm-local/calls.jsonl"))),
             home,

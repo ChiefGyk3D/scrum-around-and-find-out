@@ -25,7 +25,7 @@ import yaml
 
 from hooksdata import agents_file, dispatch, hooks, read_log, set_mode, set_probe
 from meterdata import NOW
-from safo import exempt_touch, exemptions, geminisign, guardlog
+from safo import exempt_touch, exemptions, geminisign, guardlog, trust
 from safo import hooks as dispatch_hooks
 from safo.exemptions import Entry, Manifest, State
 from safo.gemini import RefusedError
@@ -2417,6 +2417,30 @@ def test_1339_ex02_unsafe_python_c_still_refused(tmp_path: Path, monkeypatch: py
     assert exemptions.writes_exemptions(payload, HOME) is True
 
 
+def test_private_group_executable_ancestors(monkeypatch: pytest.MonkeyPatch) -> None:
+    def metadata(mode: int, uid: int) -> os.stat_result:
+        return os.stat_result((mode, 0, 0, 1, uid, os.getegid(), 0, 0, 0, 0))
+
+    entries = {
+        "/": metadata(stat.S_IFDIR | 0o755, 0),
+        "/tools": metadata(stat.S_IFDIR | 0o775, os.geteuid()),
+        "/tools/bin": metadata(stat.S_IFDIR | 0o755, os.geteuid()),
+        "/tools/bin/python3": metadata(stat.S_IFREG | 0o755, os.geteuid()),
+    }
+    monkeypatch.setenv("PATH", "/tools/bin")
+    monkeypatch.setattr(os, "lstat", entries.__getitem__)
+    monkeypatch.setattr(trust, "private_group", lambda gid: True)
+    assert exemptions._safe_ambient_path("python3")
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
+    assert not exemptions._safe_ambient_path("python3")
+    monkeypatch.setattr(trust, "private_group", lambda gid: True)
+    entries["/tools"] = metadata(stat.S_IFDIR | 0o777, os.geteuid())
+    assert not exemptions._safe_ambient_path("python3")
+    entries["/tools"] = metadata(stat.S_IFDIR | 0o775, os.geteuid())
+    entries["/tools/bin/python3"] = metadata(stat.S_IFREG | 0o775, os.geteuid())
+    assert not exemptions._safe_ambient_path("python3")
+
+
 def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for k in list(os.environ):
         if k.startswith(("PYTHON", "LD_")):
@@ -2471,6 +2495,7 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, mo
 
     with monkeypatch.context() as mp:
         mp.setattr(os, "lstat", fake_lstat)
+        mp.setattr(trust, "private_group", lambda gid: False)
         mp.setattr(exemptions, "_UNTRUSTED_PATH_TMP_ROOTS", ("/var/tmp",))
         mp.setattr(exemptions, "_UNTRUSTED_PATH_TMP_PREFIXES", ("/var/tmp/",))
 
@@ -2541,6 +2566,8 @@ def test_1339_ex03_safe_py_compile_uv_and_bash_noexec_allowed(tmp_path: Path, mo
         evil_target.chmod(0o775)
         assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is True
         evil_target.chmod(0o755)
+        assert exemptions._safe_ambient_path("python3") is (os.geteuid() == 0)
+        mp.setenv("PATH", str(evil_bin))
         assert exemptions.writes_exemptions(call_in("python3 -I -c 'print(\"exempt\")'", str(clean_dir)), HOME) is False
 
     # Transitive stdlib CWD shadow (re.py) blocks python3 -c 'import json' and py_compile without -I/-P

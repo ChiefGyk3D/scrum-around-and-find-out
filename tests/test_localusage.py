@@ -205,7 +205,6 @@ def test_parent_directory_safety(tmp_path: Path) -> None:
 
 def test_private_group_and_sticky_ancestor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mock_group(monkeypatch)
-    tmp_path.chmod(0o1777)
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     directory = home / "logs"
@@ -215,6 +214,9 @@ def test_private_group_and_sticky_ancestor(tmp_path: Path, monkeypatch: pytest.M
     directory.chmod(0o775)
     Path(env["SAFO_LOCAL_CALLS_LOG"]).chmod(0o664)
     assert local_usage(env, TODAY)[0]
+    if os.getuid() != 0:
+        tmp_path.chmod(0o1777)
+        assert local_usage(env, TODAY) == ([], ["local-first-usage: no data"])
 
 
 def mock_group(monkeypatch: pytest.MonkeyPatch, members: list[str] | None = None, other_gid: bool = False) -> None:
@@ -224,7 +226,7 @@ def mock_group(monkeypatch: pytest.MonkeyPatch, members: list[str] | None = None
     other = pwd.struct_passwd(("other", "x", uid + 1, gid if other_gid else gid + 1, "", "/", "/bin/sh"))
     monkeypatch.setattr(pwd, "getpwuid", lambda _: user)
     monkeypatch.setattr(pwd, "getpwall", lambda: [user, other])
-    monkeypatch.setattr(grp, "getgrgid", lambda _: grp.struct_group(("group", "x", gid, members or [])))
+    monkeypatch.setattr(grp, "getgrgid", lambda _: grp.struct_group(("current", "x", gid, members or [])))
 
 
 @pytest.mark.parametrize("case", ["member", "primary", "lookup", "different_gid"])

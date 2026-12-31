@@ -35,7 +35,8 @@ What it does, in order, and stops at the first refusal with NO agy call (exit 2)
    `research` runs in an empty private folder and refuses `--worktree`.
 4. Finds agy ONLY through the private config `~/.config/safo/agy-run.json` (`{"agy": "/abs/path/to/agy"}`, opened
    `O_NOFOLLOW | O_NONBLOCK`, regular private single-link file); the caller's PATH is never searched. The config, the
-   binary, its real path and every folder above both must be ours or root's and not writable by group or other.
+   binary, its real path and every folder above both must be ours or root's. Only directories can allow writes by
+   the user's private group or use the root-owned sticky directory exception.
 5. Starts agy with an allow-list environment: a fixed PATH plus agy's folder, HOME from the account database, locale,
    a private TMPDIR and the SAFO envelope (`SAFO_ENVELOPE_VERSION`, `SAFO_ROLE`, `SAFO_PROVIDER`, `SAFO_MODEL`,
    `SAFO_RUN_ID`, and the validated optional `SAFO_PARENT_RUN_ID`, `SAFO_TASK_ID`, `SAFO_ATTEMPT`). Nothing of the
@@ -80,7 +81,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NoReturn
 
-from safo import clauderun, codexrun, dispatchcheck, envelope, output, poolguard, tracking
+from safo import clauderun, codexrun, dispatchcheck, envelope, output, poolguard, router_activity, tracking
 from safo.agentsfile import DATA_CLASSES
 from safo.bounded import loads
 from safo.context import LocalContext
@@ -136,12 +137,26 @@ class ClassSpec:
     clean_tree: bool
 
 
+# Antigravity CLI identifiers only. The router never calls a vendor API.
+HYDROGEN_MEDIUM = "gemini-4-hydrogen-medium"
+NEON_MEDIUM = "gemini-4-neon-medium"
+ORCHESTRATOR = "gemini-pro-orchestrator-neon"
+HELIUM_MEDIUM = "gemini-helium-medium"
+TIER_MODELS = ("gemini-helium-low", "gemini-helium-high", HYDROGEN_MEDIUM, ORCHESTRATOR)
+LEAD_MODELS = (NEON_MEDIUM, ORCHESTRATOR)
+GEMINI_MODELS = frozenset((*TIER_MODELS, *LEAD_MODELS, HELIUM_MEDIUM)) | {
+    f"gemini-4-{family}-{level}"
+    for family in ("neon", "carbon", "helium", "hydrogen")
+    for level in ("low", "medium", "high", "xhigh")
+}
+
+
 SPECS: Mapping[str, ClassSpec] = {
     "implementer-sonnet": ClassSpec("claude-sonnet-5-5-medium", "anthropic", "accept-edits", "worker", True, True),
     "review-sonnet": ClassSpec("claude-sonnet-5-5-medium", "anthropic", "plan", "reviewer", True, False),
     "implementer-gemini": ClassSpec("gemini-4-neon-high", "google", "accept-edits", "worker", True, True),
     "review-gemini": ClassSpec("gemini-4-neon-high", "google", "plan", "reviewer", True, False),
-    "fast-gemini": ClassSpec("gemini-4-hydrogen-medium", "google", "accept-edits", "worker", True, True),
+    "fast-gemini": ClassSpec(HYDROGEN_MEDIUM, "google", "accept-edits", "worker", True, True),
     "research": ClassSpec("gemini-4-carbon-medium", "google", "plan", "worker", False, False),
 }
 _VENDOR_PREFIX = {"anthropic": "claude-sonnet-", "google": "gemini-"}
@@ -843,7 +858,13 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             output.write(sys.stderr, "safo-agy-run: terminated by SIGTERM before starting agy")
             return EXIT_TERMINATED
         try:  # no row, no run: the audit trail is written BEFORE agy starts
-            append_row(ledger, ledger_row(cls, prompt, None, None, 0.0, now, run=run_id, status="started", args=args))
+            start_row = ledger_row(cls, prompt, None, None, 0.0, now, run=run_id, status="started", args=args)
+            if sonnet:
+                denial = router_activity.launch_3p(home, lambda: append_row(ledger, start_row))
+                if denial:
+                    raise AgyRunError(f"{denial} Nothing was run.")
+            else:
+                append_row(ledger, start_row)
         except OSError:
             raise AgyRunError("the ledger row could not be written; nothing was run") from None
         if stop_flag[0]:

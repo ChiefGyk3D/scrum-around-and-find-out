@@ -830,7 +830,9 @@ def marker_dir(folder: Path | None) -> int:
     """A descriptor for the state folder, checked on the descriptor itself: ours, and not writable by others."""
     if folder is None:
         raise OSError("no state folder")
-    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    if not guardlog.trusted_dir(folder):
+        raise PermissionError("state folder not trusted")
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
         if info.st_uid != os.geteuid() or info.st_mode & 0o022:
@@ -1322,6 +1324,7 @@ TOP_LEVEL_COMMANDS = (
     "merge",
     "merge-queue",
     "outcome",
+    "overflow",
     "profiles",
     "protection",
     "query",
@@ -1341,6 +1344,7 @@ TOP_LEVEL_COMMANDS = (
     "trace",
     "usage",
     "validate",
+    "worktree",
     "write-surface",
 )
 HOOKS_SUBCOMMANDS = (

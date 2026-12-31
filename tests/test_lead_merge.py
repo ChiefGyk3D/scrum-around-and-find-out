@@ -787,7 +787,8 @@ def test_a_world_writable_policy_file_is_refused(rig: Rig) -> None:
     assert rig.gh.calls == []
 
 
-def test_a_group_writable_config_directory_is_refused(rig: Rig) -> None:
+def test_a_group_writable_config_directory_is_refused(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
     rig.config.chmod(0o770)
     with pytest.raises(ConfigError):
         rig.go()

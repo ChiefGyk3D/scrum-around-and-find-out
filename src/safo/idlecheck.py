@@ -31,7 +31,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, TextIO, cast
 
-from safo import output
+from safo import output, trust
 from safo.bounded import loads
 from safo.ready import QueueScan, QueueSourceAdapter, Result
 from safo.stophook import is_real_prompt
@@ -89,7 +89,7 @@ def private_dir(path: Path) -> int | None:
             continue
         except OSError:
             return None
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        if info.st_uid != os.getuid() or not trust.trusted_directory_chain(here):
             return None
         break
     for level in reversed(missing):

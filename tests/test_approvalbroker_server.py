@@ -296,6 +296,8 @@ def test_activation_units() -> None:
         "CapabilityBoundingSet=",
         "AmbientCapabilities=",
         "UMask=0077",
+        "StateDirectory=safo-approval-broker",
+        "StateDirectoryMode=0700",
         "TimeoutStopSec=10",
         "Restart=on-failure",
         "ExecStart=/usr/bin/python3 -m safo.approvalbroker",
@@ -677,3 +679,71 @@ def test_busy_reply_is_complete_on_short_writes(monkeypatch: pytest.MonkeyPatch)
     broker.serve()
     assert conn.output == b'{"code":"busy","status":"refused"}\n'
     assert conn.closed
+
+
+def test_lease_broker_custody(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import pwd
+    import stat
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from safo.approvalbroker import leases
+
+    service_uid = 500
+    monkeypatch.setattr(os, "geteuid", lambda: service_uid)
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=service_uid))
+    root = leases._BROKER_DIRECTORY
+    owner, mode = service_uid, 0o700
+
+    def metadata(path: Path) -> SimpleNamespace:
+        assert path == root or path in root.parents
+        uid, perms = (owner, mode) if path == root else (0, 0o755)
+        return SimpleNamespace(st_uid=uid, st_mode=stat.S_IFDIR | perms)
+
+    monkeypatch.setattr(Path, "lstat", metadata)
+    with pytest.raises(leases.LeaseError, match="separate broker UID"):
+        leases.broker_store(service_uid)
+    assert leases.broker_store(1001).directory == root / "1001"
+    assert leases.broker_store(1002).directory == root / "1002"
+    owner = 1001
+    with pytest.raises(leases.LeaseError, match="private broker storage"):
+        leases.broker_store(1001)
+    owner, mode = service_uid, 0o750
+    with pytest.raises(leases.LeaseError, match="private broker storage"):
+        leases.broker_store(1001)
+
+
+@pytest.mark.parametrize(
+    ("route", "with_lease", "code"),
+    [
+        ("kimi-api-overflow", False, "lease-denied"),
+        ("branch-push", False, "lease-denied"),
+        ("merge", True, "lease-denied"),
+        ("guard-edit", True, "lease-denied"),
+        ("merge", False, "not-implemented"),
+        ("guard-edit", False, "not-implemented"),
+    ],
+)
+def test_action_requires_matching_approval(
+    route: str, with_lease: bool, code: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise raw frames so client-side checks cannot mask a missing server gate."""
+    import json
+    from unittest.mock import Mock
+
+    from safo.approvalbroker import client, server
+
+    store = Mock()
+    monkeypatch.setattr(server, "broker_store", store)
+    request = json.loads(client.build_request(model="m", route=route, client="c", prompt="task", issue="acme/demo#12"))
+    if with_lease:
+        request["lease"] = {"lease_id": "a" * 32, "cost_usd": "0", "nonce": "b" * 32}
+    body = json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
+    response = io.BytesIO()
+    conn = Mock()
+    conn.recv.side_effect = io.BytesIO(struct.pack(">I", len(body)) + body).read
+    conn.send.side_effect = response.write
+    server.Server({}, log=io.StringIO()).handle_connection(conn, "clients", 1)
+    assert json.loads(response.getvalue()) == {"status": "refused", "code": code}
+    store.assert_not_called()

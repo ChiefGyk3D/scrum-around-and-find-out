@@ -55,6 +55,7 @@
 - [safo-agy-hook](antigravity-hooks.md)
 - [safo doctor --hooks-e2e](hooks-e2e.md)
 - [safo-review-gate](review-gate.md)
+- [Agent worktrees](worktree.md)
 - [safo-rmguard](rmguard.md)
 - [safo-pool-guard](pool-guard.md)
 - [safo-idle-check](idle-check.md)
@@ -87,6 +88,7 @@
 - [Gemini broker](gemini-broker.md)
 - [Gemini broker threat model](gemini-broker-threat-model.md)
 - [SubQ overflow](overflow-subq.md)
+- [Brokered Kimi overflow](kimi-overflow.md)
 
 ## Ship
 

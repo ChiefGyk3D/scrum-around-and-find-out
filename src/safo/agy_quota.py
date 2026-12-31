@@ -28,12 +28,12 @@ import stat
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from safo import agyrun, bounded, highwater, output, pace, trust
+from safo import agyrun, bounded, highwater, output, pace, router, trust
 from safo.cyber_tier import may_use_cyber_tier
 from safo.errors import ConfigError
 
@@ -44,8 +44,8 @@ POOL_GEMINI = "agy-gemini"
 POOL_SONNET = "agy-sonnet-3p"
 AGY_POOLS = (POOL_GEMINI, POOL_SONNET)
 
-DEFAULT_PRIMARY_MODEL = agyrun.SPECS["implementer-gemini"].model
-DEFAULT_SPILLOVER_MODEL = "claude-sonnet-5-5-high"
+DEFAULT_PRIMARY_MODEL = agyrun.HYDROGEN_MEDIUM
+DEFAULT_SPILLOVER_MODEL = "claude-sonnet-5-5-medium"
 
 WEEK_SECONDS = pace.WEEK_SECONDS
 FIVE_HOUR_SECONDS = 5 * 3600
@@ -1273,6 +1273,8 @@ def balance_antigravity(
     data_class: str = "private",
     local_available: bool = False,
     cfg: LoadBalancerConfig = DEFAULT_CONFIG,
+    router_config: Mapping[str, Any] | None = None,
+    active_3p: int = 0,
 ) -> tuple[AgyBalanceDecision, dict[str, Any]]:
     """Pure proactive, early-window-damped Antigravity multi-pool balancer with hysteresis."""
     if type(task_class) is not str or task_class not in VALID_AGY_TASK_CLASSES:
@@ -1371,6 +1373,10 @@ def balance_antigravity(
     gem = readings.get(cfg.primary_pool)
     sonnet = readings.get(cfg.spillover_pool)
     sonnet_ok, sonnet_reason = _sonnet_health(sonnet, cfg)
+    if sonnet_ok and sonnet is not None:
+        denial = router.third_party_denial(sonnet, active_3p, router_config or {})
+        if denial:
+            sonnet_ok, sonnet_reason = False, denial
     gem_samples = (history or {}).get(cfg.primary_pool, ())
 
     # Build diagnostics for both pools without fabricating healthy data on missing/stale readings.
@@ -1446,6 +1452,7 @@ def balance_antigravity(
 
     # Lead ALWAYS stays Antigravity Gemini; never shifts to 3P Sonnet.
     if task_class == "lead":
+        lead_model = (router_config or {}).get("lead_model", agyrun.NEON_MEDIUM)
         if gem is None or gem.mode == "unknown" or not gem.available:
             gem_mode = "unknown" if gem is None else gem.mode
             gem_why = "no-reading" if gem is None else gem.reason
@@ -1457,7 +1464,7 @@ def balance_antigravity(
             return (
                 AgyBalanceDecision(
                     pool=cfg.primary_pool,
-                    model=cfg.primary_model,
+                    model=lead_model,
                     family="google",
                     task_class=task_class,
                     mode=gem_mode,
@@ -1471,7 +1478,7 @@ def balance_antigravity(
         return (
             AgyBalanceDecision(
                 pool=cfg.primary_pool,
-                model=cfg.primary_model,
+                model=lead_model,
                 family="google",
                 task_class=task_class,
                 mode=gem.mode,
@@ -1802,9 +1809,60 @@ def format_balance_line(decision: AgyBalanceDecision) -> str:
     )
 
 
+def _overflow_cli(decision: AgyBalanceDecision, args: argparse.Namespace, now: float) -> AgyBalanceDecision:
+    """Consult overflow workers only for a positive Gemini pressure signal on ordinary offline work."""
+    from safo import codexrun, multipool, poolguard
+
+    if getattr(args, "data_class", "private") not in {"public", "internal"}:
+        return decision
+    if decision.task_class in NETWORK_CLASSES | {"lead", "reviewer", "second-review", "research"}:
+        return decision
+    if not (
+        decision.spillover_active
+        or decision.reason in {"both-pools-constrained", "spillover-3p-hot", "spillover-3p-unavailable"}
+    ):
+        return decision
+    workers = poolguard.pool_readiness(poolguard.account_home(), now)
+    if workers.get("codex-general", poolguard.UNKNOWN).state == "ready":
+        codex = multipool.read_codex_usage(
+            getattr(args, "codex_home", None), codex_cache=getattr(args, "codex_cache", None), now=now
+        )
+        if (
+            codex.available
+            and codex.mode not in {"unknown", "hard", "lockdown"}
+            and not multipool._is_5h_hot(codex, multipool.FIVE_HOUR_HOT_PCT)
+        ):
+            return replace(
+                decision,
+                pool="codex-general",
+                model=codexrun.GENERAL_MODEL,
+                family="openai",
+                mode=codex.mode,
+                reason="codex-implementer-overflow",
+                spillover_active=True,
+            )
+    if getattr(args, "allow_kimi", False) and args.data_class == "public":
+        kimi = multipool.read_kimi_usage(getattr(args, "kimi_cache", None), now=now)
+        if (
+            kimi.available
+            and kimi.mode not in {"unknown", "hard", "lockdown"}
+            and not multipool._is_5h_hot(kimi, multipool.FIVE_HOUR_HOT_PCT)
+        ):
+            return replace(
+                decision,
+                pool="kimi",
+                model=None,
+                family="moonshot",
+                mode=kimi.mode,
+                reason="kimi-lease-required",
+                spillover_active=True,
+            )
+    return decision
+
+
 def run_antigravity_balance_cli(args: argparse.Namespace, *, now: float | None = None) -> int:
     """Handle `safo-pace --client antigravity --balance --task-class <CLASS> ...`."""
-    from safo import multipool
+    from safo import multipool, router_activity
 
     if not args.task_class:
         raise ValueError("--balance requires --task-class")
@@ -1828,10 +1886,23 @@ def run_antigravity_balance_cli(args: argparse.Namespace, *, now: float | None =
         state_path = raw_state if isinstance(raw_state, Path) else default_balancer_state_path()
         prev_state = _read_balancer_state(state_path)
 
+    config = router.settings()
+    route = multipool.score_cli(args, config)
+    cfg = DEFAULT_CONFIG
+    if route.pool == "gemini":
+        cfg = replace(
+            cfg,
+            primary_model=route.model,
+            spillover_model=router.sonnet_model(route.tier),
+        )
+
     decision, new_state = balance_antigravity(
         args.task_class,
         readings,
         history=history,
+        cfg=cfg,
+        router_config=config,
+        active_3p=router_activity.active_3p(),
         now=clock,
         state=prev_state,
         author_family=getattr(args, "author_family", None),
@@ -1842,10 +1913,15 @@ def run_antigravity_balance_cli(args: argparse.Namespace, *, now: float | None =
         with contextlib.suppress(AgyQuotaError, OSError):
             _save_balancer_state(state_path, new_state)
 
+    decision = _overflow_cli(decision, args, clock)
     if args.json:
-        output.write(sys.stdout, _safe_json_dumps(decision.to_dict()))
+        payload = decision.to_dict()
+        payload.update(tier=route.tier, effort=route.effort, escalated=route.escalated)
+        if decision.pool == "kimi":
+            payload["lease_required"] = True
+        output.write(sys.stdout, _safe_json_dumps(payload))
     else:
-        output.write(sys.stdout, format_balance_line(decision))
+        output.write(sys.stdout, format_balance_line(decision) + f" tier={route.tier}")
     return 0
 
 
@@ -1860,6 +1936,8 @@ def run_sync_cli(args: argparse.Namespace, *, now: float | None = None) -> int:
         payload = {"synced": False, "reason": err.reason}
         output.write(sys.stdout, _safe_json_dumps(payload) if args.json else f"synced=false reason={err.reason}")
         return 1
+    if getattr(args, "balance", False):
+        return 0
     history_counts = {p: len(doc.get("history", {}).get(p, [])) for p in AGY_POOLS}
     result = {
         "synced": True,

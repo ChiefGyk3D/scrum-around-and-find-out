@@ -112,8 +112,7 @@ def _trusted_component(info: os.stat_result) -> bool:
 
 
 def _trusted_directory(directory: Path) -> bool:
-    info = directory.stat()
-    return stat.S_ISDIR(info.st_mode) and _trusted_component(info)
+    return trust.trusted_directory(directory.lstat(), allow_sticky_root=False)
 
 
 def find_tool(name: str, env: Mapping[str, str]) -> str | None:
