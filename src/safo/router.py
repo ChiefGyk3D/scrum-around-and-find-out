@@ -17,8 +17,6 @@ if TYPE_CHECKING:
     from safo.multipool import PoolReading
 
 TIERS = ("T0_MECHANICAL", "T1_SMALL", "T2_STANDARD", "T3_COMPLEX")
-_MODELS = ("gemini-helium-low", "gemini-helium-high", "gemini-4-hydrogen-medium", "gemini-pro-orchestrator-neon")
-_LEADS = ("gemini-4-neon-medium", _MODELS[3])
 _MECHANICAL = {"mechanical", "docs", "documentation", "rebase", "rebases", "thread", "threads", "sync"}
 _COMPLEX = {"architecture", "multi-module", "multi-module-change"}
 _FAILURES = {"high-findings", "repeated-test-failure", "failed-revert-proof"}
@@ -26,10 +24,13 @@ _FAILURES = {"high-findings", "repeated-test-failure", "failed-revert-proof"}
 
 def parse_settings(r: Reader, raw: object) -> dict[str, Any]:
     """Only approved models, independently of what is present in agents.yaml."""
+    # agyrun imports agentsfile, which imports this module.
+    from safo.agyrun import HELIUM_MEDIUM, LEAD_MODELS, TIER_MODELS
+
     cfg = r.mapping(raw, "router", {"tiers", "third_party_weekly_pct", "max_concurrent_3p", "lead_model", "lead_pace"})
     tiers = r.mapping(cfg.get("tiers", {}), "router.tiers", set(TIERS))
-    models = dict(zip(TIERS, _MODELS, strict=True))
-    options = ((_MODELS[0], "gemini-helium-medium"), _MODELS[1:3], (_MODELS[2], *_LEADS), _LEADS)
+    models = dict(zip(TIERS, TIER_MODELS, strict=True))
+    options = ((TIER_MODELS[0], HELIUM_MEDIUM), TIER_MODELS[1:3], (TIER_MODELS[2], *LEAD_MODELS), LEAD_MODELS)
     for name, model in tiers.items():
         allowed = options[TIERS.index(name)]
         models[name] = r.choice_bounded(model, f"router.tiers.{name}", allowed)
@@ -43,7 +44,7 @@ def parse_settings(r: Reader, raw: object) -> dict[str, Any]:
         "tiers": models,
         "third_party_weekly_pct": weekly,
         "max_concurrent_3p": r.integer(cfg.get("max_concurrent_3p", 2), "router.max_concurrent_3p", minimum=0),
-        "lead_model": r.choice_bounded(cfg.get("lead_model", _LEADS[0]), "router.lead_model", _LEADS),
+        "lead_model": r.choice_bounded(cfg.get("lead_model", LEAD_MODELS[0]), "router.lead_model", LEAD_MODELS),
         "lead_pace": pace,
     }
 
@@ -136,7 +137,9 @@ def route_task(
         score += 1
         reason += ", " + escalation_proof
     tier = TIERS[score]
-    model = _MODELS[score] if config is None else parse_settings(Reader("agents.yaml"), config)["tiers"][tier]
+    from safo.agyrun import TIER_MODELS
+
+    model = TIER_MODELS[score] if config is None else parse_settings(Reader("agents.yaml"), config)["tiers"][tier]
     overflow = ("codex:implementer", "kimi:leased", sonnet_model(tier))
     return Route(tier, model, reason, overflow, escalated, "gemini", size)
 

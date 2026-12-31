@@ -913,3 +913,23 @@ def test_balance_escalation_requires_launcher_proof(monkeypatch: pytest.MonkeyPa
     assert route.escalated and route.tier == "T2_STANDARD"
     monkeypatch.setenv("SAFO_ATTEMPT", "invalid")
     assert not multipool.score_cli(args, {}).escalated
+
+
+def test_cli_record_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    args = ["--record-outcome", "--tier", "T1_SMALL", "--model", "gemini-low", "--effort", "S", "--json"]
+    assert pace.run([*args, "--rounds", "2", "--escalated", "--quota-delta", "0.5"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"recorded": True}
+    assert pace.run([*args, "--rounds", "0"]) == 0
+    capsys.readouterr()
+    assert pace.run([*args, "--rounds", "1", "--quota-delta", "nan"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "outcome-rejected"}
+    assert pace.run(["--report", "--json"]) == 0
+    (group,) = json.loads(capsys.readouterr().out)["groups"]
+    assert group["count"] == group["outcomes"] == 2
+    assert group["pass_rate"] == group["escalation_rate"] == group["quota_pct_delta"] == 0.5
+    assert group["rounds_to_clear"] == 2
+    with pytest.raises(SystemExit):
+        pace.run([*args, "--rounds", "4"])

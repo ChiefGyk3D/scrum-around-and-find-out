@@ -1610,7 +1610,7 @@ def main(
                 response = translate_pre_tool_result(result, silent_allow=options.silent_allow)
                 if (
                     requested_name == "safo-guard"
-                    and translated.get("tool_name") in ("Agent", "SwarmModel")
+                    and translated.get("tool_name") in ("Agent", "SwarmModel", "run_workflow")
                     and response.get("decision") == "allow"
                 ):
                     from safo import router_guard
@@ -1703,16 +1703,21 @@ def main(
                     requested_name == "safo"
                     and not response
                     and not continuation_active
-                    and payload.get("rootConversationId")
-                    and payload.get("conversationId") != payload["rootConversationId"]
-                    and "agent_id" in translated
+                    and payload.get("fullyIdle") is True
+                    and translated.get("session_id")
+                    and validated(payload.get("conversationId"), SESSION_ID)
                 ):
 
                     def release_slot() -> str:
-                        from safo import router_activity, router_guard
+                        from safo import router_activity, router_guard, router_telemetry
 
-                        if router_guard.third_party(str(payload.get("modelName", ""))):
-                            return router_activity.reserve(payload["rootConversationId"], -1, lambda _: "")
+                        session = translated["session_id"]
+                        if payload["conversationId"] == session:
+                            router_activity.release_session(session)
+                        elif router_guard.third_party(str(payload.get("modelName", ""))):
+                            router_activity.release_child(session, payload["conversationId"])
+                        if session != payload["conversationId"] and not payload.get("error"):
+                            router_telemetry.complete(session, payload["conversationId"], payload.get("modelName", ""))
                         return ""
 
                     _run_bounded_db(release_slot, min(0.5, deadline - time.monotonic()))

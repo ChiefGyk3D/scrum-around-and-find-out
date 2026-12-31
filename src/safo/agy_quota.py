@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from safo import bounded, highwater, output, pace, router, trust
+from safo import agyrun, bounded, highwater, output, pace, router, trust
 from safo.cyber_tier import may_use_cyber_tier
 from safo.errors import ConfigError
 
@@ -44,7 +44,7 @@ POOL_GEMINI = "agy-gemini"
 POOL_SONNET = "agy-sonnet-3p"
 AGY_POOLS = (POOL_GEMINI, POOL_SONNET)
 
-DEFAULT_PRIMARY_MODEL = "gemini-4-hydrogen-medium"
+DEFAULT_PRIMARY_MODEL = agyrun.HYDROGEN_MEDIUM
 DEFAULT_SPILLOVER_MODEL = "claude-sonnet-5-5-medium"
 
 WEEK_SECONDS = pace.WEEK_SECONDS
@@ -1452,7 +1452,7 @@ def balance_antigravity(
 
     # Lead ALWAYS stays Antigravity Gemini; never shifts to 3P Sonnet.
     if task_class == "lead":
-        lead_model = (router_config or {}).get("lead_model", "gemini-4-neon-medium")
+        lead_model = (router_config or {}).get("lead_model", agyrun.NEON_MEDIUM)
         if gem is None or gem.mode == "unknown" or not gem.available:
             gem_mode = "unknown" if gem is None else gem.mode
             gem_why = "no-reading" if gem is None else gem.reason

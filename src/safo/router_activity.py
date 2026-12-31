@@ -47,9 +47,9 @@ def _launcher_count(now: float) -> int:
     return len(runs)
 
 
-def _slots(now: float) -> list[list[str | float]]:
+def _slots(now: float, filename: str = "router-slots.json") -> list[list[str | float]]:
     try:
-        data = bounded.loads(guardlog.bounded_read(_folder() / "router-slots.json", 65536))
+        data = bounded.loads(guardlog.bounded_read(_folder() / filename, 65536))
     except FileNotFoundError:
         return []
     if not isinstance(data, list) or not all(
@@ -69,28 +69,76 @@ def active_3p() -> int:
         return _UNAVAILABLE
 
 
-def reserve(session: str, count: int, denial: Callable[[int], str]) -> str:
-    """Serialize native admissions. A negative count releases one on a third-party child Stop."""
-    folder = _folder()
+def _key(session: str, worker: str | None = None) -> str:
     key = hashlib.sha256(session.encode()).hexdigest()
+    if worker is not None:
+        key += "." + hashlib.sha256(worker.encode()).hexdigest()
+    return key
+
+
+def release_session(session: str) -> None:
+    """A final root Stop closes every native reservation, including named workers."""
+    folder = _folder()
+    key = _key(session)
+    with guardlog.file_lock(folder / "router-slots.lock"):
+        slots = _slots(time.time())
+        remaining = [row for row in slots if str(row[0]).partition(".")[0] != key]
+        if len(remaining) != len(slots):
+            guardlog.write_text(folder / "router-slots.json", json.dumps(remaining))
+
+
+def release_child(session: str, child: str) -> None:
+    """Count a final child Stop at most once within the reservation lifetime."""
+    folder = _folder()
+    key = _key(session)
+    stop = hashlib.sha256(_key(session, child).encode()).hexdigest()
+    with guardlog.file_lock(folder / "router-slots.lock"):
+        now = time.time()
+        seen = _slots(now, "router-stops.json")
+        if any(row[0] == stop for row in seen):
+            return
+        # Do not evict unexpired receipts or risk releasing a sibling on a replay.
+        if len(seen) >= 512:
+            raise ValueError("third-party Stop log full")
+        seen.append([stop, now])
+        guardlog.write_text(folder / "router-stops.json", json.dumps(seen))
+        slots = _slots(now)
+        # Native Stop has no worker name. Prefer anonymous children over named reservations.
+        slot = next((row for row in slots if row[0] == key), None)
+        slot = slot or next((row for row in slots if str(row[0]).startswith(key + ".")), None)
+        if slot is not None:
+            slots.remove(slot)
+            guardlog.write_text(folder / "router-slots.json", json.dumps(slots))
+
+
+def reserve(
+    session: str,
+    count: int,
+    denial: Callable[[int], str],
+    *,
+    worker: str | None = None,
+    switch: bool = False,
+) -> str:
+    """Replace a named reservation atomically on switch."""
+    folder = _folder()
+    key = _key(session, worker)
     with guardlog.file_lock(folder / "router-slots.lock"):
         now = time.time()
         slots = _slots(now)
+        previous = next((row for row in slots if row[0] == key), None)
+        if switch and previous is not None:
+            slots.remove(previous)
         if count > 0:
-            active = active_3p()
-            if active == _UNAVAILABLE:
+            try:
+                active = _launcher_count(now) + len(slots)
+            except (ConfigError, KeyError, OSError, TypeError, ValueError, OverflowError):
                 return "Third-party activity unavailable."
             reason = denial(active + count - 1)
             if reason:
                 return reason
             slots.extend([key, now] for _ in range(count))
-        else:
-            for slot in slots:
-                if slot[0] == key:
-                    slots.remove(slot)
-                    break
-            else:
-                return ""
+        elif not switch or previous is None:
+            return ""
         guardlog.write_text(folder / "router-slots.json", json.dumps(slots))
     return ""
 

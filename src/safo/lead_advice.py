@@ -7,15 +7,9 @@ import math
 import os
 from collections.abc import Mapping
 
-from safo import bounded, guardlog, multipool, router
+from safo import agyrun, bounded, guardlog, multipool, router
 
-_MEDIUM = "gemini-4-neon-medium"
-_ORCHESTRATOR = "gemini-pro-orchestrator-neon"
-_MODELS = {_ORCHESTRATOR, "gemini-helium-low", "gemini-helium-high"} | {
-    f"gemini-4-{family}-{level}"
-    for family in ("neon", "carbon", "helium", "hydrogen")
-    for level in ("low", "medium", "high", "xhigh")
-}
+_MODELS = agyrun.GEMINI_MODELS | {router.sonnet_model(tier) for tier in router.TIERS}
 
 
 def advise_lead(
@@ -40,10 +34,10 @@ def advise_lead(
         light = pace >= config["lead_pace"] or tier in router.TIERS[:2]
         target = config["lead_model"]
         if light:
-            target = _MEDIUM
+            target = agyrun.NEON_MEDIUM
         elif tier == router.TIERS[3]:
-            target = _ORCHESTRATOR
-        if target == current or target not in _MODELS:
+            target = agyrun.ORCHESTRATOR
+        if target == current or target not in agyrun.LEAD_MODELS:
             return ""
         hint = f"Gemini weekly pace {pace:.2f}x{', ' + tier if tier else ''}. Consider /model {target}."
         session_id = session_id or env.get("SAFO_SESSION_ID", "")

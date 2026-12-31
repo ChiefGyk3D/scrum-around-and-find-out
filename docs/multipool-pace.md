@@ -33,8 +33,18 @@ headroom tier. Kimi recommendations require an explicit public opt-in and a fres
 the lease requirement and never buys or grants a lease. A weekly usage of 40% or a damped pace of 1.0x
 stops 3P by default. The default concurrent limit drops from two to one at 25% weekly usage.
 
-`safo.router_telemetry.record` accepts only the six keyword fields `deterministic_tier`, `model`, `effort`,
-`escalated`, `rounds_to_clear` and `quota_pct_delta`. A dispatch can omit the last two fields.
+A native child Stop counts as a completion when exactly one pending dispatch matches its root session and
+model. The router uses hashed identifiers to match events and ignore duplicate Stops. It measures the weekly
+quota change from fresh FAFO snapshots when the second reading is newer, both readings have the same
+known reset time and usage has not decreased. This measures pool usage during the interval, including any
+concurrent work. A Stop alone provides no evidence of review clearance.
+
+Record a separate measured review outcome with
+`safo-pace --record-outcome --tier T1_SMALL --model gemini-4-hydrogen-low --effort S --rounds 2 --escalated --quota-delta 0.5`.
+Omit `--escalated` when the task stayed at its original tier. Omit `--quota-delta` when usage is unknown
+or already counted by Stop. Each manual entry adds one observation. The report shows the mean
+`rounds_to_clear` for cleared reviews and counts matched native Stops separately under `completions`.
+
 `safo-pace --report` groups observations by tier and model. A positive round count through three means
 cleared. Zero means uncleared. Missing outcomes are excluded from the pass rate. The escalation rate covers
 all observations and the quota delta sums measured percentage points. An unmeasured result is null in JSON.

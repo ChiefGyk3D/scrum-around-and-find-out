@@ -459,6 +459,12 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
         help="Kimi strict-0600 usage JSON cache (used only with --allow-kimi and --data-class public)",
     )
     actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--record-outcome", action="store_true", help="record a measured routing outcome")
+    parser.add_argument("--tier", help="deterministic tier for --record-outcome")
+    parser.add_argument("--model", help="model identifier for --record-outcome")
+    parser.add_argument("--rounds", type=int, choices=range(4), help="rounds to clear, or 0 for uncleared")
+    parser.add_argument("--escalated", action="store_true", help="the recorded task escalated")
+    parser.add_argument("--quota-delta", type=float, help="measured quota change in percentage points")
     actions.add_argument("--report", action="store_true", help="summarize local router outcomes by tier and model")
     actions.add_argument("--advise-lead", action="store_true", help="show advisory lead routing guidance")
     parser.add_argument("--session-id", default="", help="session for --advise-lead")
@@ -467,7 +473,9 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
     parser.add_argument("--diff-lines", type=int, default=0)
     parser.add_argument("--target-path", action="append", default=[])
     parser.add_argument("--label", action="append", default=[])
-    parser.add_argument("--effort", choices=("XS", "S", "M", "L", "XL"), default="", help="scope for --balance")
+    parser.add_argument(
+        "--effort", choices=("XS", "S", "M", "L", "XL"), default="", help="scope for --balance or --record-outcome"
+    )
     parser.add_argument("--task-class", default=None, help="task class for --balance")
     parser.add_argument("--author-family", default=None, help="author model family for cross-family review checks")
     parser.add_argument(
@@ -497,8 +505,29 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
         json_output = args.json
         if min(args.file_count, args.diff_lines) < 0:
             parser.error("scope counts must be nonnegative")
-        if args.sync_agy and (args.report or args.advise_lead):
+        if args.sync_agy and (args.report or args.advise_lead or args.record_outcome):
             parser.error("--sync-agy can only be combined with --balance")
+        if args.record_outcome:
+            from safo import router, router_telemetry
+
+            if args.tier not in router.TIERS or not args.model or not args.effort or args.rounds is None:
+                parser.error("--record-outcome requires a valid --tier, --model, --effort and --rounds")
+            try:
+                router_telemetry.record(
+                    deterministic_tier=args.tier,
+                    model=args.model,
+                    effort=args.effort,
+                    escalated=args.escalated,
+                    rounds_to_clear=args.rounds,
+                    quota_pct_delta=args.quota_delta,
+                )
+            except (ValueError, OSError):
+                output.write(sys.stdout, '{"error":"outcome-rejected"}' if args.json else "outcome rejected")
+                return 1
+            output.write(sys.stdout, '{"recorded":true}' if args.json else "Outcome recorded.")
+            return 0
+        if args.escalated or any(v is not None for v in (args.tier, args.model, args.rounds, args.quota_delta)):
+            parser.error("outcome options require --record-outcome")
         if args.report:
             from safo import router_telemetry
 

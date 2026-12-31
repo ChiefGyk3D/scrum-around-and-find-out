@@ -136,12 +136,26 @@ class ClassSpec:
     clean_tree: bool
 
 
+# Antigravity CLI identifiers only. The router never calls a vendor API.
+HYDROGEN_MEDIUM = "gemini-4-hydrogen-medium"
+NEON_MEDIUM = "gemini-4-neon-medium"
+ORCHESTRATOR = "gemini-pro-orchestrator-neon"
+HELIUM_MEDIUM = "gemini-helium-medium"
+TIER_MODELS = ("gemini-helium-low", "gemini-helium-high", HYDROGEN_MEDIUM, ORCHESTRATOR)
+LEAD_MODELS = (NEON_MEDIUM, ORCHESTRATOR)
+GEMINI_MODELS = frozenset((*TIER_MODELS, *LEAD_MODELS, HELIUM_MEDIUM)) | {
+    f"gemini-4-{family}-{level}"
+    for family in ("neon", "carbon", "helium", "hydrogen")
+    for level in ("low", "medium", "high", "xhigh")
+}
+
+
 SPECS: Mapping[str, ClassSpec] = {
     "implementer-sonnet": ClassSpec("claude-sonnet-5-5-medium", "anthropic", "accept-edits", "worker", True, True),
     "review-sonnet": ClassSpec("claude-sonnet-5-5-medium", "anthropic", "plan", "reviewer", True, False),
     "implementer-gemini": ClassSpec("gemini-4-neon-high", "google", "accept-edits", "worker", True, True),
     "review-gemini": ClassSpec("gemini-4-neon-high", "google", "plan", "reviewer", True, False),
-    "fast-gemini": ClassSpec("gemini-4-hydrogen-medium", "google", "accept-edits", "worker", True, True),
+    "fast-gemini": ClassSpec(HYDROGEN_MEDIUM, "google", "accept-edits", "worker", True, True),
     "research": ClassSpec("gemini-4-carbon-medium", "google", "plan", "worker", False, False),
 }
 _VENDOR_PREFIX = {"anthropic": "claude-sonnet-", "google": "gemini-"}

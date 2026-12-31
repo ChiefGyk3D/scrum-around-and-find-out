@@ -2627,9 +2627,9 @@ def test_native_router_admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     assert "concurrency" in router_guard.admit(add, {})
     monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: usage(24))
     assert not router_guard.admit(add, {})
-    assert "concurrency" in router_guard.admit(switch, {})
+    assert not router_guard.admit(switch, {})
     assert router_activity.active_3p() == 2
-    router_activity.reserve(ROOT_ID, -1, lambda _: "")
+    router_activity.release_child(ROOT_ID, CHILD_ID)
     assert router_activity.active_3p() == 1
     invoke["toolCall"]["args"]["Prompt"] = "Review PR #1 and PR #2"
     assert "fresh" in router_guard.admit(invoke, {})
@@ -2730,3 +2730,74 @@ def test_router_counts_launcher_activity(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert router_activity.active_3p() == 0
     path.write_text("truncated")
     assert router_activity.active_3p() == -1
+
+
+def test_router_denies_over_capacity_workflow_after_guard_allow(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from safo import hooks, multipool, router, router_activity
+
+    monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
+    monkeypatch.setattr(router, "settings", lambda: {"max_concurrent_3p": 1})
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    reading = multipool.PoolReading(
+        "agy-sonnet-3p",
+        "antigravity",
+        "anthropic",
+        "normal",
+        "test",
+        weekly=multipool.WindowUsage(5, None, 604800, 1),
+        weekly_pace=0.5,
+        available=True,
+    )
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-sonnet-3p": reading})
+    monkeypatch.setattr(agyhook, "_validate_guard_argv", lambda event, args, env: args)
+    monkeypatch.setattr(agyhook, "run_guard", lambda *a, **kw: agyhook.GuardResult(0, b"", b""))
+    payload = pre_tool_payload("run_workflow", {"Script": "parallel(agent('a'), agent('b'))"})
+    payload["modelName"] = "claude-sonnet-5-5-medium"
+    out = io.StringIO()
+    agyhook.main(
+        ["--event", "pre-tool", "--silent-allow", "--", "safo-guard"],
+        stdin=io.StringIO(json.dumps(payload)),
+        stdout=out,
+        env={},
+    )
+    response = json.loads(out.getvalue())
+    assert response["decision"] == "deny" and "concurrency" in response["reason"]
+    assert router_activity.active_3p() == 0
+
+
+def test_root_stop_releases_only_its_session_regardless_of_final_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from safo import router_activity, router_telemetry
+
+    monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
+    completions = []
+    monkeypatch.setattr(router_telemetry, "complete", lambda *args: completions.append(args))
+    monkeypatch.setattr(agyhook, "_validate_guard_argv", lambda event, args, env: args)
+    monkeypatch.setattr(agyhook, "run_guard", lambda *a, **kw: agyhook.GuardResult(0, b"", b""))
+    assert not router_activity.reserve(ROOT_ID, 2, lambda _: "")
+    assert not router_activity.reserve(ROOT_ID, 1, lambda _: "", worker="worker-one")
+    assert not router_activity.reserve(CHILD_ID, 1, lambda _: "", worker="worker-one")
+    child = dict(stop_payload(), conversationId=CHILD_ID, modelName="claude-sonnet-5-5-medium")
+    for payload, remaining in (
+        (dict(stop_payload(), fullyIdle=False), 4),
+        (dict(child, fullyIdle=False), 4),
+        (child, 3),
+        (child, 3),
+        (stop_payload(continuation_active=True), 3),
+        (stop_payload(), 1),
+        (stop_payload(), 1),
+    ):
+        out = io.StringIO()
+        agyhook.main(
+            ["--event", "stop", "--", "safo", "hooks", "stop"],
+            stdin=io.StringIO(json.dumps(payload)),
+            stdout=out,
+            env={},
+        )
+        assert json.loads(out.getvalue()) == {}
+        assert router_activity.active_3p() == remaining
+        if not payload["fullyIdle"]:
+            assert not completions

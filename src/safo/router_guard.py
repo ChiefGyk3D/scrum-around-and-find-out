@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from safo import multipool, router, router_activity, router_telemetry
+from safo import agy_quota, multipool, router, router_activity, router_telemetry
 from safo.envelope import Action, positive_int
 from safo.envelope_adapters import antigravity
 
@@ -127,6 +127,13 @@ def admit(payload: dict[str, Any], env: Mapping[str, str]) -> str:
     except multipool.ClassMarkerError:
         return "Invalid or conflicting dispatch class markers."
     launcher = env.get("SAFO_TASK_CLASS", "").strip().lower().replace("_", "-")
+    if (
+        "SAFO_TASK_CLASS" in env
+        and launcher not in agy_quota.VALID_AGY_TASK_CLASSES
+        and launcher not in router._MECHANICAL | router._COMPLEX | {"small", "review-wrapper"}
+        and not router.security_class(launcher)
+    ):
+        return "Invalid or conflicting dispatch class attestations."
     declared = launcher or marker
     agent = act.dispatch_agent_type or ""
     if (launcher and marker and launcher != marker) or (
@@ -159,9 +166,20 @@ def admit(payload: dict[str, Any], env: Mapping[str, str]) -> str:
     if not trusted.escalated and any(_high(m) and (third_party(m) or trusted.tier in router.TIERS[:3]) for m in models):
         return f"{trusted.tier} dispatch requires escalation proof for Neon High or Sonnet High."
     workers = sum(map(third_party, models))
-    if workers:
-        if payload["toolCall"]["name"] == "swarm":
+    switch = act.kind == "model_switch"
+    worker = None
+    if payload["toolCall"]["name"] == "swarm":
+        if (switch or workers) and not envelope.session_id:
+            return "Swarm reservations require a valid session."
+        if workers:
             workers = max(workers, args.get("n", 1), len(args.get("tasks", [])))
+        if workers <= 1:
+            worker = str(args.get("name") or "").strip()
+            if switch and worker.casefold() in ("coordinator", "self", "lead", "root"):
+                worker = ""
+    if switch and not workers:
+        return router_activity.reserve(envelope.session_id or "", 0, lambda _: "", worker=worker, switch=True)
+    if workers:
         if any(
             "review" in str(key).lower() for key in (task, act.dispatch_agent_type, args.get("Role"), args.get("name"))
         ):
@@ -170,13 +188,18 @@ def admit(payload: dict[str, Any], env: Mapping[str, str]) -> str:
                 return "Use a fresh third-party reviewer for one PR per dispatch."
         reading = multipool.read_antigravity_usage()["agy-sonnet-3p"]
         reason = router_activity.reserve(
-            envelope.session_id or "", workers, lambda active: router.third_party_denial(reading, active, config)
+            envelope.session_id or "",
+            workers,
+            lambda active: router.third_party_denial(reading, active, config),
+            worker=worker,
+            switch=switch,
         )
         if reason:
             return reason
     if act.kind == "dispatch":
         with contextlib.suppress(Exception):
             router_telemetry.record(
+                session=envelope.session_id if len(models) == 1 else None,
                 deterministic_tier=route.tier,
                 model=models[0],
                 effort=route.effort,

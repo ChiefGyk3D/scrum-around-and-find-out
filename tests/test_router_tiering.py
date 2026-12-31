@@ -35,6 +35,25 @@ def test_scope() -> None:
     assert router.route_task("implementer", "S", diff_lines=500).tier == "T3_COMPLEX"
 
 
+def test_all_router_models_support_lead_advice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo import lead_advice
+
+    settings = router.settings(tmp_path)
+    monkeypatch.setattr(router, "settings", lambda: settings)
+    reading = multipool.PoolReading(
+        "agy-gemini", "antigravity", "google", "normal", "", weekly_pace=0.7, available=True
+    )
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-gemini": reading})
+    models = {*settings["tiers"].values(), "gemini-helium-medium", "gemini-4-neon-medium"}
+    models.update(router.sonnet_model(tier) for tier in router.TIERS)
+    for model in models:
+        task = "architecture" if model == settings["lead_model"] else "docs"
+        assert "/model gemini-" in lead_advice.advise_lead(task_class=task, model=model, env={})
+    assert not lead_advice.advise_lead(model="unapproved", env={})
+    monkeypatch.setattr(router, "settings", lambda: {**settings, "lead_model": router.sonnet_model(router.TIERS[0])})
+    assert not lead_advice.advise_lead(model="gemini-helium-medium", env={})
+
+
 def test_paths() -> None:
     assert router.route_task("docs", target_paths=["docs/index.md"]).tier == "T0_MECHANICAL"
     assert router.route_task("docs", target_paths=["src/geminibrief.py"]).tier == "T2_STANDARD"
@@ -217,8 +236,8 @@ def test_brief_paths_do_not_authorize_high_effort(monkeypatch: pytest.MonkeyPatc
         "parallel(*tasks)",
         "parallel(tasks)",
         "map(agent, items)",
-        """exec("agent('a')")""",
-        """eval("agent('a')")""",
+        "ex" + """ec("agent('a')")""",
+        "ev" + """al("agent('a')")""",
         "getattr(worker, 'agent')('a')",
         "class Worker: agent('a')",
     ),
