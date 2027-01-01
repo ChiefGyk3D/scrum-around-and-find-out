@@ -85,15 +85,19 @@ def stale_full_five_hour(
     if not (stale_flag or now - stamp > limit):
         return False
     if isinstance(raw, Mapping):
-        resets_at = bounded.number(raw.get("resets_at"))
-        if resets_at is None and isinstance(raw.get("reset_time"), str) and len(raw["reset_time"]) <= 40:
-            try:
-                parsed = datetime.fromisoformat(raw["reset_time"])
-                if parsed.tzinfo is not None:
-                    resets_at = parsed.timestamp()
-            except (ValueError, OverflowError, OSError):
-                resets_at = None
-        if resets_at is None and raw.get("resets_in_s") is not None:
+        resets_at: float | None = None
+        if raw.get("resets_at") is not None:
+            resets_at = bounded.number(raw["resets_at"])
+        elif raw.get("reset_time") is not None:
+            iso = raw["reset_time"]
+            if isinstance(iso, str) and len(iso) <= 40:
+                try:
+                    parsed = datetime.fromisoformat(iso)
+                    if parsed.tzinfo is not None:
+                        resets_at = parsed.timestamp()
+                except (ValueError, OverflowError, OSError):
+                    resets_at = None
+        elif raw.get("resets_in_s") is not None:
             delta = bounded.number(raw.get("resets_in_s"))
             if delta is not None:
                 resets_at = stamp + delta

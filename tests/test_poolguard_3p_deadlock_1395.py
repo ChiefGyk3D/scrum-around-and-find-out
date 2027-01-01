@@ -697,3 +697,39 @@ def test_1395_sync_preserves_unexpired_full_5h_bucket_when_snapshot_omits_5h(
 
     # Sync refreshes weekly from FAFO snapshot, but preserves the unexpired 100% 3p-5h lockdown.
     assert router_activity.launch_3p(str(home), lambda: None) == "3p quota unavailable or locked"
+
+
+def test_1395_stale_full_5h_malformed_reset_does_not_fall_through() -> None:
+    """Present-but-malformed resets_at or reset_time must not fall through to an expired resets_in_s."""
+    now = time.time()
+    bad_epoch = {"used_pct": 100.0, "as_of": now - 3600.0, "resets_at": "not-a-number", "resets_in_s": 60.0}
+    assert pool3p.stale_full_five_hour(bad_epoch, {}, now, 1800, None) is True
+    bad_iso = {"used_pct": 100.0, "as_of": now - 3600.0, "reset_time": "not-iso", "resets_in_s": 60.0}
+    assert pool3p.stale_full_five_hour(bad_iso, {}, now, 1800, None) is True
+    # Valid expired resets_at still clears lockdown
+    expired = {"used_pct": 100.0, "as_of": now - 3600.0, "resets_at": now - 10.0}
+    assert pool3p.stale_full_five_hour(expired, {}, now, 1800, None) is False
+
+
+def test_1395_launch_3p_counts_active_slots_from_explicit_home(tmp_path: Path) -> None:
+    """launch_3p must read router-slots.json and lock from the explicit home directory without monkeypatching."""
+    now = time.time()
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    state_dir = home / ".local" / "state" / "safo"
+    state_dir.mkdir(parents=True, mode=0o700)
+
+    slot = {
+        "id": uuid4().hex,
+        "session": hashlib.sha256(b"explicit-home-sess").hexdigest(),
+        "worker": hashlib.sha256(b"explicit-home-worker").hexdigest(),
+        "group": None,
+        "timestamp": now,
+    }
+    _write_private_json(state_dir / "router-slots.json", [slot])
+    snap = home / ".local" / "state" / "fafo" / "snapshot.json"
+    _write_private_json(snap, _fafo_snapshot(now, sonnet_wk=30.0, sonnet_resets_in_s=1.0 * DAY, age=20.0))
+
+    recorded: list[bool] = []
+    assert router_activity.launch_3p(str(home), lambda: recorded.append(True)) == "3p concurrency limit"
+    assert recorded == []

@@ -41,6 +41,12 @@ def _folder() -> Path:
     return Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".local/state/safo"
 
 
+def _state_folder(home: str | None = None) -> Path:
+    if home is None or home == pwd.getpwuid(os.geteuid()).pw_dir:
+        return _folder()
+    return Path(home) / ".local/state/safo"
+
+
 def _launcher_count(now: float, folder: Path | None = None) -> int:
     ledger = (_folder() if folder is None else folder) / "agy-runs.jsonl"
     try:
@@ -103,7 +109,7 @@ def _slots(now: float, folder: Path | None = None) -> tuple[list[_Slot], list[tu
 def active_3p(home: str | None = None) -> int:
     """A missing ledger is normal before first use. Unreadable activity exhausts capacity."""
     try:
-        folder = _folder() if home is None else Path(home) / ".local/state/safo"
+        folder = _state_folder(home)
         now = time.time()
         slots, legacy = _slots(now, folder)
         return _launcher_count(now, folder) + len(slots) + len(legacy)
@@ -229,9 +235,10 @@ def launch_3p(home: str, record_start: Callable[[], None]) -> str:
     from safo import multipool, router
 
     try:
-        with guardlog.file_lock(_folder() / "router-slots.lock"):
+        folder = _state_folder(home)
+        with guardlog.file_lock(folder / "router-slots.lock"):
             reading = multipool.read_antigravity_usage(env={"HOME": home}, sync=True)["agy-sonnet-3p"]
-            reason = router.third_party_denial(reading, active_3p(), router.settings(home))
+            reason = router.third_party_denial(reading, active_3p(home=home), router.settings(home))
             if not reason:
                 record_start()
             return reason
