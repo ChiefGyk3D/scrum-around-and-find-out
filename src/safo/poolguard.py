@@ -954,6 +954,8 @@ def _preferred(cfg: Config, usage: Usage) -> str | None:
     window = usage.get(primary, {})
     if _missing_worker_data(cfg, primary, window):
         return None
+    if primary == POOL_SONNET and _third_party_denial(cfg, window):
+        return None
     pace = _pace(cfg, window)
     if (
         pace is None

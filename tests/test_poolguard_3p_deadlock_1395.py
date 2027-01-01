@@ -433,3 +433,65 @@ def test_1395_pool3p_sonnet_denial_pure_unit() -> None:
         available=True,
     )
     assert router.third_party_denial(reading, 0, ctx_custom.settings) == ""
+    # Undated non-zero Sonnet window fails closed (matches multipool + router.third_party_denial)
+    assert pool3p.sonnet_denial({"weekly": 20.0}, ctx_default) == "3p weekly pace unavailable or at limit"
+    # Undated 0% idle Sonnet matches multipool idle_antigravity_zero
+    assert pool3p.sonnet_denial({"weekly": 0.0}, ctx_default) == ""
+
+
+def test_1395_undated_nonzero_sonnet_snapshot_does_not_deadlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fresh snapshot with non-zero Sonnet weekly but missing resets_in_s must fail closed in both gates."""
+    monkeypatch.setattr(poolguard, "_runner_readiness", lambda home, pool: poolguard.READY)
+    now = time.time()
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    state_dir = home / ".local" / "state" / "safo"
+    state_dir.mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(router_activity, "_folder", lambda: state_dir)
+
+    cfg_path = tmp_path / "pool-guard.json"
+    _write_private_json(cfg_path, {"disabled_pools": ["codex-general"]})
+    snap = home / ".local" / "state" / "fafo" / "snapshot.json"
+    doc = _fafo_snapshot(now, gemini_wk=50.0, gemini_resets_in_s=3.73 * DAY, sonnet_wk=20.0, codex_wk=None)
+    doc["quota"]["antigravity"]["3p_weekly"]["resets_in_s"] = None
+    doc["quota"]["antigravity"]["3p_weekly"]["reset_time"] = None
+    _write_private_json(snap, doc)
+
+    # launch_3p rejects because Sonnet reset is absent (unknown pace)
+    assert router_activity.launch_3p(str(home), lambda: None) == "3p quota unavailable or locked"
+
+    # poolguard agrees: does NOT recommend implementer-sonnet and allows Gemini instead of deadlocking
+    gemini_event = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Agent",
+        "tool_input": {"prompt": "work", "model": "inherit", "subagent_type": "self"},
+    }
+    code, _, err = _run_poolguard(home, cfg_path, gemini_event, now=now)
+    assert code == 0, err
+    assert "implementer-sonnet" not in err
+
+
+def test_1395_sonnet_as_primary_pool_still_enforces_3p_weekly_and_concurrency_caps() -> None:
+    """Configuring agy-sonnet-3p as primary_pool must not bypass router.third_party_denial."""
+    # Weekly cap exceeded (50% >= 40%)
+    cfg_cap = poolguard.Config(primary_pool=poolguard.POOL_SONNET)
+    usage_cap = {
+        poolguard.POOL_SONNET: {"weekly": 50.0, "five_hour": 5.0, "resets_in_s": 1.0 * DAY},
+        poolguard.POOL_GEMINI: {"weekly": 20.0, "five_hour": 5.0, "resets_in_s": 3.5 * DAY},
+    }
+    verdict = poolguard.judge_pool(cfg_cap, usage_cap, poolguard.POOL_SONNET)
+    assert verdict.kind == "deny" and "3p weekly limit" in verdict.message
+    assert poolguard.recommend(cfg_cap, usage_cap) != poolguard.POOL_SONNET
+
+    # Concurrency cap exceeded (active=1 at weekly=25%)
+    ctx_busy = pool3p.ThirdPartyContext(settings={"third_party_weekly_pct": 40, "max_concurrent_3p": 2}, active=1)
+    cfg_busy = poolguard.Config(primary_pool=poolguard.POOL_SONNET, third_party=ctx_busy)
+    usage_busy = {
+        poolguard.POOL_SONNET: {"weekly": 25.0, "five_hour": 5.0, "resets_in_s": 1.0 * DAY},
+        poolguard.POOL_GEMINI: {"weekly": 20.0, "five_hour": 5.0, "resets_in_s": 3.5 * DAY},
+    }
+    verdict_busy = poolguard.judge_pool(cfg_busy, usage_busy, poolguard.POOL_SONNET)
+    assert verdict_busy.kind == "deny" and "3p concurrency limit" in verdict_busy.message
+    assert poolguard.recommend(cfg_busy, usage_busy) != poolguard.POOL_SONNET

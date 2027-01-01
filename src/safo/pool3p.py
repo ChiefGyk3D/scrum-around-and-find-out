@@ -79,8 +79,8 @@ def sonnet_denial(window: Mapping[str, float] | None, ctx: ThirdPartyContext | N
             and 0.0 < raw_rem <= WEEK_SECONDS
         ):
             weekly_elapsed = min(max((WEEK_SECONDS - float(raw_rem)) / WEEK_SECONDS * 100.0, 0.0), 100.0)
-    else:
-        # Undated poolguard fixtures omit resets_in_s; still enforce weekly cap, lockdown, and concurrency.
+    elif used == 0.0:
+        # Match multipool.evaluate_pool_reading idle_antigravity_zero: undated 0% has 0.0 pace.
         weekly_pace = 0.0
 
     reading = multipool.PoolReading(
