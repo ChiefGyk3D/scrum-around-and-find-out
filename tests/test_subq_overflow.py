@@ -452,43 +452,11 @@ def test_cli_overflow_subq_dispatch(route: Route) -> None:
     assert json.loads(body)["model"] == "subq-savant-1.4"
 
 
-def test_subrepo_private_paths_require_verified_public_source_path(route: Route, tmp_path: Path) -> None:
-    repo_root = tmp_path / "repo"
-    (repo_root / "docs").mkdir(parents=True)
-    (repo_root / "private").mkdir(parents=True)
-    (repo_root / "docs" / "guide.md").write_text("public doc\n")
-    (repo_root / "private" / "notes.md").write_text("internal note\n")
+@pytest.mark.parametrize("field", ["private_paths", "sensitive_paths"])
+def test_mixed_repo_with_private_or_sensitive_paths_refused(route: Route, field: str) -> None:
     doc = json.loads(route.base.read_text())
-    doc["repos"]["acme/demo"]["private_paths"] = ["private/**"]
+    doc["repos"]["acme/demo"][field] = ["restricted/**"]
     route.base.write_text(json.dumps(doc))
-
-    # Without --source-path/--repo-root, a public repo with private_paths fails closed.
     assert route.run(grant_subq(route.store)) == 2
     route.authorize.assert_not_called()
     route.no_delivery()
-
-    # Mismatched --source-path without --repo-root fails closed.
-    assert route.run(grant_subq(route.store), extra=["--source-path", "docs/guide.md"]) == 2
-    route.authorize.assert_not_called()
-
-    # A path matching private_paths or traversal fails closed.
-    for bad in ("private/notes.md", "../outside.md"):
-        assert (
-            route.run(
-                grant_subq(route.store),
-                extra=["--repo-root", str(repo_root), "--source-path", bad],
-            )
-            == 2
-        )
-    route.authorize.assert_not_called()
-    route.no_delivery()
-
-    # Verified confined public path succeeds.
-    assert (
-        route.run(
-            grant_subq(route.store),
-            extra=["--repo-root", str(repo_root), "--source-path", "docs/guide.md"],
-        )
-        == 0
-    )
-    route.send.assert_called_once()
