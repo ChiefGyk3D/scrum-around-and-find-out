@@ -95,7 +95,10 @@ for the target repository and allow the `subq` provider. The runner refuses miss
 policy, unbound repositories, and `internal`, `private`, or `sensitive` repositories even if
 `--data-class public` is passed. Neither `--data-class` nor `agents.local.yaml` can relax the base
 policy, and any prompt header (`data_class`, `sensitivity`, or `classification`) naming `internal`,
-`private`, or `sensitive` causes a refusal. A lease cannot override classification or DLP.
+`private`, or `sensitive` causes a refusal. If the repository configures `private_paths` or
+`sensitive_paths` in either base or local policy, the runner fails closed unless `--repo-root` and
+at least one `--source-path` are provided and every declared source path passes confined path
+verification as `public`. A lease cannot override classification or DLP.
 
 Outbound DLP (`stdout_dlp`, `draftscan`, email/phone/address/national-ID checks, and
 `SAFO_DRAFT_DENY_FILE`) blocks transmission before any debit. Inbound `stdout_dlp` redaction scrubs

@@ -89,7 +89,15 @@ def _config(directory: Path, model: str | None) -> Config:
     return Config(selected, base, project, prices["input"], prices["output"])
 
 
-def _check_class(directory: Path, issue: str, trusted: str | None, prompt: str) -> None:
+def _check_class(
+    directory: Path,
+    issue: str,
+    trusted: str | None,
+    prompt: str,
+    *,
+    source_paths: tuple[str, ...] = (),
+    repo_root: Path | None = None,
+) -> None:
     base = directory / "agents.yaml"
     merged, raw = agentsfile.load_with_base(base, directory / "agents.local.yaml")
     # Validate the same base snapshot independently so an overlay cannot supply or repair a binding.
@@ -98,6 +106,8 @@ def _check_class(directory: Path, issue: str, trusted: str | None, prompt: str) 
     effective = original.repo_setting(repo).data_class
     if trusted is not None:
         effective = dlp_policy.stricter_class(effective, trusted)
+    if bool(source_paths) != (repo_root is not None):
+        raise ValueError
     for config in (original, merged):
         setting = config.repo_setting(repo)
         if (
@@ -106,6 +116,18 @@ def _check_class(directory: Path, issue: str, trusted: str | None, prompt: str) 
             or not config.dlp.provider_allowed(setting.data_class, DLP_PROVIDER)
         ):
             raise ValueError
+        has_tightening = bool(setting.paths.private_paths or setting.paths.sensitive_paths)
+        if has_tightening and not source_paths:
+            raise ValueError
+        if source_paths:
+            path_verdict = dlp_policy.classify_paths(
+                setting.data_class,
+                setting.paths,
+                source_paths,
+                repo_root=repo_root,
+            )
+            if not path_verdict.confined or path_verdict.data_class != "public":
+                raise ValueError
         effective = dlp_policy.stricter_class(effective, setting.data_class)
     if effective != "public" or not all(
         config.dlp.provider_allowed(effective, DLP_PROVIDER) for config in (original, merged)
@@ -136,7 +158,17 @@ def _request(
     prompt = (ctx.stdin or sys.stdin).read(MAX_PROMPT + 1)
     if not prompt.strip() or len(prompt.encode()) > MAX_PROMPT:
         raise ValueError
-    _check_class(directory, args.issue, args.data_class, prompt)
+    source_paths = tuple(getattr(args, "source_path", None) or ())
+    raw_root = getattr(args, "repo_root", None)
+    repo_root = Path(raw_root) if raw_root is not None else None
+    _check_class(
+        directory,
+        args.issue,
+        args.data_class,
+        prompt,
+        source_paths=source_paths,
+        repo_root=repo_root,
+    )
     data = {
         "model": config.model,
         "messages": [{"role": "user", "content": prompt}],
@@ -236,6 +268,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         choices=tuple(TIER_MODELS),
         help="SubQ tier alias (savant, legacy); mutually exclusive with --model",
     )
+    parser.add_argument(
+        "--source-path",
+        action="append",
+        help="repo-relative source file path for sub-repo path-policy verification (repeatable; requires --repo-root)",
+    )
+    parser.add_argument("--repo-root", help="repository root directory for --source-path confinement checks")
     parser.add_argument("--max-tokens", type=int, default=4096, help="maximum output tokens (default 4096)")
 
 
