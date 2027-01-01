@@ -8,12 +8,11 @@ import os
 import re
 import selectors
 import socket
-import ssl
 import subprocess
 import time
 from threading import Timer
 
-from safo import trust
+from safo import egress_broker, trust
 from safo.tools_registry import _PublicPinnedHTTPSConnection
 
 DEFAULT_BASE = "https://api.subq.ai/v1"
@@ -100,10 +99,8 @@ def post(base: str, body: bytes, key: str) -> tuple[int, bytes]:
         if not _KEY.fullmatch(key):
             raise ValueError
         deadline = time.monotonic() + _TIMEOUT
-        # SSLContext avoids importing SSLKEYLOGFILE from the calling environment.
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.load_default_certs()
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        # Verified root-owned system CA bundle only; ignores SSL_CERT_FILE, SSL_CERT_DIR and SSLKEYLOGFILE.
+        context = egress_broker._default_ssl_context()
         conn = _PublicPinnedHTTPSConnection(host, 443, timeout=_remaining(deadline), context=context)
         with contextlib.closing(conn):
             conn.bind_deadline(deadline)

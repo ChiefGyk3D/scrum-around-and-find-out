@@ -119,10 +119,10 @@ digest. Under the budget state directory, `<task-id>/usage.jsonl` records `subq-
 ID digest. Only HTTP 429 and 503 qualify for retries (1s then 2s backoff), and every retry spends
 a fresh broker debit.
 
-## Library overflow path (`safo.overflow`)
+## Library overflow path (`src/safo/overflow.py`)
 
-The existing programmatic `safo.overflow` module remains available for host-verified mechanical
-overflow with `SubQConfig`, `BudgetLedger`, and `select_pool --allow-subq`:
+The existing programmatic `src/safo/overflow.py` module remains available for host-verified
+mechanical overflow with `SubQConfig`, `BudgetLedger`, and `select_pool --allow-subq`:
 
 - `SubQConfig` is off by default and enforces a prepaid cap of 5,000,000 to 10,000,000 microdollars.
 - `complete()` requires an explicit opt-in, an original `BalanceDecision` from `select_pool`,

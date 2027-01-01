@@ -299,7 +299,17 @@ def test_exact_debit_and_usage(route: Route, capsys: pytest.CaptureFixture[str])
     assert verdict.used["tokens"] == 9
 
 
-@pytest.mark.parametrize("text", [KEY, "someone@example.org", SECRET, "private-project"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        KEY,
+        KEY[:8] + "\u200b" + KEY[8:],
+        "\uff46" + KEY[1:],
+        "someone@example.org",
+        SECRET,
+        "private-project",
+    ],
+)
 def test_output_scrub(route: Route, text: str, capsys: pytest.CaptureFixture[str]) -> None:
     route.send.return_value = reply(text)
     assert route.run(grant_subq(route.store)) == 0
@@ -450,6 +460,14 @@ def test_cli_overflow_subq_dispatch(route: Route) -> None:
     assert out.getvalue() == "answer\n"
     _, body, _ = route.send.call_args.args
     assert json.loads(body)["model"] == "subq-savant-1.4"
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o640])
+def test_non_0600_config_rejected_before_debit(route: Route, mode: int) -> None:
+    route.config.chmod(mode)
+    assert route.run(grant_subq(route.store)) == 2
+    route.authorize.assert_not_called()
+    route.no_delivery()
 
 
 @pytest.mark.parametrize("field", ["private_paths", "sensitive_paths"])

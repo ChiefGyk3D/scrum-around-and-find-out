@@ -174,3 +174,26 @@ def test_elapsed_deadline_rejects_body() -> None:
             transport.post(BASE, b"{}", KEY)
         reply.read.assert_called_once()
         factory.return_value.close.assert_called_once()
+
+
+def test_tls_ignores_ambient_ssl_cert_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SSL_CERT_FILE", "/nonexistent/rogue-ca.pem")
+    monkeypatch.setenv("SSL_CERT_DIR", "/nonexistent/rogue-ca-dir")
+    with (
+        patch.object(
+            ssl.SSLContext, "load_default_certs", side_effect=AssertionError("must not call load_default_certs")
+        ),
+        patch.object(transport, "_PublicPinnedHTTPSConnection") as factory,
+    ):
+        conn = factory.return_value
+        reply = conn.getresponse.return_value.__enter__.return_value
+        reply.status = 200
+        body = b"{}"
+        reply.length = len(body)
+        reply.read.return_value = body
+        assert transport.post(BASE, b"payload", KEY) == (200, body)
+        context = factory.call_args.kwargs["context"]
+        assert context.check_hostname is True
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert context.minimum_version == ssl.TLSVersion.TLSv1_2
+        assert context.cert_store_stats()["x509_ca"] > 0

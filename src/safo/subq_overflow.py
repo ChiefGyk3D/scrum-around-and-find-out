@@ -8,6 +8,7 @@ import datetime as dt
 import json
 import os
 import re
+import stat
 import sys
 import time
 from dataclasses import dataclass
@@ -67,8 +68,32 @@ class Config:
         return (self.input_rate * inputs + self.output_rate * outputs + MILLION - 1) // MILLION
 
 
+def _read_private_json(path: Path, limit: int = 65536) -> bytes:
+    """Read a trusted regular file and enforce exact owner-only 0600 mode on the open descriptor."""
+    fd, before = trust._open_checked(path)
+    try:
+        if stat.S_IMODE(before.st_mode) != 0o600 or before.st_size > limit:
+            raise ValueError
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65_536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise ValueError
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if trust._snapshot(before) != trust._snapshot(after) or total != before.st_size:
+        raise ValueError
+    return b"".join(chunks)
+
+
 def _config(directory: Path, model: str | None) -> Config:
-    data = bounded.loads(trust.read_trusted_regular_file(directory / "subq.json", 65536))
+    data = bounded.loads(_read_private_json(directory / "subq.json", 65536))
     if not isinstance(data, dict) or data.keys() - {"model", "prices", "base", "allowed_bases", "doppler_project"}:
         raise ValueError
     selected = data["model"] if model is None else model
@@ -165,7 +190,7 @@ def _reply(
     ):
         raise ValueError
     redacted, _ = stdout_dlp.redact_text(content.replace(key, "[REDACTED]"), deny_terms=terms)
-    if _sensitive(redacted) or key in redacted:
+    if _sensitive(redacted) or key in redacted or any(key in form for form in draftscan.forms(redacted)):
         redacted = "[REDACTED]"
     if "usage" not in data:
         return redacted, inputs + outputs, None
