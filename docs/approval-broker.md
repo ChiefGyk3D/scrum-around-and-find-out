@@ -14,7 +14,7 @@ safo approve list --json
 safo approve verify ID --scope kimi-api-overflow --issue 'acme/demo#12'
 ```
 
-Replace `ID` with the 32-character hexadecimal lease ID. Run `safo approve revoke ID` to end the lease early. The grant accepts repeated `--scope` flags and a comma-separated list of exact, case-sensitive `owner/repo#N` references. Every listed scope applies to every listed issue. The only scopes are `kimi-api-overflow` and `branch-push`. The store rejects unknown scopes, wildcards, `merge`, `guard-edit`, `prd-secrets`, `exemptions` and `admin` on both grant and use. Durations take a positive whole number followed by `s`, `m` or `h`. The default maximum is 12 hours, measured from creation, including signing time. Dollar inputs allow up to six decimal places. A zero budget permits only zero-cost calls. Use only non-sensitive text with `--note` because arguments can appear in process listings and shell history.
+Replace `ID` with the 32-character hexadecimal lease ID. Run `safo approve revoke ID` to end the lease early. The grant accepts repeated `--scope` flags and a comma-separated list of exact, case-sensitive `owner/repo#N` references. Every listed scope applies to every listed issue. The only static scopes are `kimi-api-overflow`, `subq-api-overflow` and `branch-push` (plus dynamic `ssh-write:<alias>`). The store rejects unknown scopes, wildcards, `merge`, `guard-edit`, `prd-secrets`, `exemptions` and `admin` on both grant and use. Durations take a positive whole number followed by `s`, `m` or `h`. The default maximum is 12 hours, measured from creation, including signing time. Dollar inputs allow up to six decimal places. A zero budget permits only zero-cost calls. Use only non-sensitive text with `--note` because arguments can appear in process listings and shell history.
 
 ### Mandatory approval for brokered actions
 
@@ -22,6 +22,7 @@ Replace `ID` with the 32-character hexadecimal lease ID. Run `safo approve revok
 | --- | --- |
 | `branch-push` | The approve CLI dispatches `safo approve consume ID --scope branch-push --issue REF` as a standalone debit. A brokered push requires its own approval request. |
 | `kimi-api-overflow` | The Kimi overflow caller requires a lease. [SAFO #1358](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1358) tracks that integration. |
+| `subq-api-overflow` | The public-only SubQ overflow caller requires a lease. [SAFO #1389](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1389) tracks that integration. |
 | `repo-add` | The repository add command requires single-use hardware-key approval for the exact parameters. It cannot use a lease. |
 | Merges, guard edits and production secrets | No caller can authorize these actions with a lease. |
 
