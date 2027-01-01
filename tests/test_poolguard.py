@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 import pytest
 
-from safo import agyhook, bounded, poolguard
+from safo import agyhook, bounded, highwater, poolguard
 
 ROOT = Path(__file__).parent.parent
 NOW = 1_800_000_000.0
@@ -805,7 +805,7 @@ def test_weekly_high_and_five_hour_hot_rules(env: Env) -> None:
     env.write_snapshot(snapshot(gemini=72.0, sonnet=80.0, codex=62.0))
     assert env.run(bash("safo-agy-run --class implementer-gemini"))[0] == 0
     # 5h rule: hot target, a confirmed cool 5h pool with weekly < 90.
-    poolguard.highwater.default_path(home=str(env.home)).unlink(missing_ok=True)
+    highwater.default_path(home=str(env.home)).unlink(missing_ok=True)
     env.write_snapshot(snapshot(gemini=30.0, gemini5=85.0, sonnet=30.0, sonnet5=20.0, codex=30.0, codex5=90.0))
     code, _, err = env.run(bash("safo-agy-run --class implementer-gemini"))
     assert code == 2 and "5h 85%" in err
@@ -2535,7 +2535,7 @@ def test_1372_lockdown_network_class_recommends_non_sandboxed_routes(env: Env) -
     assert "/swarm" not in err
 
     # Normal specified work still recommends safo-agy-run --class implementer-sonnet.
-    poolguard.highwater.default_path(home=str(env.home)).unlink(missing_ok=True)
+    highwater.default_path(home=str(env.home)).unlink(missing_ok=True)
     env.write_snapshot(snapshot(gemini=96, gemini5=11, sonnet=10, codex=20))
     spec_event = {
         "hook_event_name": "PreToolUse",

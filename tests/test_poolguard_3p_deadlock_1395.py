@@ -619,3 +619,49 @@ def test_1395_conflicting_resets_in_s_and_reset_time_align_between_poolguard_and
     code, _, err = _run_poolguard(home, cfg_path, gemini_event, now=now)
     assert code == 0, err
     assert "implementer-sonnet" not in err
+
+
+def test_1395_huge_int_and_full_5h_without_weekly_stay_safe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Huge ints (> float max) never raise OverflowError; full 5h cache without weekly preserves lockdown."""
+    now = time.time()
+    assert pool3p.stale_full_five_hour({"used_pct": 10**400, "as_of": now - 3600.0}, {}, now, 1800, None) is False
+    assert pool3p.sonnet_denial({"weekly": 10**400}) == "3p quota unavailable or locked"
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    state_dir = home / ".local" / "state" / "safo"
+    state_dir.mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(router_activity, "_folder", lambda: state_dir)
+
+    # Fresh cache has 100% 3p-5h and NO 3p-weekly; older FAFO snapshot has low 3p-weekly and no 3p-5h.
+    cache = home / ".cache" / "safo" / "antigravity-usage.json"
+    cache_doc = {
+        "status": "SUCCESS",
+        "captured_at": now - 10.0,
+        "command": {
+            "name": "usage",
+            "data": {
+                "captured_at": now - 10.0,
+                "groups": [
+                    {
+                        "buckets": [
+                            {
+                                "id": "3p-5h",
+                                "remaining_fraction": 0.0,
+                                "captured_at": now - 10.0,
+                                "reset_time": _iso(now + 3600.0),
+                            }
+                        ]
+                    }
+                ],
+            },
+        },
+    }
+    _write_private_json(cache, cache_doc, mtime=now - 10.0)
+    snap = home / ".local" / "state" / "fafo" / "snapshot.json"
+    snap_doc = _fafo_snapshot(now, sonnet_wk=10.0, sonnet_resets_in_s=2.0 * DAY, age=60.0)
+    snap_doc["quota"]["antigravity"].pop("3p_5h", None)
+    _write_private_json(snap, snap_doc, mtime=now - 60.0)
+
+    # Must stay locked down (never drop the cache's 100% 5h restriction)
+    assert router_activity.launch_3p(str(home), lambda: None) == "3p quota unavailable or locked"

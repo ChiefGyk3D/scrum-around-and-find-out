@@ -1172,10 +1172,24 @@ def parse_antigravity_usage(
             result[pool_name] = _unknown_reading(pool_name, "antigravity", pool_errors[pool_name])
             continue
         wins = buckets_by_pool[pool_name]
+        five_hour = wins.get("5h")
+        if (
+            wins.get("weekly") is None
+            and five_hour is not None
+            and five_hour.used_percent >= pace.CAP_PCT
+            and (five_hour.resets_at is None or now < five_hour.resets_at)
+            and now - five_hour.captured_at >= -pace.FUTURE_SKEW_SECONDS
+        ):
+            result[pool_name] = replace(
+                _unknown_reading(pool_name, "antigravity", "lockdown-no-weekly"),
+                mode="lockdown",
+                five_hour=five_hour,
+            )
+            continue
         result[pool_name] = evaluate_pool_reading(
             pool_name,
             "antigravity",
-            five_hour=wins.get("5h"),
+            five_hour=five_hour,
             weekly=wins.get("weekly"),
             now=now,
             state_dir=state_dir,

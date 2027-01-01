@@ -64,9 +64,9 @@ def stale_full_five_hour(
                 pct = _finite_pct(raw[key])
                 break
         if pct is None and "remaining_fraction" in raw:
-            rem = raw["remaining_fraction"]
-            if not isinstance(rem, bool) and isinstance(rem, int | float) and math.isfinite(rem) and 0.0 <= rem <= 1.0:
-                pct = round((1.0 - float(rem)) * 100.0, 2)
+            rem = _finite_float(raw["remaining_fraction"])
+            if rem is not None and 0.0 <= rem <= 1.0:
+                pct = round((1.0 - rem) * 100.0, 2)
         as_of = highwater.first_timestamp(
             raw.get("captured_at"), container.get("captured_at"), raw.get("as_of"), container.get("as_of")
         )
@@ -126,11 +126,19 @@ def load_context(home: str) -> ThirdPartyContext:
     return ThirdPartyContext(settings=cfg, active=active)
 
 
-def _finite_pct(value: object) -> float | None:
+def _finite_float(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    val = float(value)
-    return val if math.isfinite(val) and 0.0 <= val <= 100.0 else None
+    try:
+        val = float(value)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _finite_pct(value: object) -> float | None:
+    val = _finite_float(value)
+    return val if val is not None and 0.0 <= val <= 100.0 else None
 
 
 def sonnet_denial(window: Mapping[str, float] | None, ctx: ThirdPartyContext | None = None) -> str:
@@ -155,14 +163,9 @@ def sonnet_denial(window: Mapping[str, float] | None, ctx: ThirdPartyContext | N
     weekly_elapsed: float | None = None
     weekly_pace: float | None = None
     if "resets_in_s" in window:
-        raw_rem = window["resets_in_s"]
-        if (
-            not isinstance(raw_rem, bool)
-            and isinstance(raw_rem, int | float)
-            and math.isfinite(raw_rem)
-            and 0.0 < raw_rem <= WEEK_SECONDS
-        ):
-            weekly_elapsed = min(max((WEEK_SECONDS - float(raw_rem)) / WEEK_SECONDS * 100.0, 0.0), 100.0)
+        raw_rem = _finite_float(window["resets_in_s"])
+        if raw_rem is not None and 0.0 < raw_rem <= WEEK_SECONDS:
+            weekly_elapsed = min(max((WEEK_SECONDS - raw_rem) / WEEK_SECONDS * 100.0, 0.0), 100.0)
 
     reading = multipool.PoolReading(
         pool="agy-sonnet-3p",
