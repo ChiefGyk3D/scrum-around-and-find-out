@@ -395,14 +395,15 @@ def format_preflight_report(report: PreflightReport) -> list[str]:
                 f"(rates: in={it.input_rate_microusd} out={it.output_rate_microusd} microUSD/1M)"
             )
             lines.append(
-                f"    call cost (default max_tokens=4096): typical(10k/2k)={_usd_str(it.typical_call_microusd)} "
+                f"    call cost (illustrative, default max_tokens=4096): typical(10k/2k)="
+                f"{_usd_str(it.typical_call_microusd)} "
                 f"default-max(65536/4096)={_usd_str(it.worst_case_call_microusd)}"
             )
             lines.append(
                 f"    capacity ({it.model}): ~{it.typical_calls_supported} typical calls supported "
                 f"(requested max_calls={report.max_calls}, "
-                f"default-max ceiling={_usd_str(it.effective_worst_case_microusd)}, "
-                "hard cap=--budget-usd; higher --max-tokens or --model/--tier overrides can hit budget faster)"
+                f"illustrative ceiling={_usd_str(it.effective_worst_case_microusd)}, "
+                "hard cap=--budget-usd; JSON escaping, higher --max-tokens, or --model/--tier can debit more per call)"
             )
         lines.append(
             f"    stacked commitment: {it.active_lease_count} active lease(s) "
