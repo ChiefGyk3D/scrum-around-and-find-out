@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import errno
+import fcntl
 import json
 import math
 import os
@@ -14,6 +16,7 @@ import secrets
 import stat
 import sys
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,11 +31,13 @@ DEFAULT_DOPPLER_PROJECT = "ai-keys"
 MAX_CONFIG_BYTES = 65536
 MAX_CACHE_BYTES = 1_048_576
 MAX_BALANCE_MAGNITUDE = 1e12
+LOCK_TIMEOUT_SECONDS = 5.0
 _PROJECT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 _CURRENCY_RE = re.compile(r"[A-Z]{3}")
 _ALLOWED_CONFIG_KEYS = frozenset({"model", "prices", "base", "allowed_bases", "doppler_project"})
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_LOCK_OPEN_FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
 _TEMP_WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
@@ -211,12 +216,8 @@ def _open_or_create_private_dir(parent: Path) -> int:
                 os.fchmod(dir_fd, 0o700)
                 info = os.fstat(dir_fd)
             if is_final:
-                if (
-                    not stat.S_ISDIR(info.st_mode)
-                    or info.st_uid != uid
-                    or bool(info.st_mode & trust.GROUP_OR_OTHER_WRITE)
-                ):
-                    raise BalanceError("cache parent directory has unsafe ownership or permissions")
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+                    raise BalanceError("cache parent directory must be owned by user with mode 0700")
             elif not trust.trusted_directory(info):
                 raise BalanceError("untrusted cache directory ancestor")
         result = dir_fd
@@ -280,6 +281,40 @@ def _read_existing_other_accounts(dir_fd: int, name: str) -> list[dict[str, Any]
     return others
 
 
+@contextlib.contextmanager
+def _cache_lock(dir_fd: int, name: str, *, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
+    """Acquire an exclusive advisory lock on a sibling lockfile inside dir_fd with a bounded wait."""
+    lock_name = f".{name}.lock"
+    try:
+        lock_fd = os.open(lock_name, _LOCK_OPEN_FLAGS, 0o600, dir_fd=dir_fd)
+    except OSError:
+        raise BalanceError("unable to open cache lock file") from None
+    locked = False
+    try:
+        info = os.fstat(lock_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != trust.effective_uid():
+            raise BalanceError("cache lock file has unsafe type or ownership")
+        os.fchmod(lock_fd, 0o600)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise BalanceError("unable to lock cache file") from None
+                if time.monotonic() >= deadline:
+                    raise BalanceError("timed out waiting for cache lock") from None
+                time.sleep(0.02)
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
 def write_balance_cache(cache_path: Path, record: BalanceRecord) -> None:
     """Atomically write a strict 0600 balance cache, preserving non-moonshot providers."""
     if ".." in cache_path.parts or not cache_path.name or cache_path.name in (".", ".."):
@@ -288,25 +323,25 @@ def write_balance_cache(cache_path: Path, record: BalanceRecord) -> None:
     dir_fd = _open_or_create_private_dir(absolute.parent)
     tmp_name: str | None = None
     try:
-        others = _read_existing_other_accounts(dir_fd, absolute.name)
-        payload = {"accounts": [*others, record.to_dict()]}
-        encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
-        if len(encoded) > MAX_CACHE_BYTES:
-            raise BalanceError("cache payload exceeds size limit")
-        tmp_name = f".{absolute.name}.tmp.{secrets.token_hex(8)}"
-        tmp_fd = os.open(tmp_name, _TEMP_WRITE_FLAGS, 0o600, dir_fd=dir_fd)
-        try:
-            os.fchmod(tmp_fd, 0o600)
-            view = memoryview(encoded)
-            written = 0
-            while written < len(view):
-                written += os.write(tmp_fd, view[written:])
-            os.fsync(tmp_fd)
-        finally:
-            os.close(tmp_fd)
-        os.replace(tmp_name, absolute.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        tmp_name = None
-        with contextlib.suppress(OSError):
+        with _cache_lock(dir_fd, absolute.name):
+            others = _read_existing_other_accounts(dir_fd, absolute.name)
+            payload = {"accounts": [*others, record.to_dict()]}
+            encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+            if len(encoded) > MAX_CACHE_BYTES:
+                raise BalanceError("cache payload exceeds size limit")
+            tmp_name = f".{absolute.name}.tmp.{secrets.token_hex(8)}"
+            tmp_fd = os.open(tmp_name, _TEMP_WRITE_FLAGS, 0o600, dir_fd=dir_fd)
+            try:
+                os.fchmod(tmp_fd, 0o600)
+                view = memoryview(encoded)
+                written = 0
+                while written < len(view):
+                    written += os.write(tmp_fd, view[written:])
+                os.fsync(tmp_fd)
+            finally:
+                os.close(tmp_fd)
+            os.replace(tmp_name, absolute.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            tmp_name = None
             os.fsync(dir_fd)
     except BalanceError:
         raise

@@ -123,9 +123,11 @@ Key behaviors:
   Untrusted CLI or ambient base URLs are never accepted.
 - Defaults currency to `CNY` for `.cn` hosts and `USD` otherwise; `--currency` accepts a 3-letter uppercase code.
 - Preserves existing non-`moonshot` provider entries in `accounts` when updating an existing `0600` cache.
-- Refuses symlink parents, group/other-writable parent directories, symlink targets and non-`0600` existing caches.
-- On any fetch, validation or I/O error, prints a fixed reason to stderr, exits with code 2, and leaves
-  any existing cache file untouched. The API key is never printed or logged.
+- Refuses symlink parents, parent directories not set to mode `0700`, symlink targets and non-`0600` existing caches.
+- Serializes read-merge-replace updates with a sibling advisory lockfile and syncs both file and directory descriptors.
+- On any fetch, validation or pre-replace I/O error, prints a fixed reason to stderr, exits with code 2, and leaves
+  any existing cache file untouched. Directory `fsync` errors after replacement also exit with code 2. The API key
+  is never printed or logged.
 
 Cache schema (compatible with FAFO `[sources.api_balance]`):
 

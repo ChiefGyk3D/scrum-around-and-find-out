@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import stat
+import threading
 import time
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -217,20 +220,84 @@ def test_refuses_symlink_target_and_parent(env: dict[str, Any]) -> None:
     assert not (real_dir / "api-balance.json").exists()
 
 
-def test_refuses_unsafe_parent_dir_and_existing_cache_mode(env: dict[str, Any]) -> None:
-    bad_dir = env["home"] / "world-writable"
-    bad_dir.mkdir(mode=0o777)
-    bad_dir.chmod(0o777)
+@pytest.mark.parametrize("dir_mode", [0o777, 0o755, 0o750])
+def test_refuses_unsafe_parent_dir_and_existing_cache_mode(env: dict[str, Any], dir_mode: int) -> None:
+    bad_dir = env["home"] / f"bad-dir-{dir_mode:o}"
+    bad_dir.mkdir(mode=0o700)
+    bad_dir.chmod(dir_mode)
     assert kimi_balance.main(["--cache-path", str(bad_dir / "api-balance.json")]) == 2
     assert not (bad_dir / "api-balance.json").exists()
 
-    good_dir = env["home"] / "good-dir"
+    good_dir = env["home"] / f"good-dir-{dir_mode:o}"
     good_dir.mkdir(mode=0o700)
     loose_file = good_dir / "api-balance.json"
     loose_file.write_text('{"accounts":[]}', encoding="utf-8")
     loose_file.chmod(0o644)
     assert kimi_balance.main(["--cache-path", str(loose_file)]) == 2
     assert loose_file.read_text(encoding="utf-8") == '{"accounts":[]}'
+
+
+def test_concurrent_writers_serialized_by_shared_lock(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    cache_dir = env["home"] / ".cache" / "safo"
+    cache_dir.mkdir(parents=True, mode=0o700)
+    cache = cache_dir / "api-balance.json"
+    lock_path = cache_dir / ".api-balance.json.lock"
+
+    # Holding the shared lock blocks another writer until the lock is released, preserving the first writer's entry.
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    try:
+        cache.write_text(
+            json.dumps({"accounts": [{"provider": "subq", "currency": "USD", "available": 10.0}]}),
+            encoding="utf-8",
+        )
+        cache.chmod(0o600)
+
+        results: list[int] = []
+
+        def worker() -> None:
+            results.append(kimi_balance.main(["--cache-path", str(cache)]))
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        time.sleep(0.08)
+        assert thread.is_alive()
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+    thread.join(timeout=5.0)
+    assert results == [0]
+    doc = json.loads(cache.read_text(encoding="utf-8"))
+    providers = [row["provider"] for row in doc["accounts"]]
+    assert providers == ["subq", "moonshot"]
+
+    # Bounded timeout fails closed when the lock stays held.
+    monkeypatch.setattr(kimi_balance, "LOCK_TIMEOUT_SECONDS", 0.05)
+    lock_fd2 = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock_fd2, fcntl.LOCK_EX)
+    try:
+        assert kimi_balance.main(["--cache-path", str(cache)]) == 2
+    finally:
+        fcntl.flock(lock_fd2, fcntl.LOCK_UN)
+        os.close(lock_fd2)
+
+
+def test_dir_fsync_failure_propagates(env: dict[str, Any]) -> None:
+    cache = env["home"] / ".cache" / "safo" / "api-balance.json"
+    real_fsync = os.fsync
+    calls = 0
+
+    def fail_second_fsync(fd: int) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("simulated dir fsync failure")
+        real_fsync(fd)
+
+    with patch.object(os, "fsync", side_effect=fail_second_fsync):
+        assert kimi_balance.main(["--cache-path", str(cache)]) == 2
+    assert calls == 2
 
 
 def test_refuses_symlink_kimi_json(env: dict[str, Any]) -> None:
