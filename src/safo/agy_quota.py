@@ -1024,7 +1024,7 @@ def sync_cache(
                         and (prev_b.resets_at is None or clock < prev_b.resets_at)
                     ):
                         cur_b = merged_buckets.get(bid)
-                        if cur_b is None or cur_b.stale or cur_b.used_pct < 100.0:
+                        if cur_b is None or cur_b.stale:
                             merged_buckets[bid] = prev_b
                 if merged_buckets != dict(normalized.buckets):
                     normalized = replace(normalized, buckets=merged_buckets)
