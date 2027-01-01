@@ -109,6 +109,8 @@ def test_kimi_default_floor_and_fresh_balance(tmp_path: Path) -> None:
     assert item.warnings == ()
     rendered = "\n".join(lease_preflight.format_preflight_report(report))
     assert "(default verified floor)" in rendered
+    assert "default-max(65536/4096)" in rendered
+    assert "hard cap=--budget-usd" in rendered
     assert "available=$25.000000" in rendered
     assert "projected post-commitment=$23.000000" in rendered
     assert "WARNING:" not in rendered
