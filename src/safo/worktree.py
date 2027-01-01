@@ -90,6 +90,13 @@ def add(repo: str, project: str, name: str, branch: str) -> Path:
         root = safegit.run(source, "rev-parse", "--show-toplevel", timeout=10)
         if root.returncode or root.stdout != os.fsencode(source) + b"\n":
             raise ConfigError("worktree source must be the main checkout root")
+        head_check = safegit.run(source, "rev-parse", "--verify", "--quiet", "HEAD", timeout=10)
+        if head_check.returncode:
+            raise ConfigError(
+                "git worktree add requires at least one commit (empty repository with unborn HEAD); "
+                "create an initial commit on main first "
+                "(e.g., git commit --allow-empty -m 'Initial commit') before creating a 0700 worktree"
+            )
         target.mkdir(mode=0o700)
         fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -100,15 +107,6 @@ def add(repo: str, project: str, name: str, branch: str) -> Path:
                 source, "worktree", "add", "-b", branch, str(target), "HEAD", timeout=120, private=True
             )
             if result.returncode:
-                head_check = safegit.run(source, "rev-parse", "--verify", "--quiet", "HEAD", timeout=10)
-                if head_check.returncode:
-                    with suppress(OSError):
-                        target.rmdir()
-                    raise ConfigError(
-                        "git worktree add requires at least one commit (empty repository with unborn HEAD); "
-                        "create an initial commit on main first "
-                        "(e.g., git commit --allow-empty -m 'Initial commit') before creating a 0700 worktree"
-                    )
                 raise ConfigError(f"git worktree add exited {result.returncode}, inspect the branch and destination")
             _verify(target, original)
         finally:

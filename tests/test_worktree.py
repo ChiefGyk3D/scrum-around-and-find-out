@@ -107,7 +107,7 @@ def test_git_source_permissions(
     if allowed:
         target = worktree.add(str(unit_repo), "example", "job", "topic")
         assert stat.S_IMODE(target.lstat().st_mode) == 0o700
-        assert run.call_count == 2
+        assert run.call_count == 3
     else:
         with pytest.raises(ConfigError):
             worktree.add(str(unit_repo), "example", "job", "topic")
@@ -155,7 +155,7 @@ def test_reserved_before_git(unit_repo: Path, monkeypatch: pytest.MonkeyPatch, m
         assert worktree.add(str(unit_repo), "example", "job", "topic") == target
     finally:
         os.umask(old)
-    assert run.call_count == 2
+    assert run.call_count == 3
 
 
 @pytest.mark.parametrize("field", ["project", "name", "branch", "repo"])
@@ -232,7 +232,7 @@ def test_group_writable_parent(unit_repo: Path, monkeypatch: pytest.MonkeyPatch,
     if private:
         target = worktree.add(str(unit_repo), "example", "job", "topic")
         assert stat.S_IMODE(target.lstat().st_mode) == 0o700
-        assert run.call_count == 2
+        assert run.call_count == 3
     else:
         with pytest.raises(ConfigError, match="trusted"):
             worktree.add(str(unit_repo), "example", "job", "topic")
@@ -277,9 +277,12 @@ def test_refuse_bad_git_result(unit_repo: Path, monkeypatch: pytest.MonkeyPatch,
         worktree.add(str(unit_repo), "example", "job", "topic")
     if failure == "root":
         assert not target.exists()
+    if failure == "checkout":
+        # Never perform path-based target.rmdir() on git worktree add failure (TOCTOU safe).
+        assert target.exists()
 
 
-def test_1372_empty_repo_unborn_head_diagnostic_and_cleanup(repo: Path) -> None:
+def test_1372_empty_repo_unborn_head_fails_before_mkdir(repo: Path) -> None:
     assert safegit.run(repo, "init", "-b", "main", timeout=10).returncode == 0
     target = repo.parent / ".local/share/example-dev/agents/job-empty"
     with pytest.raises(ConfigError, match="unborn HEAD") as exc_info:
