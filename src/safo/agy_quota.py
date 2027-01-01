@@ -1068,8 +1068,23 @@ def maybe_sync_default_cache(*, now: float, env: Mapping[str, str] | None = None
     try:
         sync_cache(target, source_path=snap_path, now=now, env=env)
         return True
-    except AgyQuotaError:
+    except (AgyQuotaError, OSError):
         return False
+
+
+def read_fafo_snapshot_cache_bytes(*, now: float, env: Mapping[str, str] | None = None) -> tuple[bytes, float] | None:
+    """Read a fresh trusted local FAFO snapshot into normalized cache JSON bytes without mutating disk."""
+    if not math.isfinite(now):
+        return None
+    try:
+        raw, mtime = _discover_source(env)
+        normalized = parse_local_snapshot_bytes(raw, now, file_mtime=mtime)
+    except AgyQuotaError:
+        return None
+    if not any(not b.stale for b in normalized.buckets.values()):
+        return None
+    doc = _build_cache_doc(normalized, {}, now)
+    return (_safe_json_dumps(doc) + "\n").encode("utf-8"), mtime
 
 
 def read_cache_history(cache_path: Path) -> dict[str, tuple[HistorySample, ...]]:

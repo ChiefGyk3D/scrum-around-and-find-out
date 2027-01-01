@@ -1217,8 +1217,25 @@ def read_antigravity_usage(
     try:
         raw, mtime = _read_strict_0600_file(target, limit=AGY_MAX_BYTES)
     except _FileReadError as err:
+        if cache is None and sync and err.reason == "no-cache":
+            from safo import agy_quota
+
+            snap = agy_quota.read_fafo_snapshot_cache_bytes(now=clock, env=env)
+            if snap is not None:
+                return parse_antigravity_usage(
+                    snap[0], clock, file_mtime=snap[1], state_dir=resolved_state_dir, persist=False
+                )
         return _agy_unknown_pair(err.reason)
-    return parse_antigravity_usage(raw, clock, file_mtime=mtime, state_dir=resolved_state_dir, persist=should_persist)
+    parsed = parse_antigravity_usage(raw, clock, file_mtime=mtime, state_dir=resolved_state_dir, persist=should_persist)
+    if cache is None and sync and any(not r.available and r.reason == "stale" for r in parsed.values()):
+        from safo import agy_quota
+
+        snap = agy_quota.read_fafo_snapshot_cache_bytes(now=clock, env=env)
+        if snap is not None:
+            return parse_antigravity_usage(
+                snap[0], clock, file_mtime=snap[1], state_dir=resolved_state_dir, persist=False
+            )
+    return parsed
 
 
 # -- Multi-pool collection and balancer -------------------------------------------------------------------------------

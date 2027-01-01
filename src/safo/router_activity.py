@@ -41,8 +41,8 @@ def _folder() -> Path:
     return Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".local/state/safo"
 
 
-def _launcher_count(now: float) -> int:
-    ledger = _folder() / "agy-runs.jsonl"
+def _launcher_count(now: float, folder: Path | None = None) -> int:
+    ledger = (_folder() if folder is None else folder) / "agy-runs.jsonl"
     try:
         ledger.lstat()
     except FileNotFoundError:
@@ -66,9 +66,10 @@ def _launcher_count(now: float) -> int:
     return len(runs)
 
 
-def _slots(now: float) -> tuple[list[_Slot], list[tuple[str, float]]]:
+def _slots(now: float, folder: Path | None = None) -> tuple[list[_Slot], list[tuple[str, float]]]:
+    base = _folder() if folder is None else folder
     try:
-        data = bounded.loads(guardlog.bounded_read(_folder() / "router-slots.json", _SLOT_LIMIT))
+        data = bounded.loads(guardlog.bounded_read(base / "router-slots.json", _SLOT_LIMIT))
     except FileNotFoundError:
         return [], []
     if not isinstance(data, list):
@@ -99,12 +100,13 @@ def _slots(now: float) -> tuple[list[_Slot], list[tuple[str, float]]]:
     return slots, legacy
 
 
-def active_3p() -> int:
+def active_3p(home: str | None = None) -> int:
     """A missing ledger is normal before first use. Unreadable activity exhausts capacity."""
     try:
+        folder = _folder() if home is None else Path(home) / ".local/state/safo"
         now = time.time()
-        slots, legacy = _slots(now)
-        return _launcher_count(now) + len(slots) + len(legacy)
+        slots, legacy = _slots(now, folder)
+        return _launcher_count(now, folder) + len(slots) + len(legacy)
     except (ConfigError, KeyError, OSError, TypeError, ValueError, OverflowError):
         return _UNAVAILABLE
 
@@ -228,7 +230,7 @@ def launch_3p(home: str, record_start: Callable[[], None]) -> str:
 
     try:
         with guardlog.file_lock(_folder() / "router-slots.lock"):
-            reading = multipool.read_antigravity_usage(env={"HOME": home})["agy-sonnet-3p"]
+            reading = multipool.read_antigravity_usage(env={"HOME": home}, sync=True)["agy-sonnet-3p"]
             reason = router.third_party_denial(reading, active_3p(), router.settings(home))
             if not reason:
                 record_start()

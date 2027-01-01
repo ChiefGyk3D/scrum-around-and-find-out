@@ -189,7 +189,7 @@ def admit(payload: dict[str, Any], env: Mapping[str, str]) -> str:
             prs = set(re.findall(r"(?i)\b(?:PR\s*#?\s*|pull/)([0-9]+)\b", brief))
             if len(prs) > 1 or "fork" in args:
                 return "Use a fresh third-party reviewer for one PR per dispatch."
-        reading = multipool.read_antigravity_usage()["agy-sonnet-3p"]
+        reading = multipool.read_antigravity_usage(sync=True)["agy-sonnet-3p"]
         reason = router_activity.reserve(
             envelope.session_id or "",
             workers,

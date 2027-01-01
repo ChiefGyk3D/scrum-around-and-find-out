@@ -33,7 +33,7 @@ def admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         weekly_pace=0.5,
         available=True,
     )
-    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-sonnet-3p": reading})
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda *_a, **_kw: {"agy-sonnet-3p": reading})
 
 
 @pytest.mark.parametrize(

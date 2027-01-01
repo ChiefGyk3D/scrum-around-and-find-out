@@ -260,7 +260,7 @@ def test_dynamic_workflow_checks_explicit_child_model() -> None:
 
 
 def test_bounded_third_party_workflow_at_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-sonnet-3p": reading(3)})
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda *_a, **_kw: {"agy-sonnet-3p": reading(3)})
     monkeypatch.setattr(router, "settings", lambda: {"max_concurrent_3p": 2})
     monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
     monkeypatch.setattr(router_telemetry, "record", lambda **kw: None)

@@ -2826,13 +2826,13 @@ def test_native_router_admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
             )
         }
 
-    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: usage(40))
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda *_a, **_kw: usage(40))
     for payload in (invoke, switch, add):
         assert "weekly limit" in router_guard.admit(payload, {})
-    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: usage(25))
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda *_a, **_kw: usage(25))
     assert not router_guard.admit(invoke, {})
     assert "concurrency" in router_guard.admit(add, {})
-    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: usage(24))
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda *_a, **_kw: usage(24))
     assert not router_guard.admit(add, {})
     assert not router_guard.admit(switch, {})
     assert router_activity.active_3p() == 2
@@ -2958,7 +2958,7 @@ def test_router_denies_over_capacity_workflow_after_guard_allow(
         weekly_pace=0.5,
         available=True,
     )
-    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-sonnet-3p": reading})
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda *_a, **_kw: {"agy-sonnet-3p": reading})
     monkeypatch.setattr(agyhook, "_validate_guard_argv", lambda event, args, env: args)
     monkeypatch.setattr(agyhook, "run_guard", lambda *a, **kw: agyhook.GuardResult(0, b"", b""))
     payload = pre_tool_payload("run_workflow", {"Script": "parallel(agent('a'), agent('b'))"})
@@ -3166,7 +3166,7 @@ def test_router_diagnostic_third_party(
         weekly_pace=pace,
         available=available,
     )
-    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-sonnet-3p": reading})
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda *_a, **_kw: {"agy-sonnet-3p": reading})
     active = 2 if category == "concurrency" else 0
     monkeypatch.setattr(router_activity, "reserve", lambda session, count, check, **kw: check(active))
     _assert_router_denial(_router_invoke(), f"router-3p-{category}", message)

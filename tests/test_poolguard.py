@@ -797,10 +797,10 @@ def test_weekly_candidate_skips_hot_five_hour_pool(env: Env, five: int) -> None:
 
 def test_weekly_high_and_five_hour_hot_rules(env: Env) -> None:
     env.write_config(primary_pool=None, spread_pct=50.0)
-    env.write_snapshot(snapshot(gemini=72.0, sonnet=58.0, codex=80.0))
+    env.write_snapshot(snapshot(gemini=72.0, sonnet=80.0, codex=58.0))
     code, _, err = env.run(bash("safo-agy-run --class implementer-gemini"))
     assert code == 2 and "weekly 72%" in err
-    env.write_snapshot(snapshot(gemini=72.0, sonnet=62.0, codex=80.0))
+    env.write_snapshot(snapshot(gemini=72.0, sonnet=80.0, codex=62.0))
     assert env.run(bash("safo-agy-run --class implementer-gemini"))[0] == 0
     # 5h rule: hot target, a confirmed cool 5h pool with weekly < 90.
     env.write_snapshot(snapshot(gemini=30.0, gemini5=85.0, sonnet=30.0, sonnet5=20.0, codex=30.0, codex5=90.0))
@@ -1420,12 +1420,12 @@ def test_subagent_with_a_claude_model_is_judged_against_claude(env: Env, kind: s
 
 def test_hot_five_hour_target_without_weekly_reading_is_denied(env: Env) -> None:
     env.write_config(primary_pool=None)
-    env.write_snapshot(snapshot(gemini=None, gemini5=85.0, sonnet=40.0, sonnet5=20.0, codex=40.0, codex5=70.0))
+    env.write_snapshot(snapshot(gemini=None, gemini5=85.0, sonnet=30.0, sonnet5=20.0, codex=40.0, codex5=70.0))
     code, _, err = env.run(bash("safo-agy-run --class implementer-gemini"))
     assert code == 2 and "5h 85%" in err and "weekly n/a" in err and "agy-sonnet-3p" in err
-    env.write_snapshot(snapshot(gemini=None, gemini5=85.0, sonnet=40.0, sonnet5=60.0, codex=40.0, codex5=70.0))
+    env.write_snapshot(snapshot(gemini=None, gemini5=85.0, sonnet=30.0, sonnet5=60.0, codex=40.0, codex5=70.0))
     assert env.run(bash("safo-agy-run --class implementer-gemini"))[0] == 0  # no cool candidate: missing weekly allowed
-    env.write_snapshot(snapshot(gemini=None, gemini5=30.0, sonnet=40.0, sonnet5=20.0))
+    env.write_snapshot(snapshot(gemini=None, gemini5=30.0, sonnet=30.0, sonnet5=20.0))
     assert env.run(bash("safo-agy-run --class implementer-gemini"))[0] == 0
 
 
@@ -1502,9 +1502,9 @@ def test_symlinked_ancestor_directory_fails_closed(env: Env) -> None:
 
 
 def test_hot_five_hour_denies_even_when_the_only_alternative_has_no_weekly(env: Env) -> None:
-    env.write_snapshot(snapshot(gemini=72.0, gemini5=85.0, sonnet=None, sonnet5=20.0, codex=None, codex5=None))
+    env.write_snapshot(snapshot(gemini=72.0, gemini5=85.0, sonnet=None, sonnet5=None, codex=None, codex5=20.0))
     code, _, err = env.run(bash("safo-agy-run --class implementer-gemini"))
-    assert code == 2 and "5h 85%" in err and "agy-sonnet-3p" in err
+    assert code == 2 and "5h 85%" in err and "codex-general" in err
 
 
 def test_locked_pool_does_not_hide_a_cool_five_hour_alternative_without_weekly(env: Env) -> None:

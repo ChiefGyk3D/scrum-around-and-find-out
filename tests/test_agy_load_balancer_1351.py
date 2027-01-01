@@ -1112,7 +1112,7 @@ def test_workflow_3p_reservations(
     from safo import router, router_activity, router_guard, router_telemetry
 
     reading = make_reading("agy-sonnet-3p", weekly_used=3)
-    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-sonnet-3p": reading})
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda *_a, **_kw: {"agy-sonnet-3p": reading})
     monkeypatch.setattr(router, "settings", lambda: {"max_concurrent_3p": 2})
     monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
     monkeypatch.setattr(router_telemetry, "record", lambda **kwargs: None)
