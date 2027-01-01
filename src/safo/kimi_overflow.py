@@ -25,9 +25,21 @@ MILLION = 1_000_000
 # Uncached input, cached input, output (including reasoning). Reserve all input
 # at the higher rate because cache hits are unknown before authorization.
 VERIFIED_MODEL_PRICE_FLOORS_MICROUSD_PER_1M = {
+    # Verified 2027-01-01 against platform.moonshot.ai / GET /v1/models
+    "kimi-k3.2-flash": (300_000, 6_000, 1_200_000),
+    "kimi-k3.1-pro": (2_000_000, 200_000, 10_000_000),
+    "kimi-k3.1-pro-highspeed": (4_000_000, 200_000, 20_000_000),
+    "kimi-k3": (3_000_000, 300_000, 15_000_000),
+    # Legacy K2 entries (retired on Moonshot native API; kept for backward compatibility)
     "kimi-k2.5": (600_000, 100_000, 3_000_000),
     "kimi-k2-thinking": (600_000, 150_000, 2_500_000),
     "kimi-k2-0905-preview": (600_000, 150_000, 2_500_000),
+}
+TIER_MODELS = {
+    "flash": "kimi-k3.2-flash",
+    "pro": "kimi-k3.1-pro",
+    "highspeed": "kimi-k3.1-pro-highspeed",
+    "base": "kimi-k3",
 }
 EMAIL = re.compile(r"[\w.+%-]{1,128}@[\w.-]{1,253}\.\w+")
 
@@ -195,6 +207,16 @@ def _complete(args: argparse.Namespace, config: Config, body: bytes, terms: tupl
     raise ValueError
 
 
+def resolve_model(model: str | None, tier: str | None) -> str | None:
+    if model is not None and tier is not None:
+        raise ValueError("cannot specify both --model and --tier")
+    if tier is not None:
+        if tier not in TIER_MODELS:
+            raise UnverifiedPricing
+        return TIER_MODELS[tier]
+    return model
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--issue", required=True, metavar="OWNER/REPO#N")
     parser.add_argument("--lease-id", help="required for every paid request")
@@ -202,7 +224,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--data-class", choices=agentsfile.DATA_CLASSES, help="may only restrict the agents.yaml classification"
     )
-    parser.add_argument("--model", help="model with configured rates in kimi.json")
+    selector = parser.add_mutually_exclusive_group()
+    selector.add_argument("--model", help="model with configured rates in kimi.json")
+    selector.add_argument(
+        "--tier",
+        choices=tuple(TIER_MODELS),
+        help="K3 tier alias (flash, pro, highspeed, base); mutually exclusive with --model",
+    )
     parser.add_argument("--max-tokens", type=int, default=4096, help="maximum output tokens (default 4096)")
 
 
@@ -215,7 +243,8 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         if ctx.dry_run or not re.fullmatch("[0-9a-f]{32}", args.lease_id or "") or not 1 <= args.max_tokens <= 200000:
             raise ValueError
         directory = account_home() / ".config" / "safo"
-        config = _config(directory, args.model)
+        selected_model = resolve_model(args.model, getattr(args, "tier", None))
+        config = _config(directory, selected_model)
         terms = stdout_dlp.load_private_terms_from_env(ctx.env)
         body = _request(ctx, args, directory, config, terms)
         for line in _complete(args, config, body, terms).splitlines():

@@ -70,12 +70,20 @@ class Route:
     def consume(self, scope: str, issue: str, cost: str, *, lease_id: str) -> dict[str, Any]:
         return self.store.consume_lease(lease_id, scope, issue, cost)
 
-    def run(self, lease: str | None, trusted: str | None = "public", prompt: str = "Explain addition") -> int:
+    def run(
+        self,
+        lease: str | None,
+        trusted: str | None = "public",
+        prompt: str = "Explain addition",
+        extra: list[str] | None = None,
+    ) -> int:
         argv = ["--issue", ISSUE, "--max-tokens", "100"]
         if lease:
             argv.extend(["--lease-id", lease])
         if trusted:
             argv.extend(["--data-class", trusted])
+        if extra:
+            argv.extend(extra)
         with patch.object(sys, "stdin", io.StringIO(prompt)):
             return runner.main(argv)
 
@@ -168,6 +176,14 @@ def test_privacy_before_debit(route: Route, trusted: str | None, prompt: str) ->
     "model,input_rate,output_rate",
     [
         ("kimi-unverified", 1_000_000, 4_000_000),
+        ("kimi-k3.2-flash", 299_999, 1_200_000),
+        ("kimi-k3.2-flash", 300_000, 1_199_999),
+        ("kimi-k3.1-pro", 1_999_999, 10_000_000),
+        ("kimi-k3.1-pro", 2_000_000, 9_999_999),
+        ("kimi-k3.1-pro-highspeed", 3_999_999, 20_000_000),
+        ("kimi-k3.1-pro-highspeed", 4_000_000, 19_999_999),
+        ("kimi-k3", 2_999_999, 15_000_000),
+        ("kimi-k3", 3_000_000, 14_999_999),
         ("kimi-k2.5", 599_999, 3_000_000),
         ("kimi-k2.5", 600_000, 2_999_999),
         ("kimi-k2-thinking", 600_000, 2_499_999),
@@ -190,14 +206,63 @@ def test_unverified_pricing_before_debit(
 
 
 @pytest.mark.parametrize(
-    "model,output_rate",
-    [("kimi-k2.5", 3_000_000), ("kimi-k2-thinking", 2_500_000), ("kimi-k2-0905-preview", 2_500_000)],
+    "model,input_rate,output_rate",
+    [
+        ("kimi-k3.2-flash", 300_000, 1_200_000),
+        ("kimi-k3.1-pro", 2_000_000, 10_000_000),
+        ("kimi-k3.1-pro-highspeed", 4_000_000, 20_000_000),
+        ("kimi-k3", 3_000_000, 15_000_000),
+        ("kimi-k2.5", 600_000, 3_000_000),
+        ("kimi-k2-thinking", 600_000, 2_500_000),
+        ("kimi-k2-0905-preview", 600_000, 2_500_000),
+    ],
 )
-def test_verified_price_floors_accepted(route: Route, model: str, output_rate: int) -> None:
-    prices = {model: {"input": 600_000, "output": output_rate}}
+def test_verified_price_floors_accepted(route: Route, model: str, input_rate: int, output_rate: int) -> None:
+    prices = {model: {"input": input_rate, "output": output_rate}}
     route.config.write_text(json.dumps({"model": model, "prices": prices}))
     assert route.run(grant(route.store)) == 0
     route.authorize.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "tier,expected_model",
+    [
+        ("flash", "kimi-k3.2-flash"),
+        ("pro", "kimi-k3.1-pro"),
+        ("highspeed", "kimi-k3.1-pro-highspeed"),
+        ("base", "kimi-k3"),
+    ],
+)
+def test_tier_resolves_to_k3_model(route: Route, tier: str, expected_model: str) -> None:
+    prices = {
+        "kimi-k3.2-flash": {"input": 300_000, "output": 1_200_000},
+        "kimi-k3.1-pro": {"input": 2_000_000, "output": 10_000_000},
+        "kimi-k3.1-pro-highspeed": {"input": 4_000_000, "output": 20_000_000},
+        "kimi-k3": {"input": 3_000_000, "output": 15_000_000},
+    }
+    route.config.write_text(json.dumps({"model": "kimi-k3.2-flash", "prices": prices}))
+    assert route.run(grant(route.store), extra=["--tier", tier]) == 0
+    _, body, _ = route.send.call_args.args
+    assert json.loads(body)["model"] == expected_model
+
+
+def test_tier_missing_price_refuses_without_fallback(route: Route, capsys: pytest.CaptureFixture[str]) -> None:
+    prices = {"kimi-k3.2-flash": {"input": 300_000, "output": 1_200_000}}
+    route.config.write_text(json.dumps({"model": "kimi-k3.2-flash", "prices": prices}))
+    assert route.run(grant(route.store), extra=["--tier", "pro"]) == 2
+    route.authorize.assert_not_called()
+    route.no_delivery()
+    assert "verified price floors" in capsys.readouterr().err
+
+
+def test_model_and_tier_mutually_exclusive(route: Route) -> None:
+    with pytest.raises(SystemExit) as exc:
+        route.run(grant(route.store), extra=["--model", "kimi-k3.2-flash", "--tier", "flash"])
+    assert exc.value.code == 2
+    route.authorize.assert_not_called()
+    route.no_delivery()
+    with pytest.raises(ValueError, match="cannot specify both"):
+        runner.resolve_model("kimi-k3.2-flash", "flash")
 
 
 @pytest.mark.parametrize("trusted", ["public", "internal"])

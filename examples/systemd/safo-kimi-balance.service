@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# Refreshes the local Moonshot API balance cache (~/.cache/safo/api-balance.json, mode 0600)
+# for FAFO api_balance display. Install under ~/.config/systemd/user/ and enable:
+#   systemctl --user daemon-reload && systemctl --user enable --now safo-kimi-balance.timer
+# Reads KIMI_API_KEY from Doppler (dev config) each run; no key is stored in unit files.
+[Unit]
+Description=Refresh Moonshot API balance cache (safo-kimi-balance)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%t
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/safo-kimi-balance

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=Refresh Moonshot API balance cache every 15 minutes
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=15m
+RandomizedDelaySec=60s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

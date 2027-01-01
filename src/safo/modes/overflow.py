@@ -8,13 +8,21 @@ from safo.modes import LocalMode, register_local
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
+    from safo.kimi_balance import add_arguments as balance_arguments
     from safo.kimi_overflow import add_arguments as kimi_arguments
 
     sub = parser.add_subparsers(dest="provider", required=True)
     kimi_arguments(sub.add_parser("kimi", allow_abbrev=False, help="run one lease-backed chat request from stdin"))
+    balance_arguments(
+        sub.add_parser("kimi-balance", allow_abbrev=False, help="fetch Moonshot API balance into local cache")
+    )
 
 
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
+    if args.provider == "kimi-balance":
+        from safo.kimi_balance import run as run_balance
+
+        return run_balance(ctx, args)
     from safo.kimi_overflow import run as run_kimi
 
     return run_kimi(ctx, args)

@@ -18,6 +18,7 @@ from safo.tools_registry import _PublicPinnedHTTPSConnection
 
 DEFAULT_BASE = "https://api.moonshot.ai/v1"
 MAX_RESPONSE = 4 * 1024 * 1024
+MAX_BALANCE_RESPONSE = 65536
 _TIMEOUT = 60.0
 _MAX_KEY = 512
 _KEY = re.compile(r"[!-~]{16,512}")
@@ -93,8 +94,17 @@ def get_key(project: str) -> str:
         raise OSError("Kimi key unavailable") from None
 
 
-def post(base: str, body: bytes, key: str) -> tuple[int, bytes]:
-    """Send one direct POST to a previously approved base. Never follow redirects."""
+def _request(
+    base: str,
+    method: str,
+    path: str,
+    key: str,
+    *,
+    body: bytes | None = None,
+    content_type: str | None = None,
+    max_response: int = MAX_RESPONSE,
+) -> tuple[int, bytes]:
+    """Send one direct pinned HTTPS request to a previously approved base. Never follow redirects."""
     try:
         host = _host(base)
         if not _KEY.fullmatch(key):
@@ -120,16 +130,18 @@ def post(base: str, body: bytes, key: str) -> tuple[int, bytes]:
             timer = Timer(_remaining(deadline), interrupt)
             timer.start()
             try:
-                headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
-                conn.request("POST", "/v1/chat/completions", body, headers)
+                headers = {"Authorization": "Bearer " + key}
+                if content_type is not None:
+                    headers["Content-Type"] = content_type
+                conn.request(method, path, body, headers)
                 with conn.getresponse() as response:
                     # HTTPResponse decrements length as it reads the body.
                     declared = response.length
-                    if declared is not None and declared > MAX_RESPONSE:
+                    if declared is not None and declared > max_response:
                         raise OSError
-                    data = response.read(MAX_RESPONSE + 1)
+                    data = response.read(max_response + 1)
                     _remaining(deadline)
-                    if len(data) > MAX_RESPONSE or (declared is not None and len(data) < declared):
+                    if len(data) > max_response or (declared is not None and len(data) < declared):
                         raise OSError
                     return response.status, data
             finally:
@@ -137,3 +149,29 @@ def post(base: str, body: bytes, key: str) -> tuple[int, bytes]:
     except Exception:
         # HTTP parser failures may contain untrusted server text.
         raise OSError("Kimi request failed") from None
+
+
+def post(base: str, body: bytes, key: str) -> tuple[int, bytes]:
+    """Send one direct POST to a previously approved base. Never follow redirects."""
+    return _request(
+        base,
+        "POST",
+        "/v1/chat/completions",
+        key,
+        body=body,
+        content_type="application/json",
+        max_response=MAX_RESPONSE,
+    )
+
+
+def get_balance(base: str, key: str) -> tuple[int, bytes]:
+    """Fetch the Moonshot account balance with a strict 64 KiB response cap."""
+    return _request(
+        base,
+        "GET",
+        "/v1/users/me/balance",
+        key,
+        body=None,
+        content_type=None,
+        max_response=MAX_BALANCE_RESPONSE,
+    )

@@ -7,10 +7,23 @@ Choose the call and dollar caps before granting the lease. Keep private and sens
 
 ## Configure the paid route
 
-Store the model and rates in the effective user's private `~/.config/safo/kimi.json` with mode `0600`.
-The runner accepts only the models below. It rejects rates below the verified price floors
-before requesting a debit. Rates are integer microdollars per million tokens.
+Store the default model and per-model rates in the effective user's private `~/.config/safo/kimi.json`
+with mode `0600`. The runner accepts only the models below. It rejects rates below the verified price
+floors before requesting a debit. Rates are integer microdollars per million tokens.
 One dollar equals one million microdollars.
+
+### Live Moonshot K3 models (verified January 1, 2027)
+
+| Model | Tier alias (`--tier`) | Input | Cached input | Output including reasoning |
+| --- | --- | ---: | ---: | ---: |
+| `kimi-k3.2-flash` | `flash` | 300000 | 6000 | 1200000 |
+| `kimi-k3.1-pro` | `pro` | 2000000 | 200000 | 10000000 |
+| `kimi-k3.1-pro-highspeed` | `highspeed` | 4000000 | 200000 | 20000000 |
+| `kimi-k3` | `base` | 3000000 | 300000 | 15000000 |
+
+### Legacy Moonshot K2 models (retired on Moonshot native API)
+
+Kept for backward compatibility with existing configurations and historical fixtures.
 
 | Model | Input | Cached input | Output including reasoning |
 | --- | ---: | ---: | ---: |
@@ -19,27 +32,44 @@ One dollar equals one million microdollars.
 | `kimi-k2-0905-preview` | 600000 | 150000 | 2500000 |
 
 The configured `input` must cover the higher of the two input rates. The estimate assumes
-no cache discount. The example adds margin above both required rates. Check the endpoint's
-rates before granting a lease and raise the configured rates if needed.
+no cache discount. Check current provider pricing and model availability before granting a lease
+and raise the configured rates if needed. The runner never substitutes another model.
 
-These are historical provider list prices checked December 31, 2026.
-Check current provider pricing and model availability (including planned K2
-retirement) before granting a lease. The runner never substitutes another model.
+Multi-model `kimi.json` example covering all four K3 models:
 
 ```json
 {
-  "model": "kimi-k2.5",
+  "model": "kimi-k3.2-flash",
   "prices": {
-    "kimi-k2.5": {"input": 1000000, "output": 4000000}
+    "kimi-k3.2-flash": {"input": 300000, "output": 1200000},
+    "kimi-k3.1-pro": {"input": 2000000, "output": 10000000},
+    "kimi-k3.1-pro-highspeed": {"input": 4000000, "output": 20000000},
+    "kimi-k3": {"input": 3000000, "output": 15000000}
   },
   "doppler_project": "ai-keys"
 }
 ```
 
-Use `--model` to select another priced model. The default base is the official Moonshot HTTPS API
-at version 1. To use a different endpoint, set `base` and list its exact value in `allowed_bases`.
-Use a lowercase DNS name, implicit port 443 and the path `/v1`. Approving a base entrusts it with
-both the prompt and the API key. The client rejects user information, nonpublic addresses and redirects.
+### Switching models and tiers
+
+Lead callers (such as Antigravity or Codex) can override the default `model` in `kimi.json`
+for any single call using either `--model` or `--tier` (mutually exclusive):
+
+- `--model <id>`: selects an exact model ID (for example `--model kimi-k3.1-pro`).
+- `--tier <alias>`: resolves deterministically to the matching K3 model:
+  - `flash` -> `kimi-k3.2-flash`
+  - `pro` -> `kimi-k3.1-pro`
+  - `highspeed` -> `kimi-k3.1-pro-highspeed`
+  - `base` -> `kimi-k3`
+
+Every selected model must have an entry in `prices` in `kimi.json` at or above its verified floor.
+If the selected model is missing from `prices` or configured below the floor, the runner exits
+with code 2 before requesting a broker debit and never silently falls back to another model.
+
+The default base is the official Moonshot HTTPS API at version 1. To use a different endpoint,
+set `base` and list its exact value in `allowed_bases`. Use a lowercase DNS name, implicit port 443
+and the path `/v1`. Approving a base entrusts it with both the prompt and the API key.
+The client rejects user information, nonpublic addresses and redirects.
 
 Provision `KIMI_API_KEY` in the selected Doppler project's `dev` configuration. The runner invokes the
 trusted Doppler executable only after the broker approves the attempt. It ignores ambient Kimi keys.
@@ -59,7 +89,7 @@ Follow the [lease grant instructions](approval-broker.md#task-leases) with scope
 With the returned lease ID in `LEASE_ID`, run the following command from the same shell.
 
 ```sh
-safo overflow kimi --issue "$issue" --lease-id "$LEASE_ID" --max-tokens 1024 < prompt.txt
+safo overflow kimi --issue "$issue" --lease-id "$LEASE_ID" --tier pro --max-tokens 1024 < prompt.txt
 ```
 
 The repository must have an explicit `data_class` in a valid `agents.yaml`.
@@ -72,6 +102,51 @@ A refusal exits with code 2. On success, stdout contains the scrubbed answer.
 Keep input within 65,536 UTF-8 bytes. The client limits response bodies to 4 MiB and
 answer text to 80,000 characters. Set `SAFO_DRAFT_DENY_FILE` to include additional
 private terms in both scans.
+
+## Refresh Moonshot balance cache for FAFO
+
+`safo overflow kimi-balance` (also installed as `safo-kimi-balance`) queries the Moonshot
+account balance endpoint using the same pinned HTTPS transport and
+Doppler `dev` key lookup, and atomically writes a strict `0600` JSON cache at
+`~/.cache/safo/api-balance.json` (inside a `0700` directory).
+
+```sh
+safo overflow kimi-balance
+safo-kimi-balance --json
+safo-kimi-balance --no-write
+safo-kimi-balance --cache-path ~/.cache/safo/api-balance.json --currency USD
+```
+
+Key behaviors:
+- Reads optional `~/.config/safo/kimi.json` for `base`, `allowed_bases` and `doppler_project`;
+  if `kimi.json` is absent, defaults safely to the official Moonshot API base and Doppler project `ai-keys`.
+  Untrusted CLI or ambient base URLs are never accepted.
+- Defaults currency to `CNY` for `.cn` hosts and `USD` otherwise; `--currency` accepts a 3-letter uppercase code.
+- Preserves existing non-`moonshot` provider entries in `accounts` when updating an existing `0600` cache.
+- Refuses symlink parents, group/other-writable parent directories, symlink targets and non-`0600` existing caches.
+- On any fetch, validation or I/O error, prints a fixed reason to stderr, exits with code 2, and leaves
+  any existing cache file untouched. The API key is never printed or logged.
+
+Cache schema (compatible with FAFO `[sources.api_balance]`):
+
+```json
+{
+  "accounts": [
+    {
+      "provider": "moonshot",
+      "currency": "USD",
+      "available": 24.999079,
+      "cash": 19.999538,
+      "voucher": 4.99954,
+      "captured_at": 1800000000
+    }
+  ]
+}
+```
+
+Example systemd user units for periodic 15-minute refreshes are provided in `examples/systemd/`
+(`safo-kimi-balance` service and timer). Pair `~/.cache/safo/api-balance.json` with FAFO's
+`[sources.api_balance]` configuration to display live API balances in the fleet view.
 
 ## Reconcile an attempt
 

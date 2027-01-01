@@ -173,3 +173,60 @@ def test_elapsed_deadline_rejects_body() -> None:
             transport.post(BASE, b"{}", KEY)
         reply.read.assert_called_once()
         factory.return_value.close.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [200, 302, 401, 500])
+def test_get_balance_direct_pinned_https(status: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "https://proxy.invalid")
+    with patch.object(transport, "_PublicPinnedHTTPSConnection") as factory:
+        conn = factory.return_value
+        reply = conn.getresponse.return_value.__enter__.return_value
+        reply.status = status
+        body = b'{"code":0,"status":true,"data":{}}'
+        reply.length = len(body)
+        reply.read.return_value = body
+        assert transport.get_balance(BASE, KEY) == (status, body)
+        assert factory.call_args.args == ("api.moonshot.ai", 443)
+        context = factory.call_args.kwargs["context"]
+        assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+        conn.bind_deadline.assert_called_once()
+        conn.request.assert_called_once_with(
+            "GET",
+            "/v1/users/me/balance",
+            None,
+            {"Authorization": "Bearer " + KEY},
+        )
+        reply.read.assert_called_once_with(transport.MAX_BALANCE_RESPONSE + 1)
+        conn.close.assert_called_once()
+
+
+def test_get_balance_rejects_oversized_response() -> None:
+    with patch.object(transport, "_PublicPinnedHTTPSConnection") as factory:
+        reply = factory.return_value.getresponse.return_value.__enter__.return_value
+        reply.length = transport.MAX_BALANCE_RESPONSE + 1
+        with pytest.raises(OSError, match=r"^Kimi request failed$"):
+            transport.get_balance(BASE, KEY)
+        reply.read.assert_not_called()
+
+    with patch.object(transport, "_PublicPinnedHTTPSConnection") as factory:
+        reply = factory.return_value.getresponse.return_value.__enter__.return_value
+        reply.length = None
+        reply.read.return_value = b"x" * (transport.MAX_BALANCE_RESPONSE + 1)
+        with pytest.raises(OSError, match=r"^Kimi request failed$"):
+            transport.get_balance(BASE, KEY)
+        factory.return_value.close.assert_called_once()
+
+
+def test_get_balance_pins_dns_and_hides_key() -> None:
+    def answer(ip: str) -> tuple[int, int, int, str, tuple[str, int]]:
+        return socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)
+
+    with patch.object(netguard, "resolver") as resolve, patch.object(socket, "create_connection") as dial:
+        resolve.return_value = [answer("8.8.8.8"), answer("10.0.0.1")]
+        with pytest.raises(OSError, match=r"^Kimi request failed$"):
+            transport.get_balance(BASE, KEY)
+        dial.assert_not_called()
+        resolve.return_value = [answer("8.8.8.8")]
+        dial.side_effect = OSError(KEY)
+        with pytest.raises(OSError, match=r"^Kimi request failed$"):
+            transport.get_balance(BASE, KEY)
