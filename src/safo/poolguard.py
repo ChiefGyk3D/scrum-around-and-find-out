@@ -708,6 +708,7 @@ def _record(
         return
     pct, stamp = sample
     remaining = None
+    reset_at = _reset_at(raw)
     if field == "weekly":
         if not isinstance(raw, Mapping):
             keys = ("resets_in_s", "reset_time", "resets_at")
@@ -716,9 +717,11 @@ def _record(
             from safo import pool3p
 
             remaining = pool3p.sonnet_reset_seconds(raw, now, captured_at=stamp)
+            if remaining is not None and 0 < remaining <= WEEK_SECONDS:
+                reset_at = now + remaining
         else:
             remaining = _reset_seconds(raw, now)
-    usage.setdefault(pool, {})[field] = (pct, _reset_at(raw), stamp, remaining)
+    usage.setdefault(pool, {})[field] = (pct, reset_at, stamp, remaining)
 
 
 def _read_antigravity(
