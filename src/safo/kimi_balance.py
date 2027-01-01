@@ -208,7 +208,7 @@ def _open_or_create_private_dir(parent: Path) -> int:
                 nxt = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
             except FileNotFoundError:
                 try:
-                    os.mkdir(part, 0o700, dir_fd=dir_fd)
+                    os.mkdir(part, stat.S_IRWXU, dir_fd=dir_fd)
                     created = True
                 except FileExistsError:
                     created = False
@@ -217,7 +217,8 @@ def _open_or_create_private_dir(parent: Path) -> int:
             dir_fd = nxt
             info = os.fstat(dir_fd)
             if created:
-                os.fchmod(dir_fd, 0o700)
+                # stat.S_IRWXU is 0o700: owner-only, no group or other bits (directories need x).
+                os.fchmod(dir_fd, stat.S_IRWXU)
                 info = os.fstat(dir_fd)
             if is_final:
                 if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
