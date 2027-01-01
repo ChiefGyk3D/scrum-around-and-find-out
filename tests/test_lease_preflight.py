@@ -176,6 +176,27 @@ def test_kimi_custom_0600_config_and_untrusted_config_fallback(tmp_path: Path) -
     assert any("below verified floor" in w for w in tampered.scopes[0].warnings)
     assert tampered.scopes[0].input_rate_microusd == 300_000
 
+    # Unverified model in kimi.json must be rejected with warning and fallback to verified default.
+    _write_0600(
+        kimi_cfg,
+        {
+            "model": "kimi-unverified-experimental",
+            "prices": {"kimi-unverified-experimental": {"input": 500_000, "output": 2_000_000}},
+        },
+    )
+    unverified = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="2h",
+        budget_usd="5.00",
+        max_calls=10,
+        config_dir=cfg_dir,
+        balance_cache_path=cache,
+        now=NOW,
+    )
+    assert unverified.scopes[0].model == "kimi-k3.2-flash"
+    assert unverified.scopes[0].input_rate_microusd == 300_000
+    assert any("uses unverified model" in w for w in unverified.scopes[0].warnings)
+
 
 def test_kimi_balance_warnings_thresholds(tmp_path: Path) -> None:
     # Over-budget warning (total_committed > available)
@@ -336,6 +357,7 @@ def test_cli_estimate_non_interactive_zero_hardware_touch(tmp_path: Path, monkey
         raise LeaseError("broker offline")
 
     monkeypatch.setattr("safo.approvalbroker.lease_signer.HardwareSigner", fail_signer)
+    monkeypatch.setattr("safo.modes.budgets.account_home", lambda: tmp_path)
     monkeypatch.setattr(client, "lease_request", fail_lease_request)
 
     out, err = io.StringIO(), io.StringIO()
@@ -414,6 +436,7 @@ def test_cli_real_grant_prints_preflight_before_signed_grant(tmp_path: Path, mon
         raise AssertionError(f"unexpected action {action}")
 
     monkeypatch.setattr("safo.approvalbroker.lease_signer.HardwareSigner", FakeSigner)
+    monkeypatch.setattr("safo.modes.budgets.account_home", lambda: tmp_path)
     monkeypatch.setattr(leases, "signed_grant", spy_signed_grant)
     monkeypatch.setattr(client, "lease_request", fake_lease_request)
 
@@ -524,3 +547,47 @@ def test_xdg_cache_falls_back_to_home_cache_when_absent(tmp_path: Path) -> None:
     assert report.scopes[0].balance is not None
     assert report.scopes[0].projected_balance_usd == pytest.approx(13.0)
     assert report.scopes[0].warnings == ()
+
+
+def test_malformed_provider_entry_does_not_shadow_valid_moonshot(tmp_path: Path) -> None:
+    cache = _write_0600(
+        tmp_path / ".cache" / "safo" / "api-balance.json",
+        {
+            "accounts": [
+                {"provider": 12345, "currency": "USD", "available": 0.0, "captured_at": NOW},
+                {"provider": "moonshot", "currency": "USD", "available": 20.0, "captured_at": NOW - 30},
+            ]
+        },
+    )
+    report = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="2h",
+        budget_usd="2.00",
+        max_calls=10,
+        balance_cache_path=cache,
+        now=NOW,
+    )
+    assert report.scopes[0].balance is not None
+    assert report.scopes[0].projected_balance_usd == pytest.approx(18.0)
+    assert report.scopes[0].warnings == ()
+
+
+def test_subq_savant_1_4_verified_floor_accepted(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / ".config" / "safo"
+    _write_0600(
+        cfg_dir / "subq.json",
+        {
+            "model": "subq-savant-1.4",
+            "prices": {"subq-savant-1.4": {"input": 100_000, "output": 500_000}},
+        },
+    )
+    report = lease_preflight.build_preflight_report(
+        scopes=[SUBQ_SCOPE],
+        ttl="4h",
+        budget_usd="2.00",
+        max_calls=20,
+        config_dir=cfg_dir,
+        now=NOW,
+    )
+    assert report.scopes[0].model == "subq-savant-1.4"
+    assert report.scopes[0].rate_source == "subq-savant-1.4 (subq.json)"

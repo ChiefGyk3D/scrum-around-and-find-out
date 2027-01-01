@@ -62,6 +62,7 @@ def dispatch(ctx: LocalContext, args: argparse.Namespace) -> int | None:
     from safo.approvalbroker import client, lease_preflight, leases
     from safo.approvalbroker.lease_signer import HardwareSigner
     from safo.approvalbroker.leases import LeaseError
+    from safo.modes.budgets import account_home
 
     if ctx.dry_run:
         raise ConfigError("lease commands cannot run in dry-run mode")
@@ -122,7 +123,7 @@ def dispatch(ctx: LocalContext, args: argparse.Namespace) -> int | None:
                 active_warning = (
                     "active leases unavailable (broker unreachable); stacked commitment excludes existing leases"
                 )
-            home = ctx.home
+            home = account_home()
             report = lease_preflight.build_preflight_report(
                 scopes=args.scope,
                 ttl=args.ttl,

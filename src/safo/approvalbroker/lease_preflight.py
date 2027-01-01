@@ -28,7 +28,10 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _MODEL_RE = re.compile(r"[A-Za-z0-9._:/-]{1,64}", re.ASCII)
 _CURRENCY_RE = re.compile(r"[A-Z]{3}", re.ASCII)
-_SUBQ_FLOORS: dict[str, tuple[int, int]] = {"subq-savant-1.5": (100_000, 500_000)}
+_SUBQ_FLOORS: dict[str, tuple[int, int]] = {
+    "subq-savant-1.5": (100_000, 500_000),
+    "subq-savant-1.4": (100_000, 500_000),
+}
 _KIMI_FLOORS: dict[str, tuple[int, int]] = {
     m: (u, o) for m, (u, _c, o) in kimi_overflow.VERIFIED_MODEL_PRICE_FLOORS_MICROUSD_PER_1M.items()
 }
@@ -198,7 +201,9 @@ def _load_scope_rates(spec: _OverflowSpec, config_dir: Path | None) -> tuple[str
     ):
         return fb("has out-of-range rates")
     floor = spec.verified_floors.get(model)
-    if floor is not None and (inp < floor[0] or out < floor[1]):
+    if floor is None:
+        return fb("uses unverified model")
+    if inp < floor[0] or out < floor[1]:
         return fb("rates below verified floor")
     return model, inp, out, f"{model} ({spec.config_file})", []
 
@@ -231,10 +236,14 @@ def _evaluate_balance(
     if not isinstance(accounts, list) or len(accounts) > MAX_ACCOUNTS:
         return fail("has unexpected schema or exceeds account limit")
     matched = next(
-        (x for x in accounts if isinstance(x, dict) and str(x.get("provider", "")).casefold() == provider),
+        (
+            x
+            for x in accounts
+            if isinstance(x, dict) and isinstance(x.get("provider"), str) and x["provider"].casefold() == provider
+        ),
         None,
     )
-    if matched is None or not isinstance(matched.get("provider"), str):
+    if matched is None:
         return fail("missing provider entry")
     avail, cap_at, cur = matched.get("available"), matched.get("captured_at"), matched.get("currency", "USD")
     if isinstance(avail, bool) or not isinstance(avail, int | float):
