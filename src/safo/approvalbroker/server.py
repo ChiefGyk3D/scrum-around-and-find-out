@@ -16,7 +16,12 @@ from typing import TextIO, cast
 
 from safo import output
 from safo.approvalbroker.canonical import Refusal, parse_client_request
-from safo.approvalbroker.leases import ALLOWED_LEASE_SCOPES, LeaseError, Record, broker_store
+from safo.approvalbroker.leases import (
+    LeaseError,
+    Record,
+    broker_store,
+    is_allowed_lease_scope,
+)
 from safo.approvalbroker.transport import (
     MAX_FRAME_BYTES,
     FrameError,
@@ -142,7 +147,7 @@ def _action_reply(request: Record, body: bytes, uid: int) -> dict[str, object]:
     """Authorize only the action and issue in this exact canonical request."""
     route = request["route"]
     lease = request.get("lease")
-    if route not in ALLOWED_LEASE_SCOPES:
+    if not is_allowed_lease_scope(route):
         if lease is not None:
             raise Refusal("lease-denied")
         # Single-use actions need a fresh hardware receipt. No verifier yet.

@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 # production secrets never accept leases.
 ALLOWED_LEASE_SCOPES = frozenset({"kimi-api-overflow", "branch-push"})
 FORBIDDEN_LEASE_SCOPES = frozenset({"merge", "guard-edit", "prd-secrets", "exemptions", "admin", "*"})
+SSH_WRITE_SCOPE_RE = re.compile(r"ssh-write:[a-z0-9][a-z0-9_-]{0,31}")
 _ID = re.compile("[0-9a-f]{32}")
 _ISSUE = re.compile(r"(?=[^/]{1,39}/)[A-Za-z0-9](?:-?[A-Za-z0-9])*/(?!\.{1,2}#)[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,17}")
 _SIGNED = {
@@ -77,8 +78,17 @@ def _seconds(ttl: str) -> int:
     return int(ttl[:-1]) * {"s": 1, "m": 60, "h": 3600}[ttl[-1]]
 
 
+def is_allowed_lease_scope(value: Any) -> bool:
+    """True for static brokered scopes and strictly-shaped dynamic ssh-write:<alias> scopes."""
+    return (
+        type(value) is str
+        and value not in FORBIDDEN_LEASE_SCOPES
+        and (value in ALLOWED_LEASE_SCOPES or bool(SSH_WRITE_SCOPE_RE.fullmatch(value)))
+    )
+
+
 def _scope(value: str) -> None:
-    if type(value) is not str or value in FORBIDDEN_LEASE_SCOPES or value not in ALLOWED_LEASE_SCOPES:
+    if not is_allowed_lease_scope(value):
         raise LeaseError("forbidden or unknown lease scope")
 
 

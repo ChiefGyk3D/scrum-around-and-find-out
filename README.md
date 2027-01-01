@@ -363,6 +363,7 @@ replaced are gone.
 - [Gemini broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-broker)
 - [Gemini broker threat model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-broker-threat-model)
 - [Brokered Kimi overflow](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Kimi-overflow)
+- [Brokered safo-ssh](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Ssh-runner)
 - [SubQ overflow](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Overflow-subq): optional public-only SubQ overflow client and microdollar budget ledger
 - [Agent worktrees](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Worktree)
 - [Rmguard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Rmguard): `safo-rmguard`, the Bash hook that guards shared dev directories
