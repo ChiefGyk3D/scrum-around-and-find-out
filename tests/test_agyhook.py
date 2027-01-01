@@ -3010,3 +3010,202 @@ def test_root_stop_releases_only_its_session_regardless_of_final_model(
         assert router_activity.active_3p() == remaining
         if not payload["fullyIdle"]:
             assert not completions
+
+
+_SONNET = "claude-sonnet-5-5-medium"
+
+
+def _router_invoke(prompt: str = "PRIVATE", **kwargs: str) -> dict[str, Any]:
+    return pre_tool_payload("invoke_subagent", {"Prompt": prompt, "Model": _SONNET, **kwargs})
+
+
+def _assert_router_denial(
+    payload: dict[str, Any], category: str, message: str, env: dict[str, str] | None = None
+) -> None:
+    """Exercise native admission after a successful inner guard, including the final wire response."""
+    out, err = io.StringIO(), io.StringIO()
+    with (
+        patch.object(agyhook, "_validate_guard_argv", return_value=("safo-guard",)),
+        patch.object(agyhook, "run_guard", return_value=agyhook.GuardResult(0, b"", b"")) as guard,
+    ):
+        assert (
+            agyhook.main(
+                ["--event", "pre-tool", "--silent-allow", "--", "safo-guard"],
+                stdin=io.StringIO(json.dumps(payload)),
+                stdout=out,
+                stderr=err,
+                env=env or {},
+            )
+            == 0
+        )
+        guard.assert_called_once()
+    expected = f"safo-agy-hook fail-closed: {message} [category={category}] [guard=safo-guard]"
+    assert json.loads(out.getvalue()) == {"decision": "deny", "reason": expected}
+    assert len(expected) <= agyhook.MAX_REASON_CHARS
+    assert "PRIVATE" not in out.getvalue() + err.getvalue()
+
+
+@pytest.mark.parametrize("marker", ["class: implementer", "class: PRIVATE", "task-class: mechanical\nclass: web-read"])
+def test_router_diagnostic_marker(marker: str) -> None:
+    from safo import pace
+
+    _assert_router_denial(
+        _router_invoke(marker),
+        "router-class-marker",
+        "Invalid or conflicting dispatch class markers. Use one class: <name> line with a valid class from "
+        + ", ".join(sorted(pace.VALID_CLASSES))
+        + ".",
+    )
+
+
+@pytest.mark.parametrize(
+    ("payload", "launcher"),
+    [
+        (_router_invoke(), "PRIVATE"),
+        (_router_invoke("class: mechanical"), "small"),
+        (_router_invoke(TypeName="security-reviewer"), "mechanical"),
+    ],
+)
+def test_router_diagnostic_attestation(payload: dict[str, Any], launcher: str) -> None:
+    _assert_router_denial(
+        payload,
+        "router-class-attestation",
+        "Invalid or conflicting dispatch class attestations.",
+        {"SAFO_TASK_CLASS": launcher},
+    )
+
+
+@pytest.mark.parametrize(
+    ("task", "tier"),
+    [
+        ("mechanical", "T0_MECHANICAL"),
+        ("small", "T1_SMALL"),
+        ("implementer", "T2_STANDARD"),
+        ("architecture", "T3_COMPLEX"),
+    ],
+)
+def test_router_diagnostic_escalation(task: str, tier: str) -> None:
+    _assert_router_denial(
+        _router_invoke(Model="claude-sonnet-5-5-high"),
+        "router-escalation",
+        f"{tier} dispatch requires escalation proof for Neon High or Sonnet High.",
+        {"SAFO_TASK_CLASS": task},
+    )
+
+
+@pytest.mark.parametrize(
+    ("payload", "category", "message"),
+    [
+        (
+            _router_invoke("class: security-review"),
+            "router-codex-tier",
+            "This task class requires the designated Codex tier.",
+        ),
+        (
+            _router_invoke("PRIVATE PR #1 and PR #2", TypeName="reviewer"),
+            "router-3p-reviewer",
+            "Use a fresh third-party reviewer for one PR per dispatch.",
+        ),
+        (
+            pre_tool_payload(
+                "swarm", {"action": "add", "name": "reviewer", "model": _SONNET, "brief": "PR #1", "fork": "PRIVATE"}
+            ),
+            "router-3p-reviewer",
+            "Use a fresh third-party reviewer for one PR per dispatch.",
+        ),
+        (
+            pre_tool_payload(
+                "swarm", {"action": "model", "name": "PRIVATE", "model": _SONNET}, root_conversation_id=""
+            ),
+            "router-swarm-session",
+            "Swarm reservations require a valid session.",
+        ),
+        (
+            dict(pre_tool_payload("run_workflow", {"Script": "parallel(tasks)"}), modelName=_SONNET),
+            "router-workflow",
+            "Third-party workflow concurrency must be statically bounded. Use explicit child calls.",
+        ),
+    ],
+)
+def test_router_diagnostic_dispatch(
+    monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any], category: str, message: str
+) -> None:
+    from safo import hooks
+
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    _assert_router_denial(payload, category, message)
+
+
+@pytest.mark.parametrize(
+    ("available", "used", "elapsed", "pace", "category", "message"),
+    [
+        (False, 5, None, 0.5, "quota", "3p quota unavailable or locked"),
+        (True, 40, None, 0.5, "weekly-limit", "3p weekly limit"),
+        (True, 5, -1, 0.5, "weekly-elapsed", "3p weekly elapsed unavailable"),
+        (True, 5, None, 1, "weekly-pace", "3p weekly pace unavailable or at limit"),
+        (True, 5, None, 0.5, "concurrency", "3p concurrency limit"),
+    ],
+)
+def test_router_diagnostic_third_party(
+    monkeypatch: pytest.MonkeyPatch,
+    available: bool,
+    used: int,
+    elapsed: float | None,
+    pace: float,
+    category: str,
+    message: str,
+) -> None:
+    from safo import multipool, router_activity
+
+    reading = multipool.PoolReading(
+        "agy-sonnet-3p",
+        "antigravity",
+        "anthropic",
+        "normal",
+        "PRIVATE",
+        weekly=multipool.WindowUsage(used, None, 604800, 1),
+        weekly_elapsed=elapsed,
+        weekly_pace=pace,
+        available=available,
+    )
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-sonnet-3p": reading})
+    active = 2 if category == "concurrency" else 0
+    monkeypatch.setattr(router_activity, "reserve", lambda session, count, check, **kw: check(active))
+    _assert_router_denial(_router_invoke(), f"router-3p-{category}", message)
+
+
+@pytest.mark.parametrize(
+    ("category", "message"),
+    [
+        ("activity", "Third-party activity unavailable."),
+        ("legacy", "Legacy third-party reservations lack swarm identity."),
+        ("ambiguous", "Ambiguous third-party swarm target."),
+        ("swarm-size", "Third-party swarm size unavailable."),
+        ("duplicate", "Duplicate active third-party worker name."),
+        ("ledger-full", "Third-party reservation ledger full."),
+    ],
+)
+def test_router_diagnostic_reserve(category: str, message: str) -> None:
+    from safo import router_activity
+
+    switch = pre_tool_payload("swarm", {"action": "model", "name": "PRIVATE", "model": "gemini-2.5-pro"})
+    with patch.object(router_activity, "reserve", return_value=message) as reserve:
+        _assert_router_denial(switch, f"router-{category}", message)
+        reserve.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "3p weekly limit PRIVATE",
+        "T9_PRIVATE dispatch requires escalation proof for Neon High or Sonnet High.",
+        "invalid hook arguments",
+        RuntimeError("PRIVATE"),
+    ],
+)
+def test_router_diagnostic_unknown(failure: str | Exception) -> None:
+    from safo import router_guard
+
+    with patch.object(router_guard, "admit", side_effect=[failure]) as admit:
+        _assert_router_denial(_router_invoke(), "internal-error", "internal error")
+        admit.assert_called_once()

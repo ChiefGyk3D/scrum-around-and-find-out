@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
-from safo import bounded, denialbreaker, guardlog, output, trust
+from safo import bounded, denialbreaker, guardlog, output, router, trust
 from safo.envelope import SESSION_ID, string, validated
 from safo.envelope_adapters import antigravity
 from safo.errors import ConfigError
@@ -155,7 +155,30 @@ def emit_json(stream: TextIO, obj: dict[str, Any], *, pretty: bool = False) -> N
 
 # Both the text and the diagnostic code come from a closed vocabulary. Never
 # interpolate a payload, exception, child process output or filesystem path.
+_ROUTER_CODES = {
+    "Third-party workflow concurrency must be statically bounded. Use explicit child calls.": "router-workflow",
+    "Invalid or conflicting dispatch class markers.": "router-class-marker",
+    "Invalid or conflicting dispatch class attestations.": "router-class-attestation",
+    "This task class requires the designated Codex tier.": "router-codex-tier",
+    "Swarm reservations require a valid session.": "router-swarm-session",
+    "Use a fresh third-party reviewer for one PR per dispatch.": "router-3p-reviewer",
+    "3p quota unavailable or locked": "router-3p-quota",
+    "3p weekly limit": "router-3p-weekly-limit",
+    "3p weekly elapsed unavailable": "router-3p-weekly-elapsed",
+    "3p weekly pace unavailable or at limit": "router-3p-weekly-pace",
+    "3p concurrency limit": "router-3p-concurrency",
+    "Third-party activity unavailable.": "router-activity",
+    "Legacy third-party reservations lack swarm identity.": "router-legacy",
+    "Ambiguous third-party swarm target.": "router-ambiguous",
+    "Third-party swarm size unavailable.": "router-swarm-size",
+    "Duplicate active third-party worker name.": "router-duplicate",
+    "Third-party reservation ledger full.": "router-ledger-full",
+}
+for _tier in router.TIERS:
+    _ROUTER_CODES[f"{_tier} dispatch requires escalation proof for Neon High or Sonnet High."] = "router-escalation"
+
 _FAILURE_CODES = {
+    **_ROUTER_CODES,
     "invalid hook arguments": "invalid-arguments",
     "stdin timed out": "stdin-timeout",
     "stdin exceeds size limit": "stdin-oversize",
@@ -176,7 +199,6 @@ _FAILURE_CODES = {
     "missing coordination text": "coord-missing",
     "coordination text check failed": "coord-error",
     "coordination text blocked": "coord-blocked",
-    "3p concurrency limit": "router-concurrency",
     "dispatch routing state unavailable": "router-unavailable",
     "unsupported guard command": "guard-command",
     "expected absolute guard path": "guard-path",
@@ -213,7 +235,12 @@ for _source in ("Edits", "ReplacementChunks", "edit_file", "replace_file_content
 def _diagnostic(reason: str) -> str:
     if reason not in _FAILURE_CODES:
         reason = "internal error"
-    return f"{reason} [category={_FAILURE_CODES[reason]}]"
+    code = _FAILURE_CODES[reason]
+    if code == "router-class-marker":
+        from safo import pace
+
+        reason += f" Use one class: <name> line with a valid class from {', '.join(sorted(pace.VALID_CLASSES))}."
+    return f"{reason} [category={code}]"
 
 
 def _fail_closed_pre_tool(reason: str) -> dict[str, Any]:
@@ -1503,6 +1530,19 @@ def _db_budget(deadline: float) -> float:
     return min(denialbreaker.LOCK_SECONDS, max(0.0, deadline - time.monotonic()))
 
 
+def _router_refusal(payload: dict[str, Any], env: Mapping[str, str]) -> str:
+    # Classify exceptions inside the worker so they remain distinct from an expired deadline.
+    try:
+        from safo import router_guard
+
+        reason = router_guard.admit(payload, env)
+    except Exception:
+        return "internal error"
+    if type(reason) is str and (reason == "" or reason in _ROUTER_CODES):
+        return reason
+    return "internal error"
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -1693,10 +1733,8 @@ def main(
                     and translated.get("tool_name") in ("Agent", "SwarmModel", "run_workflow")
                     and response.get("decision") == "allow"
                 ):
-                    from safo import router_guard
-
                     checked, refusal = _run_bounded_db(
-                        lambda: router_guard.admit(payload, proc_env), deadline - time.monotonic()
+                        lambda: _router_refusal(payload, proc_env), deadline - time.monotonic()
                     )
                     if not checked or refusal:
                         response = _fail_closed_pre_tool(refusal or "dispatch routing state unavailable")
