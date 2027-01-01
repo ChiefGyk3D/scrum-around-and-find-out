@@ -81,7 +81,7 @@ After generating or binding a key, `safo-ssh init` prints copy-paste setup instr
    ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 
    # On your workstation, fetch into a private mktemp file and verify the fingerprint matches byte-for-byte:
-   KEY_TMP=$(mktemp "${HOME}/.local/share/safo-dev/ssh/scan.XXXXXX") && chmod 600 "$KEY_TMP"
+   KEY_TMP=$(mktemp "${HOME}/.local/share/safo-dev/ssh/scan-XXXXXX") && chmod 600 "$KEY_TMP"
    ssh-keyscan -t ed25519 <target-host> > "$KEY_TMP" && ssh-keygen -lf "$KEY_TMP"
 
    # Only after the SHA256 fingerprints match:
