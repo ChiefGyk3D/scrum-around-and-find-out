@@ -1253,12 +1253,7 @@ def read_antigravity_usage(
             return {
                 pool: (
                     fresh[pool]
-                    if (
-                        not r.available
-                        and r.reason in fallback_reasons
-                        and pool in fresh
-                        and not (r.mode == "lockdown" and fresh[pool].five_hour is None)
-                    )
+                    if (not r.available and r.reason in fallback_reasons and r.mode != "lockdown" and pool in fresh)
                     else r
                 )
                 for pool, r in parsed.items()

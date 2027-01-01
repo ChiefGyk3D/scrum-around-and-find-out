@@ -1020,12 +1020,13 @@ def sync_cache(
                 for bid, prev_b in prev_norm.buckets.items():
                     if (
                         prev_b.window == "5h"
-                        and bid not in merged_buckets
                         and prev_b.used_pct >= 100.0
                         and (prev_b.resets_at is None or clock < prev_b.resets_at)
                     ):
-                        merged_buckets[bid] = prev_b
-                if len(merged_buckets) != len(normalized.buckets):
+                        cur_b = merged_buckets.get(bid)
+                        if cur_b is None or cur_b.stale or cur_b.used_pct < 100.0:
+                            merged_buckets[bid] = prev_b
+                if merged_buckets != dict(normalized.buckets):
                     normalized = replace(normalized, buckets=merged_buckets)
 
         history = _update_history(existing_history, normalized)
