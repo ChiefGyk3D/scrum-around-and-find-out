@@ -152,6 +152,19 @@ MODEL_PATHS = (
         "no tools, bounded replies and output redaction",
     ),
     ModelPath(
+        "subq-overflow",
+        "safo.subq_transport",
+        "post",
+        "safo overflow subq or safo-subq-run",
+        "strictly public-only prompt from standard input",
+        "allow-listed pinned paid SubQ model",
+        "redacted answer printed to standard output",
+        SAFE_PRIVILEGES,
+        "approved HTTPS endpoint without redirects",
+        "strict public-only repository classification, refusal of mixed private/sensitive path repos, "
+        "outbound DLP, task budget and signed lease debit per attempt, no tools, bounded replies and output redaction",
+    ),
+    ModelPath(
         "gemini-free",
         "safo.gemini",
         "_post",

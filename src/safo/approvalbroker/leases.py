@@ -23,10 +23,10 @@ if TYPE_CHECKING:
     from safo.approvalbroker.lease_signer import LeaseSigner
 
 # lease_cli.dispatch handles approve consume ID --scope branch-push --issue REF.
-# Companion #1358 covers kimi-api-overflow.
+# Companion #1358 covers kimi-api-overflow; #1389 covers subq-api-overflow.
 # repo-add requires single-use hardware-key approval. Merges, guard edits and
 # production secrets never accept leases.
-ALLOWED_LEASE_SCOPES = frozenset({"kimi-api-overflow", "branch-push"})
+ALLOWED_LEASE_SCOPES = frozenset({"kimi-api-overflow", "subq-api-overflow", "branch-push"})
 FORBIDDEN_LEASE_SCOPES = frozenset({"merge", "guard-edit", "prd-secrets", "exemptions", "admin", "*"})
 SSH_WRITE_SCOPE_RE = re.compile(r"ssh-write:[a-z0-9][a-z0-9_-]{0,31}")
 _ID = re.compile("[0-9a-f]{32}")

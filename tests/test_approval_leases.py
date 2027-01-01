@@ -72,7 +72,7 @@ def grant(store: LeaseStore, **options: Any) -> str:
 
 
 def test_only_brokered_scopes_are_leasable() -> None:
-    assert {SCOPE, "branch-push"} == leases.ALLOWED_LEASE_SCOPES
+    assert {SCOPE, "subq-api-overflow", "branch-push"} == leases.ALLOWED_LEASE_SCOPES
 
 
 def test_lifecycle(store: LeaseStore) -> None:
@@ -396,7 +396,7 @@ def request_action(ident: str, *, route: str = SCOPE, issue: str = ISSUE, cost: 
     )
 
 
-@pytest.mark.parametrize("route", [SCOPE, "branch-push"])
+@pytest.mark.parametrize("route", [SCOPE, "subq-api-overflow", "branch-push"])
 def test_action_single_debit_and_exhaustion(broker: LeaseStore, route: str) -> None:
     ident = grant(broker, scope=[route], max_calls=1)
     decision = request_action(ident, route=route)
