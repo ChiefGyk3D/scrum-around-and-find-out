@@ -697,7 +697,14 @@ def _record(
     mtime: float | None,
 ) -> None:
     sample = _fresh_sample(raw, node, now, limit, mtime)
-    if sample is None or field in usage.get(pool, {}):
+    if sample is None:
+        if pool == POOL_SONNET and field == "five_hour" and field not in usage.get(pool, {}):
+            from safo import pool3p
+
+            if pool3p.stale_full_five_hour(raw, node, now, limit, mtime):
+                usage.setdefault(pool, {})[field] = (100.0, None, None, None)
+        return
+    if field in usage.get(pool, {}):
         return
     pct, stamp = sample
     remaining = None

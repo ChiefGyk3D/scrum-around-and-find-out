@@ -14,8 +14,63 @@ from typing import Any
 
 WEEK_SECONDS = 7 * 86_400
 LOCKDOWN_PCT = 95.0
+CAP_PCT = 100.0
+MAX_SKEW_S = 300.0
 _DEFAULT_SETTINGS: Mapping[str, Any] = {"third_party_weekly_pct": 40, "max_concurrent_3p": 2}
 _FAIL_CLOSED_SETTINGS: Mapping[str, Any] = {"third_party_weekly_pct": 0, "max_concurrent_3p": 0}
+
+
+def stale_full_five_hour(
+    raw: object, container: Mapping[str, Any], now: float, limit: int, mtime: float | None
+) -> bool:
+    """True when a stale unexpired 5h bucket is at 100%, matching multipool.evaluate_pool_reading's lower bound."""
+    from datetime import datetime
+
+    from safo import bounded, highwater
+
+    if isinstance(raw, Mapping):
+        pct: float | None = None
+        for key in ("used_pct", "used_percent"):
+            if key in raw:
+                pct = _finite_pct(raw[key])
+                break
+        if pct is None and "remaining_fraction" in raw:
+            rem = raw["remaining_fraction"]
+            if not isinstance(rem, bool) and isinstance(rem, int | float) and math.isfinite(rem) and 0.0 <= rem <= 1.0:
+                pct = round((1.0 - float(rem)) * 100.0, 2)
+        as_of = highwater.first_timestamp(
+            raw.get("captured_at"), container.get("captured_at"), raw.get("as_of"), container.get("as_of")
+        )
+        stale_flag = raw["stale"] if "stale" in raw else container.get("stale")
+    else:
+        pct = _finite_pct(raw)
+        as_of = highwater.first_timestamp(container.get("captured_at"), container.get("as_of"))
+        stale_flag = container.get("stale")
+
+    if pct is None or pct < CAP_PCT:
+        return False
+    captured = bounded.number(as_of)
+    stamp = mtime if as_of is None else captured
+    if stamp is None or stamp > now + MAX_SKEW_S:
+        return False
+    if not (stale_flag or now - stamp > limit):
+        return False
+    if isinstance(raw, Mapping):
+        resets_at = bounded.number(raw.get("resets_at"))
+        if resets_at is None and isinstance(raw.get("reset_time"), str) and len(raw["reset_time"]) <= 40:
+            try:
+                parsed = datetime.fromisoformat(raw["reset_time"])
+                if parsed.tzinfo is not None:
+                    resets_at = parsed.timestamp()
+            except (ValueError, OverflowError, OSError):
+                resets_at = None
+        if resets_at is None and raw.get("resets_in_s") is not None:
+            delta = bounded.number(raw.get("resets_in_s"))
+            if delta is not None:
+                resets_at = stamp + delta
+        if resets_at is not None and now >= resets_at:
+            return False
+    return True
 
 
 @dataclass(frozen=True)

@@ -495,3 +495,81 @@ def test_1395_sonnet_as_primary_pool_still_enforces_3p_weekly_and_concurrency_ca
     verdict_busy = poolguard.judge_pool(cfg_busy, usage_busy, poolguard.POOL_SONNET)
     assert verdict_busy.kind == "deny" and "3p concurrency limit" in verdict_busy.message
     assert poolguard.recommend(cfg_busy, usage_busy) != poolguard.POOL_SONNET
+
+
+def test_1395_readonly_cache_with_stale_lower_bound_falls_back_to_fresh_fafo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stale high-usage cache ('stale-lower-bound') in a read-only dir must still fall back to fresh FAFO."""
+    now = time.time()
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    state_dir = home / ".local" / "state" / "safo"
+    state_dir.mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(router_activity, "_folder", lambda: state_dir)
+
+    # Stale cache with 90% weekly produces reason='stale-lower-bound' (not 'stale').
+    cache = home / ".cache" / "safo" / "antigravity-usage.json"
+    _write_private_json(cache, _stale_agy_cache(now, age=7200.0, sonnet_wk=90.0), mtime=now - 7200.0)
+    pre = multipool.read_antigravity_usage(cache, now=now)
+    assert pre["agy-sonnet-3p"].reason == "stale-lower-bound"
+
+    snap = home / ".local" / "state" / "fafo" / "snapshot.json"
+    _write_private_json(snap, _fafo_snapshot(now, sonnet_wk=20.0, sonnet_resets_in_s=2.0 * DAY, age=20.0))
+
+    cache.parent.chmod(0o500)
+    try:
+        recorded: list[bool] = []
+        reason = router_activity.launch_3p(str(home), lambda: recorded.append(True))
+        assert reason == ""
+        assert recorded == [True]
+    finally:
+        cache.parent.chmod(0o700)
+
+
+def test_1395_stale_full_five_hour_sonnet_enforces_lockdown_in_poolguard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stale unexpired 100% 5h Sonnet bucket must enforce lockdown in poolguard, matching multipool."""
+    monkeypatch.setattr(poolguard, "_runner_readiness", lambda home, pool: poolguard.READY)
+    now = time.time()
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    state_dir = home / ".local" / "state" / "safo"
+    state_dir.mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(router_activity, "_folder", lambda: state_dir)
+
+    cfg_path = tmp_path / "pool-guard.json"
+    _write_private_json(cfg_path, {"disabled_pools": ["codex-general"]})
+    snap = home / ".local" / "state" / "fafo" / "snapshot.json"
+    doc = _fafo_snapshot(now, gemini_wk=50.0, gemini_resets_in_s=3.73 * DAY, sonnet_wk=20.0, codex_wk=None)
+    # 3p_5h is stale (older than 1800s), unexpired (resets in the future), and 100% full.
+    doc["quota"]["antigravity"]["3p_5h"] = {
+        "used_pct": 100.0,
+        "resets_at": now + 3600.0,
+        "as_of": now - 3600.0,
+        "stale": True,
+    }
+    _write_private_json(snap, doc)
+
+    # Confirm launch_3p rejects on lockdown
+    assert router_activity.launch_3p(str(home), lambda: None) == "3p quota unavailable or locked"
+
+    # poolguard must NOT recommend implementer-sonnet and must allow Gemini instead of deadlocking
+    gemini_event = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Agent",
+        "tool_input": {"prompt": "work", "model": "inherit", "subagent_type": "self"},
+    }
+    code, _, err = _run_poolguard(home, cfg_path, gemini_event, now=now)
+    assert code == 0, err
+    assert "implementer-sonnet" not in err
+
+    # Direct Sonnet launch is denied in lockdown
+    sonnet_bash = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "safo-agy-run --class implementer-sonnet"},
+    }
+    code, _, err = _run_poolguard(home, cfg_path, sonnet_bash, now=now)
+    assert code == 2 and "lockdown" in err

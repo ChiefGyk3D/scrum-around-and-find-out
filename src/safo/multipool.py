@@ -1227,7 +1227,11 @@ def read_antigravity_usage(
                 )
         return _agy_unknown_pair(err.reason)
     parsed = parse_antigravity_usage(raw, clock, file_mtime=mtime, state_dir=resolved_state_dir, persist=should_persist)
-    if cache is None and sync and any(not r.available and r.reason == "stale" for r in parsed.values()):
+    if (
+        cache is None
+        and sync
+        and any(not r.available and r.reason in ("stale", "stale-lower-bound") for r in parsed.values())
+    ):
         from safo import agy_quota
 
         snap = agy_quota.read_fafo_snapshot_cache_bytes(now=clock, env=env)
