@@ -76,6 +76,11 @@ REPLACEMENT = {
 CONFIG_MAX_BYTES = 32 * 1024
 SNAPSHOT_MAX_BYTES = 524_288  # live FAFO snapshots are 15-60 KiB; a larger cap only slows the hook
 CACHE_MAX_BYTES = 256 * 1024
+LEDGER_TAIL_BYTES = 64 * 1024
+LEDGER_LINE_MAX_BYTES = 4096
+EXIT60_CODE = 60
+EXIT60_TRIP_THRESHOLD = 2
+EXIT60_WINDOW_SECONDS = 15 * 60
 EVENT_MAX_BYTES = bounded.MAX_BYTES
 STDIN_TIMEOUT_S = 5.0
 MAX_WORKFLOW_BYTES = 65536
@@ -177,15 +182,28 @@ class Config:
 
     disabled_pools: tuple[str, ...] = ()
     readiness: Mapping[str, Readiness] | None = None
+    tripped_pools: Mapping[str, int] | None = None
 
     def worker(self, pool: str) -> Readiness:
         if pool in self.disabled_pools:
             return DISABLED
         return READY if self.readiness is None else self.readiness.get(pool, UNKNOWN)
 
+    def tripped_count(self, pool: str) -> int:
+        if not self.tripped_pools:
+            return 0
+        return self.tripped_pools.get(pool, 0)
+
+    def is_tripped(self, pool: str) -> bool:
+        return self.tripped_count(pool) >= EXIT60_TRIP_THRESHOLD
+
     @property
     def ready_workers(self) -> tuple[str, ...]:
         return tuple(p for p in self.worker_pools if p in WORKER_POOLS and self.worker(p).state == "ready")
+
+    @property
+    def redirectable_workers(self) -> tuple[str, ...]:
+        return tuple(p for p in self.ready_workers if not self.is_tripped(p))
 
 
 Usage = dict[str, dict[str, float]]  # pool -> {"weekly": pct, "five_hour": pct}; only fresh, valid readings
@@ -257,6 +275,112 @@ def _read_file(path: str, limit: int, *, private: bool) -> tuple[bytes, float]:
         raise _Unsafe from None
     finally:
         os.close(fd)
+
+
+def _read_tail(path: str, limit: int, *, private: bool) -> bytes:
+    """Read at most the trailing `limit` bytes of a regular private file without following symlinks."""
+    try:
+        fd = _open_no_symlinks(path, private=private)
+    except OSError:
+        raise _Unsafe from None
+    try:
+        st = os.fstat(fd)
+        bad_bits = 0o077 if private else 0o022
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & bad_bits:
+            raise _Unsafe
+        truncated = st.st_size > limit
+        if truncated:
+            os.lseek(fd, st.st_size - limit, os.SEEK_SET)
+        data = bytearray()
+        while len(data) < limit:
+            chunk = os.read(fd, limit - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
+        raw = bytes(data)
+        if truncated:
+            _, sep, rest = raw.partition(b"\n")
+            return rest if sep else b""
+        return raw
+    except OSError:
+        raise _Unsafe from None
+    finally:
+        os.close(fd)
+
+
+def _ledger_row_pool(row: Mapping[str, Any]) -> str | None:
+    cls = row.get("class")
+    if isinstance(cls, str):
+        if cls in _AGY_GEMINI or cls in _AGY_RESEARCH:
+            return POOL_GEMINI
+        if cls in _AGY_SONNET:
+            return POOL_SONNET
+    provider = row.get("provider")
+    if provider == "google":
+        return POOL_GEMINI
+    if provider == "anthropic":
+        return POOL_SONNET
+    return None
+
+
+def _ledger_row_finish_ts(row: Mapping[str, Any]) -> float | None:
+    ts = row.get("ts")
+    if not isinstance(ts, str) or len(ts) > 40:
+        return None
+    try:
+        parsed = datetime.fromisoformat(ts)
+    except (ValueError, OverflowError, OSError):
+        return None
+    if parsed.tzinfo is None:
+        return None
+    stamp = parsed.timestamp()
+    elapsed = _num(row.get("seconds"))
+    if elapsed is not None and 0.0 <= elapsed <= 86_400.0:
+        stamp += elapsed
+    return stamp
+
+
+def agy_tripped_pools(
+    home: str,
+    now: float,
+    *,
+    threshold: int = EXIT60_TRIP_THRESHOLD,
+    window_seconds: int = EXIT60_WINDOW_SECONDS,
+) -> dict[str, int]:
+    """Count recent consecutive exit=60 headless agy-run failures per pool (read-only, bounded, fail-safe)."""
+    path = f"{home}/.local/state/safo/agy-runs.jsonl"
+    try:
+        raw = _read_tail(path, LEDGER_TAIL_BYTES, private=True)
+    except (_Absent, _Unsafe, OSError, ValueError):
+        return {}
+    counts: dict[str, int] = {}
+    stopped: set[str] = set()
+    for line in reversed(raw.splitlines()):
+        if not line or len(line) > LEDGER_LINE_MAX_BYTES:
+            continue
+        try:
+            row = bounded.loads(line, LEDGER_LINE_MAX_BYTES)
+        except (ValueError, UnicodeError, RecursionError, OverflowError):
+            continue
+        if not isinstance(row, Mapping) or row.get("status") != "finished":
+            continue
+        pool = _ledger_row_pool(row)
+        if pool is None or pool in stopped:
+            continue
+        finish_ts = _ledger_row_finish_ts(row)
+        if finish_ts is None or finish_ts > now + MAX_SKEW_S:
+            continue
+        if now - finish_ts > window_seconds:
+            stopped.add(pool)
+            continue
+        exit_val = row.get("exit")
+        if isinstance(exit_val, int) and not isinstance(exit_val, bool) and exit_val == EXIT60_CODE:
+            counts[pool] = counts.get(pool, 0) + 1
+        else:
+            stopped.add(pool)
+        if len(stopped) >= 2:
+            break
+    return {pool: count for pool, count in counts.items() if count >= threshold}
 
 
 def account_home() -> str:
@@ -824,7 +948,7 @@ def _over_pace(cfg: Config, pool: str, window: Mapping[str, float]) -> bool:
 
 def _preferred(cfg: Config, usage: Usage) -> str | None:
     primary = cfg.primary_pool
-    if primary is None or primary not in cfg.ready_workers:
+    if primary is None or primary not in cfg.redirectable_workers:
         return None
     window = usage.get(primary, {})
     if _missing_worker_data(cfg, primary, window):
@@ -843,7 +967,7 @@ def _preferred(cfg: Config, usage: Usage) -> str | None:
 
 def _candidates(cfg: Config, usage: Usage, target: str) -> list[tuple[int, str, dict[str, float]]]:
     found = []
-    for rank, pool in enumerate(cfg.ready_workers):
+    for rank, pool in enumerate(cfg.redirectable_workers):
         window = usage.get(pool)
         if pool == target or not window or "weekly" not in window or _locked(window):
             continue
@@ -889,7 +1013,7 @@ def recommend(cfg: Config, usage: Usage) -> str | None:
 def _cool_five_hour(cfg: Config, usage: Usage, target: str) -> str | None:
     """Prefer a fully admitted cool worker over a fail-open telemetry fallback."""
     found = []
-    for rank, pool in enumerate(cfg.ready_workers):
+    for rank, pool in enumerate(cfg.redirectable_workers):
         window = usage.get(pool)
         if pool == target or not window or _locked(window) or _hot(cfg, window):
             continue
@@ -928,11 +1052,14 @@ def judge_pool(cfg: Config, usage: Usage, target: str) -> Verdict:
     verdict = _judge_pool(cfg, usage, target)
     if not cfg.ready_workers:
         return verdict
-    skipped = [
-        f"{p} ({cfg.worker(p).reason})"
-        for p in cfg.worker_pools
-        if p in WORKER_POOLS and p != target and cfg.worker(p).state != "ready"
-    ]
+    skipped: list[str] = []
+    for p in cfg.worker_pools:
+        if p not in WORKER_POOLS or p == target:
+            continue
+        if cfg.worker(p).state != "ready":
+            skipped.append(f"{p} ({cfg.worker(p).reason})")
+        elif cfg.is_tripped(p):
+            skipped.append(f"{p} ({cfg.tripped_count(p)} consecutive exit=60 trips in 15m)")
     if not skipped:
         return verdict
     note = "skipped " + ", ".join(skipped)
@@ -1037,8 +1164,10 @@ def _judge_weekly(
     here = usage.get(target)
     if not here or "weekly" not in here:
         return _missing(cfg, target)
-    others = [p for p in cfg.ready_workers if p != target]
+    others = [p for p in cfg.redirectable_workers if p != target]
     if not others:
+        if any(cfg.is_tripped(p) for p in cfg.ready_workers if p != target):
+            return ALLOW
         return Verdict("notice", "safo-pool-guard: no verified alternative worker pool, allowing launch.")
     if not any("weekly" in usage.get(p, {}) for p in others):
         return _missing(cfg, "any other worker pool")
@@ -1935,7 +2064,11 @@ def enforce_runner(
     if security or cfg.mode == "off":
         return ALLOW
     clock = time.time() if now is None else now
-    cfg = replace(cfg, readiness=pool_readiness(resolved_home, clock, cfg=cfg))
+    cfg = replace(
+        cfg,
+        readiness=pool_readiness(resolved_home, clock, cfg=cfg),
+        tripped_pools=agy_tripped_pools(resolved_home, clock),
+    )
     usage = read_pool_usage(cfg, clock, resolved_home)
     verdict = judge_exempt(cfg, usage, "research") if research else judge_pool(cfg, usage, target)
     if verdict.kind == "deny" and cfg.mode == "warn":
@@ -1974,6 +2107,7 @@ def status_json(cfg: Config, usage: Usage) -> str:
             "mode": cfg.mode,
             "stale_seconds": cfg.stale_seconds,
             "readiness": {p: asdict(cfg.worker(p)) for p in WORKER_POOLS},
+            "tripped_pools": dict(cfg.tripped_pools or {}),
         }
     )
 
@@ -1990,6 +2124,8 @@ def status_text(cfg: Config, usage: Usage) -> str:
         if pool in WORKER_POOLS:
             worker = cfg.worker(pool)
             role += f" {worker.state} ({worker.reason})"
+            if cfg.is_tripped(pool):
+                role += f" (tripped: {cfg.tripped_count(pool)}x exit=60)"
         if _locked(window):
             role += " (lockdown)"
         lines.append(f"{pool:<15}{_show(window, 'weekly'):>8}{_show(window, 'five_hour'):>8}{rate:>9}  {role}")
@@ -2117,7 +2253,11 @@ def _main(
         return 2
     clock = time.time() if now is None else now
     if flags & {"--status", "--json"}:
-        cfg = replace(cfg, readiness=pool_readiness(home_dir, clock, cfg=cfg))
+        cfg = replace(
+            cfg,
+            readiness=pool_readiness(home_dir, clock, cfg=cfg),
+            tripped_pools=agy_tripped_pools(home_dir, clock),
+        )
         render = status_json if "--json" in flags else status_text
         out.write(render(cfg, read_pool_usage(cfg, clock, home_dir)) + "\n")
         return 0
@@ -2138,7 +2278,8 @@ def _main(
     def inputs() -> tuple[Config, Usage]:
         # Ordinary tools and security launches need neither runner configs nor telemetry.
         workers = pool_readiness(home_dir, clock, cfg=cfg)
-        return replace(cfg, readiness=workers), read_pool_usage(cfg, clock, home_dir)
+        tripped = agy_tripped_pools(home_dir, clock)
+        return replace(cfg, readiness=workers, tripped_pools=tripped), read_pool_usage(cfg, clock, home_dir)
 
     try:
         verdict = judge_event(cfg, inputs, event, host_client=host_client)
