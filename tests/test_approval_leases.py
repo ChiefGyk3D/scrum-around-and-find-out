@@ -251,9 +251,9 @@ class Terminal(io.StringIO):
         return True
 
 
-def approve(home: Path, *args: str, expected: int = 0) -> str:
+def approve(home: Path, *args: str, expected: int = 0, answer: str = "") -> str:
     out, err = Terminal(), io.StringIO()
-    code = cli.main(["approve", *args], env={"HOME": str(home)}, stdin=Terminal(), out=out, err=err)
+    code = cli.main(["approve", *args], env={"HOME": str(home)}, stdin=Terminal(answer), out=out, err=err)
     assert code == expected, err.getvalue()
     if expected:
         assert err.getvalue()
@@ -456,7 +456,9 @@ def test_action_refused_without_debit(broker: LeaseStore, reason: str) -> None:
 
 
 def test_cli_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broker: LeaseStore) -> None:
-    monkeypatch.setattr("safo.approvalbroker.lease_signer.HardwareSigner", FakeSigner)
+    monkeypatch.setattr("safo.approvalbroker.lease_signer.HardwareSigner", Mock(return_value=FakeSigner()))
+    assert approve(tmp_path, "list").strip() == "No leases."
+    assert approve(tmp_path, "revoke").strip() == "No active leases to revoke."
     assert json.loads(approve(tmp_path, "list", "--json")) == []
     summary = approve(tmp_path, *GRANT)
     records = json.loads(approve(tmp_path, "list", "--json"))
@@ -472,10 +474,82 @@ def test_cli_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broker: 
     approve(tmp_path, "verify", *use, expected=2)
 
 
+@pytest.mark.parametrize("key", ["travel", "/example/key"])
+def test_cli_grant_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broker: LeaseStore, key: str) -> None:
+    signer = Mock(return_value=FakeSigner())
+    monkeypatch.setattr("safo.approvalbroker.lease_signer.HardwareSigner", signer)
+    approve(tmp_path, *GRANT, "--key", key, "--estimate")
+    signer.assert_not_called()
+    approve(tmp_path, *GRANT, "--key", key)
+    signer.assert_called_once()
+    assert signer.call_args.kwargs["key"] == key
+    assert signer.call_args.kwargs["ctx"].home == tmp_path
+    assert len(broker.list()) == 1
+
+
+def test_cli_confirm_one(tmp_path: Path, broker: LeaseStore) -> None:
+    ident = grant(broker)
+    approve(tmp_path, "revoke", expected=2)
+    approve(tmp_path, "revoke", answer="y", expected=2)
+    approve(tmp_path, "revoke", answer="invalid\n", expected=2)
+    declined = approve(tmp_path, "revoke", answer="n\n")
+    assert ident in declined and "[Y/n]" in declined
+    assert broker.list()[0]["revoked_at"] is None
+    assert ident in approve(tmp_path, "revoke", answer="\n")
+    assert broker.list()[0]["revoked_at"] is not None
+
+
+@pytest.mark.parametrize("answer", ["2", "all"])
+def test_cli_picker(tmp_path: Path, broker: LeaseStore, answer: str) -> None:
+    first, second = sorted((grant(broker), grant(broker)))
+    for bad in ("", "0\n", "3\n", "yes\n"):
+        approve(tmp_path, "revoke", answer=bad, expected=2)
+    assert all(r["revoked_at"] is None for r in broker.list())
+    output = approve(tmp_path, "revoke", answer=answer + "\n")
+    assert f"1. {first}" in output and f"2. {second}" in output
+    assert [r["revoked_at"] is not None for r in broker.list()] == [answer == "all", True]
+
+
+def test_cli_revoke_all(tmp_path: Path, broker: LeaseStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    expired = grant(broker, ttl="1s")
+    revoked = grant(broker)
+    broker.revoke(revoked)
+    active = {grant(broker), grant(broker)}
+    now += 1
+    output = approve(tmp_path, "revoke", "--all", "--non-interactive")
+    assert expired not in output and revoked not in output
+    assert {line.split()[0] for line in output.splitlines()} == active
+    assert {r["lease_id"] for r in broker.list() if r["revoked_at"] is None} == {expired}
+    assert approve(tmp_path, "revoke", "--all").strip() == "No active leases to revoke."
+
+
+def test_cli_revoke_noninteractive(tmp_path: Path, broker: LeaseStore) -> None:
+    ident = grant(broker)
+    err = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "revoke"], env={"HOME": str(tmp_path)}, stdin=io.StringIO("yes\n"), out=Terminal(), err=err
+        )
+        == 2
+    )
+    assert "lease ID or --all" in err.getvalue()
+    approve(tmp_path, "revoke", "--non-interactive", answer="yes\n", expected=2)
+    approve(tmp_path, "revoke", ident, "--all", expected=2)
+    assert broker.list()[0]["revoked_at"] is None
+    approve(tmp_path, "revoke", ident, "--non-interactive")
+    assert broker.list()[0]["revoked_at"] is not None
+
+
 def test_cli_no_side_effects(tmp_path: Path) -> None:
     for args in (
         [*GRANT, "--non-interactive"],
         [*GRANT, "--list"],
+        [*GRANT, "--all"],
+        ["list", "--all"],
+        ["list", "--key", "travel"],
+        ["revoke", "--key", "travel"],
         ["--list", "--json"],
         ["revoke"],
         ["grant"],

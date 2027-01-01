@@ -66,7 +66,7 @@ def test_fallback(firmware: str | None) -> None:
     assert ux.detect_tier((5, 8, 0)) == ux.detect_tier(versions=["FIDO_2_3"])
 
 
-@pytest.mark.parametrize(("timeout", "expected"), [("bad", 20), ("1", 5), ("70", 60)])
+@pytest.mark.parametrize(("timeout", "expected"), [("bad", 60), ("1", 5), ("70", 70), ("121", 120)])
 def test_prompt(monkeypatch: pytest.MonkeyPatch, timeout: str, expected: int) -> None:
     monkeypatch.setenv("SAFO_GUARD_TIMEOUT", timeout)
     request = replace(REQUEST, target="\x1b[31mbui\nld\x1b[0m\r\x00\u202e\u2028")

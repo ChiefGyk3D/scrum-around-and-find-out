@@ -5,7 +5,7 @@ Check the action, target, scope and first 12 digest characters before touching t
 
 ```text
 APPROVE deploy on release-bundle [scope=staging, digest=0123456789ab]
-Touch security key within 20s (FIDO2 via ssh-keygen; single-use, expires in 120s)
+Touch security key within 60s (FIDO2 via ssh-keygen; single-use, expires in 120s)
 ```
 
 ## Select and preview
@@ -19,7 +19,7 @@ Older firmware and unknown devices automatically select `fido2_ssh_keygen`. No u
 `prompt` previews the preference. Stage 1 has no native CTAP 2.3 transport or device discovery.
 For all firmware, `sign` shows and records the actual FIDO2 OpenSSH backend.
 A firmware hint cannot attest to an on-device transaction preview.
-The touch timeout defaults to 20 seconds. SAFO_GUARD_TIMEOUT sets it within 5 to 60 seconds,
+The touch timeout defaults to 60 seconds. SAFO_GUARD_TIMEOUT sets it within 5 to 120 seconds,
 capped by the receipt lifetime (15 to 900 seconds, default 120).
 
 ## Sign once and consume once
@@ -88,10 +88,10 @@ and the estimated cost. No caller setting disables this check. Remote test suite
 run independently and do not consume a lease.
 
 Lease grants use the [model approval roster](key-approval.md) and its revocation list.
-The signer uses the configured approval handle, including an explicit `SAFO_APPROVAL_KEY`,
-or scans `~/.ssh/safo-model-approval*.pub` in enrollment order when no handle is configured.
-For a cold backup, select its handle explicitly or let the scan try the matching key.
-A missing or unusable explicit handle stops the grant. The touch window is shared across attempts.
+Run [`safo approve keys setup`](approval-broker.md#enroll-hardware-keys) to enroll keys.
+For a grant, select one with `--key NAME_OR_PATH`, set `SAFO_APPROVAL_KEY`,
+or choose from the available keys at the terminal. A missing or unusable
+explicit handle stops the grant. Each attempt gets a fresh touch window.
 
 The signer uses FIDO2 through OpenSSH on all firmware generations. An enrolled Ed25519 or P-256
 security key must provide both user presence and user verification. The existing signer has no

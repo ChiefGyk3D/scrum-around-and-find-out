@@ -8,13 +8,14 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from safo import cli
-from safo.approvalbroker import client, lease_preflight, leases
+from safo.approvalbroker import client, lease_cli, lease_preflight, leases
 from safo.approvalbroker.leases import LeaseError, LeaseStore
-from test_approval_leases import FakeSigner, Terminal
+from test_approval_leases import GRANT, FakeSigner, Terminal, approve
 from test_key_ux import mapped_system_owners as mapped_system_owners
 
 KIMI_SCOPE = "kimi-api-overflow"
@@ -346,6 +347,79 @@ def test_subq_scope_math_and_console_note(tmp_path: Path) -> None:
     assert "no public balance API" in rendered
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("lease_id", 123),
+        ("lease_id", "a" * 31),
+        ("lease_id", "g" * 32),
+        ("scope", KIMI_SCOPE),
+        ("scope", [KIMI_SCOPE, None]),
+        ("issues", ISSUE),
+        ("issues", [ISSUE, 1]),
+        ("calls_used", True),
+        ("max_calls", "2"),
+        ("budget_usd_spent", False),
+        ("budget_usd_cap", 1.5),
+        ("expires_at", None),
+        ("revoked_at", False),
+    ],
+)
+def test_invalid_lease_field(field: str, value: object) -> None:
+    record = _lease_record(KIMI_SCOPE)
+    record[field] = value
+    with pytest.raises(LeaseError, match="invalid lease record"):
+        lease_cli._validate_record(record)
+    del record[field]
+    with pytest.raises(LeaseError, match="invalid lease record"):
+        lease_cli._validate_record(record)
+
+
+@pytest.mark.parametrize("response", [LeaseError("offline"), {}, [{}], [None], [{"revoked_at": NOW}]])
+def test_grant_requires_valid_list_except_estimate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: object
+) -> None:
+    signer = Mock()
+    request = Mock(side_effect=[response, response])
+    monkeypatch.setattr("safo.approvalbroker.lease_signer.HardwareSigner", signer)
+    monkeypatch.setattr("safo.modes.budgets.account_home", lambda: tmp_path)
+    monkeypatch.setattr(client, "lease_request", request)
+    assert "Grant lease" not in approve(tmp_path, *GRANT, expected=2)
+    assert "WARNING: active leases unavailable" in approve(tmp_path, *GRANT, "--estimate")
+    signer.assert_not_called()
+    assert [call.args for call in request.call_args_list] == [("lease_list",), ("lease_list",)]
+
+
+@pytest.mark.parametrize("args", [["list"], ["revoke"], ["revoke", "--all"]])
+@pytest.mark.parametrize("invalid", [{}, {"revoked_at": NOW}])
+def test_validate_all_before_display_or_revoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: list[str], invalid: dict[str, int]
+) -> None:
+    records = [_lease_record(KIMI_SCOPE), invalid]
+    request = Mock(return_value=records)
+    monkeypatch.setattr(client, "lease_request", request)
+    assert approve(tmp_path, *args, expected=2) == ""
+    request.assert_called_once_with("lease_list")
+
+
+@pytest.mark.parametrize("command", ["verify", "revoke"])
+def test_invalid_single_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str) -> None:
+    monkeypatch.setattr(client, "lease_request", Mock(return_value={}))
+    options = ["--scope", KIMI_SCOPE, "--issue", ISSUE] if command == "verify" else []
+    assert approve(tmp_path, command, "a" * 32, *options, expected=2) == ""
+
+
+def test_summary_escapes_controls_without_altering_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    record = _lease_record("scope\x00\x1b[2J\r\n\x7f")
+    record["issues"] = ["issue\x80\x9b2J\x9f"]
+    monkeypatch.setattr(client, "lease_request", Mock(return_value=[record]))
+    summary = lease_cli._summary(record)
+    assert r"scope\x00\x1b[2J\x0d\x0a\x7f" in summary
+    assert r"issue\x80\x9b2J\x9f" in summary
+    assert approve(tmp_path, "list") == summary + "\n"
+    assert json.loads(approve(tmp_path, "list", "--json")) == [record]
+
+
 def test_cli_estimate_non_interactive_zero_hardware_touch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _balance_cache(tmp_path, available=20.0, captured_at=int(os.path.getmtime(tmp_path)))
 
@@ -435,7 +509,7 @@ def test_cli_real_grant_prints_preflight_before_signed_grant(tmp_path: Path, mon
             return kwargs["record"]
         raise AssertionError(f"unexpected action {action}")
 
-    monkeypatch.setattr("safo.approvalbroker.lease_signer.HardwareSigner", FakeSigner)
+    monkeypatch.setattr("safo.approvalbroker.lease_signer.HardwareSigner", lambda **kwargs: FakeSigner())
     monkeypatch.setattr("safo.modes.budgets.account_home", lambda: tmp_path)
     monkeypatch.setattr(leases, "signed_grant", spy_signed_grant)
     monkeypatch.setattr(client, "lease_request", fake_lease_request)
@@ -465,6 +539,8 @@ def test_cli_real_grant_prints_preflight_before_signed_grant(tmp_path: Path, mon
     assert flushed_before_sign == [True]
     assert "Lease preflight summary:" in seen_before_sign[0]
     assert "will exhaust credits!" in seen_before_sign[0]
+    assert "Lease active." in err.getvalue() and "safo approve revoke" in err.getvalue()
+    assert "revoked_at=None" in out.getvalue().splitlines()[-1]
 
 
 def test_xdg_cache_home_handling(tmp_path: Path) -> None:

@@ -186,6 +186,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "key_command",
         nargs="?",
         type=lease_cli.key_command_or_id,
+        help="keys setup | list | add | revoke | remove, approval method or lease ID",
     )
     parser.add_argument("key_label", nargs="?")
     parser.add_argument("--list", action="store_true")
@@ -2207,6 +2208,10 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if args.challenge == "doctor":
         return _doctor(ctx, args)
     if args.challenge == "keys":
+        if args.key_command == "setup":
+            from safo.key_enroll_ux import setup_keys
+
+            return setup_keys(ctx, args)
         if args.key_command not in ("list", "add", "revoke", "remove") or args.list or args.gui or args.no_gui:
             raise ConfigError("use approve keys list")
         if args.bootstrap and args.key_command != "add":

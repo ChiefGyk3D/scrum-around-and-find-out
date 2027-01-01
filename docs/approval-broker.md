@@ -2,19 +2,83 @@
 
 The proposed [approval broker design](https://github.com/ChiefGyk3D/scrum-around-and-find-out/blob/main/docs/design/approval-broker.md) describes a root-owned boundary for complete-brief hardware-key approvals. The lease implementation requires a separately provisioned broker. The CLI does not install or start it.
 
+## Enroll hardware keys
+
+Run `safo approve keys setup` in a terminal with a private `~/.ssh` directory.
+Press Enter for two keys, one for daily use and one to keep as a backup.
+You can enroll one to eight keys per run. A single key leaves no backup,
+so the wizard asks for confirmation. Insert only the requested key at each step.
+
+Accept the suggested nickname or enter a unique name such as `desk-key`.
+Start with a lowercase letter or digit and use up to 64 lowercase letters,
+digits, dots, underscores or hyphens. Avoid `..` and runs of four or more digits.
+The wizard uses the existing [key enrollment procedure](key-approval.md)
+to create an Ed25519 security key with `verify-required` and register it in
+the allowed-signers file. Follow the OpenSSH and sudo prompts for each key.
+The first enrollment initializes a missing roster. Check the result with
+`safo approve keys list`. Existing handles such as `safo-model-approval` and
+`safo-model-approval-key2` can stay in place.
+
+### Optional YubiKey detection
+
+On Debian, Ubuntu and Parrot, the optional system packages are available with
+
+```sh
+sudo apt install -y yubikey-manager pcscd
+sudo systemctl enable --now pcscd
+```
+
+The PC/SC daemon (`pcscd`) provides the required CCID smart card access.
+Use the distribution package. PEP 668 protects externally managed Python
+installations. SAFO ignores `PATH` and `~/.local/bin` and does not support
+`pip install --user yubikey-manager`.
+
+Setup first looks for a trusted static `ykman` executable. It also accepts
+a packaged Python script whose first line names a system Python 3 interpreter
+by absolute path with no arguments. Both resolved files must be executable
+and in system binary directories. Root must own both files and every parent
+directory, with no group or other write access. Setup checks that the
+interpreter is an ELF binary and runs the script in isolated mode
+(`python3 -I`) to exclude user-installed Python packages.
+
+When the trusted tool detects exactly one device within five seconds,
+the suggestion uses its model and only the last three serial digits,
+for example `yubikey-5c-nfc-842`. If `ykman` is missing, fails these checks,
+or cannot identify a single device, accept a generic nickname or enter your
+own. You can enroll other FIDO2 keys the same way without `ykman`. Never
+enter a full serial number.
+
 ## Task leases
 
 A lease lets a caller debit a limited number of actions for specific issues after one hardware approval. The interactive client signs the grant and sends it to the broker. All lease operations require the broker, including read-only verification. Existing approval checks still apply.
 
 Grant a lease at a terminal with an enrolled hardware key. The example permits up to two Kimi overflow requests for one issue during the next hour, with a shared budget of $0.50.
 
+Only one signature is required. To choose a key in advance, append
+`--key desk-key` or `--key ~/.ssh/safo-model-approval-key2` to the grant.
+The path must identify a trusted enrolled handle under your SSH directory.
+An invalid selection stops the grant. You can also set `SAFO_APPROVAL_KEY`.
+With multiple available keys and no explicit selection, choose a number
+at the prompt or press Enter for the first key. Check the label and path
+on the `Signing with key:` line before touching the device.
+
+Each signing attempt gets 60 seconds by default. Set `SAFO_GUARD_TIMEOUT`
+in seconds to adjust it (minimum 5, maximum 120). When the signer tries
+keys in order without a menu, each key gets the full interval.
+The grant command still requires an interactive terminal.
+
 ```sh
 safo approve grant --scope kimi-api-overflow --issues 'acme/demo#12' --ttl 1h --budget-usd 0.50 --max-calls 2
 safo approve list --json
-safo approve verify ID --scope kimi-api-overflow --issue 'acme/demo#12'
 ```
 
-Replace `ID` with the 32-character hexadecimal lease ID. Run `safo approve revoke ID` to end the lease early. The grant accepts repeated `--scope` flags and a comma-separated list of exact, case-sensitive `owner/repo#N` references. Every listed scope applies to every listed issue. The only static scopes are `kimi-api-overflow`, `subq-api-overflow` and `branch-push` (plus dynamic `ssh-write:<alias>`). The store rejects unknown scopes, wildcards, `merge`, `guard-edit`, `prd-secrets`, `exemptions` and `admin` on both grant and use. Durations take a positive whole number followed by `s`, `m` or `h`. The default maximum is 12 hours, measured from creation, including signing time. Dollar inputs allow up to six decimal places. A zero budget permits only zero-cost calls. Use only non-sensitive text with `--note` because arguments can appear in process listings and shell history.
+Once the broker accepts the grant, the lease is active. No manual verification
+is required. Run `safo approve revoke` to end it early. Confirm a single
+lease with Enter, or choose a number or `all` from the menu. Scripts can use
+`safo approve revoke ID` or `safo approve revoke --all` for all active leases.
+The menu skips expired and revoked leases.
+
+Replace `ID` with the 32-character hexadecimal lease ID. The grant accepts repeated `--scope` flags and a comma-separated list of exact, case-sensitive `owner/repo#N` references. Every listed scope applies to every listed issue. The only static scopes are `kimi-api-overflow`, `subq-api-overflow` and `branch-push` (plus dynamic `ssh-write:<alias>`). The store rejects unknown scopes, wildcards, `merge`, `guard-edit`, `prd-secrets`, `exemptions` and `admin` on both grant and use. Durations take a positive whole number followed by `s`, `m` or `h`. The default maximum is 12 hours, measured from creation, including signing time. Dollar inputs allow up to six decimal places. A zero budget permits only zero-cost calls. Use only non-sensitive text with `--note` because arguments can appear in process listings and shell history.
 
 ### Pre-lease cost, headroom, and live-balance check
 

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import base64
 import hashlib
 import os
@@ -11,12 +10,12 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Protocol
 
 from safo import gemini, geminisign, hooks, key_ux
 from safo.context import LocalContext
 from safo.errors import ConfigError
+from safo.key_enroll_ux import handle_blob, signing_candidates
 from safo.modes import approve
 
 
@@ -65,27 +64,6 @@ def _trust() -> geminisign.Trust:
     if any(approve.trust_path_problem(path) for path in (hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED)):
         raise ValueError("untrusted approval roster or revocation list")
     return geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED)
-
-
-def _candidates(ctx: LocalContext, deadline: float) -> list[tuple[str, str, geminisign.Enrolled]]:
-    args = argparse.Namespace(key=None, agents=None, agents_local=None)
-    if not approve._explicit_key(ctx, args):
-        return approve._scan_candidates(ctx, args, deadline=deadline, max_handles=approve.GUARD_SCAN_MAX_HANDLES)[0]
-
-    handle = approve._signing_key(ctx, args)
-    public = Path(handle if handle.endswith(".pub") else handle + ".pub")
-    directory = os.open(public.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        blob = approve._read_pub_blob(directory, public.name)
-    finally:
-        os.close(directory)
-    trust = _trust()
-    roster = geminisign.load_roster(trust, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
-    return [
-        (handle, key.label, key)
-        for key in roster.keys
-        if key.blob == blob and not geminisign.unusable_reason(key, trust, roster)
-    ]
 
 
 def _signed_bytes(meta: dict[str, str]) -> bytes:
@@ -139,35 +117,38 @@ def _restore(trust: geminisign.Trust, meta: dict[str, str]) -> str:
 class HardwareSigner:
     """Require an enrolled, currently valid hardware key, user presence and verification."""
 
+    def __init__(self, key: str | None = None, *, ctx: LocalContext | None = None) -> None:
+        self.ctx = ctx
+        self.key = key
+
     def sign(self, payload: bytes) -> dict[str, str]:
         digest = hashlib.sha256(payload).hexdigest()
         deadline = time.monotonic() + key_ux._timeout()
-        ctx = LocalContext(sys.stderr, os.environ, approve._clock())
+        ctx = self.ctx or LocalContext(sys.stderr, os.environ, approve._clock())
         try:
             env = approve._signing_environment(
                 ctx.env, "lease", digest, "", gui=False, no_gui=True, tty=approve._terminal_available()
             )
-            for handle, _, key in _candidates(ctx, deadline):
-                if not key.hardware or approve._handle_path_problem(handle):
+            for handle, label, key in signing_candidates(ctx, _trust(), deadline, self.key):
+                if not key.hardware or handle_blob(handle) != key.blob:
                     continue
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
                 meta = {
                     "key_fingerprint": key.fingerprint,
                     "firmware_generation": detect_capabilities(key.comment).firmware_generation,
                     "canonical_digest": digest,
                 }
                 try:
+                    ctx.say(f"Signing with key: {label} ({handle})")
+                    ctx.out.flush()
                     armor = geminisign.sign(
-                        handle, _signed_bytes(meta), geminisign.LEASE_NAMESPACE, env, timeout=remaining
+                        handle, _signed_bytes(meta), geminisign.LEASE_NAMESPACE, env, timeout=key_ux._timeout()
                     )
                     meta["signature"] = _detach(armor, key.blob)
                 except (gemini.RefusedError, ValueError):
                     continue
                 if self.verify(payload, meta):
                     return meta
-        except (OSError, ConfigError, gemini.RefusedError, ValueError):
+        except (OSError, gemini.RefusedError, ValueError):
             raise ValueError("hardware signing unavailable") from None
         raise ValueError("no enrolled hardware key signed the lease")
 

@@ -83,9 +83,9 @@ def detect_tier(
 
 def _timeout() -> int:
     try:
-        return min(60, max(5, int(os.environ.get("SAFO_GUARD_TIMEOUT", "20"))))
+        return min(120, max(5, int(os.environ.get("SAFO_GUARD_TIMEOUT", "60"))))
     except ValueError:
-        return 20
+        return 60
 
 
 @dataclass(frozen=True)
