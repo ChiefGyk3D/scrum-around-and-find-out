@@ -131,6 +131,7 @@ def dispatch(ctx: LocalContext, args: argparse.Namespace) -> int | None:
                 active_leases=active_leases,
                 config_dir=home / ".config" / "safo",
                 balance_cache_path=lease_preflight.default_balance_cache_path(home, ctx.env),
+                fallback_balance_cache_path=home / ".cache" / "safo" / "api-balance.json",
                 active_leases_warning=active_warning,
             )
             for line in lease_preflight.format_preflight_report(report):

@@ -488,3 +488,39 @@ def test_ttl_over_12h_policy_cap_rejected() -> None:
             max_calls=5,
             now=NOW,
         )
+
+
+def test_non_usd_currency_skips_usd_threshold_comparison(tmp_path: Path) -> None:
+    cache = _balance_cache(tmp_path, available=50.0, currency="CNY")
+    report = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="2h",
+        budget_usd="2.00",
+        max_calls=10,
+        balance_cache_path=cache,
+        now=NOW,
+    )
+    item = report.scopes[0]
+    assert item.balance is not None and item.balance.currency == "CNY"
+    assert item.projected_balance_usd is None
+    assert any("skipping USD headroom thresholds" in w for w in item.warnings)
+    rendered = "\n".join(lease_preflight.format_preflight_report(report))
+    assert "available=50.000000 CNY" in rendered
+    assert "available=$50.000000" not in rendered
+
+
+def test_xdg_cache_falls_back_to_home_cache_when_absent(tmp_path: Path) -> None:
+    home_cache = _balance_cache(tmp_path, available=15.0)
+    xdg_missing = tmp_path / "xdg-cache" / "safo" / "api-balance.json"
+    report = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="2h",
+        budget_usd="2.00",
+        max_calls=10,
+        balance_cache_path=xdg_missing,
+        fallback_balance_cache_path=home_cache,
+        now=NOW,
+    )
+    assert report.scopes[0].balance is not None
+    assert report.scopes[0].projected_balance_usd == pytest.approx(13.0)
+    assert report.scopes[0].warnings == ()

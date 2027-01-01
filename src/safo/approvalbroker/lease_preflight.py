@@ -204,7 +204,11 @@ def _load_scope_rates(spec: _OverflowSpec, config_dir: Path | None) -> tuple[str
 
 
 def _evaluate_balance(
-    provider: str, cache_path: Path | None, total_microusd: int, now: int
+    provider: str,
+    cache_path: Path | None,
+    total_microusd: int,
+    now: int,
+    fallback_cache_path: Path | None = None,
 ) -> tuple[BalanceSnapshot | None, float | None, list[str]]:
     def fail(reason: str) -> tuple[None, None, list[str]]:
         return None, None, [f"WARNING: {provider} balance cache {reason}; run safo-kimi-balance to refresh"]
@@ -213,6 +217,8 @@ def _evaluate_balance(
         return fail("path not configured")
     try:
         raw = _read_strict_0600_file(cache_path, MAX_CACHE_BYTES)
+        if raw is None and fallback_cache_path is not None and fallback_cache_path != cache_path:
+            raw = _read_strict_0600_file(fallback_cache_path, MAX_CACHE_BYTES)
     except _FileReadError as exc:
         return fail(f"unreadable ({exc})")
     if raw is None:
@@ -249,9 +255,13 @@ def _evaluate_balance(
         )
     elif age < -FUTURE_CLOCK_SKEW_SECONDS:
         warns.append(f"WARNING: {provider} balance cache timestamp is in the future; verify clock and refresh")
-    if cur != "USD":
-        warns.append(f"WARNING: {provider} balance currency is {cur}, not USD; compare limits carefully")
     bal = BalanceSnapshot(provider, cur, avail_f, cap_at, age)
+    if cur != "USD":
+        warns.append(
+            f"WARNING: {provider} balance currency is {cur}, not USD; "
+            "skipping USD headroom thresholds, verify balance manually"
+        )
+        return bal, None, warns
     total_usd, proj = total_microusd / MILLION, bal.available - (total_microusd / MILLION)
     if total_usd > bal.available:
         warns.append(
@@ -300,6 +310,7 @@ def build_preflight_report(
     active_leases: list[dict[str, Any]] | None = None,
     config_dir: Path | None = None,
     balance_cache_path: Path | None = None,
+    fallback_balance_cache_path: Path | None = None,
     now: int | None = None,
     max_ttl_seconds: int = MAX_TTL_SECONDS,
     active_leases_warning: str | None = None,
@@ -334,7 +345,9 @@ def build_preflight_report(
         proj: float | None = None
         notes: tuple[str, ...] = ()
         if spec.balance_provider is not None:
-            bal, proj, bwarns = _evaluate_balance(spec.balance_provider, balance_cache_path, total, ts)
+            bal, proj, bwarns = _evaluate_balance(
+                spec.balance_provider, balance_cache_path, total, ts, fallback_balance_cache_path
+            )
             warns.extend(bwarns)
         elif scope == "subq-api-overflow":
             notes = ("SubQ has no public balance API; verify remaining credits in console.subq.ai Billing.",)
@@ -396,11 +409,17 @@ def format_preflight_report(report: PreflightReport) -> list[str]:
             f"({_usd_str(it.existing_committed_microusd)} uncommitted) + "
             f"{_usd_str(report.budget_microusd)} new = {_usd_str(it.total_committed_microusd)} total"
         )
-        if it.balance is not None and it.projected_balance_usd is not None:
-            lines.append(
-                f"    live balance ({it.balance.provider}, {it.balance.currency}, age={it.balance.age_seconds}s): "
-                f"available=${it.balance.available:.6f}, projected post-commitment=${it.projected_balance_usd:.6f}"
-            )
+        if it.balance is not None:
+            if it.projected_balance_usd is not None:
+                lines.append(
+                    f"    live balance ({it.balance.provider}, {it.balance.currency}, age={it.balance.age_seconds}s): "
+                    f"available=${it.balance.available:.6f}, projected post-commitment=${it.projected_balance_usd:.6f}"
+                )
+            else:
+                lines.append(
+                    f"    live balance ({it.balance.provider}, {it.balance.currency}, age={it.balance.age_seconds}s): "
+                    f"available={it.balance.available:.6f} {it.balance.currency} (USD headroom check skipped)"
+                )
         lines.extend(f"    note: {note}" for note in it.notes)
         lines.extend(it.warnings)
     return lines
