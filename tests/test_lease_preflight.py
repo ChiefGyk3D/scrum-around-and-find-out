@@ -1,0 +1,477 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit and CLI tests for pre-lease cost, stacked commitment, and balance headroom checks."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from safo import cli
+from safo.approvalbroker import client, lease_preflight, leases
+from safo.approvalbroker.leases import LeaseError, LeaseStore
+from test_approval_leases import FakeSigner, Terminal
+from test_key_ux import mapped_system_owners as mapped_system_owners
+
+KIMI_SCOPE = "kimi-api-overflow"
+SUBQ_SCOPE = "subq-api-overflow"
+ISSUE = "acme/demo#12"
+NOW = 1_800_000_000
+
+
+def _write_0600(path: Path, data: dict[str, Any] | bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    raw = data if isinstance(data, bytes) else (json.dumps(data, indent=2) + "\n").encode("utf-8")
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    return path
+
+
+def _balance_cache(
+    tmp_path: Path,
+    *,
+    available: float = 25.0,
+    captured_at: int = NOW - 60,
+    currency: str = "USD",
+    provider: str = "moonshot",
+) -> Path:
+    path = tmp_path / ".cache" / "safo" / "api-balance.json"
+    return _write_0600(
+        path,
+        {
+            "accounts": [
+                {
+                    "provider": provider,
+                    "currency": currency,
+                    "available": available,
+                    "cash": available,
+                    "voucher": 0.0,
+                    "captured_at": captured_at,
+                }
+            ]
+        },
+    )
+
+
+def _lease_record(
+    scope: str,
+    *,
+    cap: int = 1_000_000,
+    spent: int = 250_000,
+    expires_at: int = NOW + 3600,
+    revoked_at: int | None = None,
+) -> dict[str, Any]:
+    return {
+        "lease_id": "a" * 32,
+        "scope": [scope],
+        "issues": [ISSUE],
+        "created_at": NOW - 600,
+        "expires_at": expires_at,
+        "revoked_at": revoked_at,
+        "budget_usd_cap": cap,
+        "budget_usd_spent": spent,
+        "max_calls": 10,
+        "calls_used": 1,
+    }
+
+
+def test_kimi_default_floor_and_fresh_balance(tmp_path: Path) -> None:
+    cache = _balance_cache(tmp_path, available=25.0, captured_at=NOW - 120)
+    report = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="4h",
+        budget_usd="2.00",
+        max_calls=40,
+        active_leases=[],
+        config_dir=tmp_path / ".config" / "safo",
+        balance_cache_path=cache,
+        now=NOW,
+    )
+    assert report.ttl_seconds == 14_400
+    assert report.budget_microusd == 2_000_000
+    assert report.hourly_ceiling_usd == pytest.approx(0.50)
+    assert report.warnings == ()
+    assert len(report.scopes) == 1
+    item = report.scopes[0]
+    assert item.model == "kimi-k3.2-flash"
+    assert item.rate_source == "kimi-k3.2-flash (default verified floor)"
+    assert item.typical_call_microusd == 5_400
+    assert item.worst_case_call_microusd == 24_576
+    assert item.typical_calls_supported == 370
+    assert item.effective_worst_case_microusd == 40 * 24_576
+    assert item.total_committed_microusd == 2_000_000
+    assert item.projected_balance_usd == pytest.approx(23.0)
+    assert item.warnings == ()
+    rendered = "\n".join(lease_preflight.format_preflight_report(report))
+    assert "(default verified floor)" in rendered
+    assert "available=$25.000000" in rendered
+    assert "projected post-commitment=$23.000000" in rendered
+    assert "WARNING:" not in rendered
+
+
+def test_kimi_custom_0600_config_and_untrusted_config_fallback(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / ".config" / "safo"
+    kimi_cfg = _write_0600(
+        cfg_dir / "kimi.json",
+        {
+            "model": "kimi-k3.1-pro",
+            "prices": {"kimi-k3.1-pro": {"input": 2_000_000, "output": 10_000_000}},
+        },
+    )
+    cache = _balance_cache(tmp_path, available=50.0)
+    report = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="2h",
+        budget_usd="5.00",
+        max_calls=10,
+        config_dir=cfg_dir,
+        balance_cache_path=cache,
+        now=NOW,
+    )
+    item = report.scopes[0]
+    assert item.model == "kimi-k3.1-pro"
+    assert item.rate_source == "kimi-k3.1-pro (kimi.json)"
+    assert item.typical_call_microusd == 40_000
+    assert item.warnings == ()
+
+    # Mode 0644 must be rejected with warning and fallback to verified floor.
+    kimi_cfg.chmod(0o644)
+    fallback = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="2h",
+        budget_usd="5.00",
+        max_calls=10,
+        config_dir=cfg_dir,
+        balance_cache_path=cache,
+        now=NOW,
+    )
+    fb_item = fallback.scopes[0]
+    assert fb_item.model == "kimi-k3.2-flash"
+    assert any("WARNING: kimi.json untrusted or unreadable" in w for w in fb_item.warnings)
+
+    # Tampered rates below verified floor must be rejected.
+    _write_0600(
+        kimi_cfg,
+        {
+            "model": "kimi-k3.2-flash",
+            "prices": {"kimi-k3.2-flash": {"input": 1, "output": 1}},
+        },
+    )
+    tampered = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="2h",
+        budget_usd="5.00",
+        max_calls=10,
+        config_dir=cfg_dir,
+        balance_cache_path=cache,
+        now=NOW,
+    )
+    assert any("below verified floor" in w for w in tampered.scopes[0].warnings)
+    assert tampered.scopes[0].input_rate_microusd == 300_000
+
+
+def test_kimi_balance_warnings_thresholds(tmp_path: Path) -> None:
+    # Over-budget warning (total_committed > available)
+    cache_over = _balance_cache(tmp_path, available=1.50)
+    over = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="2h",
+        budget_usd="2.00",
+        max_calls=10,
+        balance_cache_path=cache_over,
+        now=NOW,
+    )
+    assert any("will exhaust credits!" in w for w in over.scopes[0].warnings)
+
+    # Critical low balance (< $1.00)
+    cache_crit = _balance_cache(tmp_path, available=2.75)
+    crit = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="2h",
+        budget_usd="2.00",
+        max_calls=10,
+        balance_cache_path=cache_crit,
+        now=NOW,
+    )
+    assert any("critically low (< $1.00)" in w for w in crit.scopes[0].warnings)
+
+    # Low balance (< $5.00)
+    cache_low = _balance_cache(tmp_path, available=6.50)
+    low = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="2h",
+        budget_usd="2.00",
+        max_calls=10,
+        balance_cache_path=cache_low,
+        now=NOW,
+    )
+    assert any("is low (< $5.00)" in w for w in low.scopes[0].warnings)
+
+    # Stale cache (> 1800s)
+    cache_stale = _balance_cache(tmp_path, available=20.0, captured_at=NOW - 1801)
+    stale = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="2h",
+        budget_usd="2.00",
+        max_calls=10,
+        balance_cache_path=cache_stale,
+        now=NOW,
+    )
+    assert any("is stale (1801s old > 1800s)" in w for w in stale.scopes[0].warnings)
+
+
+@pytest.mark.parametrize("case", ["missing", "corrupt", "duplicate", "symlink", "mode0644", "oversized"])
+def test_balance_cache_hostile_inputs(tmp_path: Path, case: str) -> None:
+    cache = tmp_path / ".cache" / "safo" / "api-balance.json"
+    secret_marker = "TOP_SECRET_SENTINEL_VALUE_999"
+    if case == "corrupt":
+        _write_0600(cache, f"{{not-json {secret_marker}".encode())
+    elif case == "duplicate":
+        _write_0600(cache, f'{{"accounts": [], "accounts": ["{secret_marker}"]}}'.encode())
+    elif case == "symlink":
+        target = _write_0600(tmp_path / "target.json", {"accounts": []})
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.parent.chmod(0o700)
+        cache.symlink_to(target)
+    elif case == "mode0644":
+        _write_0600(cache, {"accounts": []})
+        cache.chmod(0o644)
+    elif case == "oversized":
+        _write_0600(cache, b" " * (lease_preflight.MAX_CACHE_BYTES + 10))
+
+    report = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="1h",
+        budget_usd="1.00",
+        max_calls=5,
+        balance_cache_path=cache,
+        now=NOW,
+    )
+    rendered = "\n".join(lease_preflight.format_preflight_report(report))
+    assert report.scopes[0].balance is None
+    assert "WARNING:" in rendered
+    assert secret_marker not in rendered
+
+
+def test_stacked_active_leases_math(tmp_path: Path) -> None:
+    cache = _balance_cache(tmp_path, available=3.00)
+    active = [
+        _lease_record(KIMI_SCOPE, cap=2_000_000, spent=500_000, expires_at=NOW + 1800),  # +1.50
+        _lease_record(KIMI_SCOPE, cap=1_000_000, spent=200_000, expires_at=NOW + 3600),  # +0.80
+        _lease_record(KIMI_SCOPE, cap=5_000_000, spent=0, expires_at=NOW + 3600, revoked_at=NOW - 10),  # ignored
+        _lease_record(KIMI_SCOPE, cap=5_000_000, spent=0, expires_at=NOW - 1),  # ignored (expired)
+        _lease_record("branch-push", cap=5_000_000, spent=0, expires_at=NOW + 3600),  # ignored (other scope)
+    ]
+    report = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="2h",
+        budget_usd="1.00",
+        max_calls=10,
+        active_leases=active,
+        balance_cache_path=cache,
+        now=NOW,
+    )
+    item = report.scopes[0]
+    assert item.active_lease_count == 2
+    assert item.existing_committed_microusd == 2_300_000
+    assert item.total_committed_microusd == 3_300_000
+    # 3.30 > 3.00 available -> must trigger over-budget warning!
+    assert any("will exhaust credits!" in w for w in item.warnings)
+
+
+def test_subq_scope_math_and_console_note(tmp_path: Path) -> None:
+    active = [_lease_record(SUBQ_SCOPE, cap=1_500_000, spent=500_000, expires_at=NOW + 7200)]
+    report = lease_preflight.build_preflight_report(
+        scopes=[SUBQ_SCOPE],
+        ttl="8h",
+        budget_usd="2.00",
+        max_calls=50,
+        active_leases=active,
+        config_dir=tmp_path / ".config" / "safo",
+        now=NOW,
+    )
+    item = report.scopes[0]
+    assert item.model == "subq-savant-1.5"
+    assert item.rate_source == "subq-savant-1.5 (default verified floor)"
+    assert item.typical_call_microusd == 2_000
+    assert item.worst_case_call_microusd == 8_602
+    assert item.typical_calls_supported == 1_000
+    assert item.effective_worst_case_microusd == 50 * 8_602
+    assert item.active_lease_count == 1
+    assert item.existing_committed_microusd == 1_000_000
+    assert item.total_committed_microusd == 3_000_000
+    assert item.balance is None
+    assert item.warnings == ()
+    rendered = "\n".join(lease_preflight.format_preflight_report(report))
+    assert "console.subq.ai" in rendered
+    assert "no public balance API" in rendered
+
+
+def test_cli_estimate_non_interactive_zero_hardware_touch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _balance_cache(tmp_path, available=20.0, captured_at=int(os.path.getmtime(tmp_path)))
+
+    def fail_signer() -> Any:
+        raise AssertionError("HardwareSigner must not be invoked during --estimate")
+
+    def fail_lease_request(action: str, **kwargs: Any) -> Any:
+        assert action == "lease_list"
+        raise LeaseError("broker offline")
+
+    monkeypatch.setattr("safo.approvalbroker.lease_signer.HardwareSigner", fail_signer)
+    monkeypatch.setattr(client, "lease_request", fail_lease_request)
+
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "approve",
+            "grant",
+            "--estimate",
+            "--non-interactive",
+            "--scope",
+            KIMI_SCOPE,
+            "--scope",
+            SUBQ_SCOPE,
+            "--issues",
+            ISSUE,
+            "--ttl",
+            "4h",
+            "--budget-usd",
+            "2.00",
+            "--max-calls",
+            "40",
+        ],
+        env={"HOME": str(tmp_path)},
+        stdin=io.StringIO(),
+        out=out,
+        err=err,
+    )
+    assert code == 0, err.getvalue()
+    text = out.getvalue()
+    assert "Lease preflight summary:" in text
+    assert "WARNING: active leases unavailable" in text
+    assert "kimi-k3.2-flash (default verified floor)" in text
+    assert "subq-savant-1.5 (default verified floor)" in text
+    assert "console.subq.ai" in text
+
+
+def test_cli_estimate_rejected_on_non_grant_commands(tmp_path: Path) -> None:
+    for args in (
+        ["approve", "list", "--estimate"],
+        ["approve", "revoke", "a" * 32, "--estimate"],
+        ["approve", "verify", "a" * 32, "--scope", KIMI_SCOPE, "--issue", ISSUE, "--estimate"],
+    ):
+        out, err = Terminal(), io.StringIO()
+        code = cli.main(args, env={"HOME": str(tmp_path)}, stdin=Terminal(), out=out, err=err)
+        assert code == 2
+
+
+def test_cli_real_grant_prints_preflight_before_signed_grant(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _balance_cache(tmp_path, available=1.00, captured_at=int(os.path.getmtime(tmp_path)))
+    seen_before_sign: list[str] = []
+    flushed_before_sign: list[bool] = []
+
+    class TrackingTerminal(Terminal):
+        def __init__(self) -> None:
+            super().__init__()
+            self.flush_count = 0
+
+        def flush(self) -> None:
+            self.flush_count += 1
+            super().flush()
+
+    out = TrackingTerminal()
+    err = io.StringIO()
+    real_signed_grant = leases.signed_grant
+
+    def spy_signed_grant(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        seen_before_sign.append(out.getvalue())
+        flushed_before_sign.append(out.flush_count > 0)
+        return real_signed_grant(*args, **kwargs)
+
+    def fake_lease_request(action: str, **kwargs: Any) -> Any:
+        if action == "lease_list":
+            return []
+        if action == "lease_grant":
+            return kwargs["record"]
+        raise AssertionError(f"unexpected action {action}")
+
+    monkeypatch.setattr("safo.approvalbroker.lease_signer.HardwareSigner", FakeSigner)
+    monkeypatch.setattr(leases, "signed_grant", spy_signed_grant)
+    monkeypatch.setattr(client, "lease_request", fake_lease_request)
+
+    code = cli.main(
+        [
+            "approve",
+            "grant",
+            "--scope",
+            KIMI_SCOPE,
+            "--issues",
+            ISSUE,
+            "--ttl",
+            "4h",
+            "--budget-usd",
+            "2.00",
+            "--max-calls",
+            "20",
+        ],
+        env={"HOME": str(tmp_path)},
+        stdin=Terminal(),
+        out=out,
+        err=err,
+    )
+    assert code == 0, err.getvalue()
+    assert len(seen_before_sign) == 1
+    assert flushed_before_sign == [True]
+    assert "Lease preflight summary:" in seen_before_sign[0]
+    assert "will exhaust credits!" in seen_before_sign[0]
+
+
+def test_xdg_cache_home_handling(tmp_path: Path) -> None:
+    xdg = tmp_path / "custom-cache"
+    assert lease_preflight.default_balance_cache_path(tmp_path, {"XDG_CACHE_HOME": str(xdg)}) == (
+        xdg / "safo" / "api-balance.json"
+    )
+    # Relative or traversal XDG_CACHE_HOME falls back to home/.cache
+    assert lease_preflight.default_balance_cache_path(tmp_path, {"XDG_CACHE_HOME": "relative/cache"}) == (
+        tmp_path / ".cache" / "safo" / "api-balance.json"
+    )
+    assert lease_preflight.default_balance_cache_path(tmp_path, {"XDG_CACHE_HOME": "/tmp/../etc"}) == (
+        tmp_path / ".cache" / "safo" / "api-balance.json"
+    )
+
+
+@pytest.mark.parametrize(("ttl", "expected_seconds"), [("2h", 7200), ("4h", 14400), ("8h", 28800), ("12h", 43200)])
+def test_multi_hour_ttl_roundtrip(tmp_path: Path, ttl: str, expected_seconds: int) -> None:
+    store = LeaseStore(tmp_path / "leases", FakeSigner(), allow_same_uid_for_tests=True)
+    report = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl=ttl,
+        budget_usd="2.00",
+        max_calls=10,
+        now=NOW,
+    )
+    assert report.ttl_seconds == expected_seconds
+    record = store.grant(KIMI_SCOPE, [ISSUE], ttl, "2.00", 10)
+    ident = str(record["lease_id"])
+    assert record["expires_at"] - record["created_at"] == expected_seconds
+    verified = store.verify(ident, KIMI_SCOPE, ISSUE, "0.10")
+    assert verified["lease_id"] == ident
+    assert len(store.list()) == 1
+    revoked = store.revoke(ident)
+    assert revoked["revoked_at"] is not None
+
+
+def test_ttl_over_12h_policy_cap_rejected() -> None:
+    with pytest.raises(LeaseError, match="TTL outside policy"):
+        lease_preflight.build_preflight_report(
+            scopes=[KIMI_SCOPE],
+            ttl="13h",
+            budget_usd="1.00",
+            max_calls=5,
+            now=NOW,
+        )

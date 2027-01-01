@@ -16,6 +16,34 @@ safo approve verify ID --scope kimi-api-overflow --issue 'acme/demo#12'
 
 Replace `ID` with the 32-character hexadecimal lease ID. Run `safo approve revoke ID` to end the lease early. The grant accepts repeated `--scope` flags and a comma-separated list of exact, case-sensitive `owner/repo#N` references. Every listed scope applies to every listed issue. The only scopes are `kimi-api-overflow` and `branch-push`. The store rejects unknown scopes, wildcards, `merge`, `guard-edit`, `prd-secrets`, `exemptions` and `admin` on both grant and use. Durations take a positive whole number followed by `s`, `m` or `h`. The default maximum is 12 hours, measured from creation, including signing time. Dollar inputs allow up to six decimal places. A zero budget permits only zero-cost calls. Use only non-sensitive text with `--note` because arguments can appear in process listings and shell history.
 
+### Pre-lease cost, headroom, and live-balance check
+
+Before requesting a hardware-key touch on `safo approve grant`, the CLI prints a read-only preflight summary and flushes stdout so the operator can review the cost math and balance headroom first. Pass `--estimate` to print the same report and exit `0` without requiring an interactive terminal or hardware-key touch:
+
+```sh
+safo approve grant --estimate --scope kimi-api-overflow --issues 'acme/demo#12' --ttl 4h --budget-usd 2.00 --max-calls 40
+```
+
+The preflight check reports:
+
+- **Window and hourly ceiling:** validates `--ttl` against the 12-hour (`43200s`) policy cap and prints the hourly average spend ceiling (`budget_usd / hours`).
+- **Per-scope call math:** loads strict `0600` `~/.config/safo/kimi.json` or `~/.config/safo/subq.json` when present, or falls back to verified default model floors (`kimi-k3.2-flash` at 300k/1.2M microUSD/1M; `subq-savant-1.5` at 100k/500k microUSD/1M). Prints typical (10,000 input + 2,000 output tokens) and worst-case (65,536 input + 4,096 output tokens) single-call costs, estimated typical calls supported by `--budget-usd`, and the effective worst-case ceiling `min(budget_usd, max_calls * worst_case_call_cost)`.
+- **Stacked active lease commitment:** queries `lease_list` best-effort and sums remaining uncommitted budget (`budget_usd_cap - budget_usd_spent`) across active, unexpired, non-revoked leases on the same scope plus the new lease cap. If the broker is unreachable, preflight emits an explicit `WARNING:` rather than hiding missing active leases.
+- **Live balance headroom (`kimi-api-overflow`):** reads `${XDG_CACHE_HOME:-~/.cache}/safo/api-balance.json` with `O_NOFOLLOW`, regular-file, owner, mode `0600`, 64 KiB cap, and strict JSON checks. Emits explicit `WARNING:` lines when the cache is missing, unreadable, or stale (`> 1800s`), when stacked commitment exceeds available Moonshot balance, or when projected post-commitment balance drops below `$5.00` (low) or `$1.00` (critically low).
+- **SubQ billing note (`subq-api-overflow`):** prints stacked lease commitment and rate math and notes that SubQ has no public balance API (verify credits in `console.subq.ai` Billing).
+
+### Multi-hour lease verification
+
+Durations up to 12 hours (`2h`, `4h`, `8h`, `12h`) are supported out of the box. To verify a multi-hour lease end-to-end:
+
+```sh
+safo approve grant --estimate --scope kimi-api-overflow --issues 'acme/demo#12' --ttl 4h --budget-usd 2.00 --max-calls 40
+safo approve grant --scope kimi-api-overflow --issues 'acme/demo#12' --ttl 4h --budget-usd 2.00 --max-calls 40
+safo approve list --json
+safo approve verify ID --scope kimi-api-overflow --issue 'acme/demo#12'
+safo approve revoke ID
+```
+
 ### Mandatory approval for brokered actions
 
 | Scope or action | Caller and approval requirement |

@@ -14,7 +14,7 @@ from safo.errors import ConfigError
 COMMANDS = ("grant", "list", "revoke", "verify", "consume")
 _GRANT = {"scope", "issues", "ttl", "budget_usd", "max_calls"}
 _USE = {"scope", "issue"}
-_FLAGS = _GRANT | _USE | {"note", "cost_usd", "json"}
+_FLAGS = _GRANT | _USE | {"note", "cost_usd", "json", "estimate"}
 
 
 def key_command_or_id(value: str) -> str:
@@ -34,6 +34,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--issue", help="one owner/repo#number for verify or consume")
     group.add_argument("--cost-usd", help="cost for verify or consume, default 0")
     group.add_argument("--json", action="store_true", default=None)
+    group.add_argument(
+        "--estimate",
+        action="store_true",
+        default=None,
+        help="print pre-lease cost and balance headroom report without signing or granting",
+    )
 
 
 def _summary(record: dict[str, Any]) -> str:
@@ -53,7 +59,7 @@ def dispatch(ctx: LocalContext, args: argparse.Namespace) -> int | None:
             raise ConfigError("lease options require an approve lease command")
         return None
 
-    from safo.approvalbroker import client, leases
+    from safo.approvalbroker import client, lease_preflight, leases
     from safo.approvalbroker.lease_signer import HardwareSigner
     from safo.approvalbroker.leases import LeaseError
 
@@ -70,20 +76,19 @@ def dispatch(ctx: LocalContext, args: argparse.Namespace) -> int | None:
     if needs_id != bool(ident) or (ident and not re.fullmatch("[0-9a-f]{32}", ident)):
         raise ConfigError("only revoke, verify and consume take a lease ID")
     if command == "grant":
-        if supplied - {"note"} != _GRANT:
+        if supplied - {"note", "estimate"} != _GRANT:
             raise ConfigError(
                 "use approve grant --scope ACTION --issues REFS --ttl TIME --budget-usd USD --max-calls N"
             )
-        askgate.require_interactive(
-            ctx.env,
-            action="grant lease",
-            owner_command="safo approve grant --help",
-            non_interactive=args.non_interactive,
-            stdin=ctx.stdin or sys.stdin,
-            stdout=ctx.out,
-        )
-        ctx.say("Grant lease " + json.dumps({name: getattr(args, name) for name in sorted(supplied)}))
-        ctx.out.flush()
+        if not args.estimate:
+            askgate.require_interactive(
+                ctx.env,
+                action="grant lease",
+                owner_command="safo approve grant --help",
+                non_interactive=args.non_interactive,
+                stdin=ctx.stdin or sys.stdin,
+                stdout=ctx.out,
+            )
     elif command in {"verify", "consume"}:
         if supplied - {"cost_usd"} != _USE or len(args.scope) != 1:
             raise ConfigError(f"use approve {command} ID --scope ACTION --issue REF [--cost-usd USD]")
@@ -102,6 +107,39 @@ def dispatch(ctx: LocalContext, args: argparse.Namespace) -> int | None:
                     ctx.say(_summary(record))
             return 0
         if command == "grant":
+            leases._issues(args.issues.split(","))
+            active_leases: list[dict[str, Any]] | None = None
+            active_warning: str | None = None
+            try:
+                listed = client.lease_request("lease_list")
+                if isinstance(listed, list):
+                    active_leases = listed
+                else:
+                    active_warning = (
+                        "active leases unavailable (invalid broker list); stacked commitment excludes existing leases"
+                    )
+            except LeaseError:
+                active_warning = (
+                    "active leases unavailable (broker unreachable); stacked commitment excludes existing leases"
+                )
+            home = ctx.home
+            report = lease_preflight.build_preflight_report(
+                scopes=args.scope,
+                ttl=args.ttl,
+                budget_usd=args.budget_usd,
+                max_calls=args.max_calls,
+                active_leases=active_leases,
+                config_dir=home / ".config" / "safo",
+                balance_cache_path=lease_preflight.default_balance_cache_path(home, ctx.env),
+                active_leases_warning=active_warning,
+            )
+            for line in lease_preflight.format_preflight_report(report):
+                ctx.say(line)
+            if args.estimate:
+                ctx.out.flush()
+                return 0
+            ctx.say("Grant lease " + json.dumps({name: getattr(args, name) for name in sorted(supplied)}))
+            ctx.out.flush()
             signed = leases.signed_grant(
                 HardwareSigner(),
                 scope=args.scope,
