@@ -342,6 +342,14 @@ def test_cli_json_thresholds_and_fail_on_found(
     rc4 = zombie_sweep.run_cli(["--min-age-seconds", "-1"])
     assert rc4 == 2
 
+    # Invalid threshold token must not echo raw argv value to stderr
+    secret_token = "ghp_INVALID_ARG_SECRET_12345"
+    rc5 = zombie_sweep.run_cli(["--min-age-seconds", secret_token])
+    assert rc5 == 2
+    err5 = capsys.readouterr().err
+    assert secret_token not in err5
+    assert "non-negative integer" in err5
+
 
 def test_cli_exits_2_when_proc_unreadable(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     def _boom(**_kwargs: object) -> zombie_sweep.SweepResult:

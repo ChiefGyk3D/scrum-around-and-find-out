@@ -494,7 +494,7 @@ def _non_negative_int(value: str) -> int:
     try:
         parsed = int(value)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"invalid integer: {value!r}") from exc
+        raise argparse.ArgumentTypeError("value must be a non-negative integer") from exc
     if parsed < 0:
         raise argparse.ArgumentTypeError("value must be >= 0")
     return parsed

@@ -11,9 +11,9 @@ library (no `ps` subprocess, no shell execution, and zero process signaling).
 
 ## Safety guarantees
 
-- **Strictly read-only:** never calls `os.kill` or sends any signal. It reports PIDs and counts so the owner can
+- **Strictly read-only:** never calls `kill` or sends any signal. It reports PIDs and counts so the owner can
   review and Confirm/Deny before killing anything by PID.
-- **UID isolated:** inspects only `/proc/<pid>` directories owned by the current effective UID (`os.geteuid()`),
+- **UID isolated:** inspects only `/proc/<pid>` directories owned by the current effective UID,
   skipping symlinks and ignoring disappearing `/proc/<pid>` races cleanly.
 - **Self-aware:** skips its own PID and parent chain so the active caller session is not flagged.
 - **Secret-safe output:** never prints raw command-line arguments. Every candidate emits only
