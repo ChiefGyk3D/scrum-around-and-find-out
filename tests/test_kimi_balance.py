@@ -331,3 +331,74 @@ def test_safo_overflow_kimi_balance_subcommand(env: dict[str, Any], capsys: pyte
     rc = cli.main(["overflow", "kimi-balance", "--no-write", "--json"])
     assert rc == 0
     assert json.loads(capsys.readouterr().out)["provider"] == "moonshot"
+
+
+def test_deduplicates_moonshot_case_insensitively(env: dict[str, Any]) -> None:
+    cache = env["home"] / ".cache" / "safo" / "api-balance.json"
+    cache.parent.mkdir(parents=True, mode=0o700)
+    initial = {
+        "accounts": [
+            {"provider": "subq", "currency": "USD", "available": 12.5, "captured_at": 1700000000},
+            {"provider": "Moonshot", "currency": "USD", "available": 1.0, "captured_at": 1700000000},
+            {"provider": "MOONSHOT", "currency": "USD", "available": 2.0, "captured_at": 1700000000},
+        ]
+    }
+    cache.write_text(json.dumps(initial), encoding="utf-8")
+    cache.chmod(0o600)
+
+    assert kimi_balance.main([]) == 0
+    doc = json.loads(cache.read_text(encoding="utf-8"))
+    assert len(doc["accounts"]) == 2
+    assert doc["accounts"][0]["provider"] == "subq"
+    assert doc["accounts"][1]["provider"] == "moonshot"
+    assert doc["accounts"][1]["available"] == 24.999079
+
+
+def test_enforces_account_and_byte_caps(env: dict[str, Any]) -> None:
+    cache = env["home"] / ".cache" / "safo" / "api-balance.json"
+    cache.parent.mkdir(parents=True, mode=0o700)
+
+    # 64 existing non-moonshot accounts + 1 new moonshot = 65 > MAX_ACCOUNTS (64)
+    full_accounts = [{"provider": f"p{i}", "currency": "USD", "available": 1.0} for i in range(64)]
+    original_full = json.dumps({"accounts": full_accounts})
+    cache.write_text(original_full, encoding="utf-8")
+    cache.chmod(0o600)
+    assert kimi_balance.main([]) == 2
+    assert cache.read_text(encoding="utf-8") == original_full
+
+    # Existing cache over 64 KiB cap is refused without overwriting.
+    oversized = json.dumps({"accounts": [{"provider": "big", "pad": "x" * 70_000}]})
+    cache.write_text(oversized, encoding="utf-8")
+    cache.chmod(0o600)
+    assert kimi_balance.main([]) == 2
+    assert cache.read_text(encoding="utf-8") == oversized
+
+    # Existing cache under 64 KiB that would exceed 64 KiB after adding moonshot is refused.
+    near_cap = json.dumps({"accounts": [{"provider": "near", "pad": "x" * (65_536 - 100)}]})
+    cache.write_text(near_cap, encoding="utf-8")
+    cache.chmod(0o600)
+    assert kimi_balance.main([]) == 2
+    assert cache.read_text(encoding="utf-8") == near_cap
+
+
+def test_first_run_mkdir_race_handled_cleanly(env: dict[str, Any]) -> None:
+    target = env["home"] / "race-cache" / "safo" / "api-balance.json"
+    real_mkdir = os.mkdir
+
+    def racing_mkdir(path: str, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        real_mkdir(path, mode, dir_fd=dir_fd)
+        raise FileExistsError
+
+    with patch.object(os, "mkdir", side_effect=racing_mkdir):
+        assert kimi_balance.main(["--cache-path", str(target)]) == 0
+    assert target.exists()
+    assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_tilde_expansion_on_cache_path(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(env["home"]))
+    assert kimi_balance.main(["--cache-path", "~/.cache/safo/custom-balance.json"]) == 0
+    expected = env["home"] / ".cache" / "safo" / "custom-balance.json"
+    assert expected.exists()
+    assert stat.S_IMODE(expected.stat().st_mode) == 0o600

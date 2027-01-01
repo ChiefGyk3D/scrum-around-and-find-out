@@ -29,7 +29,8 @@ from safo.modes.budgets import account_home
 PROVIDER = "moonshot"
 DEFAULT_DOPPLER_PROJECT = "ai-keys"
 MAX_CONFIG_BYTES = 65536
-MAX_CACHE_BYTES = 1_048_576
+MAX_CACHE_BYTES = 65_536
+MAX_ACCOUNTS = 64
 MAX_BALANCE_MAGNITUDE = 1e12
 LOCK_TIMEOUT_SECONDS = 5.0
 _PROJECT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
@@ -206,9 +207,12 @@ def _open_or_create_private_dir(parent: Path) -> int:
             try:
                 nxt = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
             except FileNotFoundError:
-                os.mkdir(part, 0o700, dir_fd=dir_fd)
+                try:
+                    os.mkdir(part, 0o700, dir_fd=dir_fd)
+                    created = True
+                except FileExistsError:
+                    created = False
                 nxt = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
-                created = True
             os.close(dir_fd)
             dir_fd = nxt
             info = os.fstat(dir_fd)
@@ -272,11 +276,13 @@ def _read_existing_other_accounts(dir_fd: int, name: str) -> list[dict[str, Any]
         raise BalanceError("existing cache file contains invalid JSON") from None
     if not isinstance(existing, dict) or not isinstance(existing.get("accounts"), list):
         raise BalanceError("existing cache file has unexpected schema")
+    if len(existing["accounts"]) > MAX_ACCOUNTS:
+        raise BalanceError("existing cache file exceeds account limit")
     others: list[dict[str, Any]] = []
     for item in existing["accounts"]:
         if not isinstance(item, dict) or not isinstance(item.get("provider"), str):
             raise BalanceError("existing cache file has unexpected schema")
-        if item["provider"] != PROVIDER:
+        if item["provider"].casefold() != PROVIDER:
             others.append(item)
     return others
 
@@ -317,15 +323,19 @@ def _cache_lock(dir_fd: int, name: str, *, timeout: float = LOCK_TIMEOUT_SECONDS
 
 def write_balance_cache(cache_path: Path, record: BalanceRecord) -> None:
     """Atomically write a strict 0600 balance cache, preserving non-moonshot providers."""
-    if ".." in cache_path.parts or not cache_path.name or cache_path.name in (".", ".."):
+    expanded = cache_path.expanduser()
+    if ".." in cache_path.parts or ".." in expanded.parts or not expanded.name or expanded.name in (".", ".."):
         raise BalanceError("unsafe cache file path")
-    absolute = cache_path.absolute()
+    absolute = expanded.absolute()
     dir_fd = _open_or_create_private_dir(absolute.parent)
     tmp_name: str | None = None
     try:
         with _cache_lock(dir_fd, absolute.name):
             others = _read_existing_other_accounts(dir_fd, absolute.name)
-            payload = {"accounts": [*others, record.to_dict()]}
+            accounts = [*others, record.to_dict()]
+            if len(accounts) > MAX_ACCOUNTS:
+                raise BalanceError("cache payload exceeds account limit")
+            payload = {"accounts": accounts}
             encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
             if len(encoded) > MAX_CACHE_BYTES:
                 raise BalanceError("cache payload exceeds size limit")
