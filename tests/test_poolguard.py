@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -2489,3 +2490,172 @@ def test_1299_quoted_heredoc_bodies_are_stripped_before_launcher_scan(command: s
 )
 def test_1299_heredoc_bypasses_still_detect_worker_launches(command: str) -> None:
     assert poolguard.launches(command) != []
+
+
+# -- #1262: consecutive exit=60 circuit breaker ------------------------------------------------------------------------
+
+
+def _write_agy_ledger(home: Path, rows: Sequence[dict[str, Any] | str]) -> Path:
+    path = home / ".local" / "state" / "safo" / "agy-runs.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    lines = [row if isinstance(row, str) else json.dumps(row, sort_keys=True) for row in rows]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def _agy_row(
+    cls: str,
+    exit_code: int | None,
+    age_s: float,
+    *,
+    status: str = "finished",
+    seconds: float = 10.0,
+) -> dict[str, Any]:
+    ts = datetime.fromtimestamp(NOW - age_s - seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    provider = "anthropic" if "sonnet" in cls else "google"
+    return {
+        "run": "a" * 32,
+        "status": status,
+        "ts": ts,
+        "class": cls,
+        "provider": provider,
+        "exit": exit_code,
+        "seconds": seconds,
+    }
+
+
+def test_1262_consecutive_exit60_trips_breaker_and_allows_codex_fallback(env: Env) -> None:
+    doc = snapshot(gemini=2.0, sonnet=50.0, codex=39.0)
+    doc["quota"]["antigravity"]["gemini_weekly"]["resets_in_s"] = 5 * DAY
+    env.write_snapshot(doc)
+    # Without exit=60 trips, codex-general is denied and redirected to agy-gemini.
+    code, _, err = env.run(bash("safo-codex-run --class implementer"))
+    assert code == 2 and "safo-agy-run --class implementer-gemini" in err
+
+    # Two recent consecutive exit=60 runs trip agy-gemini.
+    _write_agy_ledger(
+        env.home,
+        [
+            _agy_row("implementer-gemini", None, 130, status="started", seconds=0.0),
+            _agy_row("implementer-gemini", 60, 120),
+            _agy_row("implementer-gemini", None, 70, status="started", seconds=0.0),
+            _agy_row("implementer-gemini", 60, 60),
+        ],
+    )
+    code, _, err = env.run(bash("safo-codex-run --class implementer"))
+    assert code == 0
+    assert "agy-gemini" in err and "2 consecutive exit=60" in err
+
+    # Sonnet is also not forced back to the tripped agy-gemini primary.
+    code, _, err = env.run(bash("safo-agy-run --class implementer-sonnet"))
+    assert code == 2 and "safo-codex-run --class implementer" in err
+    assert "implementer-gemini" not in err
+
+    # --json and --status report the trip and do not recommend agy-gemini.
+    code, out, _ = env.run(b"", "--status", "--json")
+    assert code == 0
+    data = json.loads(out)
+    assert data["recommended"] == "codex-general"
+    assert data["tripped_pools"] == {"agy-gemini": 2}
+    text = env.run(b"", "--status")[1]
+    assert "tripped: 2x exit=60" in text
+
+    # Runner-boundary enforce_runner also allows codex fallback with notice.
+    env.cfg_path = env.home / ".config" / "safo" / "pool-guard.json"
+    env.cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    env.write_config()
+    verdict = poolguard.enforce_runner(poolguard.POOL_CODEX, home=str(env.home), now=NOW)
+    assert verdict.kind == "notice" and "2 consecutive exit=60" in verdict.message
+
+
+def test_1262_single_exit60_or_expired_window_does_not_trip_breaker(env: Env) -> None:
+    doc = snapshot(gemini=2.0, sonnet=50.0, codex=39.0)
+    doc["quota"]["antigravity"]["gemini_weekly"]["resets_in_s"] = 5 * DAY
+    env.write_snapshot(doc)
+
+    # Only 1 recent exit=60 -> not tripped.
+    _write_agy_ledger(env.home, [_agy_row("implementer-gemini", 60, 60)])
+    code, _, err = env.run(bash("safo-codex-run --class implementer"))
+    assert code == 2 and "safo-agy-run --class implementer-gemini" in err
+
+    # Two expired (>15m) exit=60 runs -> not tripped.
+    _write_agy_ledger(
+        env.home,
+        [_agy_row("implementer-gemini", 60, 1000), _agy_row("implementer-gemini", 60, 950)],
+    )
+    code, _, err = env.run(bash("safo-codex-run --class implementer"))
+    assert code == 2 and "safo-agy-run --class implementer-gemini" in err
+
+    # One expired + one recent -> only 1 within 15m -> not tripped.
+    _write_agy_ledger(
+        env.home,
+        [_agy_row("implementer-gemini", 60, 1000), _agy_row("implementer-gemini", 60, 60)],
+    )
+    code, _, err = env.run(bash("safo-codex-run --class implementer"))
+    assert code == 2 and "safo-agy-run --class implementer-gemini" in err
+
+
+def test_1262_subsequent_exit0_resets_circuit_breaker_immediately(env: Env) -> None:
+    doc = snapshot(gemini=2.0, sonnet=50.0, codex=39.0)
+    doc["quota"]["antigravity"]["gemini_weekly"]["resets_in_s"] = 5 * DAY
+    env.write_snapshot(doc)
+    _write_agy_ledger(
+        env.home,
+        [
+            _agy_row("implementer-gemini", 60, 180),
+            _agy_row("implementer-gemini", 60, 120),
+            _agy_row("implementer-gemini", 0, 30),
+        ],
+    )
+    code, _, err = env.run(bash("safo-codex-run --class implementer"))
+    assert code == 2 and "safo-agy-run --class implementer-gemini" in err
+
+
+def test_1262_sonnet_circuit_breaker_and_tail_read(env: Env) -> None:
+    doc = snapshot(gemini=50.0, sonnet=5.0, codex=40.0)
+    doc["quota"]["antigravity"]["gemini_weekly"]["resets_in_s"] = 4 * DAY  # over pace
+    env.write_snapshot(doc)
+    # Pad ledger past LEDGER_TAIL_BYTES with older exit=0 rows, then append 2 recent sonnet exit=60 rows.
+    padding = _agy_row("implementer-sonnet", 0, 3600)
+    pad_count = (poolguard.LEDGER_TAIL_BYTES // len(json.dumps(padding))) + 25
+    rows: list[dict[str, Any]] = [padding] * pad_count + [
+        _agy_row("implementer-sonnet", 60, 120),
+        _agy_row("implementer-sonnet", 60, 60),
+    ]
+    _write_agy_ledger(env.home, rows)
+    code, _, err = env.run(bash("safo-codex-run --class implementer"))
+    assert code == 0 and "agy-sonnet-3p" in err and "2 consecutive exit=60" in err
+
+
+def test_1262_corrupt_symlink_unsafe_and_fifo_ledger_fail_safely(env: Env, tmp_path: Path) -> None:
+    # Corrupt lines mixed with valid rows are skipped safely.
+    _write_agy_ledger(
+        env.home,
+        [
+            "{not-json",
+            _agy_row("implementer-gemini", 60, 120),
+            "[]",
+            _agy_row("implementer-gemini", 60, 60),
+        ],
+    )
+    assert poolguard.agy_tripped_pools(str(env.home), NOW) == {"agy-gemini": 2}
+
+    # Group/world readable ledger is ignored safely.
+    ledger = env.home / ".local" / "state" / "safo" / "agy-runs.jsonl"
+    ledger.chmod(0o644)
+    assert poolguard.agy_tripped_pools(str(env.home), NOW) == {}
+
+    # Symlinked ledger is ignored safely.
+    target = tmp_path / "real-ledger.jsonl"
+    target.write_text(ledger.read_text(encoding="utf-8"), encoding="utf-8")
+    target.chmod(0o600)
+    ledger.unlink()
+    ledger.symlink_to(target)
+    assert poolguard.agy_tripped_pools(str(env.home), NOW) == {}
+
+    # FIFO ledger never blocks and fails safely.
+    ledger.unlink()
+    os.mkfifo(ledger, 0o600)
+    assert poolguard.agy_tripped_pools(str(env.home), NOW) == {}

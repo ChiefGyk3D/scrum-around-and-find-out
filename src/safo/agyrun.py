@@ -113,8 +113,52 @@ STATE_PARTS = codexrun.STATE_PARTS
 LEDGER_NAME = "agy-runs.jsonl"
 RESULTS_NAME = "agy-runs"
 SCRATCH_NAME = "agy-run-scratch"
+SETTINGS_NAME = "worker-settings.json"
 DENY_LIST = (".config", "safo", "agy-deny.txt")
 CONFIG_FILE = (".config", "safo", "agy-run.json")
+
+_READONLY_ALLOW: tuple[str, ...] = (
+    "command(ls)",
+    "command(cat)",
+    "command(head)",
+    "command(tail)",
+    "command(wc)",
+    "command(grep)",
+    "command(rg)",
+    "command(ps)",
+)
+_IMPLEMENTER_ALLOW: tuple[str, ...] = (
+    "command(git)",
+    "command(python3)",
+    "command(pytest)",
+    "command(ruff)",
+    "command(bash)",
+    "command(shellcheck)",
+    "command(shfmt)",
+    "command(bats)",
+    "command(safo-suite)",
+    "command(safo-review-gate)",
+    "command(safo-threads)",
+    "command(safo-codex-run)",
+    "command(chmod)",
+    "command(ls)",
+    "command(grep)",
+    "command(rg)",
+    "command(head)",
+    "command(tail)",
+    "command(wc)",
+    "command(cat)",
+    "command(diff)",
+)
+_PERM_DENIED_RE = re.compile(
+    r"(?i)(permission\s+(?:denied|check\s+failed|auto-?denied|required)"
+    r"|auto-?den(?:ied|y)"
+    r"|permissions\.allow"
+    r"|requires\s+permission"
+    r"|denied\s+tool)"
+)
+_KNOWN_PERMISSIONS: frozenset[str] = frozenset({"command", "read_file", "write_file", "edit_file", "network"})
+_KNOWN_PERM_RE = re.compile(r"(?i)\b(command|read_file|write_file|edit_file|network)\b")
 
 LOCAL_LLM_LINE = re.compile(r"(?im)^[ \t]*local-llm:[ \t]*(\S[^\r\n]*?)[ \t]*\r?$")
 LOCAL_LLM_NA = re.compile(r"(?i)n/a[ \t]*-[ \t]*\S")
@@ -461,21 +505,65 @@ def child_env(
     return env
 
 
-def build_argv(agy: str, spec: ClassSpec, prompt: codexrun.Prompt, timeout: int) -> list[str]:
-    return [
+def worker_settings_doc(spec: ClassSpec) -> dict[str, object]:
+    """Least-privilege session-only permissions.allow scoped by class mode and role."""
+    allow = _IMPLEMENTER_ALLOW if (spec.mode == "accept-edits" and spec.role == "worker") else _READONLY_ALLOW
+    return {"permissions": {"allow": list(allow)}}
+
+
+def _write_worker_settings(scratch: str, spec: ClassSpec) -> str:
+    """Write a private 0600 session-only --settings file inside the run's scratch directory."""
+    path = os.path.join(scratch, SETTINGS_NAME)
+    payload = (json.dumps(worker_settings_doc(spec), sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    try:
+        fd = os.open(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            stat.S_IRUSR | stat.S_IWUSR,
+        )
+    except OSError as err:
+        raise AgyRunError(f"the worker settings file cannot be created ({err.strerror}); nothing was run") from None
+    try:
+        view = memoryview(payload)
+        written = 0
+        while written < len(payload):
+            chunk = os.write(fd, view[written:])
+            if chunk <= 0:
+                raise OSError("short write to worker settings")
+            written += chunk
+    except OSError as err:
+        raise AgyRunError(
+            f"the worker settings file cannot be written ({err.strerror or err}); nothing was run"
+        ) from None
+    finally:
+        os.close(fd)
+    return path
+
+
+def build_argv(
+    agy: str, spec: ClassSpec, prompt: codexrun.Prompt, timeout: int, *, settings_path: str | None = None
+) -> list[str]:
+    argv = [
         agy,
         "--model",
         spec.model,
         "--mode",
         spec.mode,
         "--sandbox",
-        "--output-format",
-        "text",
-        "--print-timeout",
-        f"{timeout}s",
-        "-p",
-        prompt.data.decode("utf-8"),
     ]
+    if settings_path is not None:
+        argv.extend(["--settings", settings_path])
+    argv.extend(
+        [
+            "--output-format",
+            "text",
+            "--print-timeout",
+            f"{timeout}s",
+            "-p",
+            prompt.data.decode("utf-8"),
+        ]
+    )
+    return argv
 
 
 # -- the ledger and the run ------------------------------------------------------------------------------------------
@@ -549,6 +637,7 @@ def ledger_row(
     args: argparse.Namespace,
     wrote_empty_cwd: bool = False,
     empty_cwd_unreadable: bool = False,
+    permission_denied: bool = False,
 ) -> dict[str, object]:
     """Counts, names and a hash. Never the prompt, never the output."""
     spec = SPECS[cls]
@@ -578,6 +667,9 @@ def ledger_row(
         row["wrote_empty_cwd"] = True
     if empty_cwd_unreadable:
         row["empty_cwd_unreadable"] = True
+    if permission_denied:
+        row["permission_denied"] = True
+        row["reason"] = "permission-denied"
     return row
 
 
@@ -686,6 +778,28 @@ def _cleanup_dir(folder: str) -> None:
             if fixed >= 10_000:
                 break
     shutil.rmtree(folder, ignore_errors=True)
+
+
+def _permission_denied_hint(path: str) -> tuple[bool, str]:
+    """Inspect bounded stderr for a headless permission auto-deny; return only closed-vocabulary text."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            _check_private_regular(fd, "stderr")
+            raw = os.read(fd, 4096)
+        finally:
+            os.close(fd)
+    except (OSError, AgyRunError):
+        return False, ""
+    text = raw.decode("utf-8", errors="replace")
+    if not _PERM_DENIED_RE.search(text):
+        return False, ""
+    match = _KNOWN_PERM_RE.search(text)
+    if match is not None:
+        perm = match.group(1).lower()
+        if perm in _KNOWN_PERMISSIONS:
+            return True, f"headless permission auto-denied (permission={perm})"
+    return True, "headless permission auto-denied"
 
 
 def _report_stderr(path: str) -> None:
@@ -843,9 +957,10 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         scratch_parent = codexrun.private_chain(home, (*STATE_PARTS, SCRATCH_NAME))
         meta = tempfile.mkdtemp(prefix="run-", dir=scratch_parent)
         empty = "" if spec.needs_worktree else tempfile.mkdtemp(prefix="empty-", dir=scratch_parent)
+        settings_path = _write_worker_settings(meta, spec)
         result, result_fd = _new_result(home, run_id)
         root = worktree or empty
-        argv = build_argv(agy, spec, prompt, args.timeout)
+        argv = build_argv(agy, spec, prompt, args.timeout, settings_path=settings_path)
         env = child_env(home, agy, spec, run_id, meta, args)
         if worktree:
             try:
@@ -913,8 +1028,13 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         else:
             reason = _incomplete_reason(result)
             final = EXIT_INCOMPLETE if reason else EXIT_OK
-        if final in (EXIT_AGY_FAILED, EXIT_INCOMPLETE, EXIT_TIMEOUT, EXIT_TERMINATED):
-            _report_stderr(os.path.join(meta, "stderr"))
+        stderr_path = os.path.join(meta, "stderr")
+        permission_denied = False
+        perm_hint = ""
+        if final == EXIT_INCOMPLETE:
+            permission_denied, perm_hint = _permission_denied_hint(stderr_path)
+        if final in (EXIT_AGY_FAILED, EXIT_INCOMPLETE, EXIT_TIMEOUT, EXIT_TERMINATED) and not permission_denied:
+            _report_stderr(stderr_path)
         wrote_empty, empty_unreadable = _check_empty_cwd(empty) if empty else (False, False)
         if wrote_empty:
             output.write(sys.stderr, "safo-agy-run: warning: the empty working folder was written to during the run")
@@ -934,6 +1054,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             args=args,
             wrote_empty_cwd=wrote_empty,
             empty_cwd_unreadable=empty_unreadable,
+            permission_denied=permission_denied,
         )
         try:
             append_row(ledger, row)
@@ -945,10 +1066,18 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
                 "the started row is the only record",
             )
         if final == EXIT_INCOMPLETE:
-            output.write(
-                sys.stderr,
-                f"INCOMPLETE: agy exited 0 but {reason}. Treat this as not done; rerun, and never trust exit 0 alone.",
-            )
+            if permission_denied:
+                output.write(
+                    sys.stderr,
+                    f"INCOMPLETE: agy exited 0 but {reason}; {perm_hint}. "
+                    "Check permissions.allow for this class; treat this as not done.",
+                )
+            else:
+                output.write(
+                    sys.stderr,
+                    f"INCOMPLETE: agy exited 0 but {reason}. "
+                    "Treat this as not done; rerun, and never trust exit 0 alone.",
+                )
         elif terminated:
             output.write(sys.stderr, "safo-agy-run: terminated by SIGTERM; the process group was killed")
         elif timed_out:

@@ -29,17 +29,38 @@ REPO = Path(__file__).resolve().parent.parent
 BRIEF = "issue: ChiefGyk3D/scrum-around-and-find-out#1073\nlocal-llm: n/a - unit test, no public prose\n"
 
 FAKE = """#!{python}
-import json, os, sys, time
+import json, os, stat, sys, time
 
 base = {base!r}
 mode = open(base + "/mode").read().strip()
-record = {{"argv": sys.argv[1:], "env": dict(os.environ), "cwd": os.getcwd(), "listing": sorted(os.listdir("."))}}
+settings_doc = None
+settings_mode = None
+if "--settings" in sys.argv:
+    idx = sys.argv.index("--settings")
+    if idx + 1 < len(sys.argv):
+        spath = sys.argv[idx + 1]
+        settings_mode = stat.S_IMODE(os.stat(spath).st_mode)
+        with open(spath, encoding="utf-8") as sh:
+            settings_doc = json.load(sh)
+record = {{
+    "argv": sys.argv[1:],
+    "env": dict(os.environ),
+    "cwd": os.getcwd(),
+    "listing": sorted(os.listdir(".")),
+    "settings_doc": settings_doc,
+    "settings_mode": settings_mode,
+}}
 with open(base + "/calls.jsonl", "a") as handle:
     handle.write(json.dumps(record) + "\\n")
-print("diagnostic\\nline\\x1b", file=sys.stderr, flush=True)
+if mode == "perm-denied":
+    print("Permission denied for command: private-canary-xyz not in permissions.allow", file=sys.stderr, flush=True)
+elif mode == "perm-denied-secret":
+    print("Permission denied for token ghp_" + "a" * 36, file=sys.stderr, flush=True)
+else:
+    print("diagnostic\\nline\\x1b", file=sys.stderr, flush=True)
 if mode == "ok":
     print("{output} done")
-elif mode == "empty":
+elif mode in ("empty", "perm-denied", "perm-denied-secret"):
     pass
 elif mode == "no-start":
     print("The worker failed to start.")
@@ -173,13 +194,29 @@ def test_each_class_runs_with_its_provider_and_flags(
     assert go(world, cls, "--parent-run-id", "a" * 32, "--task-id", "t-1", "--attempt", "2") == 0
     (call,) = calls(world)
     argv = call["argv"]
-    assert argv[:6] == ["--model", model, "--mode", agy_mode, "--sandbox", "--output-format"]
-    assert argv[6] == "text"
-    assert argv[7] == "--print-timeout"
-    assert argv[8] == f"{agyrun.DEFAULT_TIMEOUT}s"
-    assert argv[9] == "-p"
-    assert PROMPT_CANARY in argv[10]
+    assert argv[:6] == ["--model", model, "--mode", agy_mode, "--sandbox", "--settings"]
+    settings_path = argv[6]
+    assert settings_path.endswith("/worker-settings.json")
+    assert not Path(settings_path).exists()  # cleaned up with scratch dir
+    assert argv[7:12] == ["--output-format", "text", "--print-timeout", f"{agyrun.DEFAULT_TIMEOUT}s", "-p"]
+    assert PROMPT_CANARY in argv[12]
     assert "--dangerously-skip-permissions" not in argv
+    assert call["settings_mode"] == 0o600
+    allow = call["settings_doc"]["permissions"]["allow"]
+    if agy_mode == "accept-edits":
+        assert "command(git)" in allow
+        assert "command(python3)" in allow and "command(ruff)" in allow and "command(safo-suite)" in allow
+    else:
+        assert "command(ls)" in allow and "command(rg)" in allow
+        for forbidden in (
+            "command(git)",
+            "command(find)",
+            "command(bash)",
+            "command(python3)",
+            "command(chmod)",
+            "command(pytest)",
+        ):
+            assert forbidden not in allow
     env = call["env"]
     assert env["SAFO_PROVIDER"] == provider
     assert env["SAFO_ROLE"] == role
@@ -962,3 +999,56 @@ def test_standalone_started_row_under_reservation_lock(world: World, monkeypatch
 
     monkeypatch.setattr(agyrun, "append_row", check_lock)
     assert go(world, "review-sonnet") == 0
+
+
+def test_1262_settings_flag_is_refused_from_caller_cli(world: World) -> None:
+    assert go(world, "implementer-gemini", "--settings", "/tmp/evil.json") == 2
+    assert calls(world) == []
+
+
+def test_1262_permission_denied_exit_60_diagnostics_and_ledger(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mode(world, "perm-denied")
+    assert go(world, "implementer-gemini") == 60
+    err = capsys.readouterr().err
+    assert "headless permission auto-denied (permission=command)" in err
+    assert "safo-agy-run: stderr:" not in err
+    assert "private-canary-xyz" not in err
+    rows = ledger(world)
+    assert len(rows) == 2
+    finished = rows[1]
+    assert finished["exit"] == 60
+    assert finished["permission_denied"] is True
+    assert finished["reason"] == "permission-denied"
+    assert "private-canary-xyz" not in json.dumps(finished)
+
+
+def test_1262_permission_denied_hint_uses_closed_vocabulary_only(tmp_path: Path) -> None:
+    path = tmp_path / "stderr"
+    path.write_text("Permission denied for read_file on /secret/private-prompt-text\n", encoding="utf-8")
+    path.chmod(0o600)
+    assert agyrun._permission_denied_hint(str(path)) == (
+        True,
+        "headless permission auto-denied (permission=read_file)",
+    )
+    path.write_text("auto-denied unknown tool private-prompt-text\n", encoding="utf-8")
+    assert agyrun._permission_denied_hint(str(path)) == (True, "headless permission auto-denied")
+    path.write_text("ordinary stderr without denial\n", encoding="utf-8")
+    assert agyrun._permission_denied_hint(str(path)) == (False, "")
+
+
+def test_1262_permission_denied_secret_stderr_is_not_leaked(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    mode(world, "perm-denied-secret")
+    assert go(world, "implementer-gemini") == 60
+    err = capsys.readouterr().err
+    assert "safo-agy-run: stderr:" not in err
+    assert "headless permission auto-denied" in err
+    assert "ghp_" not in err
+    rows = ledger(world)
+    finished = rows[1]
+    assert finished["exit"] == 60
+    assert finished["permission_denied"] is True
+    assert finished["reason"] == "permission-denied"
+    raw_ledger = (world.home / ".local" / "state" / "safo" / "agy-runs.jsonl").read_text(encoding="utf-8")
+    assert "ghp_" not in raw_ledger
