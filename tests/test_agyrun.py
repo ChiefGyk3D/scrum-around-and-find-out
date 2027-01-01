@@ -962,3 +962,30 @@ def test_standalone_started_row_under_reservation_lock(world: World, monkeypatch
 
     monkeypatch.setattr(agyrun, "append_row", check_lock)
     assert go(world, "review-sonnet") == 0
+
+
+@pytest.mark.parametrize("cls", ["implementer-sonnet", "review-sonnet"])
+def test_1372_empty_repo_worktree_fails_closed_with_bootstrap_guidance(
+    world: World, cls: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    empty_repo = world.home / ".local" / "share" / "empty-dev" / "agents" / "repo"
+    empty_repo.mkdir(parents=True, mode=0o700)
+    subprocess.run(["/usr/bin/git", "init", "-q", "-b", "main", str(empty_repo)], check=True)  # noqa: S603
+    argv = [
+        "--class",
+        cls,
+        "--prompt-file",
+        str(world.prompt),
+        "--worktree",
+        str(empty_repo),
+        "--data-class",
+        "public",
+    ]
+    assert agyrun.main(argv, env=world.env, home=str(world.home)) == 2
+    err = capsys.readouterr().err
+    assert "0 commits" in err
+    assert "unborn HEAD" in err
+    assert "initial commit on main" in err
+    assert "safo worktree add" in err
+    assert calls(world) == []
+    assert ledger(world) == []

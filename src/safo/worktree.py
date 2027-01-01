@@ -100,6 +100,15 @@ def add(repo: str, project: str, name: str, branch: str) -> Path:
                 source, "worktree", "add", "-b", branch, str(target), "HEAD", timeout=120, private=True
             )
             if result.returncode:
+                head_check = safegit.run(source, "rev-parse", "--verify", "--quiet", "HEAD", timeout=10)
+                if head_check.returncode:
+                    with suppress(OSError):
+                        target.rmdir()
+                    raise ConfigError(
+                        "git worktree add requires at least one commit (empty repository with unborn HEAD); "
+                        "create an initial commit on main first "
+                        "(e.g., git commit --allow-empty -m 'Initial commit') before creating a 0700 worktree"
+                    )
                 raise ConfigError(f"git worktree add exited {result.returncode}, inspect the branch and destination")
             _verify(target, original)
         finally:

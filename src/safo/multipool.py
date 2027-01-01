@@ -47,6 +47,7 @@ from safo.errors import ConfigError
 
 # Re-export unified class marker helpers so callers can import from either pace or multipool.
 VALID_CLASSES = pace.VALID_CLASSES
+VALID_CLASSES_HINT = pace.VALID_CLASSES_HINT
 ClassMarkerError = pace.ClassMarkerError
 parse_class_marker = pace.parse_class_marker
 
@@ -1434,7 +1435,7 @@ def _select_pool(
 ) -> BalanceDecision:
     """Select the best eligible pool for `task_class` honoring security, network, privacy, and 5h/weekly balance."""
     if type(task_class) is not str or task_class not in VALID_CLASSES:
-        raise ValueError(f"unknown task class: {task_class!r}")
+        raise ValueError(f"unknown task class; {VALID_CLASSES_HINT}")
     if type(data_class) is not str or data_class not in VALID_DATA_CLASSES:
         raise ValueError(f"unknown data class: {data_class!r}")
     if not isinstance(five_hour_hot_pct, int | float) or isinstance(five_hour_hot_pct, bool):

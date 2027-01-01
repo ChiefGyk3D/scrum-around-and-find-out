@@ -916,16 +916,129 @@ def _deny(target: str, here: Mapping[str, float], pick: str, usage: Usage, reaso
     )
 
 
-def _lockdown_advice(cfg: Config, usage: Usage, target: str) -> str:
+_NETWORK_TASK_CLASSES = frozenset({"implementer-network", "live-host", "web-read"})
+_UNBORN_HEAD_HINT = (
+    " Empty repo (0 commits / unborn HEAD): create an initial commit on main first before creating a worktree."
+)
+
+
+def is_unborn_head(cwd: str | None) -> bool:
+    """Read-only, zero-subprocess check for a valid git repo with unborn HEAD (0 commits)."""
+    if not isinstance(cwd, str) or not cwd.startswith("/") or "\0" in cwd:
+        return False
+    cur = os.path.normpath(cwd)
+    git_dir: str | None = None
+    for _ in range(64):
+        candidate = os.path.join(cur, ".git")
+        try:
+            st = os.lstat(candidate)
+        except OSError:
+            st = None
+        if st is not None:
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and st.st_uid == os.geteuid()
+                and trust.trusted_directory(st, allow_sticky_root=False)
+            ):
+                git_dir = candidate
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    if git_dir is None:
+        return False
+    try:
+        if stat.S_ISDIR(os.lstat(os.path.join(git_dir, "reftable")).st_mode):
+            return False
+    except OSError:
+        pass
+    try:
+        raw_head, _ = _read_file(os.path.join(git_dir, "HEAD"), 512, private=False)
+    except (_Absent, _Unsafe):
+        return False
+    head_text = raw_head.decode("utf-8", errors="ignore").strip()
+    if not head_text.startswith("ref: "):
+        return False
+    ref_name = head_text[5:].strip()
+    if not ref_name.startswith("refs/") or "\0" in ref_name or ".." in ref_name.split("/"):
+        return False
+    ref_path = os.path.join(git_dir, ref_name)
+    try:
+        os.lstat(ref_path)
+        return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    try:
+        packed, _ = _read_file(os.path.join(git_dir, "packed-refs"), 256 * 1024, private=False)
+    except _Absent:
+        return True
+    except _Unsafe:
+        return False
+    needle = f" {ref_name}"
+    for line in packed.decode("utf-8", errors="ignore").splitlines():
+        if line.startswith(("#", "^")):
+            continue
+        if line.endswith(needle):
+            return False
+    return True
+
+
+def _pool_has_headroom(cfg: Config, usage: Usage, pool: str) -> bool:
+    if pool not in cfg.ready_workers:
+        return False
+    window = usage.get(pool)
+    if not window or "weekly" not in window or _locked(window) or _hot(cfg, window):
+        return False
+    return not _missing_worker_data(cfg, pool, window)
+
+
+def _lockdown_advice(
+    cfg: Config,
+    usage: Usage,
+    target: str,
+    *,
+    task_class: str | None = None,
+    unborn_head: bool = False,
+) -> str:
     replacement = recommend(cfg, usage) or _cool_five_hour(cfg, usage, target)
-    if replacement:
-        return f"Use `{REPLACEMENT[replacement]}` instead."
-    return "no replacement worker pool is available; wait for a reset"
+    if not replacement:
+        return "no replacement worker pool is available; wait for a reset"
+    if target == POOL_GEMINI and task_class in _NETWORK_TASK_CLASSES:
+        codex_ok = replacement == POOL_CODEX or _pool_has_headroom(cfg, usage, POOL_CODEX)
+        sonnet_ok = replacement == POOL_SONNET or _pool_has_headroom(cfg, usage, POOL_SONNET)
+        if codex_ok and sonnet_ok:
+            advice = (
+                "safo-agy-run --sandbox blocks network/sibling repos; "
+                f"use `{REPLACEMENT[POOL_CODEX]}` or `/swarm` with a 3P Sonnet worker instead."
+            )
+        elif codex_ok:
+            advice = f"safo-agy-run --sandbox blocks network/sibling repos; use `{REPLACEMENT[POOL_CODEX]}` instead."
+        elif sonnet_ok:
+            advice = (
+                "safo-agy-run --sandbox blocks network/sibling repos; use `/swarm` with a 3P Sonnet worker instead."
+            )
+        else:
+            advice = f"Use `{REPLACEMENT[replacement]}` instead."
+    else:
+        advice = f"Use `{REPLACEMENT[replacement]}` instead."
+    if unborn_head:
+        advice += _UNBORN_HEAD_HINT
+    return advice
 
 
-def judge_pool(cfg: Config, usage: Usage, target: str) -> Verdict:
+def judge_pool(
+    cfg: Config,
+    usage: Usage,
+    target: str,
+    *,
+    task_class: str | None = None,
+    unborn_head: bool = False,
+) -> Verdict:
     """Report skipped alternatives unless the verdict already lists every worker."""
-    verdict = _judge_pool(cfg, usage, target)
+    verdict = _judge_pool(cfg, usage, target, task_class=task_class, unborn_head=unborn_head)
     if not cfg.ready_workers:
         return verdict
     skipped = [
@@ -963,7 +1076,14 @@ def _unavailable_target(cfg: Config, usage: Usage, target: str) -> Verdict | Non
     return Verdict("deny", f"safo-pool-guard: {target} is {worker.reason}. {hint}")
 
 
-def _judge_pool(cfg: Config, usage: Usage, target: str) -> Verdict:
+def _judge_pool(
+    cfg: Config,
+    usage: Usage,
+    target: str,
+    *,
+    task_class: str | None = None,
+    unborn_head: bool = False,
+) -> Verdict:
     blocked = _unavailable_target(cfg, usage, target)
     if blocked:
         return blocked
@@ -972,7 +1092,8 @@ def _judge_pool(cfg: Config, usage: Usage, target: str) -> Verdict:
         return Verdict(
             "deny",
             f"safo-pool-guard: {target} is in lockdown (weekly {_show(here, 'weekly')}, "
-            f"5h {_show(here, 'five_hour')}); {_lockdown_advice(cfg, usage, target)}",
+            f"5h {_show(here, 'five_hour')}); "
+            f"{_lockdown_advice(cfg, usage, target, task_class=task_class, unborn_head=unborn_head)}",
         )
     if target == POOL_CLAUDE and target not in cfg.worker_pools:
         replacement = recommend(cfg, usage)
@@ -1061,7 +1182,14 @@ def _judge_weekly(
     return _deny(target, here, primary or best, usage, reason)
 
 
-def judge_exempt(cfg: Config, usage: Usage, who: str) -> Verdict:
+def judge_exempt(
+    cfg: Config,
+    usage: Usage,
+    who: str,
+    *,
+    task_class: str | None = None,
+    unborn_head: bool = False,
+) -> Verdict:
     """Check Gemini lockdown and strict telemetry requirements for research launches."""
     blocked = _unavailable_target(cfg, usage, POOL_GEMINI)
     if blocked:
@@ -1077,7 +1205,7 @@ def judge_exempt(cfg: Config, usage: Usage, who: str) -> Verdict:
             "deny",
             f"safo-pool-guard: {POOL_GEMINI} is in lockdown (weekly {_show(gemini, 'weekly')}, "
             f"5h {_show(gemini, 'five_hour')}); {who} is blocked. "
-            f"{_lockdown_advice(cfg, usage, POOL_GEMINI)}",
+            f"{_lockdown_advice(cfg, usage, POOL_GEMINI, task_class=task_class, unborn_head=unborn_head)}",
         )
     if cfg.fail_closed_on_missing and not _complete_windows(gemini):
         return _missing(cfg, POOL_GEMINI)
@@ -1103,7 +1231,24 @@ def _short(value: object) -> str:
     return "".join(c for c in text[:40] if c.isprintable() and not c.isspace()) or "subagent"
 
 
-def judge_agent(cfg: Config, inputs: Inputs, tool_input: Mapping[str, Any], *, antigravity: bool = False) -> Verdict:
+def _parse_agent_class(prompt: str) -> tuple[str | None, str | None]:
+    """Return (task_class, error_message) without importing process/network modules."""
+    from safo import pace
+
+    try:
+        return pace.parse_class_marker(prompt), None
+    except pace.ClassMarkerError:
+        return None, f"safo-pool-guard: invalid class marker in brief; {pace.VALID_CLASSES_HINT}"
+
+
+def judge_agent(
+    cfg: Config,
+    inputs: Inputs,
+    tool_input: Mapping[str, Any],
+    *,
+    antigravity: bool = False,
+    cwd: str | None = None,
+) -> Verdict:
     kind = tool_input.get("subagent_type", tool_input.get("TypeName"))
     model = tool_input.get("model", tool_input.get("Model"))
     extra = tool_input.get("extra_models", [])
@@ -1111,21 +1256,42 @@ def judge_agent(cfg: Config, inputs: Inputs, tool_input: Mapping[str, Any], *, a
         return Verdict("deny", "safo-pool-guard: extra_models must be a list of strings")
     if model is not None and not isinstance(model, str):
         return Verdict("deny", "safo-pool-guard: invalid model")
-    return _judge_models(cfg, inputs, (model, *extra), antigravity=antigravity, kind=kind)
+    raw_prompt = tool_input.get("prompt", tool_input.get("Prompt"))
+    task_class: str | None = None
+    if isinstance(raw_prompt, str) and raw_prompt:
+        task_class, class_err = _parse_agent_class(raw_prompt)
+        if class_err is not None:
+            return Verdict("deny", class_err)
+    return _judge_models(
+        cfg,
+        inputs,
+        (model, *extra),
+        antigravity=antigravity,
+        kind=kind,
+        task_class=task_class,
+        unborn_head=is_unborn_head(cwd),
+    )
 
 
 def _judge_models(
-    cfg: Config, inputs: Inputs, models: Sequence[str | None], *, antigravity: bool, kind: object = None
+    cfg: Config,
+    inputs: Inputs,
+    models: Sequence[str | None],
+    *,
+    antigravity: bool,
+    kind: object = None,
+    task_class: str | None = None,
+    unborn_head: bool = False,
 ) -> Verdict:
     # Keep unknown models in the set for exemption checks. Judge each distinct pool once.
     targets = dict.fromkeys(_agent_target(item, antigravity=antigravity) for item in models)
     if isinstance(kind, str) and kind in cfg.exempt_subagents and targets.keys() == {POOL_GEMINI}:
-        return judge_exempt(*inputs(), f"subagent {_short(kind)}")
+        return judge_exempt(*inputs(), f"subagent {_short(kind)}", task_class=task_class, unborn_head=unborn_head)
     result = ALLOW
     for target in targets:
         if target is None:
             continue
-        verdict = judge_pool(*inputs(), target)
+        verdict = judge_pool(*inputs(), target, task_class=task_class, unborn_head=unborn_head)
         if verdict.kind == "deny":
             return verdict
         if verdict.kind == "notice":
@@ -1876,8 +2042,9 @@ def judge_event(cfg: Config, inputs: Inputs, event: Mapping[str, Any], *, host_c
     if not isinstance(tool_input, Mapping):
         tool_input = {}
     is_agy = host_client == "antigravity-cli"
+    cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
     if name in ("Agent", "invoke_subagent"):
-        return judge_agent(cfg, inputs, tool_input, antigravity=is_agy)
+        return judge_agent(cfg, inputs, tool_input, antigravity=is_agy, cwd=cwd)
     if name in ("swarm", "SwarmModel"):
         if name == "swarm":
             action = tool_input.get("action")

@@ -779,14 +779,30 @@ def _new_result(home: str, run_id: str) -> tuple[str, int]:
     return path, fd
 
 
+_UNBORN_HEAD_MSG = (
+    "the folder is an empty git repository with 0 commits (unborn HEAD); "
+    "git worktrees require at least one commit: create an initial commit on main first "
+    "(e.g., git commit --allow-empty -m 'Initial commit'), then create a 0700 worktree with "
+    "`safo worktree add`; nothing was run"
+)
+
+
 def _check_worktree(args: argparse.Namespace, spec: ClassSpec, home: str) -> str:
     # codexrun's check wants the clean tree for the class named "implementer" only
     try:
-        return codexrun.check_worktree(
+        real = codexrun.check_worktree(
             args.worktree, home, "implementer" if spec.clean_tree else "review", args.allow_dirty
         )
     except codexrun.CodexRunError as err:
-        raise AgyRunError(str(err)) from None
+        msg = str(err)
+        if (
+            "not a linked git worktree" in msg or "standalone .git/index file is missing" in msg
+        ) and poolguard.is_unborn_head(args.worktree):
+            raise AgyRunError(_UNBORN_HEAD_MSG) from None
+        raise AgyRunError(msg) from None
+    if poolguard.is_unborn_head(real):
+        raise AgyRunError(_UNBORN_HEAD_MSG)
+    return real
 
 
 def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) -> int:

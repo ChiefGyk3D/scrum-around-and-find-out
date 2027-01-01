@@ -2489,3 +2489,115 @@ def test_1299_quoted_heredoc_bodies_are_stripped_before_launcher_scan(command: s
 )
 def test_1299_heredoc_bypasses_still_detect_worker_launches(command: str) -> None:
     assert poolguard.launches(command) != []
+
+
+def test_1372_lockdown_network_class_recommends_non_sandboxed_routes(env: Env) -> None:
+    env.write_snapshot(snapshot(gemini=96, gemini5=11, sonnet=10, codex=20))
+    net_event = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "invoke_subagent",
+        "tool_input": {
+            "Model": "inherit",
+            "TypeName": "self",
+            "Prompt": "issue: owner/repo#1372\nclass: implementer-network\nFetch GitHub PR data.",
+        },
+    }
+    code, _, err = env.run(net_event, "--host-client", "antigravity-cli")
+    assert code == 2
+    assert "agy-gemini is in lockdown" in err
+    assert "safo-agy-run --sandbox blocks network/sibling repos" in err
+    assert "safo-codex-run --class implementer" in err
+    assert "/swarm" in err and "3P Sonnet" in err
+
+    # With Codex locked, only /swarm with 3P Sonnet is recommended for network work.
+    env.write_snapshot(snapshot(gemini=96, gemini5=11, sonnet=10, codex=97))
+    code, _, err = env.run(net_event, "--host-client", "antigravity-cli")
+    assert code == 2
+    assert "/swarm" in err and "3P Sonnet" in err
+    assert "safo-codex-run" not in err
+
+    # With Sonnet locked, only safo-codex-run is recommended.
+    env.write_snapshot(snapshot(gemini=96, gemini5=11, sonnet=97, codex=20))
+    code, _, err = env.run(net_event, "--host-client", "antigravity-cli")
+    assert code == 2
+    assert "safo-codex-run --class implementer" in err
+    assert "/swarm" not in err
+
+    # Normal specified work still recommends safo-agy-run --class implementer-sonnet.
+    env.write_snapshot(snapshot(gemini=96, gemini5=11, sonnet=10, codex=20))
+    spec_event = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "invoke_subagent",
+        "tool_input": {
+            "Model": "inherit",
+            "TypeName": "self",
+            "Prompt": "issue: owner/repo#1372\nclass: implementer-specified\nEdit local file.",
+        },
+    }
+    code, _, err = env.run(spec_event, "--host-client", "antigravity-cli")
+    assert code == 2
+    assert "safo-agy-run --class implementer-sonnet" in err
+    assert "/swarm" not in err
+
+
+def test_1372_lockdown_empty_repo_unborn_head_guidance(env: Env, tmp_path: Path) -> None:
+    empty_repo = tmp_path / "empty-repo"
+    empty_repo.mkdir(mode=0o700)
+    subprocess.run(["/usr/bin/git", "init", "-q", "-b", "main", str(empty_repo)], check=True)  # noqa: S603
+    assert poolguard.is_unborn_head(str(empty_repo)) is True
+
+    env.write_snapshot(snapshot(gemini=96, gemini5=11, sonnet=10, codex=20))
+    event = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "invoke_subagent",
+        "cwd": str(empty_repo),
+        "tool_input": {
+            "Model": "inherit",
+            "TypeName": "self",
+            "Prompt": "issue: owner/repo#1372\nclass: implementer-specified\nBootstrap repo.",
+        },
+    }
+    code, _, err = env.run(event, "--host-client", "antigravity-cli")
+    assert code == 2
+    assert "Empty repo (0 commits / unborn HEAD)" in err
+    assert "initial commit on main" in err
+
+    # Once an initial commit exists, unborn-HEAD detection turns off.
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+    }
+    subprocess.run(  # noqa: S603
+        ["/usr/bin/git", "-C", str(empty_repo), "commit", "-q", "--allow-empty", "-m", "Initial commit"],
+        check=True,
+        env=git_env,
+    )
+    assert poolguard.is_unborn_head(str(empty_repo)) is False
+    code, _, err = env.run(event, "--host-client", "antigravity-cli")
+    assert code == 2
+    assert "unborn HEAD" not in err
+    assert poolguard.is_unborn_head(str(tmp_path)) is False
+
+
+def test_1372_invalid_bare_implementer_class_marker_refuses_without_echo(env: Env) -> None:
+    env.write_snapshot(snapshot(gemini=10, gemini5=5, sonnet=10, codex=10))
+    for bad_marker in ("implementer", "untrusted-secret-marker-999"):
+        event = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "invoke_subagent",
+            "tool_input": {
+                "Model": "inherit",
+                "TypeName": "self",
+                "Prompt": f"issue: owner/repo#1372\nclass: {bad_marker}\nDo work.",
+            },
+        }
+        code, _, err = env.run(event, "--host-client", "antigravity-cli")
+        assert code == 2
+        assert "invalid class marker" in err
+        assert "implementer-specified" in err
+        assert "implementer-network" in err
+        assert "implementer-security" in err
+        assert "untrusted-secret-marker-999" not in err

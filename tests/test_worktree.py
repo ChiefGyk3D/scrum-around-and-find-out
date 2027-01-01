@@ -277,3 +277,15 @@ def test_refuse_bad_git_result(unit_repo: Path, monkeypatch: pytest.MonkeyPatch,
         worktree.add(str(unit_repo), "example", "job", "topic")
     if failure == "root":
         assert not target.exists()
+
+
+def test_1372_empty_repo_unborn_head_diagnostic_and_cleanup(repo: Path) -> None:
+    assert safegit.run(repo, "init", "-b", "main", timeout=10).returncode == 0
+    target = repo.parent / ".local/share/example-dev/agents/job-empty"
+    with pytest.raises(ConfigError, match="unborn HEAD") as exc_info:
+        worktree.add(str(repo), "example", "job-empty", "feat/bootstrap")
+    msg = str(exc_info.value)
+    assert "at least one commit" in msg
+    assert "initial commit on main" in msg
+    assert "0700 worktree" in msg
+    assert not target.exists()

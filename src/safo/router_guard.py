@@ -125,7 +125,10 @@ def admit(payload: dict[str, Any], env: Mapping[str, str]) -> str:
     try:
         marker = multipool.parse_class_marker(brief)
     except multipool.ClassMarkerError:
-        return "Invalid or conflicting dispatch class markers."
+        return (
+            "Invalid or conflicting dispatch class markers. "
+            "Use implementer-specified, implementer-network, or implementer-security instead of bare implementer."
+        )
     launcher = env.get("SAFO_TASK_CLASS", "").strip().lower().replace("_", "-")
     if (
         "SAFO_TASK_CLASS" in env
