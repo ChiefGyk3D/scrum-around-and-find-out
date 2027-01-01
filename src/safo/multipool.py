@@ -1230,7 +1230,9 @@ def read_antigravity_usage(
     if (
         cache is None
         and sync
-        and any(not r.available and r.reason in ("stale", "stale-lower-bound") for r in parsed.values())
+        and any(
+            not r.available and r.reason in ("stale", "stale-lower-bound", "no-weekly-row") for r in parsed.values()
+        )
     ):
         from safo import agy_quota
 
