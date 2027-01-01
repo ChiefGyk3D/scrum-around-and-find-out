@@ -1005,7 +1005,8 @@ def _lockdown_advice(
 ) -> str:
     replacement = recommend(cfg, usage) or _cool_five_hour(cfg, usage, target)
     if not replacement:
-        return "no replacement worker pool is available; wait for a reset"
+        advice = "no replacement worker pool is available; wait for a reset"
+        return advice + _UNBORN_HEAD_HINT if unborn_head else advice
     if target == POOL_GEMINI and task_class in _NETWORK_TASK_CLASSES:
         codex_ok = replacement == POOL_CODEX or _pool_has_headroom(cfg, usage, POOL_CODEX)
         sonnet_ok = replacement == POOL_SONNET or _pool_has_headroom(cfg, usage, POOL_SONNET)
@@ -1238,7 +1239,7 @@ def _parse_agent_class(prompt: str) -> tuple[str | None, str | None]:
     try:
         return pace.parse_class_marker(prompt), None
     except pace.ClassMarkerError:
-        return None, f"safo-pool-guard: invalid class marker in brief; {pace.VALID_CLASSES_HINT}"
+        return None, f"safo-pool-guard: invalid class marker; {pace.VALID_CLASSES_HINT}"
 
 
 def judge_agent(

@@ -83,7 +83,7 @@ VALID_CLASSES: frozenset[str] = frozenset(_ROUTES) | CYBER_CLASSES
 VALID_CLASSES_HINT = (
     "valid classes: "
     + ", ".join(sorted(VALID_CLASSES))
-    + " (use implementer-specified, implementer-network, or implementer-security instead of bare implementer)"
+    + " (use implementer-specified/-network/-security, not bare implementer)"
 )
 MAX_CLASS_MARKER_BYTES = 256 * 1024
 _CLASS_MARKER_LINE = re.compile(r"^[ \t]*(?:class|task-class)[ \t]*:[ \t]*([^\r\n]*?)[ \t]*$", re.IGNORECASE)

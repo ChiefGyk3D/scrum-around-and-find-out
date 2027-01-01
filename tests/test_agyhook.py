@@ -3052,9 +3052,7 @@ def test_router_diagnostic_marker(marker: str) -> None:
     _assert_router_denial(
         _router_invoke(marker),
         "router-class-marker",
-        "Invalid or conflicting dispatch class markers. Use one class: <name> line with a valid class from "
-        + ", ".join(sorted(pace.VALID_CLASSES))
-        + ".",
+        f"Invalid or conflicting dispatch class markers. {pace.VALID_CLASSES_HINT}",
     )
 
 

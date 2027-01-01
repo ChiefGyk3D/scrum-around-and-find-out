@@ -292,3 +292,16 @@ def test_1372_empty_repo_unborn_head_fails_before_mkdir(repo: Path) -> None:
     assert "initial commit on main" in msg
     assert "0700 worktree" in msg
     assert not target.exists()
+
+
+def test_1372_corrupt_head_gives_integrity_diagnostic_not_unborn_head(repo: Path) -> None:
+    assert safegit.run(repo, "init", "-b", "main", timeout=10).returncode == 0
+    # Write a detached SHA that does not exist in the object database (corrupt/broken HEAD, not unborn).
+    (repo / ".git/HEAD").write_text("deadbeef" * 5 + "\n")
+    target = repo.parent / ".local/share/example-dev/agents/job-corrupt"
+    with pytest.raises(ConfigError, match="git HEAD could not be verified") as exc_info:
+        worktree.add(str(repo), "example", "job-corrupt", "feat/bootstrap")
+    msg = str(exc_info.value)
+    assert "unborn HEAD" not in msg
+    assert "repository integrity" in msg
+    assert not target.exists()

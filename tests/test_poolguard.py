@@ -2562,6 +2562,15 @@ def test_1372_lockdown_empty_repo_unborn_head_guidance(env: Env, tmp_path: Path)
     assert "Empty repo (0 commits / unborn HEAD)" in err
     assert "initial commit on main" in err
 
+    # Unborn-HEAD hint is also included when all replacement pools are locked.
+    env.write_snapshot(snapshot(gemini=96, gemini5=11, sonnet=98, codex=99))
+    code, _, err = env.run(event, "--host-client", "antigravity-cli")
+    assert code == 2
+    assert "no replacement worker pool is available; wait for a reset" in err
+    assert "Empty repo (0 commits / unborn HEAD)" in err
+    assert "initial commit on main" in err
+    env.write_snapshot(snapshot(gemini=96, gemini5=11, sonnet=10, codex=20))
+
     # Once an initial commit exists, unborn-HEAD detection turns off.
     git_env = {
         **os.environ,
