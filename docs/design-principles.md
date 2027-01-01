@@ -36,7 +36,7 @@ Every design record, security-relevant issue and pull request must state one lin
 
 Prefer small, cohesive, single-responsibility modules over large monoliths. Smaller boundaries make code easier to audit, test, and harden without regressions.
 
-- Target `<= 400-500` lines per module or script where practical.
+- Aim for roughly 400 to 500 lines per module or script where practical.
 - Separate CLI parsing, config and schema validation, I/O or subprocess boundaries, and core domain logic into distinct units.
 - Do not bolt new subsystems onto an existing monolithic file (`> 800` lines). Extract a focused module or package and keep only thin wiring in the entry point.
 - Decompose existing monoliths incrementally as P2 work (`#1383`, paired with portable SHIT `#479`) so refactors stay small, reviewable, and do not destabilize active releases.
