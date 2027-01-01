@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
-from safo import bounded, denialbreaker, guardlog, output, router, trust
+from safo import bounded, denialbreaker, guardlog, output, pace, router, trust
 from safo.envelope import SESSION_ID, string, validated
 from safo.envelope_adapters import antigravity
 from safo.errors import ConfigError
@@ -158,6 +158,7 @@ def emit_json(stream: TextIO, obj: dict[str, Any], *, pretty: bool = False) -> N
 _ROUTER_CODES = {
     "Third-party workflow concurrency must be statically bounded. Use explicit child calls.": "router-workflow",
     "Invalid or conflicting dispatch class markers.": "router-class-marker",
+    f"Invalid or conflicting dispatch class markers. {pace.VALID_CLASSES_HINT}": "router-class-marker",
     "Invalid or conflicting dispatch class attestations.": "router-class-attestation",
     "This task class requires the designated Codex tier.": "router-codex-tier",
     "Swarm reservations require a valid session.": "router-swarm-session",
@@ -236,10 +237,8 @@ def _diagnostic(reason: str) -> str:
     if reason not in _FAILURE_CODES:
         reason = "internal error"
     code = _FAILURE_CODES[reason]
-    if code == "router-class-marker":
-        from safo import pace
-
-        reason += f" Use one class: <name> line with a valid class from {', '.join(sorted(pace.VALID_CLASSES))}."
+    if code == "router-class-marker" and reason == "Invalid or conflicting dispatch class markers.":
+        reason += f" {pace.VALID_CLASSES_HINT}"
     return f"{reason} [category={code}]"
 
 

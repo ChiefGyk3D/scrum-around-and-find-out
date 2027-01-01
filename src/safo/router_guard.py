@@ -11,6 +11,8 @@ from safo import agy_quota, multipool, router, router_activity, router_telemetry
 from safo.envelope import Action, positive_int
 from safo.envelope_adapters import antigravity
 
+CLASS_MARKER_REFUSAL = f"Invalid or conflicting dispatch class markers. {multipool.VALID_CLASSES_HINT}"
+
 
 def third_party(model: str) -> bool:
     return any(part in model.lower() for part in ("sonnet", "haiku"))
@@ -125,7 +127,7 @@ def admit(payload: dict[str, Any], env: Mapping[str, str]) -> str:
     try:
         marker = multipool.parse_class_marker(brief)
     except multipool.ClassMarkerError:
-        return "Invalid or conflicting dispatch class markers."
+        return CLASS_MARKER_REFUSAL
     launcher = env.get("SAFO_TASK_CLASS", "").strip().lower().replace("_", "-")
     if (
         "SAFO_TASK_CLASS" in env

@@ -10,7 +10,7 @@ import stat
 from contextlib import suppress
 from pathlib import Path
 
-from safo import safegit, trust
+from safo import poolguard, safegit, trust
 from safo.errors import ConfigError
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -90,6 +90,18 @@ def add(repo: str, project: str, name: str, branch: str) -> Path:
         root = safegit.run(source, "rev-parse", "--show-toplevel", timeout=10)
         if root.returncode or root.stdout != os.fsencode(source) + b"\n":
             raise ConfigError("worktree source must be the main checkout root")
+        head_check = safegit.run(source, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", timeout=10)
+        if head_check.returncode:
+            if poolguard.is_unborn_head(str(source)):
+                raise ConfigError(
+                    "git worktree add requires at least one commit (empty repository with unborn HEAD); "
+                    "create an initial commit on main first "
+                    "(e.g., git commit --allow-empty -m 'Initial commit') before creating a 0700 worktree"
+                )
+            raise ConfigError(
+                f"git HEAD could not be verified (rev-parse exited {head_check.returncode}); "
+                "inspect .git/HEAD and repository integrity before creating a worktree"
+            )
         target.mkdir(mode=0o700)
         fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:

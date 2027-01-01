@@ -1035,6 +1035,25 @@ def test_parse_class_marker_rejects_conflicts_unknowns_and_oversize() -> None:
         multipool.parse_class_marker("x" * (pace.MAX_CLASS_MARKER_BYTES + 1))
 
 
+def test_1372_bare_implementer_class_marker_gives_static_valid_classes_guidance() -> None:
+    with pytest.raises(multipool.ClassMarkerError) as exc_info:
+        multipool.parse_class_marker("class: implementer\nDo work.")
+    msg = str(exc_info.value)
+    assert "implementer-specified" in msg
+    assert "implementer-network" in msg
+    assert "implementer-security" in msg
+
+    secret = "secret-untrusted-class-999"
+    with pytest.raises(multipool.ClassMarkerError) as exc_info2:
+        multipool.parse_class_marker(f"class: {secret}\nDo work.")
+    assert secret not in str(exc_info2.value)
+    assert "implementer-specified" in str(exc_info2.value)
+
+    with pytest.raises(ValueError, match="implementer-specified") as exc_info3:
+        multipool.select_pool(secret, {})
+    assert secret not in str(exc_info3.value)
+
+
 # -- CLI integration (safo-pace --client / --balance) -----------------------------------------------------------------
 
 

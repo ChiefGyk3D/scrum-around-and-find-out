@@ -80,6 +80,11 @@ _ROUTES: dict[str, tuple[str, str, str, str, str]] = {  # normal, shift, lean, h
     "merge-ci-wait": ("S", "S", "S", "S", "S"),
 }
 VALID_CLASSES: frozenset[str] = frozenset(_ROUTES) | CYBER_CLASSES
+VALID_CLASSES_HINT = (
+    "valid classes: "
+    + ", ".join(sorted(VALID_CLASSES))
+    + " (use implementer-specified/-network/-security, not bare implementer)"
+)
 MAX_CLASS_MARKER_BYTES = 256 * 1024
 _CLASS_MARKER_LINE = re.compile(r"^[ \t]*(?:class|task-class)[ \t]*:[ \t]*([^\r\n]*?)[ \t]*$", re.IGNORECASE)
 _CLASS_NAME_SHAPE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -117,7 +122,7 @@ def parse_class_marker(text: str) -> str | None:
             continue
         raw_value = match.group(1).strip().lower()
         if not raw_value or _CLASS_NAME_SHAPE.fullmatch(raw_value) is None or raw_value not in VALID_CLASSES:
-            raise ClassMarkerError("unknown task class in marker")
+            raise ClassMarkerError(f"unknown task class in marker; {VALID_CLASSES_HINT}")
         found.add(raw_value)
 
     if not found:
@@ -133,7 +138,7 @@ def route(task_class: str, mode: object) -> str:
         return "D"
     row = _ROUTES.get(task_class)
     if row is None:
-        raise ValueError(f"unknown task class: {task_class!r}")
+        raise ValueError(f"unknown task class; {VALID_CLASSES_HINT}")
     return row[LADDER.index(mode)] if mode in LADDER else row[LADDER.index("lean")]  # unknown routes like lean
 
 
