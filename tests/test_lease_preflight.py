@@ -225,7 +225,9 @@ def test_kimi_balance_warnings_thresholds(tmp_path: Path) -> None:
     assert any("is stale (1801s old > 1800s)" in w for w in stale.scopes[0].warnings)
 
 
-@pytest.mark.parametrize("case", ["missing", "corrupt", "duplicate", "symlink", "mode0644", "oversized"])
+@pytest.mark.parametrize(
+    "case", ["missing", "corrupt", "duplicate", "symlink", "mode0644", "oversized", "overflow_int"]
+)
 def test_balance_cache_hostile_inputs(tmp_path: Path, case: str) -> None:
     cache = tmp_path / ".cache" / "safo" / "api-balance.json"
     secret_marker = "TOP_SECRET_SENTINEL_VALUE_999"
@@ -243,6 +245,12 @@ def test_balance_cache_hostile_inputs(tmp_path: Path, case: str) -> None:
         cache.chmod(0o644)
     elif case == "oversized":
         _write_0600(cache, b" " * (lease_preflight.MAX_CACHE_BYTES + 10))
+    elif case == "overflow_int":
+        huge = "9" * 320
+        _write_0600(
+            cache,
+            f'{{"accounts":[{{"provider":"moonshot","currency":"USD","available":{huge},"captured_at":{NOW}}}]}}'.encode(),
+        )
 
     report = lease_preflight.build_preflight_report(
         scopes=[KIMI_SCOPE],
@@ -306,7 +314,10 @@ def test_subq_scope_math_and_console_note(tmp_path: Path) -> None:
     assert item.existing_committed_microusd == 1_000_000
     assert item.total_committed_microusd == 3_000_000
     assert item.balance is None
-    assert item.warnings == ()
+    if leases.is_allowed_lease_scope(SUBQ_SCOPE):
+        assert item.warnings == ()
+    else:
+        assert any("not enabled in broker ALLOWED_LEASE_SCOPES" in w for w in item.warnings)
     rendered = "\n".join(lease_preflight.format_preflight_report(report))
     assert "console.subq.ai" in rendered
     assert "no public balance API" in rendered

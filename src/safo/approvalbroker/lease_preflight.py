@@ -233,7 +233,10 @@ def _evaluate_balance(
     avail, cap_at, cur = matched.get("available"), matched.get("captured_at"), matched.get("currency", "USD")
     if isinstance(avail, bool) or not isinstance(avail, int | float):
         return fail("has invalid fields")
-    avail_f = float(avail)
+    try:
+        avail_f = float(avail)
+    except (OverflowError, ValueError):
+        return fail("has invalid fields")
     if not (math.isfinite(avail_f) and abs(avail_f) <= MAX_BALANCE_MAGNITUDE and type(cap_at) is int and cap_at >= 0):
         return fail("has invalid fields")
     if not isinstance(cur, str) or not _CURRENCY_RE.fullmatch(cur):
@@ -320,6 +323,11 @@ def build_preflight_report(
             items.append(ScopePreflight(scope, budget_microusd, cnt, existing, total))
             continue
         model, inp_r, out_r, src, warns = _load_scope_rates(spec, config_dir)
+        if not leases.is_allowed_lease_scope(scope):
+            warns.append(
+                f"WARNING: scope {scope} is not enabled in broker ALLOWED_LEASE_SCOPES; "
+                "safo approve grant will refuse it until broker support is enabled"
+            )
         typ = _cost_microusd(inp_r, out_r, TYPICAL_TOKENS)
         worst = _cost_microusd(inp_r, out_r, WORST_CASE_TOKENS)
         bal: BalanceSnapshot | None = None
