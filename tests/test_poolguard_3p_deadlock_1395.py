@@ -433,10 +433,9 @@ def test_1395_pool3p_sonnet_denial_pure_unit() -> None:
         available=True,
     )
     assert router.third_party_denial(reading, 0, ctx_custom.settings) == ""
-    # Undated non-zero Sonnet window fails closed (matches multipool + router.third_party_denial)
+    # Undated Sonnet window (non-zero or 0%) fails closed so stale/unclamped undated 0% cannot bypass high-water
     assert pool3p.sonnet_denial({"weekly": 20.0}, ctx_default) == "3p weekly pace unavailable or at limit"
-    # Undated 0% idle Sonnet matches multipool idle_antigravity_zero
-    assert pool3p.sonnet_denial({"weekly": 0.0}, ctx_default) == ""
+    assert pool3p.sonnet_denial({"weekly": 0.0}, ctx_default) == "3p weekly pace unavailable or at limit"
 
 
 def test_1395_undated_nonzero_sonnet_snapshot_does_not_deadlock(
