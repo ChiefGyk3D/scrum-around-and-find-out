@@ -1029,12 +1029,12 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             reason = _incomplete_reason(result)
             final = EXIT_INCOMPLETE if reason else EXIT_OK
         stderr_path = os.path.join(meta, "stderr")
-        if final in (EXIT_AGY_FAILED, EXIT_INCOMPLETE, EXIT_TIMEOUT, EXIT_TERMINATED):
-            _report_stderr(stderr_path)
         permission_denied = False
         perm_hint = ""
         if final == EXIT_INCOMPLETE:
             permission_denied, perm_hint = _permission_denied_hint(stderr_path)
+        if final in (EXIT_AGY_FAILED, EXIT_INCOMPLETE, EXIT_TIMEOUT, EXIT_TERMINATED) and not permission_denied:
+            _report_stderr(stderr_path)
         wrote_empty, empty_unreadable = _check_empty_cwd(empty) if empty else (False, False)
         if wrote_empty:
             output.write(sys.stderr, "safo-agy-run: warning: the empty working folder was written to during the run")

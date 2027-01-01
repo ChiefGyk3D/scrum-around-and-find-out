@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -2494,7 +2495,7 @@ def test_1299_heredoc_bypasses_still_detect_worker_launches(command: str) -> Non
 # -- #1262: consecutive exit=60 circuit breaker ------------------------------------------------------------------------
 
 
-def _write_agy_ledger(home: Path, rows: list[dict[str, Any] | str]) -> Path:
+def _write_agy_ledger(home: Path, rows: Sequence[dict[str, Any] | str]) -> Path:
     path = home / ".local" / "state" / "safo" / "agy-runs.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.parent.chmod(0o700)
@@ -2619,7 +2620,7 @@ def test_1262_sonnet_circuit_breaker_and_tail_read(env: Env) -> None:
     # Pad ledger past LEDGER_TAIL_BYTES with older exit=0 rows, then append 2 recent sonnet exit=60 rows.
     padding = _agy_row("implementer-sonnet", 0, 3600)
     pad_count = (poolguard.LEDGER_TAIL_BYTES // len(json.dumps(padding))) + 25
-    rows: list[dict[str, Any] | str] = [padding] * pad_count + [
+    rows: list[dict[str, Any]] = [padding] * pad_count + [
         _agy_row("implementer-sonnet", 60, 120),
         _agy_row("implementer-sonnet", 60, 60),
     ]

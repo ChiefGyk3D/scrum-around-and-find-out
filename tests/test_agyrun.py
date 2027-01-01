@@ -1012,9 +1012,9 @@ def test_1262_permission_denied_exit_60_diagnostics_and_ledger(
     mode(world, "perm-denied")
     assert go(world, "implementer-gemini") == 60
     err = capsys.readouterr().err
-    incomplete_line = next(line for line in err.splitlines() if line.startswith("INCOMPLETE:"))
-    assert "headless permission auto-denied (permission=command)" in incomplete_line
-    assert "private-canary-xyz" not in incomplete_line
+    assert "headless permission auto-denied (permission=command)" in err
+    assert "safo-agy-run: stderr:" not in err
+    assert "private-canary-xyz" not in err
     rows = ledger(world)
     assert len(rows) == 2
     finished = rows[1]
@@ -1042,7 +1042,7 @@ def test_1262_permission_denied_secret_stderr_is_not_leaked(world: World, capsys
     mode(world, "perm-denied-secret")
     assert go(world, "implementer-gemini") == 60
     err = capsys.readouterr().err
-    assert "stderr suppressed (possible secret)" in err
+    assert "safo-agy-run: stderr:" not in err
     assert "headless permission auto-denied" in err
     assert "ghp_" not in err
     rows = ledger(world)
