@@ -63,6 +63,7 @@ safo-mem = "safo.mem:main"
 safo-suite = "safo.heavy:run"
 safo-ssh = "safo.ssh_runner:run_cli"
 safo-system-policy = "safo.system_policy:run_cli"
+safo-zombie-sweep = "safo.zombie_sweep:run_cli"
 
 [tool.setuptools.dynamic]
 version = { attr = "safo.__version__" }

@@ -71,6 +71,7 @@ fully configurable, zero-dependency enterprise edition. Its P0 Beta gate is 100%
 - [safo-rmguard](rmguard.md): the Bash hook that blocks wildcard and parent deletes in shared dev directories.
 - [safo-pool-guard](pool-guard.md): the PreToolUse hook that denies a worker launch aimed at a pool clearly hotter than a cooler worker pool.
 - [safo-idle-check](idle-check.md): the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists.
+- [safo-zombie-sweep](zombie-sweep.md): read-only /proc sweep for stale shells, hung agents/watchers, and orphaned sleeps.
 - [Idle policy](idle-policy.md): the `safo ready` source, idle rule, debounce and owner-controlled block rollout.
 - [Approval broker](approval-broker.md) covers YubiKey-signed task leases and the proposed root-owned boundary.
 - [Approval broker skeleton](approval-broker-skeleton.md): refusal-only socket activation.

@@ -60,6 +60,7 @@
 - [safo-rmguard](rmguard.md)
 - [safo-pool-guard](pool-guard.md)
 - [safo-idle-check](idle-check.md)
+- [safo-zombie-sweep](zombie-sweep.md)
 - [Idle policy](idle-policy.md)
 - [Guard exemptions](exemptions.md)
 - [Approval broker and task leases](approval-broker.md)
