@@ -665,3 +665,35 @@ def test_1395_huge_int_and_full_5h_without_weekly_stay_safe(tmp_path: Path, monk
 
     # Must stay locked down (never drop the cache's 100% 5h restriction)
     assert router_activity.launch_3p(str(home), lambda: None) == "3p quota unavailable or locked"
+
+
+def test_1395_sync_preserves_unexpired_full_5h_bucket_when_snapshot_omits_5h(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Syncing a fresh snapshot without 3p_5h must not drop an unexpired 100% 3p-5h bucket from cache."""
+    now = time.time()
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    state_dir = home / ".local" / "state" / "safo"
+    state_dir.mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(router_activity, "_folder", lambda: state_dir)
+
+    cache = home / ".cache" / "safo" / "antigravity-usage.json"
+    stale_doc = _stale_agy_cache(now, age=7200.0, sonnet_wk=15.0)
+    stale_doc["command"]["data"]["groups"][0]["buckets"].append(
+        {
+            "id": "3p-5h",
+            "remaining_fraction": 0.0,
+            "captured_at": now - 7200.0,
+            "reset_time": _iso(now + 3600.0),
+        }
+    )
+    _write_private_json(cache, stale_doc, mtime=now - 7200.0)
+
+    snap = home / ".local" / "state" / "fafo" / "snapshot.json"
+    snap_doc = _fafo_snapshot(now, sonnet_wk=15.0, sonnet_resets_in_s=2.0 * DAY, age=20.0)
+    snap_doc["quota"]["antigravity"].pop("3p_5h", None)
+    _write_private_json(snap, snap_doc, mtime=now - 20.0)
+
+    # Sync refreshes weekly from FAFO snapshot, but preserves the unexpired 100% 3p-5h lockdown.
+    assert router_activity.launch_3p(str(home), lambda: None) == "3p quota unavailable or locked"

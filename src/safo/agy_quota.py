@@ -1015,6 +1015,18 @@ def sync_cache(
             with contextlib.suppress(AgyQuotaError):
                 prev_doc = _parse_strict_json(existing_raw, limit=CACHE_MAX_BYTES)
                 existing_history = _parse_history_map(prev_doc.get("history"))
+                prev_norm = parse_agy_usage_json(prev_doc, clock)
+                merged_buckets = dict(normalized.buckets)
+                for bid, prev_b in prev_norm.buckets.items():
+                    if (
+                        prev_b.window == "5h"
+                        and bid not in merged_buckets
+                        and prev_b.used_pct >= 100.0
+                        and (prev_b.resets_at is None or clock < prev_b.resets_at)
+                    ):
+                        merged_buckets[bid] = prev_b
+                if len(merged_buckets) != len(normalized.buckets):
+                    normalized = replace(normalized, buckets=merged_buckets)
 
         history = _update_history(existing_history, normalized)
         doc = _build_cache_doc(normalized, history, clock)

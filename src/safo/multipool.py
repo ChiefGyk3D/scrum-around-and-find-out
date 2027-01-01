@@ -1251,7 +1251,16 @@ def read_antigravity_usage(
                 snap[0], clock, file_mtime=snap[1], state_dir=resolved_state_dir, persist=False
             )
             return {
-                pool: fresh[pool] if (not r.available and r.reason in fallback_reasons and pool in fresh) else r
+                pool: (
+                    fresh[pool]
+                    if (
+                        not r.available
+                        and r.reason in fallback_reasons
+                        and pool in fresh
+                        and not (r.mode == "lockdown" and fresh[pool].five_hour is None)
+                    )
+                    else r
+                )
                 for pool, r in parsed.items()
             }
     return parsed
