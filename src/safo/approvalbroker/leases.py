@@ -78,10 +78,17 @@ def _seconds(ttl: str) -> int:
     return int(ttl[:-1]) * {"s": 1, "m": 60, "h": 3600}[ttl[-1]]
 
 
+def is_allowed_lease_scope(value: Any) -> bool:
+    """True for static brokered scopes and strictly-shaped dynamic ssh-write:<alias> scopes."""
+    return (
+        type(value) is str
+        and value not in FORBIDDEN_LEASE_SCOPES
+        and (value in ALLOWED_LEASE_SCOPES or bool(SSH_WRITE_SCOPE_RE.fullmatch(value)))
+    )
+
+
 def _scope(value: str) -> None:
-    if type(value) is not str or value in FORBIDDEN_LEASE_SCOPES:
-        raise LeaseError("forbidden or unknown lease scope")
-    if value not in ALLOWED_LEASE_SCOPES and not SSH_WRITE_SCOPE_RE.fullmatch(value):
+    if not is_allowed_lease_scope(value):
         raise LeaseError("forbidden or unknown lease scope")
 
 

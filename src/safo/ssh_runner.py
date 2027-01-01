@@ -4,7 +4,7 @@
 CIA-first, fail-closed SSH runner for homelab and infrastructure diagnostics:
 - Local-only target inventory (`~/.config/safo/ssh-targets.yaml`, mode 0600, trust-checked).
 - Explicit key onboarding for both YubiKey FIDO2 (`ed25519-sk`, recommended) and dedicated/explicit local keys.
-- Never uses `shell=True`, never forwards or inherits `SSH_AUTH_SOCK`, always pins `IdentitiesOnly=yes` and
+- Never uses a shell, never forwards or inherits `SSH_AUTH_SOCK`, always pins `IdentitiesOnly=yes` and
   `StrictHostKeyChecking=yes` with an explicit `UserKnownHostsFile`.
 - Read-only diagnostics (`safo-ssh diag`) use a closed allowlist of safe probes with strict unit/lines validation.
 - Output is scrubbed through `safo.stdout_dlp` and annotated when `data_class` is `private` or `sensitive`.
@@ -26,11 +26,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TextIO
+from typing import IO, Any, TextIO
 
 import yaml
 
@@ -102,6 +103,9 @@ _TARGET_KEYS = frozenset(
 )
 
 _SHELL_META_CHARS = frozenset(";|&`<>")
+_PATH_META_CHARS = frozenset(";|&`<>()$'\"\\")
+_TRUSTED_BIN_DIRS = ("/usr/bin", "/bin", "/usr/local/bin")
+_TWINGATE_TIMEOUT = 5
 _ALLOWED_SERVICE_ACTIONS = frozenset({"status", "reload", "restart"})
 _BLOCKED_UNIT_TOKENS = (
     "reboot",
@@ -168,14 +172,18 @@ def validate_alias(alias: str) -> str:
     return alias
 
 
-def validate_host(host: str) -> str:
+def validate_host(host: Any) -> str:
+    if not isinstance(host, str):
+        raise SshRunnerError("invalid target host")
     _reject_whitespace_and_control(host, "host")
     if not HOST_RE.fullmatch(host) or host.startswith("-"):
         raise SshRunnerError("invalid target host")
     return host
 
 
-def validate_user(user: str) -> str:
+def validate_user(user: Any) -> str:
+    if not isinstance(user, str):
+        raise SshRunnerError("invalid target user")
     _reject_whitespace_and_control(user, "user")
     if not USER_RE.fullmatch(user):
         raise SshRunnerError("invalid target user")
@@ -229,11 +237,53 @@ def _is_inside_git_repo(path: Path) -> bool:
 def _reject_parent_traversal(path: Path, label: str) -> Path:
     raw = os.fspath(path)
     _reject_whitespace_and_control(raw, label)
+    if any(ch in _PATH_META_CHARS for ch in raw):
+        raise SshRunnerError(f"{label} path cannot contain shell metacharacters")
     if ".." in path.parts:
         raise SshRunnerError(f"{label} path cannot contain parent traversal ('..')")
     expanded = path.expanduser()
-    _reject_whitespace_and_control(os.fspath(expanded), label)
+    expanded_raw = os.fspath(expanded)
+    _reject_whitespace_and_control(expanded_raw, label)
+    if any(ch in _PATH_META_CHARS for ch in expanded_raw):
+        raise SshRunnerError(f"{label} path cannot contain shell metacharacters")
     return expanded
+
+
+def _resolve_system_binary(name: str) -> str:
+    """Resolve an executable from fixed root-owned system directories, never from inherited PATH."""
+    if not name or os.path.basename(name) != name or name in (".", ".."):
+        raise SshRunnerError("invalid binary name")
+    for directory in _TRUSTED_BIN_DIRS:
+        candidate = Path(directory) / name
+        try:
+            resolved = candidate.resolve(strict=True)
+            info = os.lstat(resolved)
+        except (OSError, RuntimeError):
+            continue
+        if (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == 0
+            and not (info.st_mode & trust.GROUP_OR_OTHER_WRITE)
+            and not (info.st_mode & (stat.S_ISUID | stat.S_ISGID))
+            and os.access(resolved, os.X_OK)
+        ):
+            return str(resolved)
+    raise SshRunnerError(f"{name} binary not found in trusted system directories")
+
+
+def _require_non_empty_known_hosts(known_hosts_path: Path) -> None:
+    """Fail closed when known_hosts has no pinned host key entries."""
+    raw = trust.read_trusted_regular_file(known_hosts_path, MAX_CONFIG_BYTES)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SshRunnerError("known_hosts file is not valid UTF-8") from None
+    has_entry = any(line.strip() and not line.lstrip().startswith("#") for line in text.splitlines())
+    if not has_entry:
+        raise SshRunnerError(
+            "known_hosts file has no pinned host key entries; "
+            "verify the target fingerprint out-of-band and pin it first"
+        )
 
 
 def _ensure_private_dir(directory: Path) -> None:
@@ -554,14 +604,25 @@ def clean_ssh_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def build_ssh_argv(target: TargetConfig, remote_command: str, *, batch_mode: bool) -> list[str]:
-    """Construct a strict, shell-free OpenSSH argv."""
+def build_ssh_argv(
+    target: TargetConfig,
+    remote_command: str,
+    *,
+    batch_mode: bool,
+    ssh_bin: str | None = None,
+) -> list[str]:
+    """Construct a strict, shell-free OpenSSH argv using a pinned absolute system binary."""
     safe_key_path = _reject_whitespace_and_control(os.fspath(target.key_path), "key_path")
     safe_known_hosts = _reject_whitespace_and_control(os.fspath(target.known_hosts_path), "known_hosts_path")
+    if any(ch in _PATH_META_CHARS for ch in safe_key_path):
+        raise SshRunnerError("key_path cannot contain shell metacharacters")
+    if any(ch in _PATH_META_CHARS for ch in safe_known_hosts):
+        raise SshRunnerError("known_hosts_path cannot contain shell metacharacters")
     safe_user = validate_user(target.user)
     safe_host = validate_host(target.host)
+    binary = _resolve_system_binary("ssh") if ssh_bin is None else ssh_bin
     return [
-        "ssh",
+        binary,
         "-F",
         "/dev/null",
         "-T",
@@ -616,6 +677,8 @@ def _emit_data_class_reminder(target: TargetConfig, err: TextIO) -> None:
 
 def _format_target_setup_instructions(alias: str, pubkey_line: str, known_hosts_path: Path) -> str:
     """Format copy-paste setup and rollback instructions using placeholder 'host' only."""
+    quoted_kh = shlex.quote(str(known_hosts_path))
+    quoted_kh_dir = shlex.quote(str(known_hosts_path.parent))
     restricted_line = (
         "restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,"
         f'command="/usr/local/libexec/safo-ro-dispatch" {pubkey_line}'
@@ -626,21 +689,25 @@ def _format_target_setup_instructions(alias: str, pubkey_line: str, known_hosts_
             "",
             "1. Create unprivileged read-only account (systemd-journal/adm only; NO sudo, NO docker):",
             "   ssh -t host 'sudo useradd -r -m -s /bin/sh -G systemd-journal,adm safo-diag"
-            " && sudo install -d -m 700 -o safo-diag -g safo-diag /home/safo-diag/.ssh'",
+            " && sudo install -d -m 700 -o safo-diag -g safo-diag ~safo-diag/.ssh'",
             "",
             "2. Install restricted authorized_keys entry on target:",
             f"   {restricted_line}",
             "",
-            f"3. Verify the target host key fingerprint out-of-band before pinning to {known_hosts_path} (mode 0600):",
+            f"3. Verify the target host key fingerprint out-of-band before pinning to {quoted_kh} (mode 0600):",
             "   a) On a trusted console or verified session on host, read the authoritative fingerprint:",
             "      ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub",
-            "   b) Fetch the candidate host key to a temporary file and inspect its fingerprint:",
-            "      ssh-keyscan -t ed25519 host > /tmp/safo-hostkey.pub && ssh-keygen -lf /tmp/safo-hostkey.pub",
+            "   b) Fetch the candidate host key into a private mktemp file and inspect its fingerprint:",
+            f'      HOSTKEY_TMP=$(mktemp {quoted_kh_dir}/hostkey.XXXXXX) && chmod 600 "$HOSTKEY_TMP"'
+            ' && ssh-keyscan -t ed25519 host > "$HOSTKEY_TMP" && ssh-keygen -lf "$HOSTKEY_TMP"',
             "   c) Compare both SHA256 fingerprints byte-for-byte. Only after they match, append and clean up:",
-            f"      cat /tmp/safo-hostkey.pub >> {known_hosts_path} && rm -f /tmp/safo-hostkey.pub",
+            f'      cat "$HOSTKEY_TMP" >> {quoted_kh} && rm -f "$HOSTKEY_TMP"',
             "",
-            "4. One-line revoke and rollback command:",
-            "   ssh -t host 'sudo rm -f /home/safo-diag/.ssh/authorized_keys && sudo userdel -r safo-diag'",
+            f"4. Verify end-to-end connectivity (safo-ssh fails closed until {quoted_kh} has a pinned key):",
+            f"   safo-ssh test {shlex.quote(alias)}",
+            "",
+            "5. One-line revoke and rollback command:",
+            "   ssh -t host 'sudo rm -f ~safo-diag/.ssh/authorized_keys && sudo userdel -r safo-diag'",
         ]
     )
 
@@ -669,6 +736,58 @@ def _ensure_known_hosts_file(known_hosts_path: Path) -> Path:
     return validate_known_hosts_path(checked)
 
 
+def _drain_stream_bounded(stream: IO[bytes] | None, limit: int, out_buf: bytearray) -> None:
+    """Read at most `limit` bytes into `out_buf` and discard any remainder without buffering it."""
+    if stream is None:
+        return
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            remaining = limit - len(out_buf)
+            if remaining > 0:
+                out_buf.extend(chunk[:remaining])
+    finally:
+        with contextlib.suppress(OSError):
+            stream.close()
+
+
+def _run_bounded_subprocess(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    timeout: int,
+    max_bytes: int = MAX_OUTPUT_CHARS,
+) -> tuple[int, str, str]:
+    """Run a child process with strictly bounded stdout/stderr memory and hard timeout."""
+    proc = subprocess.Popen(  # noqa: S603 - pinned absolute binary, fixed argv, no shell
+        list(argv),
+        shell=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=dict(env),
+    )
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    t_out = threading.Thread(target=_drain_stream_bounded, args=(proc.stdout, max_bytes, stdout_buf), daemon=True)
+    t_err = threading.Thread(target=_drain_stream_bounded, args=(proc.stderr, max_bytes, stderr_buf), daemon=True)
+    t_out.start()
+    t_err.start()
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=5)
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        raise
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    return int(rc), stdout_buf.decode("utf-8", errors="replace"), stderr_buf.decode("utf-8", errors="replace")
+
+
 def _run_ssh_command(
     target: TargetConfig,
     remote_command: str,
@@ -684,6 +803,7 @@ def _run_ssh_command(
         raise SshRunnerError(f"timeout must be an integer between 1 and {MAX_SSH_TIMEOUT}")
     validate_key_path(target.key_path)
     validate_known_hosts_path(target.known_hosts_path)
+    _require_non_empty_known_hosts(target.known_hosts_path)
 
     is_yubikey = target.key_mode == "yubikey-sk"
     if is_yubikey:
@@ -697,27 +817,75 @@ def _run_ssh_command(
     argv = build_ssh_argv(target, remote_command, batch_mode=not is_yubikey)
     sub_env = clean_ssh_env(env)
     try:
-        completed = subprocess.run(  # noqa: S603 - fixed OpenSSH argv with shell=False
-            argv,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=sub_env,
-            check=False,
-        )
+        rc, raw_out, raw_err = _run_bounded_subprocess(argv, env=sub_env, timeout=timeout, max_bytes=MAX_OUTPUT_CHARS)
     except subprocess.TimeoutExpired:
         err.write(f"[safo-ssh] ssh command timed out after {timeout}s\n")
         return 124
     except FileNotFoundError:
-        raise SshRunnerError("ssh binary not found on PATH") from None
+        raise SshRunnerError("ssh binary not found in trusted system directories") from None
+    except OSError as exc:
+        raise SshRunnerError(f"ssh execution failed: {exc}") from None
 
     _emit_data_class_reminder(target, err)
-    if completed.stdout:
-        out.write(_scrub_output(completed.stdout, env))
-    if completed.stderr:
-        err.write(_scrub_output(completed.stderr, env))
-    return int(completed.returncode)
+    if raw_out:
+        out.write(_scrub_output(raw_out, env))
+    if raw_err:
+        err.write(_scrub_output(raw_err, env))
+    return rc
+
+
+def _run_ssh_keygen(cmd: Sequence[str], *, alias: str, key_mode: str, audit_path: Path) -> None:
+    """Run pinned ssh-keygen and convert timeouts/missing binaries/OS errors into fail-closed SshRunnerError."""
+    try:
+        completed = subprocess.run(list(cmd), shell=False, timeout=MAX_SSH_TIMEOUT, check=False)  # noqa: S603
+    except subprocess.TimeoutExpired:
+        append_audit_entry(
+            audit_path, alias=alias, action="init", probe=None, exit_code=124, key_mode=key_mode, issue=None
+        )
+        raise SshRunnerError(f"ssh-keygen timed out after {MAX_SSH_TIMEOUT}s") from None
+    except FileNotFoundError:
+        append_audit_entry(
+            audit_path, alias=alias, action="init", probe=None, exit_code=127, key_mode=key_mode, issue=None
+        )
+        raise SshRunnerError("ssh-keygen binary not found in trusted system directories") from None
+    except OSError as exc:
+        append_audit_entry(
+            audit_path, alias=alias, action="init", probe=None, exit_code=1, key_mode=key_mode, issue=None
+        )
+        raise SshRunnerError(f"ssh-keygen failed: {exc}") from None
+    if completed.returncode != 0:
+        append_audit_entry(
+            audit_path,
+            alias=alias,
+            action="init",
+            probe=None,
+            exit_code=int(completed.returncode),
+            key_mode=key_mode,
+            issue=None,
+        )
+        raise SshRunnerError(f"ssh-keygen failed with exit code {completed.returncode}")
+
+
+def _diagnose_local_twingate_timeout(err: TextIO, env: Mapping[str, str] | None = None) -> None:
+    """On SSH timeout during `test`, run a bounded read-only twingate status check if installed."""
+    try:
+        twingate_bin = _resolve_system_binary("twingate")
+    except SshRunnerError:
+        err.write("[safo-ssh] timeout diagnostic: twingate CLI not found in trusted system directories\n")
+        return
+    try:
+        rc, out_text, err_text = _run_bounded_subprocess(
+            [twingate_bin, "status"],
+            env=clean_ssh_env(env),
+            timeout=_TWINGATE_TIMEOUT,
+            max_bytes=8192,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        err.write("[safo-ssh] timeout diagnostic: local 'twingate status' failed or timed out\n")
+        return
+    summary = (out_text or err_text).strip().splitlines()
+    first_line = _scrub_output(summary[0], env) if summary else f"exit={rc}"
+    err.write(f"[safo-ssh] timeout diagnostic (local twingate status, exit={rc}): {first_line}\n")
 
 
 def _cmd_init(
@@ -778,8 +946,9 @@ def _cmd_init(
             raise SshRunnerError("key file already exists (use --force or choose another path)")
         err.write(f"{YUBIKEY_PRESENCE_MSG}\n")
         err.flush()
+        keygen_bin = _resolve_system_binary("ssh-keygen")
         cmd = [
-            "ssh-keygen",
+            keygen_bin,
             "-t",
             "ed25519-sk",
             "-O",
@@ -790,18 +959,7 @@ def _cmd_init(
         if args.resident:
             cmd.extend(["-O", "resident"])
         cmd.extend(["-f", str(key_path), "-C", f"safo-{alias}"])
-        completed = subprocess.run(cmd, shell=False, timeout=MAX_SSH_TIMEOUT, check=False)  # noqa: S603
-        if completed.returncode != 0:
-            append_audit_entry(
-                audit_path,
-                alias=alias,
-                action="init",
-                probe=None,
-                exit_code=int(completed.returncode),
-                key_mode=key_mode,
-                issue=None,
-            )
-            raise SshRunnerError(f"ssh-keygen failed with exit code {completed.returncode}")
+        _run_ssh_keygen(cmd, alias=alias, key_mode=key_mode, audit_path=audit_path)
         if key_path.exists():
             os.chmod(key_path, MODE_PRIVATE_FILE)
         validate_key_path(key_path)
@@ -816,21 +974,11 @@ def _cmd_init(
         _ensure_private_dir(key_path.parent)
         if key_path.exists() and not args.force:
             raise SshRunnerError("key file already exists (use --force or choose another path)")
-        cmd = ["ssh-keygen", "-t", "ed25519", "-f", str(key_path), "-C", f"safo-{alias}"]
+        keygen_bin = _resolve_system_binary("ssh-keygen")
+        cmd = [keygen_bin, "-t", "ed25519", "-f", str(key_path), "-C", f"safo-{alias}"]
         if args.non_interactive:
             cmd.extend(["-N", ""])
-        completed = subprocess.run(cmd, shell=False, timeout=MAX_SSH_TIMEOUT, check=False)  # noqa: S603
-        if completed.returncode != 0:
-            append_audit_entry(
-                audit_path,
-                alias=alias,
-                action="init",
-                probe=None,
-                exit_code=int(completed.returncode),
-                key_mode=key_mode,
-                issue=None,
-            )
-            raise SshRunnerError(f"ssh-keygen failed with exit code {completed.returncode}")
+        _run_ssh_keygen(cmd, alias=alias, key_mode=key_mode, audit_path=audit_path)
         if key_path.exists():
             os.chmod(key_path, MODE_PRIVATE_FILE)
         validate_key_path(key_path)
@@ -861,6 +1009,20 @@ def _cmd_init(
     )
     pubkey = _read_public_key_placeholder(key_path)
     out.write(_format_target_setup_instructions(alias, pubkey, known_hosts_path) + "\n")
+    if getattr(args, "verify", False):
+        test_args = argparse.Namespace(
+            alias=alias,
+            timeout=DEFAULT_SSH_TIMEOUT,
+            non_interactive=args.non_interactive,
+        )
+        return _cmd_test(
+            test_args,
+            config_path=config_path,
+            audit_path=audit_path,
+            out=out,
+            err=err,
+            stdin=stdin,
+        )
     return 0
 
 
@@ -907,6 +1069,8 @@ def _cmd_test(
         stdin=stdin,
         env=env,
     )
+    if rc == 124:
+        _diagnose_local_twingate_timeout(err, env)
     append_audit_entry(
         audit_path,
         alias=target.alias,
@@ -970,7 +1134,7 @@ def _verify_write_lease(alias: str, issue: str, lease_id: str, broker_socket: st
         raise SshRunnerError("write lease receipt did not match alias, scope, or issue")
 
 
-def _cmd_exec(
+def _run_exec_subcommand(
     args: argparse.Namespace,
     *,
     config_path: Path,
@@ -1075,6 +1239,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--resident", action="store_true", help="pass -O resident for yubikey-sk")
     p_init.add_argument("--non-interactive", action="store_true")
     p_init.add_argument("--force", action="store_true")
+    p_init.add_argument("--verify", action="store_true", help="run safo-ssh test immediately after init")
 
     sub.add_parser("list", help="list configured SSH target aliases")
 
@@ -1136,7 +1301,7 @@ def run_cli(
                 args, config_path=config_path, audit_path=audit_path, out=stdout, err=stderr, stdin=stdin, env=env
             )
         if args.command == "exec":
-            return _cmd_exec(
+            return _run_exec_subcommand(
                 args, config_path=config_path, audit_path=audit_path, out=stdout, err=stderr, stdin=stdin, env=env
             )
         raise SshRunnerError(f"unknown subcommand '{args.command}'")

@@ -20,7 +20,12 @@ from typing import Any, Protocol
 
 from safo import bounded
 from safo.approvalbroker import canonical, transport
-from safo.approvalbroker.leases import ALLOWED_LEASE_SCOPES, LeaseError, Record, validate_record
+from safo.approvalbroker.leases import (
+    LeaseError,
+    Record,
+    is_allowed_lease_scope,
+    validate_record,
+)
 
 DEFAULT_SOCKET = "/run/safo-approval-broker.sock"
 DEFAULT_PEER_USER = "safo-approval-broker"
@@ -207,7 +212,7 @@ def send_request_on_socket(
     """Send one canonical request frame and read one bounded reply line within a single deadline."""
     try:
         request = canonical.parse_request(body)
-        leased = request["route"] in ALLOWED_LEASE_SCOPES
+        leased = is_allowed_lease_scope(request["route"])
         if leased != ("lease" in request):
             raise canonical.Refusal("lease-denied")
         if leased:
@@ -329,7 +334,7 @@ def request_approval(
         return BrokerDecision(False, "unavailable", "request-error", "request-error")
 
     try:
-        leased = route in ALLOWED_LEASE_SCOPES
+        leased = is_allowed_lease_scope(route)
         if leased != (lease_id is not None):
             return BrokerDecision(False, "refused", "lease-denied", "request-invalid")
         verified_path = _verify_socket_path(socket_path, expected_uid=0 if leased else expected_uid)
