@@ -20,6 +20,33 @@ _DEFAULT_SETTINGS: Mapping[str, Any] = {"third_party_weekly_pct": 40, "max_concu
 _FAIL_CLOSED_SETTINGS: Mapping[str, Any] = {"third_party_weekly_pct": 0, "max_concurrent_3p": 0}
 
 
+def sonnet_reset_seconds(raw: Mapping[str, Any], now: float, *, captured_at: float | None = None) -> float | None:
+    """Match agy_quota._extract_resets_at precedence (resets_at > reset_time > resets_in_s) for Sonnet."""
+    from datetime import datetime
+
+    from safo import bounded
+
+    if raw.get("resets_at") is not None:
+        ts = bounded.number(raw["resets_at"])
+        return None if ts is None else ts - now
+    if raw.get("reset_time") is not None:
+        iso = raw["reset_time"]
+        if isinstance(iso, str) and len(iso) <= 40:
+            try:
+                parsed = datetime.fromisoformat(iso)
+                if parsed.tzinfo is not None:
+                    return parsed.timestamp() - now
+            except (ValueError, OverflowError, OSError):
+                return None
+        return None
+    if raw.get("resets_in_s") is not None:
+        delta = bounded.number(raw["resets_in_s"])
+        if delta is None:
+            return None
+        return (captured_at + delta - now) if captured_at is not None else delta
+    return None
+
+
 def stale_full_five_hour(
     raw: object, container: Mapping[str, Any], now: float, limit: int, mtime: float | None
 ) -> bool:

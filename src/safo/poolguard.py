@@ -712,7 +712,12 @@ def _record(
         if not isinstance(raw, Mapping):
             keys = ("resets_in_s", "reset_time", "resets_at")
             raw = {key: node[f"wk_{key}"] for key in keys if f"wk_{key}" in node} or node
-        remaining = _reset_seconds(raw, now)
+        if pool == POOL_SONNET:
+            from safo import pool3p
+
+            remaining = pool3p.sonnet_reset_seconds(raw, now, captured_at=stamp)
+        else:
+            remaining = _reset_seconds(raw, now)
     usage.setdefault(pool, {})[field] = (pct, _reset_at(raw), stamp, remaining)
 
 

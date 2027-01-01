@@ -573,3 +573,38 @@ def test_1395_stale_full_five_hour_sonnet_enforces_lockdown_in_poolguard(
     }
     code, _, err = _run_poolguard(home, cfg_path, sonnet_bash, now=now)
     assert code == 2 and "lockdown" in err
+
+
+def test_1395_conflicting_resets_in_s_and_reset_time_align_between_poolguard_and_launch_3p(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When both resets_in_s and reset_time exist, poolguard and launch_3p must prefer reset_time consistently."""
+    monkeypatch.setattr(poolguard, "_runner_readiness", lambda home, pool: poolguard.READY)
+    now = time.time()
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    state_dir = home / ".local" / "state" / "safo"
+    state_dir.mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(router_activity, "_folder", lambda: state_dir)
+
+    cfg_path = tmp_path / "pool-guard.json"
+    _write_private_json(cfg_path, {"disabled_pools": ["codex-general"]})
+    snap = home / ".local" / "state" / "fafo" / "snapshot.json"
+    doc = _fafo_snapshot(now, gemini_wk=50.0, gemini_resets_in_s=3.73 * DAY, sonnet_wk=20.0, codex_wk=None)
+    # Conflicting reset fields: resets_in_s=2d (pace ~0.28x) vs reset_time=+6.5d (damped pace ~1.4x >= 1.0).
+    doc["quota"]["antigravity"]["3p_weekly"]["resets_in_s"] = 2.0 * DAY
+    doc["quota"]["antigravity"]["3p_weekly"]["reset_time"] = _iso(now + 6.5 * DAY)
+    _write_private_json(snap, doc)
+
+    # launch_3p prefers reset_time (+6.5d) -> rejects on weekly pace
+    assert router_activity.launch_3p(str(home), lambda: None) == "3p weekly pace unavailable or at limit"
+
+    # poolguard must also prefer reset_time -> never recommend implementer-sonnet, allow Gemini instead
+    gemini_event = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Agent",
+        "tool_input": {"prompt": "work", "model": "inherit", "subagent_type": "self"},
+    }
+    code, _, err = _run_poolguard(home, cfg_path, gemini_event, now=now)
+    assert code == 0, err
+    assert "implementer-sonnet" not in err
