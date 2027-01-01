@@ -42,8 +42,10 @@ def _folder() -> Path:
 
 
 def _state_folder(home: str | None = None) -> Path:
-    if home is None or home == pwd.getpwuid(os.geteuid()).pw_dir:
-        return _folder()
+    default_home = pwd.getpwuid(os.geteuid()).pw_dir
+    current = _folder()
+    if home is None or home == default_home or current != Path(default_home) / ".local/state/safo":
+        return current
     return Path(home) / ".local/state/safo"
 
 
