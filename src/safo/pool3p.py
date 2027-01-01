@@ -40,10 +40,12 @@ def sonnet_reset_seconds(raw: Mapping[str, Any], now: float, *, captured_at: flo
                 return None
         return None
     if raw.get("resets_in_s") is not None:
+        if captured_at is None:
+            return None
         delta = bounded.number(raw["resets_in_s"])
         if delta is None:
             return None
-        return (captured_at + delta - now) if captured_at is not None else delta
+        return captured_at + delta - now
     return None
 
 

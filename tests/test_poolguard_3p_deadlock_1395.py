@@ -608,3 +608,15 @@ def test_1395_conflicting_resets_in_s_and_reset_time_align_between_poolguard_and
     code, _, err = _run_poolguard(home, cfg_path, gemini_event, now=now)
     assert code == 0, err
     assert "implementer-sonnet" not in err
+
+    # Snapshot with resets_in_s but no capture timestamp (as_of/captured_at) is skipped by agy_quota -> fail closed
+    assert pool3p.sonnet_reset_seconds({"resets_in_s": 2.0 * DAY}, now, captured_at=None) is None
+    doc_no_ts = _fafo_snapshot(now, gemini_wk=50.0, gemini_resets_in_s=3.73 * DAY, sonnet_wk=20.0, codex_wk=None)
+    doc_no_ts["quota"]["antigravity"]["3p_weekly"].pop("as_of", None)
+    doc_no_ts["quota"]["antigravity"]["3p_weekly"]["reset_time"] = None
+    doc_no_ts["quota"]["antigravity"]["3p_weekly"]["resets_in_s"] = 2.0 * DAY
+    _write_private_json(snap, doc_no_ts)
+    assert router_activity.launch_3p(str(home), lambda: None) == "3p quota unavailable or locked"
+    code, _, err = _run_poolguard(home, cfg_path, gemini_event, now=now)
+    assert code == 0, err
+    assert "implementer-sonnet" not in err
