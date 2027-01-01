@@ -7,3 +7,4 @@
 - Owner order, 2026-11-27 (issue 565).
 
 Design principle: read docs/design-principles.md; the CIA triad applies to every change; corners are not cut. Owner order, 2026-12-06.
+Modularity: prefer small, cohesive modules over monoliths (see docs/design-principles.md); do not bolt new subsystems onto files over 800 lines.
