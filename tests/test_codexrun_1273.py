@@ -334,14 +334,15 @@ def test_security_run_with_review_worktree_injects_diff_prepends_and_gate_accept
     assert receipt["ledger_out"] == str(out_path)
 
 
-def test_security_run_without_review_worktree_does_not_stamp_unverified_prompt(world: World) -> None:
-    """Fail closed: --reviewed-commit without --review-worktree must NOT stamp Reviewed-Commit onto .out."""
+def test_security_run_without_review_worktree_refuses_reviewed_commit(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fail closed: --reviewed-commit without --review-worktree must be refused with zero ledger rows."""
     _install_custom_codex(world, CLEAN_BODY, exit_code=0)
 
-    assert _run(world, "security", "--reviewed-commit", VALID_SHA) == 0
-    out_path = Path(world.ledger()[-1]["out"])
-    assert out_path.read_text() == CLEAN_BODY
-    assert "Reviewed-Commit:" not in out_path.read_text()
+    assert _run(world, "security", "--reviewed-commit", VALID_SHA) == codexrun.EXIT_REFUSED
+    assert world.ledger_all() == []
+    assert "--review-worktree" in capsys.readouterr().err
 
 
 def test_security_run_refuses_dirty_review_worktree(world: World, capsys: pytest.CaptureFixture[str]) -> None:

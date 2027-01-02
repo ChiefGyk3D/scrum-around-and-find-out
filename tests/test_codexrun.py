@@ -2544,8 +2544,23 @@ def test_attach_framing_and_scan_in_memory(tmp_path: Path, monkeypatch: pytest.M
 
 
 def test_security_reviewed_commit(world: World) -> None:
-    sha = "ab" * 20
-    assert go(world, "security", "--reviewed-commit", sha) == 0
+    (world.worktree / "a.txt").write_text("b\n")
+    git(world.worktree, "add", "a.txt")
+    git(world.worktree, "commit", "-q", "-m", "change")
+    sha = git(world.worktree, "rev-parse", "HEAD").strip()
+    assert (
+        go(
+            world,
+            "security",
+            "--reviewed-commit",
+            sha,
+            "--review-worktree",
+            str(world.worktree),
+            "--review-base",
+            "main",
+        )
+        == 0
+    )
     assert [row["reviewed_commit"] for row in world.ledger_all()] == [sha, sha]
 
 

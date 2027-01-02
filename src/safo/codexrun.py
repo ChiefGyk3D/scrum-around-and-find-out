@@ -296,6 +296,10 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
         args.cls != "security" or not re.fullmatch("[0-9a-f]{40}", args.reviewed_commit)
     ):
         raise CodexRunError("--reviewed-commit requires class security and 40 lowercase hexadecimal digits")
+    if args.reviewed_commit is not None and args.review_worktree is None:
+        raise CodexRunError(
+            "--reviewed-commit requires --review-worktree <path> so the host can verify the diff; nothing was run"
+        )
     if args.review_worktree is not None and (args.cls != "security" or args.reviewed_commit is None):
         raise CodexRunError("--review-worktree requires --class security and --reviewed-commit; nothing was run")
     if args.review_base is not None:
@@ -2859,6 +2863,10 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         scan_prompt(prompt, home)
     verified_review_diff = False
     review_worktree = getattr(args, "review_worktree", None)
+    if cls == "security" and args.reviewed_commit is not None and review_worktree is None:
+        raise CodexRunError(
+            "--reviewed-commit requires --review-worktree <path> so the host can verify the diff; nothing was run"
+        )
     if cls == "security" and review_worktree is not None and args.reviewed_commit is not None:
         checked_review_wt = check_worktree(review_worktree, home, "review", [])
         review_base = getattr(args, "review_base", None) or codexrun_header.DEFAULT_REVIEW_BASE
