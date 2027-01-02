@@ -1182,9 +1182,9 @@ def test_one_ledger_row_per_run_with_counts_and_a_hash_only(world: World) -> Non
     assert go(world, "security") == 0
     first, second = world.ledger()
     data = world.prompt.read_bytes()
-    assert set(first) == {  # plus run, status and confined (the started/finished pair, Daybreak r1)
+    assert set(first) == {  # plus run, status, confined, and output_bytes (the started/finished pair, Daybreak r1)
         "ts", "class", "model", "sandbox", "tier", "exit", "codex_exit", "seconds", "prompt_bytes", "prompt_sha256",
-        "run", "status", "confined",
+        "run", "status", "confined", "output_bytes",
     }  # fmt: skip
     assert first["class"] == "review" and first["model"] == "gpt-6.3-astra" and first["tier"] == "none"
     assert second["class"] == "security" and second["tier"] == "daybreak_blue"

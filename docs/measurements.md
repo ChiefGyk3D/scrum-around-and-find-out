@@ -83,6 +83,27 @@ includes profiles and promotion checks (`src/safo/modes/profiles.py`) and outcom
 `safo usage --report`, [Spend report](spend-report.md) for collection examples, and [Local LLM evaluation](local-eval.md)
 for model evaluation commands. Current private log contents and whether they support a cost comparison are unverified.
 
+## Agent hand-back report sizes (#528)
+
+Dated 2027-01-02. Counts-only baseline across 4,886 nonzero local worker reports totaling 7,048,298 bytes. No paths,
+repositories, hostnames, or report contents are included. Token estimates use the standard 4-character-per-token
+approximation.
+
+| Worker class | Reports | p50 (bytes) | p90 (bytes) | p99 (bytes) | Max (bytes) |
+|---|---:|---:|---:|---:|---:|
+| Combined | 4,886 | 999 (~250 tok) | 2,406 (~602 tok) | 7,321 (~1,830 tok) | 98,731 (~24,683 tok) |
+| `agy-runs` | 161 | 1,419 | 3,198 | 12,327 | 84,723 |
+| `codex-implementer` | 2,345 | 928 | 1,704 | 4,020 | 11,939 |
+| `codex-security` | 2,269 | 1,121 | 2,740 | 5,468 | 16,917 |
+| `codex-review` | 101 | 2,245 | 21,955 | 94,050 | 98,731 |
+
+Combined tail counts: min=13 B; >1,500 B: 1,295 (26.5%); >2,500 B: 444 (9.1%); >4,000 B: 130 (2.7%).
+`codex-review` accounts for 71.2% of all bytes above 4,000 B.
+
+A 4,000-byte cap trims 973,233 excess bytes (13.8%, about 243k tokens) while affecting only the top 2.7% heavy tail.
+A 2,500-byte soft warning matches the combined p90 (2,406 B). These measured thresholds drive the defaults in
+`src/safo/report_cap.py` (`warn_bytes=2500`, `max_bytes=4000`, default `mode="warn"`).
+
 ## Where the review evidence is
 
 The rounds, findings and fixes from the build are in [The review loop](review-loop.md) and [Lessons](lessons.md). They are
