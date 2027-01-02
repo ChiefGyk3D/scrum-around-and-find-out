@@ -34,15 +34,20 @@ _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHELL_META_RE = re.compile(r"[;|&`$()<>\x00-\x1f\x7f]")
-_ALLOWED_CMD_RE = re.compile(
-    r"^(?:grep|rg|zgrep|ls|stat|sha256sum|head|tail|wc|cat|ps|ss|file|journalctl|id|uname|date)$"
+_TRUSTED_BIN_DIRS = frozenset({"/usr/bin", "/bin"})
+_SEARCH_FLAGS = "-n -i -F -c -l -m --fixed-strings --ignore-case --line-number --count --files-with-matches --max-count"
+_CMD_FLAG_TABLE = (
+    f"grep:{_SEARCH_FLAGS} -E -H|zgrep:{_SEARCH_FLAGS} -E -H|rg:{_SEARCH_FLAGS} --no-heading|"
+    "ls:-l -a -d -1 -h|stat:-c --format|sha256sum:-b -t|head:-n -c --lines --bytes|tail:-n -c --lines --bytes|"
+    "wc:-l -c -w --lines --bytes --words|cat:-n -v --number|file:-b -i --brief --mime|ps:-e -f -o --no-headers|"
+    "ss:-t -u -l -n -p -a|journalctl:-u -n --since --until --no-pager --utc -o|id:-u -g -n|"
+    "uname:-a -r -m -s|date:-u --utc"
 )
-_FORBIDDEN_FLAG_RE = re.compile(
-    r"^(?:-exec(?:dir)?|-ok(?:dir)?|-delete|-i|--in-place(?:=.*)?|-o|--output(?:=.*)?|-w|--write)$"
-)
+_ALLOWED_CMD_FLAGS = {k: frozenset(v.split()) for pair in _CMD_FLAG_TABLE.split("|") for k, v in (pair.split(":", 1),)}
+_VAL_SPEC = "-m --max-count -c --format -n --lines --bytes -o -u --since --until"
+_VALUE_FLAGS = frozenset(_VAL_SPEC.split())
 _COUNTERS = ("queries_used", "hits_used", "bytes_used", "cost_used", "in_flight")
-_RES_KEYS = frozenset({"hits", "bytes", "cost"})
-_WILDCARDS = frozenset({".*", ".+", "?", "ALL", "ANY"})
+_RES_KEYS, _WILDCARDS = frozenset(("hits", "bytes", "cost")), frozenset((".*", ".+", "?", "ALL", "ANY"))
 
 
 class BudgetExceededError(ValueError):
@@ -73,6 +78,10 @@ def _match(value: str, pattern: re.Pattern[str], name: str, *, no_dotdot: bool =
     if not isinstance(value, str) or not pattern.fullmatch(value) or (no_dotdot and ".." in value):
         raise ValueError(f"invalid {name}")
     return value
+
+
+def _not_revoked(_session_id: str) -> bool:
+    return False
 
 
 def _same(got: object, want: str) -> bool:
@@ -221,9 +230,8 @@ def _check_grant_time(grant: HuntGrant, now: ClockSample | None) -> PolicyDecisi
         return PolicyDecision(False, "clock_invalid")
     if utc < grant.created_at or mono < grant.monotonic_anchor:
         return PolicyDecision(False, "clock_rollback")
-    if utc >= grant.expires_at or (mono - grant.monotonic_anchor) >= (grant.expires_at - grant.created_at):
-        return PolicyDecision(False, "grant_expired")
-    return None
+    expired = utc >= grant.expires_at or (mono - grant.monotonic_anchor) >= (grant.expires_at - grant.created_at)
+    return PolicyDecision(False, "grant_expired") if expired else None
 
 
 def _check_command_args(args: Sequence[str]) -> PolicyDecision | None:
@@ -233,10 +241,17 @@ def _check_command_args(args: Sequence[str]) -> PolicyDecision | None:
         return PolicyDecision(False, "shell_metachar_denied")
     if any(".." in Path(a).parts for a in args):
         return PolicyDecision(False, "path_traversal_denied")
-    if not _ALLOWED_CMD_RE.fullmatch(Path(args[0]).name):
+    cmd, p = args[0], Path(args[0])
+    if "/" in cmd and (str(p.parent) not in _TRUSTED_BIN_DIRS or cmd != f"{p.parent}/{p.name}"):
+        return PolicyDecision(False, "command_path_denied")
+    if (allowed := _ALLOWED_CMD_FLAGS.get(p.name if "/" in cmd else cmd)) is None:
         return PolicyDecision(False, "command_not_allowlisted")
-    if any(_FORBIDDEN_FLAG_RE.fullmatch(a) for a in args[1:]):
-        return PolicyDecision(False, "mutating_flag_denied")
+    for arg in args[1:]:
+        if arg == "--":
+            break
+        flag = arg.split("=", 1)[0]
+        if arg.startswith("-") and (flag not in allowed or ("=" in arg and flag not in _VALUE_FLAGS)):
+            return PolicyDecision(False, "flag_not_allowlisted")
     return None
 
 
@@ -245,15 +260,20 @@ def authorize_operation(
     caller: CallerContext,
     operation: object,
     *,
+    revocation_checker: Callable[[str], bool],
     source_alias: str | None = None,
     template_id: str | None = None,
     evidence_root: str | None = None,
     command_args: Sequence[str] | None = None,
     now: ClockSample | None = None,
-    revocation_checker: Callable[[str], bool] | None = None,
 ) -> PolicyDecision:
-    if revocation_checker is not None and revocation_checker(grant.session_id):
-        return PolicyDecision(False, "grant_revoked")
+    if not callable(revocation_checker):
+        return PolicyDecision(False, "revocation_check_required")
+    try:
+        if revocation_checker(grant.session_id):
+            return PolicyDecision(False, "grant_revoked")
+    except Exception:
+        return PolicyDecision(False, "revocation_check_failed")
     if (err := _check_grant_time(grant, now)) is not None:
         return err
     exp, sc = grant.caller, grant.scope
@@ -287,8 +307,7 @@ def validate_query_request(req: QueryRequest, lim: BudgetLimits, scope: GrantSco
         return PolicyDecision(False, "template_denied")
     try:
         s, e = _int_range(req.start_utc, "start_utc"), _int_range(req.end_utc, "end_utc")
-        if e <= s:
-            return PolicyDecision(False, "missing_time_bounds")
+        _int_range(e - s, "span")
     except ValueError:
         return PolicyDecision(False, "missing_time_bounds")
     if (e - s) > min(lim.max_window_seconds, scope.max_window_seconds):
@@ -298,8 +317,7 @@ def validate_query_request(req: QueryRequest, lim: BudgetLimits, scope: GrantSco
     for k, v in req.predicates.items():
         if not isinstance(k, str) or not _FIELD_RE.fullmatch(k) or not isinstance(v, str):
             return PolicyDecision(False, "unselective_query")
-        sv = v.strip()
-        if not sv or _SHELL_META_RE.search(v) or any(c in v for c in "*%?") or sv.upper() in _WILDCARDS:
+        if not v.strip() or _SHELL_META_RE.search(v) or any(c in v for c in "*%?") or v.strip().upper() in _WILDCARDS:
             return PolicyDecision(False, "unselective_query")
     vals = (req.hits, req.bytes_limit, req.elapsed_seconds, req.cost)
     caps = (lim.max_query_hits, lim.max_query_bytes, lim.max_query_elapsed_seconds, lim.max_query_cost)
@@ -329,8 +347,7 @@ def _open_private_dir(path: Path) -> int:
         st = os.fstat(dir_fd)
         if st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & _FORBIDDEN_PERM) != 0:
             raise PermissionError("state_dir must be owner-only without special bits")
-        if stat.S_IMODE(st.st_mode) != _DIR_MODE:
-            os.fchmod(dir_fd, _DIR_MODE)
+        os.fchmod(dir_fd, _DIR_MODE)
     except BaseException:
         os.close(dir_fd)
         raise
@@ -374,8 +391,7 @@ class BudgetTracker:
             lock_fd = os.open(f"{session_id}.budget.lock", flags, _FILE_MODE, dir_fd=dir_fd)
             _owner_only_file(lock_fd)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            state_name = f"{session_id}.budget.json"
-            yield dir_fd, state_name, self._load(dir_fd, state_name, session_id)
+            yield dir_fd, f"{session_id}.budget.json", self._load(dir_fd, f"{session_id}.budget.json", session_id)
         finally:
             if lock_fd >= 0:
                 os.close(lock_fd)
@@ -415,12 +431,15 @@ class BudgetTracker:
     def reserve(
         self, grant: HuntGrant, caller: CallerContext, r: QueryRequest, now: ClockSample | None = None
     ) -> tuple[PolicyDecision, BudgetReservation | None]:
-        lim, src, tmpl, q = self.limits, r.source_alias, r.template_id, OperationKind.SIEM_QUERY
+        lim, src, tmpl, q, rc = self.limits, r.source_alias, r.template_id, OperationKind.SIEM_QUERY, _not_revoked
         with self._locked(grant.session_id) as (dir_fd, name, s):
             if s["revoked"]:
                 return PolicyDecision(False, "grant_revoked"), None
-            if not (auth := authorize_operation(grant, caller, q, source_alias=src, template_id=tmpl, now=now)).allowed:
-                return auth, None
+            d = authorize_operation(
+                grant, caller, q, revocation_checker=rc, source_alias=src, template_id=tmpl, now=now
+            )
+            if not d.allowed:
+                return d, None
             if not (valid := validate_query_request(r, lim, grant.scope)).allowed:
                 return valid, None
             if s["in_flight"] >= lim.max_concurrent_reads:

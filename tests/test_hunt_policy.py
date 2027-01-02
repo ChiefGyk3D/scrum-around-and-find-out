@@ -82,6 +82,10 @@ def _request(**overrides: Any) -> hp.QueryRequest:
     return hp.QueryRequest(**kwargs)
 
 
+def _no_revoke(_session_id: str) -> bool:
+    return False
+
+
 def _race_worker(
     state_dir_str: str,
     limits: hp.BudgetLimits,
@@ -110,15 +114,29 @@ def test_positive_control_admits_scoped_reads_and_atomic_budget(tmp_path: Path) 
         tmpl = "auth-failures-v1" if op == hp.OperationKind.SIEM_QUERY else None
         ev_root = "ev-root-1" if op == hp.OperationKind.EVIDENCE_PRESERVE else None
         dec = hp.authorize_operation(
-            grant, caller, op, source_alias=src, template_id=tmpl, evidence_root=ev_root, now=now
+            grant,
+            caller,
+            op,
+            revocation_checker=_no_revoke,
+            source_alias=src,
+            template_id=tmpl,
+            evidence_root=ev_root,
+            now=now,
         )
         assert dec.allowed, (op, dec)
         assert dec.reason_code == "ok"
 
-    cmd_dec = hp.authorize_operation(
-        grant, caller, hp.OperationKind.STATUS_READ, command_args=["grep", "-n", "error", "/var/log/app.log"], now=now
-    )
-    assert cmd_dec.allowed and cmd_dec.reason_code == "ok"
+    for good_cmd in (
+        ["grep", "-n", "error", "/var/log/app.log"],
+        ["/usr/bin/grep", "-n", "error", "/var/log/app.log"],
+        ["/bin/ls", "-l", "/var/log"],
+        ["rg", "--max-count=10", "pattern", "/var/log/app.log"],
+        ["grep", "-n", "--", "-literal-pattern", "/var/log/app.log"],
+    ):
+        cmd_dec = hp.authorize_operation(
+            grant, caller, hp.OperationKind.STATUS_READ, revocation_checker=_no_revoke, command_args=good_cmd, now=now
+        )
+        assert cmd_dec.allowed and cmd_dec.reason_code == "ok", good_cmd
 
     state_dir = tmp_path / "hunt-state"
     tracker = hp.BudgetTracker(state_dir, hp.BudgetLimits())
@@ -207,25 +225,69 @@ def test_r2_denies_substituted_identity_and_missing_or_empty_profile_digest() ->
     with pytest.raises(TypeError):
         hp.CallerContext(**missing_kwargs)
 
-    d_principal = hp.authorize_operation(grant, _caller(principal="other-user"), hp.OperationKind.STATUS_READ, now=now)
+    d_principal = hp.authorize_operation(
+        grant, _caller(principal="other-user"), hp.OperationKind.STATUS_READ, revocation_checker=_no_revoke, now=now
+    )
     assert not d_principal.allowed and d_principal.reason_code == "principal_mismatch"
 
     d_worker = hp.authorize_operation(
-        grant, _caller(worker_type="general-coder"), hp.OperationKind.STATUS_READ, now=now
+        grant,
+        _caller(worker_type="general-coder"),
+        hp.OperationKind.STATUS_READ,
+        revocation_checker=_no_revoke,
+        now=now,
     )
     assert not d_worker.allowed and d_worker.reason_code == "worker_mismatch"
 
     d_path = hp.authorize_operation(
-        grant, _caller(executable_path="/tmp/fake-hunt"), hp.OperationKind.STATUS_READ, now=now
+        grant,
+        _caller(executable_path="/tmp/fake-hunt"),
+        hp.OperationKind.STATUS_READ,
+        revocation_checker=_no_revoke,
+        now=now,
     )
     assert not d_path.allowed and d_path.reason_code == "executable_mismatch"
 
-    d_digest = hp.authorize_operation(grant, _caller(executable_digest="c" * 64), hp.OperationKind.STATUS_READ, now=now)
+    d_digest = hp.authorize_operation(
+        grant, _caller(executable_digest="c" * 64), hp.OperationKind.STATUS_READ, revocation_checker=_no_revoke, now=now
+    )
     assert not d_digest.allowed and d_digest.reason_code == "executable_mismatch"
 
     for bad_prof in ("", None, "d" * 64):
-        d_prof = hp.authorize_operation(grant, _caller(profile_digest=bad_prof), hp.OperationKind.STATUS_READ, now=now)
+        d_prof = hp.authorize_operation(
+            grant,
+            _caller(profile_digest=bad_prof),
+            hp.OperationKind.STATUS_READ,
+            revocation_checker=_no_revoke,
+            now=now,
+        )
         assert not d_prof.allowed and d_prof.reason_code == "profile_mismatch"
+
+
+def test_r2_1_authorize_operation_requires_callable_revocation_checker() -> None:
+    grant = _grant()
+    caller = _caller()
+    now = (BASE_UTC + 5, BASE_MONO + 5.0)
+
+    # Omitting revocation_checker fails at call boundary (TypeError)
+    missing_rc: Any = hp.authorize_operation
+    with pytest.raises(TypeError):
+        missing_rc(grant, caller, hp.OperationKind.STATUS_READ, now=now)
+
+    # Non-callable revocation_checker fails closed
+    for bad_checker in (None, "not-callable", False):
+        bad_any: Any = bad_checker
+        d_nc = hp.authorize_operation(grant, caller, hp.OperationKind.STATUS_READ, revocation_checker=bad_any, now=now)
+        assert not d_nc.allowed and d_nc.reason_code == "revocation_check_required"
+
+    # Raising revocation_checker fails closed
+    def _broken_checker(_sid: str) -> bool:
+        raise OSError("state store unreachable")
+
+    d_err = hp.authorize_operation(
+        grant, caller, hp.OperationKind.STATUS_READ, revocation_checker=_broken_checker, now=now
+    )
+    assert not d_err.allowed and d_err.reason_code == "revocation_check_failed"
 
 
 def test_r2_h1_persistent_revocation_blocks_original_grant_across_trackers(tmp_path: Path) -> None:
@@ -268,17 +330,29 @@ def test_r2_h1_persistent_revocation_blocks_original_grant_across_trackers(tmp_p
     # Grant-object revocation and UTC / monotonic expiration
     revoked_grant = grant.revoke(now_utc=BASE_UTC + 6)
     d_rev_obj = hp.authorize_operation(
-        revoked_grant, caller, hp.OperationKind.STATUS_READ, now=(BASE_UTC + 7, BASE_MONO + 7.0)
+        revoked_grant,
+        caller,
+        hp.OperationKind.STATUS_READ,
+        revocation_checker=_no_revoke,
+        now=(BASE_UTC + 7, BASE_MONO + 7.0),
     )
     assert not d_rev_obj.allowed and d_rev_obj.reason_code == "grant_revoked"
 
     d_utc_exp = hp.authorize_operation(
-        grant, caller, hp.OperationKind.STATUS_READ, now=(BASE_UTC + 60, BASE_MONO + 10.0)
+        grant,
+        caller,
+        hp.OperationKind.STATUS_READ,
+        revocation_checker=_no_revoke,
+        now=(BASE_UTC + 60, BASE_MONO + 10.0),
     )
     assert not d_utc_exp.allowed and d_utc_exp.reason_code == "grant_expired"
 
     d_mono_exp = hp.authorize_operation(
-        grant, caller, hp.OperationKind.STATUS_READ, now=(BASE_UTC + 10, BASE_MONO + 60.0)
+        grant,
+        caller,
+        hp.OperationKind.STATUS_READ,
+        revocation_checker=_no_revoke,
+        now=(BASE_UTC + 10, BASE_MONO + 60.0),
     )
     assert not d_mono_exp.allowed and d_mono_exp.reason_code == "grant_expired"
 
@@ -288,28 +362,51 @@ def test_r2_enforces_template_id_and_evidence_root_scope() -> None:
     caller = _caller()
     now = (BASE_UTC + 5, BASE_MONO + 5.0)
 
-    # SIEM_QUERY requires both approved source_alias and approved template_id
     d_no_src = hp.authorize_operation(
-        grant, caller, hp.OperationKind.SIEM_QUERY, source_alias=None, template_id="auth-failures-v1", now=now
+        grant,
+        caller,
+        hp.OperationKind.SIEM_QUERY,
+        revocation_checker=_no_revoke,
+        source_alias=None,
+        template_id="auth-failures-v1",
+        now=now,
     )
     assert not d_no_src.allowed and d_no_src.reason_code == "scope_denied"
 
     d_no_tmpl = hp.authorize_operation(
-        grant, caller, hp.OperationKind.SIEM_QUERY, source_alias="siem-prod-ro", template_id=None, now=now
+        grant,
+        caller,
+        hp.OperationKind.SIEM_QUERY,
+        revocation_checker=_no_revoke,
+        source_alias="siem-prod-ro",
+        template_id=None,
+        now=now,
     )
     assert not d_no_tmpl.allowed and d_no_tmpl.reason_code == "template_denied"
 
     d_bad_tmpl = hp.authorize_operation(
-        grant, caller, hp.OperationKind.SIEM_QUERY, source_alias="siem-prod-ro", template_id="unapproved-v1", now=now
+        grant,
+        caller,
+        hp.OperationKind.SIEM_QUERY,
+        revocation_checker=_no_revoke,
+        source_alias="siem-prod-ro",
+        template_id="unapproved-v1",
+        now=now,
     )
     assert not d_bad_tmpl.allowed and d_bad_tmpl.reason_code == "template_denied"
 
-    # EVIDENCE_PRESERVE requires approved evidence_root
-    d_no_root = hp.authorize_operation(grant, caller, hp.OperationKind.EVIDENCE_PRESERVE, evidence_root=None, now=now)
+    d_no_root = hp.authorize_operation(
+        grant, caller, hp.OperationKind.EVIDENCE_PRESERVE, revocation_checker=_no_revoke, evidence_root=None, now=now
+    )
     assert not d_no_root.allowed and d_no_root.reason_code == "evidence_root_denied"
 
     d_bad_root = hp.authorize_operation(
-        grant, caller, hp.OperationKind.EVIDENCE_PRESERVE, evidence_root="other-root", now=now
+        grant,
+        caller,
+        hp.OperationKind.EVIDENCE_PRESERVE,
+        revocation_checker=_no_revoke,
+        evidence_root="other-root",
+        now=now,
     )
     assert not d_bad_root.allowed and d_bad_root.reason_code == "evidence_root_denied"
 
@@ -319,12 +416,12 @@ def test_r2_denies_clock_rollback_and_invalid_clocks() -> None:
     caller = _caller()
 
     d_utc_back = hp.authorize_operation(
-        grant, caller, hp.OperationKind.STATUS_READ, now=(BASE_UTC - 1, BASE_MONO + 1.0)
+        grant, caller, hp.OperationKind.STATUS_READ, revocation_checker=_no_revoke, now=(BASE_UTC - 1, BASE_MONO + 1.0)
     )
     assert not d_utc_back.allowed and d_utc_back.reason_code == "clock_rollback"
 
     d_mono_back = hp.authorize_operation(
-        grant, caller, hp.OperationKind.STATUS_READ, now=(BASE_UTC + 1, BASE_MONO - 0.1)
+        grant, caller, hp.OperationKind.STATUS_READ, revocation_checker=_no_revoke, now=(BASE_UTC + 1, BASE_MONO - 0.1)
     )
     assert not d_mono_back.allowed and d_mono_back.reason_code == "clock_rollback"
 
@@ -335,7 +432,9 @@ def test_r2_denies_clock_rollback_and_invalid_clocks() -> None:
         (True, BASE_MONO + 1.0),
     ]
     for bad_now in bad_clocks:
-        d_bad = hp.authorize_operation(grant, caller, hp.OperationKind.STATUS_READ, now=bad_now)
+        d_bad = hp.authorize_operation(
+            grant, caller, hp.OperationKind.STATUS_READ, revocation_checker=_no_revoke, now=bad_now
+        )
         assert not d_bad.allowed and d_bad.reason_code == "clock_invalid"
 
 
@@ -348,11 +447,16 @@ def test_r2_denies_write_and_non_allowlisted_operations(bad_op: object) -> None:
     caller = _caller()
     now = (BASE_UTC + 5, BASE_MONO + 5.0)
 
-    dec = hp.authorize_operation(grant, caller, bad_op, now=now)
+    dec = hp.authorize_operation(grant, caller, bad_op, revocation_checker=_no_revoke, now=now)
     assert not dec.allowed and dec.reason_code == "operation_denied"
 
     dec_extra = hp.authorize_operation(
-        grant, caller, hp.OperationKind.EVIDENCE_PRESERVE, evidence_root="ev-root-1", now=now
+        grant,
+        caller,
+        hp.OperationKind.EVIDENCE_PRESERVE,
+        revocation_checker=_no_revoke,
+        evidence_root="ev-root-1",
+        now=now,
     )
     assert not dec_extra.allowed and dec_extra.reason_code == "operation_denied"
 
@@ -366,7 +470,13 @@ def test_r2_denies_write_and_non_allowlisted_operations(bad_op: object) -> None:
         (["python3.12", "-c", "pass"], "command_not_allowlisted"),
         (["python3.12", "-c", "print(1)"], "shell_metachar_denied"),
         (["rm", "-rf", "/"], "command_not_allowlisted"),
+        (["sed", "-i", "s/a/b/", "file"], "command_not_allowlisted"),
         (["/usr/bin/systemctl", "restart", "sshd"], "command_not_allowlisted"),
+        (["/tmp/rg", "pattern", "file"], "command_path_denied"),
+        (["./rg", "pattern", "file"], "command_path_denied"),
+        (["/usr/local/bin/rg", "pattern", "file"], "command_path_denied"),
+        (["/usr/bin//grep", "pattern", "file"], "command_path_denied"),
+        (["../rg", "pattern", "file"], "path_traversal_denied"),
         (["ls", "; rm -rf /"], "shell_metachar_denied"),
         (["ls", "&& echo pwn"], "shell_metachar_denied"),
         (["ls", "| cat /etc/passwd"], "shell_metachar_denied"),
@@ -376,10 +486,14 @@ def test_r2_denies_write_and_non_allowlisted_operations(bad_op: object) -> None:
         (["ls", "line1\nline2"], "shell_metachar_denied"),
         (["ls", "arg\x00evil"], "shell_metachar_denied"),
         (["cat", "../secret.txt"], "path_traversal_denied"),
-        (["ls", "-o", "out.txt"], "mutating_flag_denied"),
-        (["grep", "--output=out.txt", "a", "/var/log/a"], "mutating_flag_denied"),
-        (["grep", "--in-place=.bak", "a", "/var/log/a"], "mutating_flag_denied"),
-        (["grep", "-exec", "sh"], "mutating_flag_denied"),
+        (["rg", "--pre=/tmp/payload", "pattern", "file"], "flag_not_allowlisted"),
+        (["rg", "--pre", "/tmp/payload", "pattern", "file"], "flag_not_allowlisted"),
+        (["grep", "--unknown-flag", "pat", "file"], "flag_not_allowlisted"),
+        (["grep", "--line-number=1", "pat", "file"], "flag_not_allowlisted"),
+        (["ls", "-o", "out.txt"], "flag_not_allowlisted"),
+        (["grep", "--output=out.txt", "a", "/var/log/a"], "flag_not_allowlisted"),
+        (["grep", "--in-place=.bak", "a", "/var/log/a"], "flag_not_allowlisted"),
+        (["grep", "-exec", "sh"], "flag_not_allowlisted"),
     ],
 )
 def test_r2_h3_positive_command_allowlist_denies_unapproved_commands_and_flags(
@@ -387,7 +501,12 @@ def test_r2_h3_positive_command_allowlist_denies_unapproved_commands_and_flags(
 ) -> None:
     grant = _grant()
     dec = hp.authorize_operation(
-        grant, _caller(), hp.OperationKind.STATUS_READ, command_args=args, now=(BASE_UTC + 5, BASE_MONO + 5.0)
+        grant,
+        _caller(),
+        hp.OperationKind.STATUS_READ,
+        revocation_checker=_no_revoke,
+        command_args=args,
+        now=(BASE_UTC + 5, BASE_MONO + 5.0),
     )
     assert not dec.allowed and dec.reason_code == expected_code
 
