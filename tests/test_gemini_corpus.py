@@ -11,7 +11,7 @@ import gemini_corpus as corpus
 # BASELINE-BEGIN
 # The floor lives HERE, in code, not in the fixture: editing the fixture alone can neither drop an entry nor lower
 # this number. Adding entries means adding them to BASELINE in the same change, which a reviewer sees.
-MIN_ENTRIES = 226
+MIN_ENTRIES = 232
 BASELINE = {
     "s-deny-vendor-host": "deny",
     "s-deny-key-name": "deny",
@@ -239,6 +239,12 @@ BASELINE = {
     "b-deny-1357-diff-pipeline-into-variable-command": "deny",
     "b-deny-1357-diff-pattern-closer-then-variable-command": "deny",
     "b-deny-1357-pattern-line-without-diff-prefix": "deny",
+    "b-allow-1422-safo-repo-subcommands-with-agy-gemini-label": "allow",
+    "b-allow-1422-safo-repo-add-same-line-agy-gemini": "allow",
+    "b-allow-1422-safo-repo-approve-with-agy-slug-and-python-c": "allow",
+    "b-deny-1422-safo-board-repo-gemini-paid": "deny",
+    "b-deny-1422-env-gemini-neon-expansion-paid": "deny",
+    "b-deny-1422-ask-gemini-neon-trailing-approve-paid": "deny",
 }
 # BASELINE-END
 
