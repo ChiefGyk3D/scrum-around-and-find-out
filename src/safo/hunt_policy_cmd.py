@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 from collections.abc import Sequence
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 SHELL_META_RE = re.compile(r"[;|&`$()<>\x00-\x1f\x7f]")
 _TRUSTED_BIN_DIRS = frozenset({"/usr/bin", "/bin"})
@@ -27,11 +29,28 @@ _VAL_TABLE = (
 _CMD_VALUE_FLAGS = {k: frozenset(v.split()) for pair in _VAL_TABLE.split("|") for k, v in (pair.split(":", 1),)}
 
 
-def _in_approved_roots(operand: str, abs_roots: tuple[PurePosixPath, ...]) -> bool:
+def _check_operand_root(operand: str, abs_roots: tuple[PurePosixPath, ...]) -> str | None:
     if not abs_roots or not operand.startswith("/"):
-        return False
+        return "operand_path_denied"
     target = PurePosixPath(operand)
-    return ".." not in target.parts and any(target.is_relative_to(root) for root in abs_roots)
+    if ".." in target.parts:
+        return "path_traversal_denied"
+    matched = [r for r in abs_roots if target.is_relative_to(r)]
+    if not matched:
+        return "operand_path_denied"
+    cur = Path("/")
+    for part in target.parts[1:]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(st.st_mode):
+            return "operand_symlink_denied"
+    resolved_target = Path(operand).resolve()
+    if not any(resolved_target.is_relative_to(Path(r).resolve()) for r in matched):
+        return "operand_symlink_denied"
+    return None
 
 
 def check_command_args(args: Sequence[str], evidence_roots: frozenset[str]) -> str | None:
@@ -53,8 +72,8 @@ def check_command_args(args: Sequence[str], evidence_roots: frozenset[str]) -> s
     pos_idx = 0
     for arg in args[1:]:
         if expect_val:
-            if ("/" in arg or arg.startswith(".")) and not _in_approved_roots(arg, abs_roots):
-                return "operand_path_denied"
+            if ("/" in arg or arg.startswith(".")) and (err := _check_operand_root(arg, abs_roots)) is not None:
+                return err
             expect_val = False
             continue
         if not after_dd and arg == "--":
@@ -66,13 +85,19 @@ def check_command_args(args: Sequence[str], evidence_roots: frozenset[str]) -> s
                 return "flag_not_allowlisted"
             if "=" in arg:
                 val = arg.split("=", 1)[1]
-                if ("/" in val or val.startswith(".")) and not _in_approved_roots(val, abs_roots):
-                    return "operand_path_denied"
+                if ("/" in val or val.startswith(".")) and (err := _check_operand_root(val, abs_roots)) is not None:
+                    return err
             elif flag in val_flags:
                 expect_val = True
             continue
         is_file_pos = (p.name in _FILE_CMDS) or (p.name in _SEARCH_CMDS and pos_idx >= 1)
-        if (is_file_pos or "/" in arg or arg.startswith(".")) and not _in_approved_roots(arg, abs_roots):
-            return "operand_path_denied"
+        if (is_file_pos or "/" in arg or arg.startswith(".")) and (
+            err := _check_operand_root(arg, abs_roots)
+        ) is not None:
+            return err
         pos_idx += 1
+    if expect_val:
+        return "flag_not_allowlisted"
+    if (p.name in _SEARCH_CMDS and pos_idx < 2) or (p.name in _FILE_CMDS and pos_idx < 1):
+        return "operand_required"
     return None

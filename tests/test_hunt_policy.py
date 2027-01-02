@@ -143,8 +143,7 @@ def test_positive_control_admits_scoped_reads_and_atomic_budget(tmp_path: Path) 
     dec, res = tracker.reserve(grant, caller, _request(), now=now)
     assert dec.allowed and res is not None
     assert stat.S_IMODE(os.lstat(state_dir).st_mode) == DIR_MODE
-    assert stat.S_IMODE(os.lstat(state_dir / f"{grant.session_id}.budget.json").st_mode) == FILE_MODE
-    assert stat.S_IMODE(os.lstat(state_dir / "source.siem-prod-ro.budget.json").st_mode) == FILE_MODE
+    assert stat.S_IMODE(os.lstat(state_dir / "budget-state.json").st_mode) == FILE_MODE
     assert stat.S_IMODE(os.lstat(state_dir / "budget.lock").st_mode) == FILE_MODE
 
     assert tracker.check_in_flight(grant, res.reservation_id, now=(BASE_UTC + 65, BASE_MONO + 65.0)).allowed
@@ -490,6 +489,10 @@ def test_r2_denies_write_and_non_allowlisted_operations(bad_op: object) -> None:
         (["/bin/ls", "line1\nline2"], "shell_metachar_denied"),
         (["/bin/ls", "arg\x00evil"], "shell_metachar_denied"),
         (["/bin/cat", "../secret.txt"], "path_traversal_denied"),
+        (["/usr/bin/rg", "secret"], "operand_required"),
+        (["/usr/bin/grep", "secret"], "operand_required"),
+        (["/bin/ls", "-l"], "operand_required"),
+        (["/bin/cat"], "operand_required"),
         (["/usr/bin/grep", "-n", "secret", "/etc/shadow"], "operand_path_denied"),
         (["/bin/cat", "/root/.ssh/id_rsa"], "operand_path_denied"),
         (["/bin/cat", "relative.log"], "operand_path_denied"),
@@ -753,15 +756,15 @@ def test_r3_h5_and_f1_refuses_unsafe_storage_hardlinks_and_corrupt_reservations(
     hl_dir = tmp_path / "hardlink"
     hl_tracker = hp.BudgetTracker(hl_dir, hp.BudgetLimits())
     hl_tracker.revoke("hunt-session-001", now_utc=BASE_UTC)
-    os.link(hl_dir / "hunt-session-001.budget.json", tmp_path / "extra-link.json")
+    os.link(hl_dir / "budget-state.json", tmp_path / "extra-link.json")
     with pytest.raises(PermissionError):
         hl_tracker.snapshot("hunt-session-001")
 
     # Duplicate-key JSON rejected via bounded.loads
     dup_dir = tmp_path / "dup"
     dup_tracker = hp.BudgetTracker(dup_dir, hp.BudgetLimits())
-    dup_file = dup_dir / "hunt-session-001.budget.json"
-    dup_file.write_text('{"session_id":"hunt-session-001","revoked":false,"revoked":true}', encoding="utf-8")
+    dup_file = dup_dir / "budget-state.json"
+    dup_file.write_text('{"sessions":{},"sources":{},"sources":{}}', encoding="utf-8")
     os.chmod(dup_file, FILE_MODE)
     with pytest.raises(bounded.DuplicateKeyError):
         dup_tracker.snapshot("hunt-session-001")
@@ -816,8 +819,8 @@ def test_r3_h5_and_f1_refuses_unsafe_storage_hardlinks_and_corrupt_reservations(
     for idx, payload in enumerate(bad_states):
         c_dir = tmp_path / f"bad-res-{idx}"
         c_tracker = hp.BudgetTracker(c_dir, hp.BudgetLimits())
-        c_file = c_dir / "hunt-session-001.budget.json"
-        c_file.write_text(json.dumps(payload), encoding="utf-8")
+        c_file = c_dir / "budget-state.json"
+        c_file.write_text(json.dumps({"sessions": {"hunt-session-001": payload}, "sources": {}}), encoding="utf-8")
         os.chmod(c_file, FILE_MODE)
         with pytest.raises(ValueError):
             c_tracker.check_in_flight(_grant(), "res-1", now=(BASE_UTC + 5, BASE_MONO + 5.0))
@@ -825,7 +828,7 @@ def test_r3_h5_and_f1_refuses_unsafe_storage_hardlinks_and_corrupt_reservations(
     # FIFO as state file rejected without blocking
     fifo_dir = tmp_path / "fifo"
     fifo_tracker = hp.BudgetTracker(fifo_dir, hp.BudgetLimits())
-    os.mkfifo(fifo_dir / "hunt-session-001.budget.json", FILE_MODE)
+    os.mkfifo(fifo_dir / "budget-state.json", FILE_MODE)
     with pytest.raises(bounded.NotRegularFileError):
         fifo_tracker.snapshot("hunt-session-001")
 
@@ -907,3 +910,100 @@ def test_copilot_shared_per_source_concurrency_and_rate_quotas_across_sessions(t
     assert not da2.allowed and da2.reason_code == "source_budget_exhausted" and ra2 is None
     assert tracker.source_snapshot("siem-prod-ro")["queries_used"] == 2
     assert tracker.source_snapshot("siem-prod-ro")["in_flight"] == 0
+
+
+def test_daybreak_p1_1_refuses_escaping_symlink_under_approved_root(tmp_path: Path) -> None:
+    approved_root = tmp_path / "approved-root"
+    approved_root.mkdir(mode=DIR_MODE)
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=DIR_MODE)
+    secret = outside / "secret.txt"
+    secret.write_text("top-secret", encoding="utf-8")
+    link = approved_root / "link"
+    link.symlink_to(secret)
+    legit = approved_root / "app.log"
+    legit.write_text("ok", encoding="utf-8")
+
+    grant = _grant(scope=_scope(evidence_roots=frozenset({str(approved_root)})))
+    now = (BASE_UTC + 5, BASE_MONO + 5.0)
+
+    d_sym = hp.authorize_operation(
+        grant,
+        _caller(),
+        hp.OperationKind.STATUS_READ,
+        revocation_checker=_no_revoke,
+        command_args=["/bin/cat", str(link)],
+        now=now,
+    )
+    assert not d_sym.allowed and d_sym.reason_code == "operand_symlink_denied"
+
+    d_ok = hp.authorize_operation(
+        grant,
+        _caller(),
+        hp.OperationKind.STATUS_READ,
+        revocation_checker=_no_revoke,
+        command_args=["/bin/cat", str(legit)],
+        now=now,
+    )
+    assert d_ok.allowed and d_ok.reason_code == "ok"
+
+
+def test_daybreak_b1_1_and_l1_1_single_file_atomic_and_multi_source_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # B1-1: over-reservation settle on source-a revokes session and releases source-b in_flight slot
+    state_dir = tmp_path / "multi-src"
+    tracker = hp.BudgetTracker(
+        state_dir,
+        hp.BudgetLimits(max_queries=5, max_concurrent_reads=5),
+        source_limits=hp.BudgetLimits(max_queries=5, max_concurrent_reads=1),
+    )
+    grant_1 = _grant(session_id="hunt-sess-1")
+    grant_2 = _grant(session_id="hunt-sess-2")
+    caller = _caller()
+    now = (BASE_UTC + 10, BASE_MONO + 10.0)
+
+    d_a, r_a = tracker.reserve(
+        grant_1, caller, _request(source_alias="siem-prod-ro", hits=10, bytes_limit=100, cost=1), now=now
+    )
+    d_b, r_b = tracker.reserve(
+        grant_1, caller, _request(source_alias="edr-ro", hits=10, bytes_limit=100, cost=1), now=now
+    )
+    assert d_a.allowed and r_a is not None and d_b.allowed and r_b is not None
+    assert tracker.source_snapshot("edr-ro")["in_flight"] == 1
+
+    with pytest.raises(hp.BudgetExceededError):
+        tracker.settle(grant_1.session_id, r_a.reservation_id, actual={"hits": 25, "bytes": 100, "cost": 1})
+
+    assert tracker.is_revoked(grant_1.session_id)
+    assert tracker.source_snapshot("siem-prod-ro")["in_flight"] == 0
+    assert tracker.source_snapshot("edr-ro")["in_flight"] == 0
+
+    d_b2, r_b2 = tracker.reserve(
+        grant_2, caller, _request(source_alias="edr-ro", hits=10, bytes_limit=100, cost=1), now=now
+    )
+    assert d_b2.allowed and r_b2 is not None
+
+    # L1-1: single atomic os.replace; injected failure leaves both session and source unchanged
+    atomic_dir = tmp_path / "atomic-fail"
+    atomic_tracker = hp.BudgetTracker(atomic_dir, hp.BudgetLimits(max_queries=5, max_concurrent_reads=2))
+    grant_3 = _grant(session_id="hunt-sess-3")
+    req = _request(source_alias="siem-prod-ro", hits=10, bytes_limit=100, cost=1)
+
+    replace_calls = 0
+    real_replace = os.replace
+
+    def _fail_replace(*args: Any, **kwargs: Any) -> None:
+        nonlocal replace_calls
+        replace_calls += 1
+        raise OSError("simulated crash before replace")
+
+    monkeypatch.setattr(os, "replace", _fail_replace)
+    with pytest.raises(OSError, match="simulated crash"):
+        atomic_tracker.reserve(grant_3, caller, req, now=now)
+    assert replace_calls == 1
+
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert atomic_tracker.snapshot(grant_3.session_id)["queries_used"] == 0
+    assert atomic_tracker.source_snapshot("siem-prod-ro")["queries_used"] == 0
+    assert atomic_tracker.source_snapshot("siem-prod-ro")["in_flight"] == 0

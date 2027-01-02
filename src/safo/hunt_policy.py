@@ -355,19 +355,33 @@ class BudgetTracker:
                 os.close(lock_fd)
             os.close(dir_fd)
 
-    def _load_session(self, dir_fd: int, session_id: str) -> dict[str, Any]:
-        _match(session_id, _TOKEN_RE, "session_id", no_dotdot=True)
-        raw = hfs.load_json_private(dir_fd, f"{session_id}.budget.json")
-        return hfs.default_session_state(session_id) if raw is None else hfs.validate_session_state(raw, session_id)
+    def _load_store(self, dir_fd: int) -> dict[str, Any]:
+        raw = hfs.load_json_private(dir_fd, hfs.STATE_FILE)
+        return hfs.default_store_state() if raw is None else hfs.validate_store_state(raw)
 
-    def _load_source(self, dir_fd: int, source_alias: str) -> dict[str, Any]:
+    def _get_session(self, store: dict[str, Any], session_id: str) -> dict[str, Any]:
+        _match(session_id, _TOKEN_RE, "session_id", no_dotdot=True)
+        sessions: dict[str, Any] = store["sessions"]
+        if session_id not in sessions:
+            sessions[session_id] = hfs.default_session_state(session_id)
+        return dict(sessions[session_id]) if not isinstance(sessions[session_id], dict) else sessions[session_id]
+
+    def _get_source(self, store: dict[str, Any], source_alias: str) -> dict[str, Any]:
         _match(source_alias, _TOKEN_RE, "source_alias", no_dotdot=True)
-        raw = hfs.load_json_private(dir_fd, f"source.{source_alias}.budget.json")
-        return hfs.default_source_state(source_alias) if raw is None else hfs.validate_source_state(raw, source_alias)
+        sources: dict[str, Any] = store["sources"]
+        if source_alias not in sources:
+            sources[source_alias] = hfs.default_source_state(source_alias)
+        return dict(sources[source_alias]) if not isinstance(sources[source_alias], dict) else sources[source_alias]
+
+    def _release_remaining_sources(self, store: dict[str, Any], s: dict[str, Any]) -> None:
+        for res in s["reservations"].values():
+            if isinstance(src := res.get("source_alias"), str):
+                src_s = self._get_source(store, src)
+                src_s["in_flight"] = max(0, src_s["in_flight"] - 1)
 
     def is_revoked(self, session_id: str) -> bool:
         with self._locked_dir() as dir_fd:
-            return bool(self._load_session(dir_fd, session_id)["revoked"])
+            return bool(self._get_session(self._load_store(dir_fd), session_id)["revoked"])
 
     def authorize_operation(self, grant: HuntGrant, caller: CallerContext, op: object, **kw: Any) -> PolicyDecision:
         return authorize_operation(grant, caller, op, revocation_checker=self.is_revoked, **kw)
@@ -383,7 +397,8 @@ class BudgetTracker:
             OperationKind.SIEM_QUERY,
         )
         with self._locked_dir() as dir_fd:
-            s = self._load_session(dir_fd, grant.session_id)
+            store = self._load_store(dir_fd)
+            s = self._get_session(store, grant.session_id)
             if s["revoked"]:
                 return PolicyDecision(False, "grant_revoked"), None
             d = authorize_operation(
@@ -393,7 +408,7 @@ class BudgetTracker:
                 return d, None
             if not (valid := validate_query_request(r, lim, grant.scope)).allowed:
                 return valid, None
-            src_s = self._load_source(dir_fd, src)
+            src_s = self._get_source(store, src)
             adds = (1, r.hits, r.bytes_limit, r.cost)
             if s["in_flight"] >= lim.max_concurrent_reads:
                 return PolicyDecision(False, "concurrency_exhausted"), None
@@ -412,13 +427,12 @@ class BudgetTracker:
             s["in_flight"] += 1
             src_s["in_flight"] += 1
             s["reservations"][rid] = {"hits": r.hits, "bytes": r.bytes_limit, "cost": r.cost, "source_alias": src}
-            hfs.save_json_atomic(dir_fd, f"source.{src}.budget.json", src_s)
-            hfs.save_json_atomic(dir_fd, f"{grant.session_id}.budget.json", s)
+            hfs.save_json_atomic(dir_fd, hfs.STATE_FILE, store)
             return PolicyDecision(True, "ok"), BudgetReservation(rid, grant.session_id, r.hits, r.bytes_limit, r.cost)
 
     def check_in_flight(self, grant: HuntGrant, res_id: str, now: ClockSample | None = None) -> PolicyDecision:
         with self._locked_dir() as dir_fd:
-            s = self._load_session(dir_fd, grant.session_id)
+            s = self._get_session(self._load_store(dir_fd), grant.session_id)
             if s["revoked"]:
                 return PolicyDecision(False, "grant_revoked")
             err, ok = _check_grant_time(grant, now), res_id in s["reservations"]
@@ -431,11 +445,12 @@ class BudgetTracker:
         lim = self.limits
         caps = {"hits": lim.max_total_hits, "bytes": lim.max_total_bytes, "cost": lim.max_total_cost}
         with self._locked_dir() as dir_fd:
-            s = self._load_session(dir_fd, session_id)
+            store = self._load_store(dir_fd)
+            s = self._get_session(store, session_id)
             if (res := s["reservations"].pop(res_id, None)) is None:
                 return
             src = res.get("source_alias")
-            src_s = self._load_source(dir_fd, src) if isinstance(src, str) else None
+            src_s = self._get_source(store, src) if isinstance(src, str) else None
             exceeded = False
             for k, val in parsed.items():
                 new_total = s[f"{k}_used"] - res[k] + val
@@ -443,35 +458,29 @@ class BudgetTracker:
                 s[f"{k}_used"] = max(0, new_total)
                 if src_s is not None:
                     src_s[f"{k}_used"] = max(0, src_s[f"{k}_used"] - res[k] + val)
-            if src_s is not None and isinstance(src, str):
+            if src_s is not None:
                 src_s["in_flight"] = max(0, src_s["in_flight"] - 1)
-                hfs.save_json_atomic(dir_fd, f"source.{src}.budget.json", src_s)
             if exceeded:
+                self._release_remaining_sources(store, s)
                 s.update(revoked=True, revoked_at=int(time.time()), in_flight=0, reservations={})
-                hfs.save_json_atomic(dir_fd, f"{session_id}.budget.json", s)
+                hfs.save_json_atomic(dir_fd, hfs.STATE_FILE, store)
                 raise BudgetExceededError("actual usage exceeded reserved or configured session cap")
             s["in_flight"] = len(s["reservations"])
-            hfs.save_json_atomic(dir_fd, f"{session_id}.budget.json", s)
+            hfs.save_json_atomic(dir_fd, hfs.STATE_FILE, store)
 
     def revoke(self, session_id: str, now_utc: int | None = None) -> None:
         ts = int(time.time()) if now_utc is None else _int_range(now_utc, "now_utc")
         with self._locked_dir() as dir_fd:
-            s = self._load_session(dir_fd, session_id)
-            by_src: dict[str, int] = {}
-            for res in s["reservations"].values():
-                if isinstance(src := res.get("source_alias"), str):
-                    by_src[src] = by_src.get(src, 0) + 1
-            for src, count in by_src.items():
-                src_s = self._load_source(dir_fd, src)
-                src_s["in_flight"] = max(0, src_s["in_flight"] - count)
-                hfs.save_json_atomic(dir_fd, f"source.{src}.budget.json", src_s)
+            store = self._load_store(dir_fd)
+            s = self._get_session(store, session_id)
+            self._release_remaining_sources(store, s)
             s.update(revoked=True, revoked_at=ts, in_flight=0, reservations={})
-            hfs.save_json_atomic(dir_fd, f"{session_id}.budget.json", s)
+            hfs.save_json_atomic(dir_fd, hfs.STATE_FILE, store)
 
     def snapshot(self, session_id: str) -> dict[str, Any]:
         with self._locked_dir() as dir_fd:
-            return dict(self._load_session(dir_fd, session_id))
+            return dict(self._get_session(self._load_store(dir_fd), session_id))
 
     def source_snapshot(self, source_alias: str) -> dict[str, Any]:
         with self._locked_dir() as dir_fd:
-            return dict(self._load_source(dir_fd, source_alias))
+            return dict(self._get_source(self._load_store(dir_fd), source_alias))

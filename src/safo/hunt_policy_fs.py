@@ -17,6 +17,7 @@ from safo import bounded
 DIR_MODE = stat.S_IRWXU
 FILE_MODE = stat.S_IRUSR | stat.S_IWUSR
 FORBIDDEN_PERM = stat.S_IRWXG | stat.S_IRWXO | stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX
+STATE_FILE = "budget-state.json"
 COUNTERS = ("queries_used", "hits_used", "bytes_used", "cost_used", "in_flight")
 RES_METRIC_KEYS = frozenset({"hits", "bytes", "cost"})
 RES_KEYS = frozenset({"hits", "bytes", "cost", "source_alias"})
@@ -150,4 +151,23 @@ def validate_source_state(data: Any, source_alias: str) -> dict[str, Any]:
         raise ValueError("corrupt source budget state")
     for key in COUNTERS:
         _nonneg_int(data.get(key), key)
+    return data
+
+
+def default_store_state() -> dict[str, Any]:
+    return {"sessions": {}, "sources": {}}
+
+
+def validate_store_state(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict) or set(data) != {"sessions", "sources"}:
+        raise ValueError("corrupt budget state")
+    sessions, sources = data["sessions"], data["sources"]
+    if not isinstance(sessions, dict) or not isinstance(sources, dict):
+        raise ValueError("corrupt budget state")
+    for sid, s_data in sessions.items():
+        _safe_id(sid, "session_id")
+        validate_session_state(s_data, sid)
+    for alias, src_data in sources.items():
+        _safe_id(alias, "source_alias")
+        validate_source_state(src_data, alias)
     return data
