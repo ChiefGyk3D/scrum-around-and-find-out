@@ -4,6 +4,9 @@ The proposed [approval broker design](https://github.com/ChiefGyk3D/scrum-around
 
 ## Enroll hardware keys
 
+Before enrollment, [check FIDO2 compatibility and choose a backup key](hardware-keys.md).
+You need an enrolled key to grant a lease.
+
 Run `safo approve keys setup` in a terminal with a private `~/.ssh` directory.
 Press Enter for two keys, one for daily use and one to keep as a backup.
 You can enroll one to eight keys per run. A single key leaves no backup,
