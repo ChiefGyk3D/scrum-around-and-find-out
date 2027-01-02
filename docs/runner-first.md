@@ -23,8 +23,25 @@ Runner-first checks (issue: OWNER/REPO#N):
   owner's private network, offloading allowed private repos saves hosted CI cost whenever the runner is reachable).
   Denylisted repos (the instance repo, brand repo, dotfiles, and lead notes) always stay local.
 - A runner-only failure is a lead to confirm in CI, not a verdict. CI stays the judge.
+- Agent sandbox boundary: run `safo-suite` and `ra-remote` unsandboxed on the host (`BypassSandbox: true`); keep
+  preparation, build, lint, and targeted local checks sandboxed.
 - Check a draft with: safo-runner-check --strict --brief brief.md
 ```
+
+## Sandboxed agent execution
+
+Sandboxed agent runs execute inside a restricted user namespace that maps host UIDs to `65534` (`nobody`) and blocks
+outbound SSH and network access. Because host-owned directories and files appear owned by `65534` inside the sandbox,
+`ra-remote`'s `TRUSTED_PATH` ownership validation fails closed before any runner contact occurs, and SSH transport to
+the runner is blocked.
+
+- **`TRUSTED_PATH` stays strict.** Never weaken ownership checks, loosen directory permissions, or bypass path
+  validation to make `ra-remote` accept a sandboxed UID mapping.
+- **Run `safo-suite` and `ra-remote` unsandboxed (`BypassSandbox: true`).** Invoke the offload command itself directly
+  on the host so it runs under your real UID with access to your SSH client and tunnel.
+- **Keep everything else sandboxed.** Preparation, editing, formatting, linting, static checks, and targeted local
+  tests stay inside the standard sandbox. Split chained commands so only the `safo-suite` or `ra-remote` invocation
+  uses `BypassSandbox: true`.
 
 ## The checker
 
