@@ -131,6 +131,11 @@ def test_url_credential_query_param_and_userinfo_are_redacted() -> None:
     assert "secret:url-userinfo" in res.flags
     for secret in (canary_key, canary_short_key, canary_client, canary_encoded, canary_sep, canary_pass):
         assert secret not in res.sanitized_text
+    combined_url = "https://admin:" + canary_pass + "@example.org/path%3Ftoken=" + canary_sep
+    res_combined = screen_retrieved_chunk(f"See {combined_url}")
+    assert res_combined.allowed is False
+    assert canary_pass not in res_combined.sanitized_text
+    assert canary_sep not in res_combined.sanitized_text
 
 
 def test_redaction_expansion_past_max_bytes_fails_closed() -> None:

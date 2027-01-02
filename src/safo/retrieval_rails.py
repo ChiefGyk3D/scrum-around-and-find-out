@@ -228,19 +228,20 @@ def screen_retrieved_chunk(
     working = qres.cleaned_text
     redaction_count = 0
     secret_hit = False
+    # Run encoded URL parameter redaction before url-userinfo so scheme stays intact for URL matching.
+    working, enc_count = _redact_encoded_url_params(working)
+    if enc_count > 0:
+        secret_hit = True
+        redaction_count += enc_count
+        flags.append("secret:url-credential-param")
+
     for name, pattern in _SECRET_PATTERNS:
         working, count = pattern.subn(f"[REDACTED:{name}]", working)
         if count > 0:
             secret_hit = True
             redaction_count += count
-            flags.append(f"secret:{name}")
-
-    working, enc_count = _redact_encoded_url_params(working)
-    if enc_count > 0:
-        secret_hit = True
-        redaction_count += enc_count
-        if "secret:url-credential-param" not in flags:
-            flags.append("secret:url-credential-param")
+            if f"secret:{name}" not in flags:
+                flags.append(f"secret:{name}")
 
     injection_hit = False
     for name, pattern in _INJECTION_PATTERNS:
