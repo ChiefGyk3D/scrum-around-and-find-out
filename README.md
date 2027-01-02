@@ -1,5 +1,8 @@
 # Scrum Around and Find Out
 
+> [!WARNING]
+> **Work in progress: expect breaking changes.** SAFO is under active pre-1.0 development. CLI flags, config schemas, and hook or guard interfaces on `main` may change without backward compatibility. Pin to a tagged release (`v0.2.0`) if you need a stable baseline.
+
 > **No hidden work.** Every task starts with an issue or Jira key and a board card. Every pull request links
 > its issue (`Refs #n` or `Closes #n`). [See what the guard and board checks enforce](docs/no-hidden-work.md).
 
