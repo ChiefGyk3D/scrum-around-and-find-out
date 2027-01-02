@@ -148,7 +148,10 @@ def validate_node_url(raw: object, *, field: str = "url") -> str:
         raise ConfigError(f"{field}: exceeds maximum length ({MAX_URL_LENGTH})")
     if _has_control_or_whitespace(raw):
         raise ConfigError(f"{field}: must not contain whitespace or control characters")
-    parsed = urlsplit(raw)
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        raise ConfigError(f"{field}: malformed URL") from None
     if parsed.scheme not in ("http", "https"):
         raise ConfigError(f"{field}: scheme must be http or https")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:

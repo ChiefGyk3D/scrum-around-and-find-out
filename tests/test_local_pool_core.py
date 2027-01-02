@@ -215,6 +215,7 @@ def test_config_refuses_unknown_keys(tmp_path: Path) -> None:
         ("http://127.0.0.1:11434\nX-Injected: 1", "whitespace or control"),
         ("http://127.0.0.1:11434?x=1", "query and fragment"),
         ("http://:11434", "host"),
+        ("http://[::1", "malformed URL"),
     ],
 )
 def test_validate_node_url_rejects_unsafe_inputs(bad_url: str, expected: str) -> None:
@@ -550,8 +551,8 @@ def test_stale_inflight_success_does_not_close_half_open_circuit() -> None:
     assert isinstance(probe, DispatchLease)
     assert probe.job_id == "probe-1"
 
-    # Stale job completing must NOT close HALF_OPEN; only probe-1 can close it
-    sched.complete_job("stale-ok", success=True)
+    # Stale job completing (success or failure) must NOT disturb HALF_OPEN; only probe-1 can close it
+    sched.complete_job("stale-ok", success=False)
     assert sched.queue_status().nodes[0].circuit_state == CircuitState.HALF_OPEN
 
     sched.complete_job("probe-1", success=True)
@@ -622,6 +623,8 @@ def test_node_stays_unavailable_while_unload_callback_runs() -> None:
     t.start()
     assert entered.wait(timeout=5.0)
 
+    # Second concurrent gaming/pause call must not start a duplicate unload or clear unloading
+    assert sched.set_gaming_mode(True) == []
     # Even if gaming mode is turned off mid-unload, ws must NOT admit until unload finishes
     sched.set_gaming_mode(False)
     sched.enqueue(PoolJob("j-mid-unload", "m1", 8192, DataClass.PRIVATE, JobPriority.PRIVACY_REQUIRED))

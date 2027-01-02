@@ -149,7 +149,6 @@ class _NodeRuntime:
 
 
 def is_privacy_restricted(data_class: DataClass) -> bool:
-    """Return True when data_class must stay strictly local and fail closed."""
     return data_class in (DataClass.PRIVATE, DataClass.SENSITIVE)
 
 
@@ -186,6 +185,11 @@ class LocalPoolScheduler:
             raise KeyError(f"unknown node: {name}")
         return node
 
+    def _trip_circuit(self, node: _NodeRuntime) -> None:
+        node.circuit_state = CircuitState.OPEN
+        node.opened_at = self._clock()
+        node.half_open_probe_job_id = None
+
     def _refresh_circuit(self, node: _NodeRuntime, now: float) -> None:
         if node.circuit_state != CircuitState.OPEN or node.opened_at is None:
             return
@@ -194,7 +198,7 @@ class LocalPoolScheduler:
             node.half_open_probe_job_id = None
 
     def _collect_unload_actions(self, node: _NodeRuntime) -> list[UnloadAction]:
-        if node.active_jobs != 0:
+        if node.active_jobs != 0 or node.unloading:
             return []
         actions = [
             UnloadAction(
@@ -234,7 +238,6 @@ class LocalPoolScheduler:
             self._require_node(node_name).health_unknown = unknown
 
     def pause_node(self, node_name: str) -> list[UnloadAction]:
-        """Immediately stop admitting new jobs to a node; unload VRAM once active_jobs == 0."""
         with self._lock:
             node = self._require_node(node_name)
             node.paused_manually = True
@@ -246,18 +249,13 @@ class LocalPoolScheduler:
         return self._run_unloads(pending)
 
     def resume_node(self, node_name: str) -> None:
-        """Resume a manually paused node if enabled and not held by active gaming mode."""
         with self._lock:
             node = self._require_node(node_name)
             node.paused_manually = False
-            if not node.config.enabled:
-                return
-            if self._gaming_mode and GAMING_YIELD_TAG in node.config.tags:
-                return
-            node.drain_state = NodeDrainState.ACTIVE
+            if node.config.enabled and not (self._gaming_mode and GAMING_YIELD_TAG in node.config.tags):
+                node.drain_state = NodeDrainState.ACTIVE
 
     def set_gaming_mode(self, enabled: bool) -> list[UnloadAction]:
-        """Toggle gaming mode: drain and unload gaming-yield nodes on True, re-admit on False."""
         pending: list[UnloadAction] = []
         with self._lock:
             self._gaming_mode = enabled
@@ -275,7 +273,6 @@ class LocalPoolScheduler:
         return self._run_unloads(pending)
 
     def enqueue(self, job: PoolJob) -> None:
-        """Add a job to the priority FIFO queue."""
         with self._lock:
             if job.job_id in self._queued_ids or job.job_id in self._job_to_node:
                 raise ValueError(f"duplicate active or queued job_id: {job.job_id}")
@@ -285,7 +282,6 @@ class LocalPoolScheduler:
             self._queued_ids.add(job.job_id)
 
     def _select_node(self, job: PoolJob, now: float) -> tuple[_NodeRuntime | None, tuple[str, ...]]:
-        """Select the best eligible node or return (None, saturated_node_names)."""
         admitting: list[_NodeRuntime] = []
         ready: list[_NodeRuntime] = []
         for node in self._nodes.values():
@@ -391,13 +387,17 @@ class LocalPoolScheduler:
                     node.circuit_state = CircuitState.CLOSED
                     node.opened_at = None
                     node.half_open_probe_job_id = None
+            elif node.circuit_state == CircuitState.HALF_OPEN:
+                if job_id == node.half_open_probe_job_id:
+                    node.consecutive_failures += 1
+                    self._trip_circuit(node)
             else:
                 node.consecutive_failures += 1
-                is_probe = node.circuit_state == CircuitState.HALF_OPEN and job_id == node.half_open_probe_job_id
-                if is_probe or node.consecutive_failures >= self._config.failure_threshold:
-                    node.circuit_state = CircuitState.OPEN
-                    node.opened_at = self._clock()
-                    node.half_open_probe_job_id = None
+                if (
+                    node.circuit_state == CircuitState.CLOSED
+                    and node.consecutive_failures >= self._config.failure_threshold
+                ):
+                    self._trip_circuit(node)
 
             if node.drain_state == NodeDrainState.DRAINING and node.active_jobs == 0:
                 node.drain_state = NodeDrainState.PAUSED
