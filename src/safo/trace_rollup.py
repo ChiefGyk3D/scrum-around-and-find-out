@@ -194,7 +194,7 @@ def _extract_tokens(row: dict[str, Any]) -> tuple[tuple[int, int, int, int], boo
             ("input_tokens", "prompt_tokens", "prompt_eval_count"),
             ("cache_read_tokens", "cache_read_input_tokens", "cached_input_tokens"),
             ("cache_write_tokens", "cache_creation_input_tokens"),
-            ("output_tokens", "completion_tokens", "eval_count"),
+            ("output_tokens", "completion_tokens", "eval_tokens", "eval_count"),
         )
     ]
     if all(v is None for v in vals):
@@ -394,6 +394,12 @@ def _group_add(table: dict[str, tuple[RollupMetrics, set[str]]], key: str, run: 
             tags.add(tag)
 
 
+def _validate_cap(name: str, value: Any, hard_limit: int) -> int:
+    if type(value) is not int or not 1 <= value <= hard_limit:
+        raise ValueError(f"{name} must be an integer between 1 and {hard_limit}")
+    return value
+
+
 def aggregate_ledgers(
     *,
     agy_path: Path | None = None,
@@ -405,6 +411,10 @@ def aggregate_ledgers(
     max_tree_depth: int = MAX_TREE_DEPTH,
 ) -> RollupResult:
     """Safely read and correlate SAFO ledgers into counts-only trace trees and rollups."""
+    max_file_bytes = _validate_cap("max_file_bytes", max_file_bytes, MAX_FILE_BYTES)
+    max_line_bytes = _validate_cap("max_line_bytes", max_line_bytes, MAX_LINE_BYTES)
+    max_lines = _validate_cap("max_lines", max_lines, MAX_LINES)
+    max_tree_depth = _validate_cap("max_tree_depth", max_tree_depth, MAX_TREE_DEPTH)
     sources: dict[RunnerName, SourceStatus] = {}
     merged: dict[tuple[RunnerName, str], RunRecord] = {}
     order: list[tuple[RunnerName, str]] = []
@@ -423,10 +433,11 @@ def aggregate_ledgers(
     totals = RollupMetrics()
     by_session: dict[str, tuple[RollupMetrics, set[str]]] = {}
     by_issue: dict[str, tuple[RollupMetrics, set[str]]] = {}
-    root_ids = {node.run.run_id for node in trees}
+    root_keys = {(node.run.runner, node.run.run_id) for node in trees}
     for run in runs:
         totals.add_run(run)
-        _group_add(by_session, run.session_id, run, run.run_id if run.run_id in root_ids else "")
+        is_root = (run.runner, run.run_id) in root_keys
+        _group_add(by_session, run.session_id, run, run.run_id if is_root else "")
         _group_add(by_issue, run.issue, run, run.session_id)
     orphans, incomplete = [r for r in runs if r.orphan], [r for r in runs if r.incomplete]
     return RollupResult(sources, totals, skipped_lines, refused_files, trees, by_session, by_issue, orphans, incomplete)

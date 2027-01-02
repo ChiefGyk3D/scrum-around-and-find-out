@@ -6,8 +6,15 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from safo.trace_rollup import (
+    MAX_FILE_BYTES,
+    MAX_LINE_BYTES,
+    MAX_LINES,
+    MAX_TREE_DEPTH,
     SCHEMA_VERSION,
     aggregate_ledgers,
     export_fafo_rollup_json,
@@ -379,3 +386,71 @@ def test_orphan_descendants_invalid_parent_id_and_depth_cap_are_surfaced(tmp_pat
     }
     assert exported["totals"]["run_count"] == 11
     assert exported["totals"]["orphan_count"] == 9
+
+
+def test_llm_local_production_prompt_tokens_and_eval_tokens(tmp_path: Path) -> None:
+    local_log = _write_jsonl(
+        tmp_path / "calls.jsonl",
+        [
+            {
+                "kind": "call",
+                "id": "local-prod-01",
+                "session_id": "sess-local-01",
+                "status": "ok",
+                "ts": "2026-12-20T12:00:00Z",
+                "seconds": 1.25,
+                "prompt_tokens": 320,
+                "eval_tokens": 85,
+            }
+        ],
+    )
+    exported = export_fafo_rollup_json(aggregate_ledgers(llm_local_path=local_log))
+    assert exported["totals"]["input_tokens"] == 320
+    assert exported["totals"]["output_tokens"] == 85
+    assert exported["totals"]["weighted_tokens"] == weighted_tokens(320, 85, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_file_bytes": 0},
+        {"max_file_bytes": -1},
+        {"max_file_bytes": True},
+        {"max_file_bytes": MAX_FILE_BYTES + 1},
+        {"max_line_bytes": 0},
+        {"max_line_bytes": MAX_LINE_BYTES + 1},
+        {"max_lines": 0},
+        {"max_lines": MAX_LINES + 1},
+        {"max_tree_depth": 0},
+        {"max_tree_depth": False},
+        {"max_tree_depth": MAX_TREE_DEPTH + 1},
+    ],
+)
+def test_invalid_cap_overrides_raise_value_error(kwargs: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="must be an integer between 1 and"):
+        aggregate_ledgers(**kwargs)
+
+
+def test_cross_runner_run_id_collision_does_not_promote_child_to_session_root(tmp_path: Path) -> None:
+    agy_log = _write_jsonl(
+        tmp_path / "agy-runs.jsonl",
+        [
+            {"run": "agy-root-01", "session_id": "sess-b", "status": "finished", "seconds": 2.0},
+            {
+                "run": "shared-run-01",
+                "parent_run_id": "agy-root-01",
+                "session_id": "sess-b",
+                "status": "finished",
+                "seconds": 1.0,
+            },
+        ],
+    )
+    codex_log = _write_jsonl(
+        tmp_path / "codex-runs.jsonl",
+        [
+            {"run": "shared-run-01", "session_id": "sess-a", "status": "finished", "seconds": 3.0},
+        ],
+    )
+    exported = export_fafo_rollup_json(aggregate_ledgers(agy_path=agy_log, codex_path=codex_log))
+    assert exported["by_session"]["sess-a"]["root_run_ids"] == ["shared-run-01"]
+    assert exported["by_session"]["sess-b"]["root_run_ids"] == ["agy-root-01"]
