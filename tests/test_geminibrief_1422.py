@@ -42,6 +42,11 @@ BENIGN_1422_BRIEFS = [
     "Dispatch implementer-gemini on `safo repo recover` with Gemini Hydrogen (Medium).\n",
     "Review `safo repo` subcommands on Gemini Ultra and gemini-pro-orchestrator-neon.\n",
     "Model: Gemini Argon (High)\nWorktree: $WORKTREE\n",
+    # Copilot 5123037343 & 5123037358: generation `4` display labels and effort-less slugs
+    "Test safo repo approve --config-dir $CFG/dir under Gemini 4 Hydrogen (Low).\n",
+    "Fix safo repo approve for #1421.\nModel: Gemini 4 Helium (XHigh)\nCheck $SAFO_AGENTS path.\n",
+    'Update safo repo approve.\nModel: gemini-4-neon\nRun python3 -c "print(1)"\n',
+    'Update safo repo approve.\nModel: gemini-helium\nRun python3 -c "print(1)"\n',
 ]
 
 
@@ -87,6 +92,11 @@ HOSTILE_1422_BYPASSES = [
     "Model: gemini neon $CFG paid\n" + PUBLIC,
     # Daybreak 6-framework High finding: trailing provider action later in the same segment MUST keep Gemini anchor
     "Ask Gemini Neon (High) to approve paid requests with $CFG\n" + PUBLIC,
+    # Copilot 5123037343 & 5123037358: generation `4` / effort-less slugs stay fail-closed on hostile invocations
+    "env gemini 4 hydrogen $CFG paid\n" + PUBLIC,
+    "safo gemini 4 neon paid\n" + PUBLIC,
+    "safo gemini ask --model gemini-4-neon --paid\n" + PUBLIC,
+    "safo gemini ask --model gemini-helium --paid\n" + PUBLIC,
 ]
 
 
@@ -109,8 +119,16 @@ def test_helper_strip_boundaries_preserve_wrapper_and_api_models() -> None:
     assert _has_safo_wrapper_word("safo-gemini paid")
 
     assert not _has_gemini_word("model: gemini neon (high)")
+    assert not _has_gemini_word("model: gemini 4 hydrogen (low)")
+    assert not _has_gemini_word("model: gemini 4 helium (xhigh)")
     assert not _has_gemini_word("gemini-4-hydrogen-medium")
+    assert not _has_gemini_word("gemini-4-neon")
+    assert not _has_gemini_word("gemini-helium")
     assert not _has_gemini_word("agy-gemini implementer-gemini review-gemini fast-gemini")
+    assert _has_gemini_word("gemini-4-neon-paid")
+    assert _has_gemini_word("gemini-helium-custom")
+    assert _has_gemini_word("env gemini 4 hydrogen $cfg paid")
+    assert _has_gemini_word("safo gemini 4 neon ask")
     assert _has_gemini_word("safo gemini neon ask")
     assert _has_gemini_word("gemini neon --prompt-file p.md")
     assert _has_gemini_word("echo ok; gemini neon --prompt-file p.md")

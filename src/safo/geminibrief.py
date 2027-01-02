@@ -501,14 +501,14 @@ _SHELL_PREFIX_WORDS = frozenset(
 )
 _AGY_GEMINI_DISPLAY_LABEL = re.compile(
     r"(?<![\w/-])(?:"
-    r"gemini[ \t]+(?:neon|carbon|helium|hydrogen|argon)(?:[ \t]+\(?(?:low|medium|high|xhigh)\)?)?"
+    r"gemini[ \t]+(?:4[ \t]+)?(?:neon|carbon|helium|hydrogen|argon)(?:[ \t]+\(?(?:low|medium|high|xhigh)\)?)?"
     r"|gemini[ \t]+ultra"
     r")(?![\w/-])",
     re.IGNORECASE,
 )
 _AGY_GEMINI_SLUG_LABEL = re.compile(
     r"(?<![\w/-])(?:"
-    r"gemini-(?:4-)?(?:neon|carbon|helium|hydrogen|argon)-(?:low|medium|high|xhigh)"
+    r"gemini-(?:4-)?(?:neon|carbon|helium|hydrogen|argon)(?:-(?:low|medium|high|xhigh))?"
     r"|gemini-pro-orchestrator-(?:neon|carbon|helium|hydrogen|argon)"
     r"|(?:agy|implementer|review|fast)-gemini"
     r")(?![\w/-])",
@@ -1181,22 +1181,28 @@ def _scan_line(
             seen_action = True
 
     def _is_agy_gemini_label(idx: int) -> bool:
-        if not (
-            plain[idx]
-            and _core(values[idx]) == "gemini"
-            and idx + 1 < len(values)
-            and segments[idx + 1] == segments[idx]
-            and plain[idx + 1]
-            and _core(values[idx + 1]) in _AGY_GEMINI_FAMILY
-        ):
+        if not (plain[idx] and _core(values[idx]) == "gemini"):
             return False
         seg = segments[idx]
+        fam_idx = idx + 1
+        has_gen = False
+        if fam_idx < len(values) and segments[fam_idx] == seg and plain[fam_idx] and values[fam_idx] == "4":
+            fam_idx += 1
+            has_gen = True
+        if not (
+            fam_idx < len(values)
+            and segments[fam_idx] == seg
+            and plain[fam_idx]
+            and _core(values[fam_idx]) in _AGY_GEMINI_FAMILY
+            and not (has_gen and _core(values[fam_idx]) == "ultra")
+        ):
+            return False
         if idx == 0 or segments[idx - 1] != seg or had_bad_prefix[idx] or has_trailing_action[idx]:
             return False
         # Require an explicit prose/metadata lead-in immediately before `Gemini`.
         if _core(values[idx - 1]) not in _AGY_LABEL_LEADIN_WORDS:
             return False
-        nxt = idx + 2
+        nxt = fam_idx + 1
         if nxt < len(values) and segments[nxt] == seg and _core(values[nxt]) in _AGY_GEMINI_EFFORT:
             nxt += 1
         return not (nxt < len(values) and segments[nxt] == seg and values[nxt].startswith("-"))
@@ -3577,6 +3583,16 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
                 if _is_safo_gemini(t.value):
                     has_gemini_word = True
                 elif _core(t.value).rsplit("/", 1)[-1] == "gemini":
+                    fam_idx = idx + 1
+                    has_gen = False
+                    if (
+                        fam_idx < len(words)
+                        and not words[fam_idx].quoted
+                        and not words[fam_idx].mixed
+                        and words[fam_idx].value == "4"
+                    ):
+                        fam_idx += 1
+                        has_gen = True
                     is_agy_label = (
                         idx > 0
                         and not seen_bad
@@ -3584,14 +3600,15 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
                         and not t.quoted
                         and not t.mixed
                         and _core(t.value) == "gemini"
-                        and idx + 1 < len(words)
-                        and not words[idx + 1].quoted
-                        and not words[idx + 1].mixed
-                        and _core(words[idx + 1].value) in _AGY_GEMINI_FAMILY
+                        and fam_idx < len(words)
+                        and not words[fam_idx].quoted
+                        and not words[fam_idx].mixed
+                        and _core(words[fam_idx].value) in _AGY_GEMINI_FAMILY
+                        and not (has_gen and _core(words[fam_idx].value) == "ultra")
                         and _core(words[idx - 1].value) in _AGY_LABEL_LEADIN_WORDS
                     )
                     if is_agy_label:
-                        nxt = idx + 2
+                        nxt = fam_idx + 1
                         if nxt < len(words) and _core(words[nxt].value) in _AGY_GEMINI_EFFORT:
                             nxt += 1
                         if nxt < len(words) and words[nxt].value.startswith("-"):
