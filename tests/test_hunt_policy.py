@@ -1101,7 +1101,10 @@ def test_daybreak_b1_2_prunes_expired_sessions_and_enforces_size_and_capacity_wi
         )
     assert not (tiny_dir / "budget-state.json").exists()
 
-    # (c) Active session cap denies new sessions while revoke() on existing session still succeeds
+    # (c) Active session cap denies new sessions while revoke() succeeds and frees capacity for new grants (B1-3, B1-5)
+    with pytest.raises(ValueError):
+        hp.BudgetTracker(tmp_path / "bad-cap", hp.BudgetLimits(), max_active_sessions=513)
+
     cap_dir = tmp_path / "cap-sessions"
     cap_tracker = hp.BudgetTracker(
         cap_dir, hp.BudgetLimits(max_queries=5, max_concurrent_reads=2), max_active_sessions=1
@@ -1118,3 +1121,34 @@ def test_daybreak_b1_2_prunes_expired_sessions_and_enforces_size_and_capacity_wi
     assert not d2.allowed and d2.reason_code == "session_capacity_exhausted" and r2 is None
     cap_tracker.revoke(g1.session_id, now_utc=BASE_UTC + 6)
     assert cap_tracker.is_revoked(g1.session_id) is True
+    # Revoked g1 no longer counts toward active_sessions, so g2 is now admitted
+    d2_after, r2_after = cap_tracker.reserve(
+        g2, _caller(), _request(hits=10, bytes_limit=100, cost=1), now=(BASE_UTC + 7, BASE_MONO + 7.0)
+    )
+    assert d2_after.allowed and r2_after is not None
+
+    # (d) Legacy migration enforces strict max_state_bytes without consuming revocation headroom (B1-4)
+    mig_cap_dir = tmp_path / "legacy-tight"
+    mig_cap_dir.mkdir(mode=DIR_MODE)
+    leg_file = mig_cap_dir / "hunt-old-cap.budget.json"
+    leg_file.write_text(
+        json.dumps(
+            {
+                "session_id": "hunt-old-cap",
+                "revoked": True,
+                "revoked_at": BASE_UTC,
+                "queries_used": 1,
+                "hits_used": 10,
+                "bytes_used": 100,
+                "cost_used": 1,
+                "in_flight": 0,
+                "reservations": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(leg_file, FILE_MODE)
+    tight_mig = hp.BudgetTracker(mig_cap_dir, hp.BudgetLimits(), max_state_bytes=120)
+    with pytest.raises(hp.PolicyStorageError):
+        tight_mig.is_revoked("hunt-old-cap")
+    assert leg_file.exists()

@@ -319,7 +319,7 @@ class BudgetTracker:
         max_state_bytes: int = hfs.MAX_STATE_BYTES,
     ) -> None:
         self.state_dir, self.limits, self.source_limits = state_dir, limits, source_limits or limits
-        self.max_active_sessions = _int_range(max_active_sessions, "max_active_sessions")
+        self.max_active_sessions = _int_range(max_active_sessions, "max_active_sessions", high=hfs.MAX_ACTIVE_SESSIONS)
         self.max_state_bytes = _int_range(max_state_bytes, "max_state_bytes", high=hfs.MAX_STATE_BYTES)
         dir_fd, ident = hfs.open_private_dir(state_dir)
         os.close(dir_fd)
@@ -341,7 +341,7 @@ class BudgetTracker:
             os.close(dir_fd)
 
     def _load_store(self, dir_fd: int) -> dict[str, Any]:
-        return hfs.load_or_migrate_store(dir_fd, max_bytes=self.max_state_bytes + hfs.REVOCATION_HEADROOM_BYTES)
+        return hfs.load_or_migrate_store(dir_fd, max_bytes=self.max_state_bytes)
 
     def _save_store(self, dir_fd: int, store: dict[str, Any], *, headroom: bool = False) -> None:
         cap = self.max_state_bytes + (hfs.REVOCATION_HEADROOM_BYTES if headroom else 0)
@@ -383,7 +383,8 @@ class BudgetTracker:
                 int(time.time()) if now is None or isinstance(now[0], bool) or not isinstance(now[0], int) else now[0]
             )
             hfs.prune_expired_sessions(store, now_utc)
-            if grant.session_id not in store["sessions"] and len(store["sessions"]) >= self.max_active_sessions:
+            active_sessions = sum(1 for item in store["sessions"].values() if not item["revoked"])
+            if grant.session_id not in store["sessions"] and active_sessions >= self.max_active_sessions:
                 return PolicyDecision(False, "session_capacity_exhausted"), None
             s = self._get_session(store, grant.session_id, now_utc)
             if s["revoked"]:
