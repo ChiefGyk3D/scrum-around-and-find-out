@@ -25,15 +25,16 @@ _MAX_NONCE_RETRIES = 8
 
 _LABEL_RE = re.compile(r"^[A-Z0-9_-]{1,32}$")
 
-# Matches 7-bit and 8-bit ANSI/VT100 CSI, OSC, DCS/SOS/PM/APC, 2-byte ESC, and lone ESC.
+# Matches 7-bit and 8-bit ANSI/VT100 CSI, OSC, DCS/SOS/PM/APC, 2-byte ESC, and lone ESC/C1 introducers.
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"
     r"|\x9b[0-?]*[ -/]*[@-~]"
     r"|\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
     r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
     r"|\x1b[PX^_][^\x1b\x9c]*(?:\x1b\\|\x9c)"
+    r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c)?"
     r"|\x1b[@-Z\\-_]"
-    r"|\x1b"
+    r"|[\x1b\x9b\x9d]"
 )
 
 

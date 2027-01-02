@@ -312,15 +312,15 @@ class ToolPinStore:
 def _matches_json_type(value: Any, expected: JsonTypeName, *, nullable: bool) -> bool:
     if value is None:
         return nullable or expected == "null"
-    checks: dict[str, bool] = {
-        "boolean": type(value) is bool,
-        "integer": type(value) is int,
-        "number": type(value) in (int, float) and math.isfinite(float(value)),
-        "string": isinstance(value, str),
-        "array": isinstance(value, list),
-        "object": isinstance(value, Mapping),
-    }
-    return checks.get(expected, False)
+    if expected == "boolean":
+        return type(value) is bool
+    if expected == "integer":
+        return type(value) is int
+    if expected == "number":
+        return type(value) is int or (type(value) is float and math.isfinite(value))
+    if expected == "string":
+        return isinstance(value, str)
+    return isinstance(value, list) if expected == "array" else (isinstance(value, Mapping) and expected == "object")
 
 
 def validate_tool_call(tool_name: str, arguments: Mapping[str, Any], policy: ToolPolicy) -> ToolCallValidationResult:
@@ -418,26 +418,31 @@ def inspect_mcp_response(
         parsed = bounded.loads(raw_bytes.decode("utf-8"), limit=max_bytes)
     except UnicodeDecodeError:
         return _q_response("response is not valid UTF-8")
-    except ValueError as exc:
-        return _q_response(f"unsafe or malformed JSON-RPC payload: {exc}")
-    if not isinstance(parsed, Mapping) or parsed.get("jsonrpc") != "2.0":
-        return _q_response("missing or unsupported jsonrpc version")
+    except ValueError:
+        # Fixed reason only: never echo duplicate keys or parser excerpts that could hold secrets.
+        return _q_response("unsafe or malformed JSON-RPC payload")
+    if not isinstance(parsed, Mapping) or parsed.get("jsonrpc") != "2.0" or "id" not in parsed:
+        return _q_response("missing or invalid JSON-RPC 2.0 envelope")
     if ("result" in parsed) == ("error" in parsed):
         return _q_response("JSON-RPC response must contain exactly one of result or error")
-    raw_id = parsed.get("id")
+    if "error" in parsed:
+        err = parsed["error"]
+        if not isinstance(err, Mapping) or type(err.get("code")) is not int or not isinstance(err.get("message"), str):
+            return _q_response("JSON-RPC error object must have integer code and string message")
+    raw_id = parsed["id"]
     if raw_id is not None and (type(raw_id) is bool or not isinstance(raw_id, str | int)):
         return _q_response("JSON-RPC response id must be string, integer, or null")
     try:
         qres = unicode_quarantine.quarantine_json_value(
             parsed, max_depth=max_depth, max_nodes=max_nodes, max_text_bytes=max_bytes
         )
-    except unicode_quarantine.QuarantineError as exc:
-        return _q_response(f"quarantine rejected response: {exc}", raw_id)
+    except unicode_quarantine.QuarantineError:
+        return _q_response("quarantine rejected response")
 
     clean_payload = qres.value
     clean_id = clean_payload.get("id") if isinstance(clean_payload, Mapping) else raw_id
     counts = (qres.stripped_tags, qres.stripped_bidi, qres.stripped_zero_width, qres.stripped_ansi)
     secret_hits = _scan_secrets_in_tree(clean_payload, canary_tokens)
     if secret_hits:
-        return _q_response("secret or canary detected in response", clean_id, counts, tuple(sorted(secret_hits)))
+        return _q_response("secret or canary detected in response", None, counts, tuple(sorted(secret_hits)))
     return ResponseInspectionResult(False, None, clean_payload, clean_id, *counts, ())

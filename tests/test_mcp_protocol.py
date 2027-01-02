@@ -268,6 +268,12 @@ def test_validate_tool_call_enforces_allowlist_schema_types_and_bounds() -> None
     )
     assert huge.allowed is False
 
+    # 500-digit integer must not raise OverflowError when checking a non-number or number type.
+    huge_int = 10**450
+    res_huge_int = validate_tool_call("search_docs", {"query": huge_int}, policy)
+    assert res_huge_int.allowed is False
+    assert any("wrong type" in r for r in res_huge_int.reasons)
+
 
 def test_inspect_mcp_response_quarantines_unicode_and_passes_clean_payload() -> None:
     raw = json.dumps(
@@ -354,3 +360,32 @@ def test_inspect_mcp_response_quarantines_canary_and_hostile_envelopes() -> None
     res_utf8 = inspect_mcp_response(b"\xff\xfe\xfd")
     assert res_utf8.quarantined is True
     assert res_utf8.payload is None
+
+    # Secret in jsonrpc id must be quarantined AND cleared from jsonrpc_id (no echo).
+    secret_id = _synth_github_token()
+    raw_secret_id = json.dumps({"jsonrpc": "2.0", "id": secret_id, "result": {"ok": True}}).encode("utf-8")
+    res_secret_id = inspect_mcp_response(raw_secret_id)
+    assert res_secret_id.quarantined is True
+    assert res_secret_id.payload is None
+    assert res_secret_id.jsonrpc_id is None
+    assert "github-token" in res_secret_id.secret_classes
+
+    # Duplicated secret-bearing JSON key must be quarantined WITHOUT echoing key in reason.
+    dup_secret = f'{{"jsonrpc": "2.0", "id": 1, "result": {{"{secret_id}": 1, "{secret_id}": 2}}}}'.encode()
+    res_dup_secret = inspect_mcp_response(dup_secret)
+    assert res_dup_secret.quarantined is True
+    assert res_dup_secret.payload is None
+    assert res_dup_secret.reason is not None
+    assert secret_id not in res_dup_secret.reason
+
+    # Missing id or malformed error object fails JSON-RPC 2.0 envelope validation.
+    no_id = json.dumps({"jsonrpc": "2.0", "result": {"ok": True}}).encode("utf-8")
+    assert inspect_mcp_response(no_id).quarantined is True
+    bad_err_type = json.dumps({"jsonrpc": "2.0", "id": 1, "error": "boom"}).encode("utf-8")
+    assert inspect_mcp_response(bad_err_type).quarantined is True
+    bad_err_code = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": True, "message": "x"}}).encode("utf-8")
+    assert inspect_mcp_response(bad_err_code).quarantined is True
+    good_err = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "not found"}}).encode()
+    res_good_err = inspect_mcp_response(good_err)
+    assert res_good_err.quarantined is False
+    assert res_good_err.jsonrpc_id == 1

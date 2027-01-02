@@ -79,6 +79,17 @@ def test_strips_ansi_csi_osc_and_split_sequences() -> None:
     assert res.modified is True
 
 
+def test_strips_8bit_c1_dcs_sos_pm_apc_controls() -> None:
+    dcs = "\x90q123\x9c"
+    sos = "\x98hidden\x9c"
+    pm = "\x9eprivate\x9c"
+    apc = "\x9fappcmd\x1b\\"
+    res = quarantine_text(f"a{dcs}b{sos}c{pm}d{apc}e")
+    assert res.cleaned_text == "abcde"
+    assert res.stripped_ansi == 4
+    assert res.modified is True
+
+
 def test_quarantine_text_fails_closed_on_bad_type_surrogate_and_bounds() -> None:
     non_str: Any = 123
     with pytest.raises(QuarantineError, match="expected a string"):
