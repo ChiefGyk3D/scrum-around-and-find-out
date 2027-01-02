@@ -411,7 +411,7 @@ class AntigravityUsageSource:
         out: list[tuple[AgySessionResult, float]] = []
         retained = 0
         for session, mtime in self.iter_sessions(root, week, skips, clock, lead_only=lead_only):
-            retained += len(session.turns)
+            retained += len(session.turns) + len(session.user_turn_days)
             if retained > self.config.max_total_turns:
                 raise AgyBoundError(
                     f"antigravity: retained turns exceed {self.config.max_total_turns}; nothing was reported"
@@ -424,7 +424,7 @@ class AntigravityUsageSource:
         parent_hashes: set[str] = set()
         retained = 0
         for session, mtime in self.iter_sessions(root, week, skips, clock):
-            retained += len(session.turns)
+            retained += len(session.turns) + len(session.user_turn_days)
             if retained > self.config.max_total_turns:
                 raise AgyBoundError(
                     f"antigravity: retained turns exceed {self.config.max_total_turns}; nothing was reported"
