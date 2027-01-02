@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any
 
 from safo import idlecheck
+from safo.agy_transcript import TOKEN_ROW_TYPES, extract_contextrot_usage
 from safo.bounded import loads
 from safo.context import LocalContext
 from safo.guardlog import state_dir
@@ -80,6 +81,7 @@ def observe_session(
     deadline = time.monotonic() + BUDGET
     turns = 0
     usage: dict[str, tuple[int, int]] = {}
+    agy_aliases: tuple[dict[str, str], dict[int, str]] = ({}, {})
     position = snapshot.start
     # Any lost prefix (start beyond the cursor, including a first snapshot at 0) is incomplete evidence.
     incomplete = since < position
@@ -107,9 +109,27 @@ def observe_session(
         if session_id and row.get("sessionId", session_id) != session_id:
             degraded = incomplete = True
             continue
-        if row.get("type") == "USER_INPUT":
+        row_type = row.get("type")
+        if row_type is not None and not isinstance(row_type, str):
+            degraded = incomplete = True
+            continue
+        if row_type == "USER_INPUT":
             if offset >= since:
                 turns += 1
+            continue
+        if isinstance(row_type, str) and row_type in TOKEN_ROW_TYPES:
+            try:
+                extracted = extract_contextrot_usage(row, aliases=agy_aliases, usage=usage)
+            except ValueError:
+                degraded = incomplete = True
+                continue
+            if extracted is not None:
+                agy_ident, agy_out, agy_tokens = extracted
+                if agy_ident not in usage or agy_out > usage[agy_ident][0]:
+                    usage.pop(agy_ident, None)
+                    usage[agy_ident] = agy_out, agy_tokens
+                elif agy_out == usage[agy_ident][0]:
+                    usage[agy_ident] = agy_out, max(usage[agy_ident][1], agy_tokens)
             continue
         msg = row.get("message")
         if (

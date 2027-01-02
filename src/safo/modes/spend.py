@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from safo.agy_transcript import AgySection, AntigravityUsageSource, antigravity_report
 from safo.bounded import NotRegularFileError, count, loads, number, read_bounded
 from safo.context import LocalContext
 from safo.errors import EXIT_OK, ConfigError
@@ -728,6 +729,7 @@ def build(
     logs: Mapping[str, LogRows],
     merges: list[dt.date] | None,
     skips: Skips,
+    antigravity: AgySection | None = None,
 ) -> dict[str, Any]:
     report: dict[str, Any] = {
         "week": week,
@@ -766,6 +768,8 @@ def build(
             "output": codex.output,
             "weighted": round(codex.weight, 2),
         }
+    if antigravity is not None:
+        report["antigravity"] = antigravity_report(antigravity)
     local: dict[str, Any] = {}
     if "llm_local" in logs:
         local["llm_local"] = llm_local_section(logs["llm_local"], week)
@@ -807,6 +811,12 @@ def metrics_of(report: Mapping[str, Any]) -> dict[str, float]:
     if x:
         put("codex.sessions", x["sessions"])
         put("codex.weighted", x["weighted"])
+    a = report.get("antigravity")
+    if a:
+        put("antigravity.sessions", a["sessions"])
+        put("antigravity.weighted", a["weighted"])
+        put("antigravity.turns", a["turns"])
+        put("antigravity.subagent_files", a["subagent_files"])
     for section, cell in report.get("local", {}).items():
         for name, value in cell.items():
             put(f"local.{section}.{name}", value)
@@ -918,6 +928,19 @@ def text(report: Mapping[str, Any]) -> list[str]:
         out.append(
             f"- {x['sessions']} sessions: uncached input {x['uncached_input']:,}, cached input {x['cached_input']:,}, "
             f"output {x['output']:,}, weighted {num(x['weighted'])}"
+        )
+    a = report.get("antigravity")
+    if a:
+        out += ["", "## Antigravity (counted apart, never added to Claude or Codex)", ""]
+        out.append(
+            f"- {a['sessions']} sessions ({a['lead_files']} lead files, {a['subagent_files']} subagent files, "
+            f"{a['turns']} model turns, {a['user_turns']} user turns): input {a['input_tokens']:,}, "
+            f"cache read {a['cache_read_tokens']:,}, output {a['output_tokens']:,}, weighted {num(a['weighted'])}"
+        )
+        link = a["subagent_linkage"]
+        out.append(
+            f"- subagent linkage: {link['invocations']} invocations, {link['linked_subagents']} linked subagents "
+            f"across {link['distinct_parents']} parents"
         )
     if report.get("local"):
         out += local_lines(report["local"])
@@ -1038,7 +1061,7 @@ def gather(ctx: LocalContext, args: argparse.Namespace) -> Gathered:
     merges = None
     if args.merges:
         merges = read_merges(refuse_workspace(Path(args.merges), ctx.env, "the merge list"), skips)
-    claude = codex = None
+    claude = codex = antigravity = None
     path, explicit = chosen(ctx, args.claude, home / ".claude" / "projects", "the Claude transcripts folder")
     try:
         claude = scan_claude(path, week, skips, clock)
@@ -1055,6 +1078,17 @@ def gather(ctx: LocalContext, args: argparse.Namespace) -> Gathered:
             raise ConfigError("the Codex sessions folder was not found") from None
     except OSError:
         raise ConfigError(NOT_SAFE.format(what="the Codex sessions folder")) from None
+    agy_source = AntigravityUsageSource()
+    agy_path, agy_explicit = agy_source.resolve_root(home, ctx.env, getattr(args, "antigravity", ""))
+    if agy_explicit:
+        agy_path = refuse_workspace(agy_path, ctx.env, "the Antigravity transcripts folder", explicit=True)
+    try:
+        antigravity = agy_source.scan(agy_path, week, skips, clock)
+    except FileNotFoundError:
+        if agy_explicit:
+            raise ConfigError("the Antigravity transcripts folder was not found") from None
+    except OSError:
+        raise ConfigError(NOT_SAFE.format(what="the Antigravity transcripts folder")) from None
     logs: dict[str, LogRows] = {}
     for key, given, default, what in (
         ("llm_local", args.llm_local, home / ".local/share/llm-local/calls.jsonl", "the llm-local calls log"),
@@ -1066,7 +1100,7 @@ def gather(ctx: LocalContext, args: argparse.Namespace) -> Gathered:
         if explicit and not log.found:
             raise ConfigError(f"{what} was not found")
         logs[key] = log
-    report = build(week, claude, codex, logs, merges, skips)
+    report = build(week, claude, codex, logs, merges, skips, antigravity=antigravity)
     return Gathered(report, metrics_of(report), base, json_path, baseline_path)
 
 
@@ -1098,6 +1132,11 @@ def add_input_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--week", default="", help="an ISO week such as 2026-W48, or all (default: this week)")
     parser.add_argument("--claude", default="", help="the Claude transcripts folder (default: ~/.claude/projects)")
     parser.add_argument("--codex", default="", help="the Codex sessions folder (default: ~/.codex/sessions)")
+    parser.add_argument(
+        "--antigravity",
+        default="",
+        help="the Antigravity transcripts folder (default: ~/.gemini/antigravity-cli/brain or SAFO_ANTIGRAVITY_BRAIN)",
+    )
     parser.add_argument(
         "--llm-local", default="", help="the llm-local calls log (default: ~/.local/share/llm-local/calls.jsonl)"
     )

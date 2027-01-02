@@ -43,15 +43,18 @@ from dataclasses import dataclass
 from typing import Any
 
 from safo.agentsfile import RepoSetting
-from safo.threads import Gh, ThreadsError, fetch_unresolved_thread_ids
+from safo.threads import Gh, Thread, ThreadsError, fetch_threads, fetch_unresolved_thread_ids
 
 INTERVAL = 15  # seconds between two reads under --wait: fixed
 MAX_WAIT = 3600
 EVAL_GRACE = 60  # seconds beyond --wait that the reads of one command may use in all: the hard deadline
 RUN_PAGE = 100
 MAX_RUN_PAGES = 10  # 1000 check runs; a full last page is "cannot tell", never "the gate is absent"
+MAX_THREAD_PREVIEW = 5
 SHA = re.compile(r"[0-9a-f]{40}")
 SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])|\x9b[0-?]*[ -/]*[@-~]")
+_UNSAFE_PATH_RE = re.compile(r"[^A-Za-z0-9._/@+? -]")
 
 # Each refusal has its own exit code. 0 is a merge; 2 is a usage or configuration error (the command line's own).
 EXIT: dict[str, int] = {
@@ -289,6 +292,39 @@ def judge_gate(runs: list[CheckRun], gate: str, head: str, app_id: int | None = 
     return None
 
 
+def _sanitize_path(path: str | None, limit: int = 80) -> str:
+    """Strip ANSI escapes, control chars, newlines, and untrusted chars from a PR path."""
+    if not path:
+        return "?"
+    cleaned = _ANSI_RE.sub("", path)
+    cleaned = _UNSAFE_PATH_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:limit] if cleaned else "?"
+
+
+def _format_blocked_threads(threads: list[Thread], repo: str, number: int) -> str:
+    """Summarize unresolved threads found under mergeable_state=blocked with a bounded preview."""
+    total = len(threads)
+    outdated = sum(1 for item in threads if item.outdated)
+    preview = ", ".join(f"{item.comment_id} {_sanitize_path(item.path)}" for item in threads[:MAX_THREAD_PREVIEW])
+    extra = f" (+{total - MAX_THREAD_PREVIEW} more)" if total > MAX_THREAD_PREVIEW else ""
+    return (
+        f"{total} unresolved review thread(s) ({outdated} [outdated]): {preview}{extra}; "
+        f"run: safo-threads list {repo} {number}"
+    )
+
+
+def _inspect_blocked_threads(gh: Gh, repo: str, number: int, blocked: Outcome) -> Outcome:
+    """When GitHub reports `blocked`, surface unresolved review threads if any; fail closed on read error."""
+    try:
+        open_threads = fetch_threads(gh, repo, number)
+    except ThreadsError:
+        return refuse("blocked", f"{blocked.detail}; review threads could not be read")
+    if open_threads:
+        return refuse("threads", _format_blocked_threads(open_threads, repo, number))
+    return blocked
+
+
 def evaluate(gh: Gh, setting: RepoSetting, number: int, head: str) -> Outcome | None:
     """Every read gate, cheapest first; the threads query only once everything else holds. None means merge."""
     try:
@@ -298,6 +334,8 @@ def evaluate(gh: Gh, setting: RepoSetting, number: int, head: str) -> Outcome | 
         )
         verdict = verdict or judge_state(pr)
         if verdict is not None:
+            if verdict.reason == "blocked":
+                return _inspect_blocked_threads(gh, setting.repo, number, verdict)
             return verdict
         open_threads = fetch_unresolved_thread_ids(gh, setting.repo, number)
     except (Unreadable, ThreadsError) as err:
