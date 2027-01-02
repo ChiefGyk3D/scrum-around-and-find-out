@@ -78,7 +78,7 @@ def _sample_yaml() -> str:
         "        num_ctx: 32768\n"
         "  - name: always-on-box\n"
         "    url: https://node-b.example.com:11434\n"
-        "    backend: llama_swap\n"
+        "    backend: llama-swap\n"
         "    priority: 50\n"
         "    max_concurrency: 1\n"
         "    tags: [always-on]\n"
@@ -648,6 +648,65 @@ def test_pool_job_rejects_float_num_ctx_and_non_string_unknown_keys() -> None:
 
     with pytest.raises(ConfigError, match="unknown top-level key"):
         parse_pool_config({1: "bad", "nodes": []})
+
+
+def test_hyphenated_backends_and_gaming_yield_unload_capability(tmp_path: Path) -> None:
+    good_yaml = (
+        "nodes:\n"
+        "  - name: cpp-node\n"
+        "    url: http://127.0.0.1:11434\n"
+        "    backend: llama-cpp\n"
+        "    tags: [always-on]\n"
+        "    models:\n"
+        "      - name: m1\n"
+        "        num_ctx: 8192\n"
+        "  - name: swap-node\n"
+        "    url: http://127.0.0.1:11435\n"
+        "    backend: llama-swap\n"
+        "    tags: [gaming-yield]\n"
+        "    models:\n"
+        "      - name: org/model:q4\n"
+        "        num_ctx: 8192\n"
+    )
+    cfg = load_pool_config(_write_trusted_yaml(tmp_path, good_yaml, name="backends.yaml"))
+    assert [n.backend for n in cfg.nodes] == ["llama-cpp", "llama-swap"]
+
+    # Pausing llama-cpp emits no fake unload action; gaming on llama-swap uses /api/models/unload/<quoted>
+    unloads: list[UnloadAction] = []
+    sched = LocalPoolScheduler(cfg, unload_callback=unloads.append)
+    sched.report_warm_models("cpp-node", [("m1", 8192)])
+    sched.report_warm_models("swap-node", [("org/model:q4", 8192)])
+    assert sched.pause_node("cpp-node") == []
+    swap_unloads = sched.set_gaming_mode(True)
+    assert len(swap_unloads) == 1
+    assert swap_unloads[0].payload == {"path": "/api/models/unload/org%2Fmodel%3Aq4"}
+
+    # Underscored backend names are rejected
+    bad_backend = (
+        "nodes:\n"
+        "  - name: bad\n"
+        "    url: http://127.0.0.1:11434\n"
+        "    backend: llama_cpp\n"
+        "    models:\n"
+        "      - name: m1\n"
+        "        num_ctx: 8192\n"
+    )
+    with pytest.raises(ConfigError, match="ollama, llama-cpp, llama-swap"):
+        load_pool_config(_write_trusted_yaml(tmp_path, bad_backend, name="bad-backend.yaml"))
+
+    # llama-cpp cannot carry gaming-yield because it does not support VRAM unload
+    bad_yield = (
+        "nodes:\n"
+        "  - name: cpp-gaming\n"
+        "    url: http://127.0.0.1:11434\n"
+        "    backend: llama-cpp\n"
+        "    tags: [gaming-yield]\n"
+        "    models:\n"
+        "      - name: m1\n"
+        "        num_ctx: 8192\n"
+    )
+    with pytest.raises(ConfigError, match="unload-capable backend"):
+        load_pool_config(_write_trusted_yaml(tmp_path, bad_yield, name="bad-yield.yaml"))
 
 
 def test_public_optional_draft_returns_audited_busy_skip_when_saturated() -> None:

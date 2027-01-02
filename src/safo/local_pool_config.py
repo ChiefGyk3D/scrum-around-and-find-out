@@ -34,8 +34,10 @@ MAX_COOLDOWN_SECONDS = 3600.0
 MAX_URL_LENGTH = 256
 MAX_MODEL_NAME_LENGTH = 128
 
-NodeBackend = Literal["ollama", "llama_cpp", "llama_swap"]
-VALID_BACKENDS: frozenset[str] = frozenset({"ollama", "llama_cpp", "llama_swap"})
+NodeBackend = Literal["ollama", "llama-cpp", "llama-swap"]
+VALID_BACKENDS: frozenset[str] = frozenset({"ollama", "llama-cpp", "llama-swap"})
+UNLOAD_CAPABLE_BACKENDS: frozenset[str] = frozenset({"ollama", "llama-swap"})
+GAMING_YIELD_TAG = "gaming-yield"
 
 _NODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -133,11 +135,11 @@ def _require_positive_float(value: object, *, field: str, maximum: float) -> flo
 def _parse_backend(raw: object, *, field: str) -> NodeBackend:
     if raw == "ollama":
         return "ollama"
-    if raw == "llama_cpp":
-        return "llama_cpp"
-    if raw == "llama_swap":
-        return "llama_swap"
-    raise ConfigError(f"{field}: must be one of ollama, llama_cpp, llama_swap")
+    if raw == "llama-cpp":
+        return "llama-cpp"
+    if raw == "llama-swap":
+        return "llama-swap"
+    raise ConfigError(f"{field}: must be one of ollama, llama-cpp, llama-swap")
 
 
 def validate_node_url(raw: object, *, field: str = "url") -> str:
@@ -242,6 +244,8 @@ def _parse_node(raw: object, *, index: int) -> LocalNodeConfig:
         maximum=MAX_CONCURRENCY,
     )
     tags = _parse_tags(raw.get("tags", []), field=f"{field}.tags")
+    if GAMING_YIELD_TAG in tags and backend not in UNLOAD_CAPABLE_BACKENDS:
+        raise ConfigError(f"{field}.tags: '{GAMING_YIELD_TAG}' requires an unload-capable backend (ollama, llama-swap)")
     enabled = _require_bool(raw.get("enabled", True), field=f"{field}.enabled")
 
     return LocalNodeConfig(

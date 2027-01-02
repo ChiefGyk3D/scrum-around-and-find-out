@@ -10,12 +10,19 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+from urllib.parse import quote
 
 from safo.errors import SafoError
-from safo.local_pool_config import LocalNodeConfig, LocalPoolConfig, NodeAvailability, NodeBackend
+from safo.local_pool_config import (
+    GAMING_YIELD_TAG,
+    UNLOAD_CAPABLE_BACKENDS,
+    LocalNodeConfig,
+    LocalPoolConfig,
+    NodeAvailability,
+    NodeBackend,
+)
 
 EXIT_BUSY = 75
-GAMING_YIELD_TAG = "gaming-yield"
 
 
 class DataClass(StrEnum):
@@ -152,7 +159,11 @@ def is_privacy_restricted(data_class: DataClass) -> bool:
 
 
 def _unload_payload(backend: NodeBackend, model: str) -> dict[str, Any]:
-    return {"model": model, "keep_alive": 0} if backend == "ollama" else {"model": model, "action": "unload"}
+    if backend == "ollama":
+        return {"model": model, "keep_alive": 0}
+    if backend == "llama-swap":
+        return {"path": "/api/models/unload/" + quote(model, safe="")}
+    raise ValueError(f"backend {backend!r} does not support VRAM unload")
 
 
 class LocalPoolScheduler:
@@ -193,7 +204,7 @@ class LocalPoolScheduler:
             node.half_open_probe_job_id = None
 
     def _collect_unload_actions(self, node: _NodeRuntime) -> list[UnloadAction]:
-        if node.active_jobs != 0 or node.unloading:
+        if node.active_jobs != 0 or node.unloading or node.config.backend not in UNLOAD_CAPABLE_BACKENDS:
             return []
         actions = [
             UnloadAction(
@@ -294,9 +305,8 @@ class LocalPoolScheduler:
             if node.circuit_state == CircuitState.OPEN:
                 continue
             admitting.append(node)
-            if node.circuit_state == CircuitState.HALF_OPEN and node.half_open_probe_job_id is not None:
-                continue
-            if node.active_jobs < node.config.max_concurrency:
+            probe_busy = node.circuit_state == CircuitState.HALF_OPEN and node.half_open_probe_job_id is not None
+            if not probe_busy and node.active_jobs < node.config.max_concurrency:
                 ready.append(node)
 
         if not admitting:
@@ -343,12 +353,7 @@ class LocalPoolScheduler:
                             continue
                         if job.priority == JobPriority.OPTIONAL_DRAFT and job.data_class == DataClass.PUBLIC:
                             return BusySkipDecision(
-                                job.job_id,
-                                "all eligible local nodes are saturated",
-                                EXIT_BUSY,
-                                job.data_class,
-                                job.priority,
-                                saturated,
+                                job.job_id, "all eligible local nodes are saturated", saturated_nodes=saturated
                             )
                         deferred.append((rank, seq, job))
                         continue
@@ -427,22 +432,23 @@ class LocalPoolScheduler:
             states = {self._node_availability(node, now) for node in self._nodes.values()}
             return next((s for s in _AVAIL_ORDER if s in states), NodeAvailability.UNCONFIGURED)
 
+    def _node_status(self, n: _NodeRuntime, now: float) -> NodeRuntimeStatus:
+        c = n.config
+        return NodeRuntimeStatus(
+            c.name,
+            c.backend,
+            self._node_availability(n, now),
+            n.drain_state,
+            n.circuit_state,
+            n.active_jobs,
+            c.max_concurrency,
+            n.consecutive_failures,
+            tuple(sorted(n.warm_models)),
+            tuple(sorted(c.tags)),
+        )
+
     def queue_status(self) -> PoolStatusSnapshot:
         with self._lock:
             now = self._clock()
-            nodes = tuple(
-                NodeRuntimeStatus(
-                    n.config.name,
-                    n.config.backend,
-                    self._node_availability(n, now),
-                    n.drain_state,
-                    n.circuit_state,
-                    n.active_jobs,
-                    n.config.max_concurrency,
-                    n.consecutive_failures,
-                    tuple(sorted(n.warm_models)),
-                    tuple(sorted(n.config.tags)),
-                )
-                for n in self._nodes.values()
-            )
+            nodes = tuple(self._node_status(n, now) for n in self._nodes.values())
             return PoolStatusSnapshot(sum(n.active_jobs for n in nodes), len(self._queue), self._gaming_mode, nodes)
