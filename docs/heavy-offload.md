@@ -241,6 +241,7 @@ When either Local AI or the private-network runner becomes unreachable after a p
 ## Limits
 
 - Offload eligible public suites in remote mode. `safo-suite` does not read repository `data_class` (it defaults to remote whenever `heavy.yaml` enables offload or is absent), so operators and workers must explicitly pass `--local` (or configure local mode) for private or sensitive checkouts even when the runner is reachable. Check [repository policy](configuration.md) before choosing a target.
+- From a sandboxed agent session, `safo-suite` and `ra-remote` must run unsandboxed on the host (`BypassSandbox: true`) because sandbox UID mapping (`65534` / `nobody`) fails `ra-remote` `TRUSTED_PATH` ownership validation and blocks SSH; keep preparation, build, and lint steps sandboxed. See [sandboxed agent execution](runner-first.md#sandboxed-agent-execution).
 - It does not install anything and writes only into the checkout folder and the log folder. It never reads or edits the
   `ra-remote` deny file or allow list, the ssh config or any key. A private repository must already be on the owner's
   allow list for `ra-remote` to accept it.
