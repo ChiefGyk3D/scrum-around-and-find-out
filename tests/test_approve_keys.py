@@ -166,7 +166,26 @@ def test_key_changes_do_not_write_script_files(
     )
     assert (code == 0) == print_script
     assert len(calls) == (0 if print_script else 1)
-    assert "#!/bin/sh" in out.getvalue()
+    rendered = out.getvalue()
+    if print_script:
+        assert "#!/bin/sh" in rendered
+        assert "base64 -d" in rendered
+    else:
+        expected_action = {"add": "enroll key", "revoke": "revoke key", "remove": "remove key"}[command]
+        expected_target = revoked if command == "revoke" else signers
+        expected_label = "new" if command == "add" else "one"
+        expected_fp = geminisign.fingerprint_of(blob) if command == "add" else key.fingerprint
+        assert "#!/bin/sh" not in rendered
+        assert "base64 -d" not in rendered
+        assert f"Action: {expected_action}" in rendered
+        assert f"Target: {expected_target}" in rendered
+        assert f"Key: {expected_label} {expected_fp}" in rendered
+        assert f"Backup dir: {expected_target.parent / 'backups'}" in rendered
+        assert "Expected SHA-256: " in rendered
+        assert "Pass --print-script to inspect the full sudo update script before applying." in rendered
+        assert "Type yes to apply:" in rendered
+        assert "#!/bin/sh" in calls[0]
+        assert "base64 -d" in calls[0]
     assert set(tmp_path.rglob("*")) == before
 
 
@@ -403,3 +422,84 @@ def test_probe_matches_actual_mutation_command(tmp_path: Path, monkeypatch: pyte
     with pytest.raises(ConfigError, match="key change failed"):
         approve._apply_script(ctx, args, "script", tmp_path / "target", "backup", "label", "fingerprint", "digest")
     assert calls[0] == [*calls[1][:1], "-k", "-n", *calls[1][1:]]
+
+
+def test_format_apply_summary_and_interactive_vs_print_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    import datetime as dt
+
+    from safo import key_enroll_ux
+    from safo.context import LocalContext
+    from safo.errors import ConfigError
+    from safo.modes import approve
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    target = tmp_path / "model-allowed-signers"
+    backup = str(tmp_path / "backups")
+    digest = "a" * 64
+    script = "#!/bin/sh\nprintf %s Ym9keQ== | base64 -d > out\n"
+
+    summary = key_enroll_ux.format_apply_summary(
+        action="enroll key",
+        target=target,
+        expected_sha256=digest,
+        backup=backup,
+        label="desk-key",
+        fingerprint="SHA256:abc123",
+    )
+    assert summary.startswith("Action: enroll key\n")
+    assert f"Target: {target}\n" in summary
+    assert "Key: desk-key SHA256:abc123\n" in summary
+    assert f"Backup dir: {backup}\n" in summary
+    assert f"Expected SHA-256: {digest}\n" in summary
+    assert "Pass --print-script to inspect the full sudo update script before applying.\n" in summary
+
+    policy_summary = key_enroll_ux.format_apply_summary(
+        action="set approval policy floor",
+        target=tmp_path / "approval-policy.json",
+        expected_sha256=digest,
+        backup=str(tmp_path),
+    )
+    assert policy_summary.startswith("Action: set approval policy floor\n")
+    assert "Key:" not in policy_summary
+
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    out = Terminal()
+    ctx = LocalContext(env={}, stdin=Terminal("no\n"), out=out, err=Terminal(), now=dt.datetime.now(dt.UTC))
+    with pytest.raises(ConfigError, match="key change declined"):
+        approve._apply_script(
+            ctx,
+            argparse.Namespace(print_script=False),
+            script,
+            target,
+            backup,
+            "desk-key",
+            "SHA256:abc123",
+            digest,
+            action="enroll key",
+        )
+    interactive_out = out.getvalue()
+    assert summary in interactive_out
+    assert "Type yes to apply:" in interactive_out
+    assert "#!/bin/sh" not in interactive_out
+    assert "base64 -d" not in interactive_out
+
+    print_out = io.StringIO()
+    print_ctx = LocalContext(env={}, out=print_out, err=io.StringIO(), now=dt.datetime.now(dt.UTC))
+    assert (
+        approve._apply_script(
+            print_ctx,
+            argparse.Namespace(print_script=True),
+            script,
+            target,
+            backup,
+            "desk-key",
+            "SHA256:abc123",
+            digest,
+        )
+        == 0
+    )
+    assert print_out.getvalue() == script

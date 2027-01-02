@@ -614,3 +614,50 @@ def test_floor_trust_digest_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     result = subprocess.run(["/bin/sh", "-s"], input=script, text=True, capture_output=True, check=False)
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "policy").exists()
+
+
+def test_policy_interactive_summary_hides_raw_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+    import json
+
+    target = tmp_path / "policy"
+    monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", target)
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    expected_digest = hashlib.sha256(
+        (json.dumps({"version": 1, "method_floor": "key", "gated_models": []}) + "\n").encode()
+    ).hexdigest()
+
+    out = Terminal()
+    err = io.StringIO()
+    code = cli.main(
+        ["approve", "policy", "--floor", "key", "--i-understand-lockout"],
+        env={"HOME": str(tmp_path)},
+        stdin=Terminal("no\n"),
+        out=out,
+        err=err,
+    )
+    assert code != 0
+    assert "declined" in err.getvalue()
+    rendered = out.getvalue()
+    assert "Action: set approval policy floor" in rendered
+    assert f"Target: {target}" in rendered
+    assert f"Backup dir: {tmp_path}" in rendered
+    assert f"Expected SHA-256: {expected_digest}" in rendered
+    assert "Pass --print-script to inspect the full sudo update script before applying." in rendered
+    assert "Type yes to apply:" in rendered
+    assert "#!/bin/sh" not in rendered
+    assert "base64 -d" not in rendered
+    assert "Key:" not in rendered
+
+    script_out = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "policy", "--floor", "key", "--print-script"],
+            env={"HOME": str(tmp_path)},
+            out=script_out,
+            err=io.StringIO(),
+        )
+        == 0
+    )
+    assert "#!/bin/sh" in script_out.getvalue()
+    assert "base64 -d" in script_out.getvalue()

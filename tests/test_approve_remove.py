@@ -97,7 +97,11 @@ def test_remove_script_restores_and_preserves_other_lines(
             ["approve", "keys", "remove", "one"], env={"HOME": str(tmp_path)}, stdin=Terminal("yes\n"), out=out, err=err
         )
         assert (code != 0) == fail, err.getvalue()
-        assert scripts[-1] in out.getvalue()
+        assert "Action: remove key" in out.getvalue()
+        assert f"Target: {roster}" in out.getvalue()
+        assert "Pass --print-script to inspect the full sudo update script before applying." in out.getvalue()
+        assert "base64 -d" not in out.getvalue()
+        assert "#!/bin/sh" not in out.getvalue()
         assert stat.S_IMODE(roster.stat().st_mode) == 0o644
         if fail:
             assert roster.read_bytes() == original

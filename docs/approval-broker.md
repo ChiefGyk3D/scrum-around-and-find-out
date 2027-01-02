@@ -14,7 +14,11 @@ Start with a lowercase letter or digit and use up to 64 lowercase letters,
 digits, dots, underscores or hyphens. Avoid `..` and runs of four or more digits.
 The wizard uses the existing [key enrollment procedure](key-approval.md)
 to create an Ed25519 security key with `verify-required` and register it in
-the allowed-signers file. Follow the OpenSSH and sudo prompts for each key.
+the allowed-signers file. Interactive apply prints a concise summary (target
+file, key label and fingerprint, backup directory, and expected SHA-256
+digest) before confirmation; pass `--print-script` to `safo approve keys`
+commands to inspect the full sudo update script before applying. Follow the
+OpenSSH and sudo prompts for each key.
 The first enrollment initializes a missing roster. Check the result with
 `safo approve keys list`. Existing handles such as `safo-model-approval` and
 `safo-model-approval-key2` can stay in place.

@@ -21,6 +21,28 @@ from safo.errors import ConfigError
 
 Candidate = tuple[str, str, geminisign.Enrolled]
 
+PRINT_SCRIPT_HINT = "Pass --print-script to inspect the full sudo update script before applying."
+
+
+def format_apply_summary(
+    *,
+    action: str,
+    target: Path,
+    expected_sha256: str,
+    backup: str,
+    label: str | None = None,
+    fingerprint: str | None = None,
+) -> str:
+    """Format a concise human-readable summary for interactive trust updates."""
+    lines = [f"Action: {action}", f"Target: {target}"]
+    key_parts = [part for part in (label, fingerprint) if part]
+    if key_parts:
+        lines.append(f"Key: {' '.join(key_parts)}")
+    lines.append(f"Backup dir: {backup}")
+    lines.append(f"Expected SHA-256: {expected_sha256}")
+    lines.append(PRINT_SCRIPT_HINT)
+    return "\n".join(lines) + "\n"
+
 
 def _root_executable(info: os.stat_result) -> bool:
     return (
