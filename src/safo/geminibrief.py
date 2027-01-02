@@ -450,6 +450,22 @@ def _is_safo_gemini(token: str) -> bool:
     return base == "safo-gemini" or base.startswith("safo-gemini.")
 
 
+_AGY_GEMINI_FAMILY = frozenset({"neon", "carbon", "helium", "hydrogen", "argon", "ultra"})
+_AGY_GEMINI_MODEL_LABEL = re.compile(
+    r"(?<![\w/-])(?:"
+    r"gemini[ \t]+(?:neon|carbon|helium|hydrogen|argon)(?:[ \t]+\(?(?:low|medium|high|xhigh)\)?)?"
+    r"|gemini[ \t]+ultra"
+    r"|gemini-(?:4-)?(?:neon|carbon|helium|hydrogen|argon)-(?:low|medium|high|xhigh)"
+    r"|gemini-pro-orchestrator-(?:neon|carbon|helium|hydrogen|argon)"
+    r"|(?:agy|implementer|review|fast)-gemini"
+    r")(?![\w/-])",
+    re.IGNORECASE,
+)
+_SAFO_PREFIX_RE = re.compile(r"\bsafo[ \t]+$", re.IGNORECASE)
+_SAFO_GLOBAL_VAL_OPTS = frozenset({"--board", "--gh-user"})
+_SAFO_GLOBAL_FLAG_OPTS = frozenset({"--dry-run", "--version", "--help", "-h"})
+
+
 def _strip_dot_gemini_paths(text: str) -> str:
     """Remove Antigravity/Gemini CLI hidden dot-directory segments (`~/.gemini/...`, `.gemini/...`) so config and
     scratch paths do not match bare `gemini` command detectors. Leaves Python modules (`safo.gemini`), executables
@@ -457,9 +473,25 @@ def _strip_dot_gemini_paths(text: str) -> str:
     return _DOT_GEMINI_PATH.sub(" ", text)
 
 
+def _strip_non_wrapper_gemini(text: str) -> str:
+    """Remove `.gemini/` hidden dot-directory paths and Antigravity Gemini model-tier labels (`Gemini Neon (High)`,
+    `gemini-4-neon-high`, `agy-gemini`, `implementer-gemini`) when not preceded by `safo ` on the same line, so
+    Antigravity dispatch metadata does not arm brief-wide `gemini` CLI detectors (#1422). Leaves bare `gemini`,
+    `safo gemini`, `safo-gemini`, `gemini-2.5-*` API model IDs, and executable paths intact."""
+    cleaned = _strip_dot_gemini_paths(text)
+
+    def _replace(match: re.Match[str]) -> str:
+        line_start = cleaned.rfind("\n", 0, match.start()) + 1
+        if _SAFO_PREFIX_RE.search(cleaned[line_start : match.start()]):
+            return match.group(0)
+        return " "
+
+    return _AGY_GEMINI_MODEL_LABEL.sub(_replace, cleaned)
+
+
 def _has_gemini_word(text: str) -> bool:
-    """True when `text` contains a `gemini` word outside `.gemini/` hidden dot-directory paths."""
-    return bool(_GEMINI_BARE_WORD.search(_strip_dot_gemini_paths(text)))
+    """True when `text` contains a `gemini` word outside `.gemini/` paths and Antigravity model-tier labels."""
+    return bool(_GEMINI_BARE_WORD.search(_strip_non_wrapper_gemini(text)))
 
 
 def _is_co_authored_by_gemini(line: str) -> bool:
@@ -472,6 +504,10 @@ _SAFE_ANSI_WS = re.compile(r"\$'(?:\\[rnt])+'")
 _SAFE_CONTROL_BYTES = frozenset({"\\x00", "\\x1b", "\\000", "\\033"})
 _NON_WRAPPER_SAFO_SIBLING = re.compile(r"(?<![\w/-])safo-(?!gemini\b)[a-z0-9][a-z0-9-]*", re.IGNORECASE)
 _NON_WRAPPER_SAFO_SRC = re.compile(r"(?<![\w-])src/safo/(?!broker(?:/|$)|gemini\b)[\w./-]+", re.IGNORECASE)
+_NON_WRAPPER_SAFO_REPO = re.compile(
+    r"(?<![\w/-])safo[ \t]+repo(?:[ \t]+(?:add|approve|recover)(?:\|(?:add|approve|recover))*)?(?![\w/-])",
+    re.IGNORECASE,
+)
 _SAFO_BARE_WORD = re.compile(r"\bsafo\b")
 _RUNTIME_FORMS_NO_PAREN = re.compile(r"\$|\bxargs\b|\beval\b|\balias\b|(?<![\w-])-c\b|\bfunction\b")
 _INVENTORY_PKG_TOKEN = re.compile(
@@ -505,10 +541,12 @@ _INVENTORY_PKG_BACKTICK = re.compile(
 
 
 def _strip_non_wrapper_safo(text: str) -> str:
-    """Remove non-Gemini sibling CLI/directory names (`safo-dev`, `safo-suite`, `safo-agy-hook`) and non-broker,
-    non-Gemini repository source paths (`src/safo/hooks.py`) so prose paths do not arm brief-wide `safo` detectors.
-    Leaves bare `safo`, `/path/to/safo`, `safo-gemini`, `src/safo/broker/...`, and `src/safo/gemini...` intact."""
-    return _NON_WRAPPER_SAFO_SIBLING.sub(" ", _NON_WRAPPER_SAFO_SRC.sub(" ", text))
+    """Remove non-Gemini sibling CLI/directory names (`safo-dev`, `safo-suite`, `safo-agy-hook`), non-Gemini
+    `safo repo` subcommands (`safo repo add|approve|recover`), and non-broker, non-Gemini repository source paths
+    (`src/safo/hooks.py`) so prose references do not arm brief-wide `safo` detectors (#1339, #1422).
+    Leaves bare `safo`, `/path/to/safo`, `safo --board repo ...`, `safo-gemini`, `src/safo/broker/...`, and
+    `src/safo/gemini...` intact."""
+    return _NON_WRAPPER_SAFO_REPO.sub(" ", _NON_WRAPPER_SAFO_SIBLING.sub(" ", _NON_WRAPPER_SAFO_SRC.sub(" ", text)))
 
 
 def _has_safo_wrapper_word(text: str) -> bool:
@@ -805,15 +843,39 @@ def _commands(text: str, number: int, steps: list[Step], budget: list[int], dept
     last_safo = -1
     last_stop = -1
     mixed_since_safo = False
+    safo_at_subcmd = False
+    safo_expect_val = False
     for g, t in enumerate(tokens):
         if t.op:
             if _breaks(t.value):
                 last_stop = g
+            safo_at_subcmd = False
+            safo_expect_val = False
             continue
         if _is_safo(t.value):
             last_safo = g
             mixed_since_safo = t.mixed
+            safo_at_subcmd = not t.quoted and not t.mixed and _core(t.value) == "safo"
+            safo_expect_val = False
             continue
+        if safo_at_subcmd:
+            if safo_expect_val:
+                safo_expect_val = False
+            elif not t.quoted and not t.mixed:
+                low_tok = t.value.lower()
+                if low_tok in _SAFO_GLOBAL_VAL_OPTS:
+                    safo_expect_val = True
+                elif low_tok in _SAFO_GLOBAL_FLAG_OPTS or low_tok.startswith(("--board=", "--gh-user=")):
+                    pass
+                elif low_tok == "repo":
+                    last_safo = -1
+                    mixed_since_safo = False
+                    safo_at_subcmd = False
+                    continue
+                else:
+                    safo_at_subcmd = False
+            else:
+                safo_at_subcmd = False
         if _is_safo_gemini(t.value):
             mixed_command = t.mixed
         else:
@@ -928,6 +990,7 @@ def _scan_line(
     values: list[str] = []
     raws: list[str] = []
     segments: list[int] = []
+    plain: list[bool] = []
     segment = 0
     for t in tokens:
         if t.op:
@@ -940,10 +1003,12 @@ def _scan_line(
                 values.append(word)
                 raws.append(word)
                 segments.append(segment)
+                plain.append(False)
         else:
             values.append(t.value)
             raws.append(norm[t.start : t.end])
             segments.append(segment)
+            plain.append(not t.quoted and not t.mixed)
     risky = any(_core(v) in RISKY_ACTIONS for v in values)
 
     cmd_brace = "{" in norm and _expansion_at_command(norm)
@@ -973,12 +1038,37 @@ def _scan_line(
             return False
         return _brace_list(raw) if cmd_brace else _brace_list_prose(raw)
 
+    def _is_non_wrapper_safo_repo(idx: int) -> bool:
+        return (
+            plain[idx]
+            and _core(values[idx]) == "safo"
+            and idx + 1 < len(values)
+            and segments[idx + 1] == segments[idx]
+            and plain[idx + 1]
+            and _core(values[idx + 1]) == "repo"
+        )
+
+    def _is_agy_gemini_label(idx: int) -> bool:
+        if not (
+            plain[idx]
+            and _core(values[idx]) == "gemini"
+            and idx + 1 < len(values)
+            and segments[idx + 1] == segments[idx]
+            and plain[idx + 1]
+            and _core(values[idx + 1]) in _AGY_GEMINI_FAMILY
+        ):
+            return False
+        seg = segments[idx]
+        return not any(
+            _is_safo(values[j]) and not _is_non_wrapper_safo_repo(j) for j in range(idx) if segments[j] == seg
+        )
+
     anchored = {
         segments[i]
         for i, v in enumerate(values)
-        if _is_safo(v)
+        if (_is_safo(v) and not _is_non_wrapper_safo_repo(i))
         or _is_safo_gemini(v)
-        or _core(v) == "gemini"
+        or (_core(v) == "gemini" and not _is_agy_gemini_label(i))
         or (
             (_core(v).rsplit("/", 1)[-1].startswith("safo-") or _core(v).rsplit("/", 1)[-1].endswith("-gemini"))
             and _is_wild_token(v, raws[i])
@@ -3336,7 +3426,21 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
     for words in segments.values():
         cmd_base = _core(words[0].value).rsplit("/", 1)[-1] if words else ""
         has_gemini_word = cmd_base == ".gemini" or any(
-            _core(t.value).rsplit("/", 1)[-1] == "gemini" or _is_safo_gemini(t.value) for t in words
+            _is_safo_gemini(t.value)
+            or (
+                _core(t.value).rsplit("/", 1)[-1] == "gemini"
+                and not (
+                    not t.quoted
+                    and not t.mixed
+                    and _core(t.value) == "gemini"
+                    and idx + 1 < len(words)
+                    and not words[idx + 1].quoted
+                    and not words[idx + 1].mixed
+                    and _core(words[idx + 1].value) in _AGY_GEMINI_FAMILY
+                    and not any(_is_safo(prev.value) for prev in words[:idx])
+                )
+            )
+            for idx, t in enumerate(words)
         )
         if not (marker or has_gemini_word):
             continue
@@ -3535,15 +3639,16 @@ def _findings(
     sdk_whole = "\n".join(
         "" if (coord_report and _is_readonly_sdk_inventory_line(line)) else _views(line)[2] for line in lines
     )
+    safo_stripped_whole = _strip_non_wrapper_safo(whole)
     runtime_scan = _has_gemini_word(gemini_whole) and bool(
-        re.search(r"(?<![\w-])(?:ask|approve|paid-dryrun|paid)(?![\w-])|--paid", whole)
+        re.search(r"(?<![\w-])(?:ask|approve|paid-dryrun|paid)(?![\w-])|--paid", safo_stripped_whole)
     )
     steps: list[Step] = []
     flags: dict[str, int] = {}
     materials: list[str] = []
     budget = [MAX_CANDIDATES]
     constructs = _flows(lines, tick, prose)
-    has_safo = _has_safo_wrapper_word(whole)
+    has_safo = bool(_SAFO_BARE_WORD.search(safo_stripped_whole))
     named = bool(has_safo and _has_gemini_word(gemini_whole))
     surface = bool(
         has_safo
@@ -3554,7 +3659,7 @@ def _findings(
         or _has_concealing_escape(joined.lower(), allow_control_bytes=prose)
     )
     weak_on = named
-    standalone_on = named and bool(_PAID_TOKEN.search(whole))
+    standalone_on = named and bool(_PAID_TOKEN.search(safo_stripped_whole))
     for name, number, kind in constructs:
         if (
             kind == "always"
