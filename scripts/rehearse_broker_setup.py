@@ -1171,12 +1171,14 @@ def contained_argv(
     etc_dir: Path,
     bwrap: str | None = None,
     prlimit: str | None = None,
-    limits: Limits = Limits(),
+    limits: Limits | None = None,
 ) -> list[str]:
     """`argv` wrapped to run under prlimit and bubblewrap: resource limits; new user, network, IPC, PID and UTS
     namespaces; a new empty root with read-only /usr, a synthetic /etc, this checkout and the Python environment; a
     size-capped memory-backed PREFIX and /tmp; the real home folder absent; a scrubbed environment with HOME and TMPDIR
     inside PREFIX. Both programs come from fixed trusted places."""
+    if limits is None:
+        limits = Limits()
     tool = bwrap or trusted_tool("bwrap")
     limiter = prlimit or trusted_tool("prlimit")
     if tool is None or limiter is None:
