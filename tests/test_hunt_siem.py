@@ -9,6 +9,7 @@ import gzip
 import http.server
 import json
 import shutil
+import socket
 import ssl
 import subprocess
 import threading
@@ -22,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from safo import bounded
+from safo import bounded, netguard
 from safo.hunt_siem import (
     AdapterCapabilities,
     Completeness,
@@ -34,7 +35,7 @@ from safo.hunt_siem import (
     verify_adapter_version,
 )
 
-_CANARY_TOKEN = "SYNTH-SIEM-READ-TOKEN-99887766"
+_CANARY_TOKEN = "SYNTH/SIEM:TOKEN-99887766"
 _DEFAULT_PROVIDER = "vault-readonly"
 _DEFAULT_SECRET = "siem-hunt-ro-token"
 
@@ -68,6 +69,7 @@ def _cfg(url: str, **overrides: Any) -> SiemConfig:
         "capabilities": _caps(),
         "credential_provider_name": _DEFAULT_PROVIDER,
         "secret_name": _DEFAULT_SECRET,
+        "allowed_scopes": ("auth-logs",),
     }
     base.update(overrides)
     return SiemConfig(**base)
@@ -90,6 +92,10 @@ def _query(**overrides: Any) -> SiemQuery:
     }
     base.update(overrides)
     return SiemQuery(**base)
+
+
+def _cred_ok(_provider: str, _secret: str) -> str:
+    return _CANARY_TOKEN
 
 
 @pytest.fixture(scope="module")
@@ -175,20 +181,22 @@ def _json_resp(obj: dict[str, Any], status: int = 200) -> tuple[int, dict[str, s
     return status, {"Content-Type": "application/json", "Content-Length": str(len(raw))}, raw
 
 
-# -- SIEM-01: Untrusted record framing, field allowlist, ANSI/control stripping, secret redaction -------------
+# -- SIEM-01 & Thread 5120519703: Immutable allowlisted records, ANSI strip, case-insensitive %XX redaction ---
 
 
-def test_siem01_records_are_immutable_allowlisted_and_sanitized(
+def test_siem01_records_are_immutable_allowlisted_and_sanitized_including_lower_pct(
     tls_bundle: tuple[ssl.SSLContext, ssl.SSLContext, Path],
 ) -> None:
     server_ctx, client_ctx, _ = tls_bundle
     b64_tok = base64.b64encode(_CANARY_TOKEN.encode("utf-8")).decode("ascii")
-    url_tok = urllib.parse.quote(_CANARY_TOKEN, safe="")
+    url_tok_upper = urllib.parse.quote(_CANARY_TOKEN, safe="")
+    url_tok_lower = url_tok_upper.replace("%2F", "%2f").replace("%3A", "%3a")
+    assert url_tok_lower != url_tok_upper
     raw_row = {
         "timestamp": "2026-12-01T12:05:00Z",
         "user.alias": "\x1b[31muser-a\x1b[0m\r\ninjected",
         "msg": (
-            f"v={_CANARY_TOKEN} u={url_tok} b={b64_tok} "
+            f"v={_CANARY_TOKEN} u={url_tok_upper} lo={url_tok_lower} b={b64_tok} "
             "Bearer abcdef123456 sk-secretkey123456 ghp_token12345678 "
             "AKIAIOSFODNN7EXAMPLE password=topsecret api_key=mykey123"
         ),
@@ -199,7 +207,7 @@ def test_siem01_records_are_immutable_allowlisted_and_sanitized(
     with _fake_https_server(
         lambda _r, _h: _json_resp({"records": [raw_row], "total_hits": 1, "complete": True}), server_ctx
     ) as (url, _):
-        adapter = HttpJsonSearchAdapter(_cfg(url), lambda _s: _CANARY_TOKEN, ssl_context=client_ctx)
+        adapter = HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx)
         res = adapter.query(_query())
 
     assert res.completeness is Completeness.COMPLETE
@@ -216,7 +224,8 @@ def test_siem01_records_are_immutable_allowlisted_and_sanitized(
     for forbidden in (
         _CANARY_TOKEN,
         b64_tok,
-        url_tok,
+        url_tok_upper,
+        url_tok_lower,
         "abcdef123456",
         "sk-secretkey",
         "ghp_token",
@@ -234,10 +243,10 @@ def test_siem01_records_are_immutable_allowlisted_and_sanitized(
         rec.fields["timestamp"] = "mutated"  # type: ignore[index]  # intentional immutability test
 
 
-# -- R3 & SIEM-02: Wire limits, capability refusal, OR/paren wildcard bypasses, byte/gzip/deadline caps -------
+# -- R3, SIEM-02, Thread 5120519692, Thread 5120519726 --------------------------------------------------------
 
 
-def test_r3_initial_and_next_page_carry_remaining_wire_limits(
+def test_r3_initial_and_next_page_carry_remaining_wire_limits_and_bind_provider_and_secret(
     tls_bundle: tuple[ssl.SSLContext, ssl.SSLContext, Path],
 ) -> None:
     server_ctx, client_ctx, _ = tls_bundle
@@ -262,10 +271,12 @@ def test_r3_initial_and_next_page_carry_remaining_wire_limits(
         },
     ]
     idx = {"n": 0}
-    seen_secrets: list[str] = []
+    seen_creds: list[tuple[str, str]] = []
 
-    def _cred(secret_name: str) -> str:
-        seen_secrets.append(secret_name)
+    def _cred(provider_name: str, secret_name: str) -> str:
+        seen_creds.append((provider_name, secret_name))
+        if provider_name != _DEFAULT_PROVIDER or secret_name != _DEFAULT_SECRET:
+            raise PermissionError("unexpected provider or secret")
         return _CANARY_TOKEN
 
     def _handler(_raw: bytes, _hdrs: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
@@ -275,9 +286,16 @@ def test_r3_initial_and_next_page_carry_remaining_wire_limits(
 
     with _fake_https_server(_handler, server_ctx) as (url, captured):
         adapter = HttpJsonSearchAdapter(_cfg(url), _cred, ssl_context=client_ctx)
-        result = adapter.query(_query(max_hits=10, max_cost_units=20, max_time_seconds=10.0))
+        result = adapter.query(
+            _query(
+                predicate='(host:"web-01" OR host:"web-02") AND user:alice',
+                max_hits=10,
+                max_cost_units=20,
+                max_time_seconds=10.0,
+            )
+        )
 
-    assert seen_secrets == [_DEFAULT_SECRET]
+    assert seen_creds == [(_DEFAULT_PROVIDER, _DEFAULT_SECRET)]
     assert result.completeness is Completeness.COMPLETE
     assert result.pages_fetched == 2
     assert len(result.records) == 3
@@ -314,7 +332,7 @@ def test_r3_disabled_or_unknown_capability_refuses_before_creds_and_io(
     server_ctx, client_ctx, _ = tls_bundle
     cred_calls = 0
 
-    def _cred_spy(_s: str) -> str:
+    def _cred_spy(_p: str, _s: str) -> str:
         nonlocal cred_calls
         cred_calls += 1
         return _CANARY_TOKEN
@@ -347,10 +365,15 @@ def test_r3_disabled_or_unknown_capability_refuses_before_creds_and_io(
         {"predicate": "true"},
         {"predicate": "1=1"},
         {"predicate": "host:*"},
+        {"predicate": "host:all"},
+        {"predicate": 'host:"*"'},
         {"predicate": "host:* OR user:%"},
         {"predicate": "* OR user:alice"},
         {"predicate": "host:web-01 OR *"},
         {"predicate": "host:web-01 OR 1=1"},
+        {"predicate": "host:web-01 OR eval(foo)"},
+        {"predicate": "host:web-01 AND stats count"},
+        {"predicate": "host:web-01 | head"},
         {"predicate": "(*)"},
         {"predicate": "(host:*)"},
         {"predicate": "(1=1)"},
@@ -368,7 +391,7 @@ def test_r3_disabled_or_unknown_capability_refuses_before_creds_and_io(
         {"max_bytes": 0},
     ],
 )
-def test_r3_siem02_invalid_bounds_and_wildcard_or_bypass_queries_refused(bad_kwargs: dict[str, Any]) -> None:
+def test_r3_siem02_closed_predicate_grammar_and_bounds_refused(bad_kwargs: dict[str, Any]) -> None:
     with pytest.raises(SiemError):
         _query(**bad_kwargs)
 
@@ -379,7 +402,7 @@ def test_r3_unallowlisted_scope_refused_before_creds_and_io(
     server_ctx, client_ctx, _ = tls_bundle
     cred_calls = 0
 
-    def _cred_spy(_s: str) -> str:
+    def _cred_spy(_p: str, _s: str) -> str:
         nonlocal cred_calls
         cred_calls += 1
         return _CANARY_TOKEN
@@ -398,7 +421,7 @@ def test_r3_unallowlisted_scope_refused_before_creds_and_io(
     assert captured == []
 
 
-def test_r3_oversized_raw_gzip_bomb_and_multipage_byte_cap(
+def test_r3_oversized_raw_gzip_bomb_short_content_length_and_multipage_byte_cap(
     tls_bundle: tuple[ssl.SSLContext, ssl.SSLContext, Path],
 ) -> None:
     server_ctx, client_ctx, _ = tls_bundle
@@ -408,9 +431,7 @@ def test_r3_oversized_raw_gzip_bomb_and_multipage_byte_cap(
         url,
         _,
     ):
-        res = HttpJsonSearchAdapter(_cfg(url), lambda _s: _CANARY_TOKEN, ssl_context=client_ctx).query(
-            _query(max_bytes=1024)
-        )
+        res = HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx).query(_query(max_bytes=1024))
     assert res.completeness is Completeness.TRUNCATED
     assert res.reason == "byte_limit_exceeded"
     assert res.bytes_received <= 1024
@@ -428,27 +449,33 @@ def test_r3_oversized_raw_gzip_bomb_and_multipage_byte_cap(
         )
 
     with _fake_https_server(_gz_handler, server_ctx) as (url, _):
-        res_gz = HttpJsonSearchAdapter(_cfg(url), lambda _s: _CANARY_TOKEN, ssl_context=client_ctx).query(
-            _query(max_bytes=2048)
-        )
+        res_gz = HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx).query(_query(max_bytes=2048))
     assert res_gz.completeness is Completeness.TRUNCATED
     assert res_gz.reason == "byte_limit_exceeded"
     assert res_gz.bytes_received <= 2048
 
-    # 3. Multi-page byte cap stops BEFORE requesting page 2 when page 1 exhausts max_bytes
+    # 3. Short body vs declared Content-Length (Thread 5120519661): NEVER accepted as COMPLETE!
+    short_json = b'{"records":[],"total_hits":0,"complete":true}'
+    with _fake_https_server(
+        lambda _r, _h: (200, {"Content-Type": "application/json", "Content-Length": "200"}, short_json), server_ctx
+    ) as (url, _):
+        res_short = HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx).query(_query())
+    assert res_short.completeness is Completeness.INCOMPLETE
+    assert res_short.reason == "truncated_body"
+    assert res_short.can_claim_scoped_zero is False
+
+    # 4. Multi-page byte cap stops BEFORE requesting page 2 when page 1 exhausts max_bytes
     p1_raw = json.dumps({"records": [{"timestamp": "t1"}], "complete": True, "next_cursor": "c2"}).encode("utf-8")
     with _fake_https_server(
         lambda _r, _h: (200, {"Content-Type": "application/json", "Content-Length": str(len(p1_raw))}, p1_raw),
         server_ctx,
     ) as (url, captured):
-        res_mp = HttpJsonSearchAdapter(_cfg(url), lambda _s: _CANARY_TOKEN, ssl_context=client_ctx).query(
-            _query(max_bytes=len(p1_raw))
-        )
+        res_mp = HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx).query(_query(max_bytes=len(p1_raw)))
     assert res_mp.completeness is Completeness.TRUNCATED
     assert res_mp.reason == "byte_limit_exceeded"
     assert len(captured) == 1
 
-    # 4. Truncated gzip and trailing multi-member gzip both fail closed
+    # 5. Truncated gzip and trailing multi-member gzip both fail closed
     trunc_gz = gzip.compress(b'{"records":[],"complete":true}')[:-4]
     with (
         _fake_https_server(
@@ -456,7 +483,7 @@ def test_r3_oversized_raw_gzip_bomb_and_multipage_byte_cap(
         ) as (url, _),
         pytest.raises(SiemError, match="compressed payload"),
     ):
-        HttpJsonSearchAdapter(_cfg(url), lambda _s: _CANARY_TOKEN, ssl_context=client_ctx).query(_query())
+        HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx).query(_query())
 
     multi_gz = gzip.compress(b'{"records":[],"complete":true}') + gzip.compress(b"trailing")
     with (
@@ -465,10 +492,10 @@ def test_r3_oversized_raw_gzip_bomb_and_multipage_byte_cap(
         ) as (url, _),
         pytest.raises(SiemError, match="truncated or trailing compressed"),
     ):
-        HttpJsonSearchAdapter(_cfg(url), lambda _s: _CANARY_TOKEN, ssl_context=client_ctx).query(_query())
+        HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx).query(_query())
 
 
-def test_r3_deadline_stall_and_blocking_credential_provider_timeout(
+def test_r3_deadline_stall_and_cancellable_bounded_credential_provider(
     tls_bundle: tuple[ssl.SSLContext, ssl.SSLContext, Path],
 ) -> None:
     server_ctx, client_ctx, _ = tls_bundle
@@ -480,9 +507,9 @@ def test_r3_deadline_stall_and_blocking_credential_provider_timeout(
 
     with _fake_https_server(_stalling_handler, server_ctx) as (url, _):
         t0 = time.monotonic()
-        res = HttpJsonSearchAdapter(
-            _cfg(url, connect_timeout_s=1.0), lambda _s: _CANARY_TOKEN, ssl_context=client_ctx
-        ).query(_query(max_time_seconds=0.35))
+        res = HttpJsonSearchAdapter(_cfg(url, connect_timeout_s=1.0), _cred_ok, ssl_context=client_ctx).query(
+            _query(max_time_seconds=0.35)
+        )
         elapsed = time.monotonic() - t0
         release.set()
 
@@ -490,12 +517,17 @@ def test_r3_deadline_stall_and_blocking_credential_provider_timeout(
     assert res.reason == "deadline_exceeded"
     assert elapsed < 2.0
 
-    # Blocking credential provider runs on a daemon thread and is bounded by query deadline
+    # Thread 5120519716 + SIEM-R2-01: daemon thread, cancel_event signaled on timeout, busy gate prevents accumulation
     cred_release = threading.Event()
     cred_daemon: list[bool] = []
+    cancel_seen: list[threading.Event] = []
+    invocations = 0
 
-    def _slow_cred(_s: str) -> str:
+    def _slow_cred(_p: str, _s: str, *, cancel_event: threading.Event) -> str:
+        nonlocal invocations
+        invocations += 1
         cred_daemon.append(threading.current_thread().daemon)
+        cancel_seen.append(cancel_event)
         cred_release.wait(timeout=5.0)
         return _CANARY_TOKEN
 
@@ -503,15 +535,20 @@ def test_r3_deadline_stall_and_blocking_credential_provider_timeout(
         url,
         captured,
     ):
+        adapter = HttpJsonSearchAdapter(_cfg(url), _slow_cred, ssl_context=client_ctx)
         t0 = time.monotonic()
-        res_cred = HttpJsonSearchAdapter(_cfg(url), _slow_cred, ssl_context=client_ctx).query(
-            _query(max_time_seconds=0.2)
-        )
+        res_cred = adapter.query(_query(max_time_seconds=0.2))
         cred_elapsed = time.monotonic() - t0
+        assert res_cred.completeness is Completeness.INCOMPLETE
+        assert res_cred.reason == "deadline_exceeded"
+        assert cancel_seen and cancel_seen[0].is_set()
+        # Second call while wedged thread is still alive MUST fail closed without spawning another thread
+        with pytest.raises(SiemError, match="credential provider busy"):
+            adapter.query(_query(max_time_seconds=0.2))
         cred_release.set()
+
     assert cred_daemon == [True]
-    assert res_cred.completeness is Completeness.INCOMPLETE
-    assert res_cred.reason == "deadline_exceeded"
+    assert invocations == 1
     assert cred_elapsed < 1.5
     assert captured == []
 
@@ -525,14 +562,14 @@ def test_r3_repeated_cursor_stops_pagination_as_incomplete(
         return _json_resp({"records": [{"timestamp": "t1"}], "complete": True, "next_cursor": "same-cursor"})
 
     with _fake_https_server(_loop_handler, server_ctx) as (url, captured):
-        res = HttpJsonSearchAdapter(_cfg(url), lambda _s: _CANARY_TOKEN, ssl_context=client_ctx).query(_query())
+        res = HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx).query(_query())
 
     assert res.completeness is Completeness.INCOMPLETE
     assert res.reason == "repeated_cursor"
     assert len(captured) == 2
 
 
-# -- R5, R6, SIEM-03, SIEM-05, SIEM-06, SIEM-07 ---------------------------------------------------------------
+# -- R5, R6, Threads 5120519637, 5120519673, 5120519680 -------------------------------------------------------
 
 
 @pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
@@ -555,7 +592,7 @@ def test_r6_redirects_refused_with_zero_second_peer_requests(
             server_ctx,
         ) as (peer_a_url, peer_a_hits),
     ):
-        adapter = HttpJsonSearchAdapter(_cfg(peer_a_url), lambda _s: _CANARY_TOKEN, ssl_context=client_ctx)
+        adapter = HttpJsonSearchAdapter(_cfg(peer_a_url), _cred_ok, ssl_context=client_ctx)
         with pytest.raises(SiemError, match="redirect refused") as exc_info:
             adapter.query(_query())
 
@@ -575,7 +612,7 @@ def test_r5_r6_secret_never_leaks_in_repr_errors_or_provider_exception(
 
     with _fake_https_server(_echo_error, server_ctx) as (url, _):
         cfg = _cfg(url)
-        adapter = HttpJsonSearchAdapter(cfg, lambda _s: _CANARY_TOKEN, ssl_context=client_ctx)
+        adapter = HttpJsonSearchAdapter(cfg, _cred_ok, ssl_context=client_ctx)
         assert _CANARY_TOKEN not in repr(cfg)
         assert _CANARY_TOKEN not in repr(adapter)
         with pytest.raises(SiemError) as exc_info:
@@ -583,8 +620,7 @@ def test_r5_r6_secret_never_leaks_in_repr_errors_or_provider_exception(
     assert _CANARY_TOKEN not in str(exc_info.value)
     assert exc_info.value.__cause__ is None
 
-    # Credential provider raising an exception with a secret never leaks it
-    def _failing_cred(_s: str) -> str:
+    def _failing_cred(_p: str, _s: str) -> str:
         raise RuntimeError(f"vault error with secret {_CANARY_TOKEN}")
 
     adapter_fail = HttpJsonSearchAdapter(
@@ -596,7 +632,31 @@ def test_r5_r6_secret_never_leaks_in_repr_errors_or_provider_exception(
     assert exc_info2.value.__cause__ is None
 
 
-def test_siem03_siem07_rejects_bad_urls_headers_metadata_ips_and_proxies(
+def test_thread_5120519680_hostname_resolving_to_metadata_ip_refused_before_cred_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+    tls_bundle: tuple[ssl.SSLContext, ssl.SSLContext, Path],
+) -> None:
+    _server_ctx, client_ctx, _ = tls_bundle
+    cred_calls = 0
+
+    def _cred_spy(_p: str, _s: str) -> str:
+        nonlocal cred_calls
+        cred_calls += 1
+        return _CANARY_TOKEN
+
+    def _fake_resolve(host: str, port: int, **_kw: Any) -> list[Any]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+
+    monkeypatch.setattr(netguard, "resolver", _fake_resolve)
+    adapter = HttpJsonSearchAdapter(
+        _cfg("https://siem-rebind.example.test/api/search"), _cred_spy, ssl_context=client_ctx
+    )
+    with pytest.raises(SiemError, match="destination IP is blocked"):
+        adapter.query(_query())
+    assert cred_calls == 0
+
+
+def test_siem03_siem07_threads_rejects_bad_urls_routes_scopes_headers_ips_and_proxies(
     monkeypatch: pytest.MonkeyPatch,
     tls_bundle: tuple[ssl.SSLContext, ssl.SSLContext, Path],
 ) -> None:
@@ -607,19 +667,28 @@ def test_siem03_siem07_rejects_bad_urls_headers_metadata_ips_and_proxies(
         "https://user:pass@siem.example.test/api/search",
         "https://siem.example.test/",
         "https://siem.example.test/api/../admin",
-        "https://siem.example.test/api/%2e%2e/admin",
-        "https://siem.example.test/api/%2fadmin",
-        "https://siem.example.test/api/%5cadmin",
+        "https://siem.example.test/api/%2e%2e/search",
+        "https://siem.example.test/api/%2fsearch",
+        "https://siem.example.test/api/%5csearch",
         "https://siem.example.test/api/search%00",
         "https://siem.example.test/api//search",
         "https://siem.example.test/api/search?token=abc",
         "https://169.254.169.254/api/search",
         "https://100.100.100.200/api/search",
+        # Thread 5120519673: non-search / mutation routes refused
+        "https://siem.example.test/api/v1/rules",
+        "https://siem.example.test/_delete_by_query",
+        "https://siem.example.test/_doc/1",
+        "https://siem.example.test/admin/exec",
+        "https://siem.example.test/admin/search",
     ):
         with pytest.raises(SiemError):
             _cfg(bad_url)
 
-    # Non-allowlisted auth headers (request smuggling / Host override / CRLF) refused
+    # Thread 5120519637: empty allowed_scopes refused fail-closed
+    with pytest.raises(SiemError, match="allowed_scopes"):
+        _cfg("https://127.0.0.1:443/api/search", allowed_scopes=())
+
     for bad_hdr in (
         "Host",
         "Content-Length",
@@ -632,13 +701,11 @@ def test_siem03_siem07_rejects_bad_urls_headers_metadata_ips_and_proxies(
         with pytest.raises(SiemError, match="auth_header"):
             _cfg("https://127.0.0.1:443/api/search", auth_header=bad_hdr)
 
-    # Missing/invalid named provider or secret metadata refused
     with pytest.raises(SiemError, match="credential_provider_name"):
         _cfg("https://127.0.0.1:443/api/search", credential_provider_name="")
     with pytest.raises(SiemError, match="secret_name"):
         _cfg("https://127.0.0.1:443/api/search", secret_name="")
 
-    # Ambient proxy env vars are completely ignored
     with (
         _fake_https_server(
             lambda _r, _h: _json_resp({"records": [], "total_hits": 0, "complete": True}), server_ctx
@@ -655,7 +722,7 @@ def test_siem03_siem07_rejects_bad_urls_headers_metadata_ips_and_proxies(
     ):
         for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
             monkeypatch.setenv(var, proxy_url)
-        res = HttpJsonSearchAdapter(_cfg(target_url), lambda _s: _CANARY_TOKEN, ssl_context=client_ctx).query(_query())
+        res = HttpJsonSearchAdapter(_cfg(target_url), _cred_ok, ssl_context=client_ctx).query(_query())
 
     assert res.completeness is Completeness.COMPLETE
     assert proxy_hits == []
@@ -700,7 +767,7 @@ def test_r6_untrusted_tls_cert_rejected_even_with_ssl_cert_file_env(
         with pytest.raises(
             SiemError, match=r"TLS verification failed|trusted system CA bundle unavailable"
         ) as exc_info:
-            HttpJsonSearchAdapter(cfg, lambda _s: _CANARY_TOKEN).query(_query())
+            HttpJsonSearchAdapter(cfg, _cred_ok).query(_query())
         assert _CANARY_TOKEN not in str(exc_info.value)
 
         pinned_other = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -709,14 +776,14 @@ def test_r6_untrusted_tls_cert_rejected_even_with_ssl_cert_file_env(
         pinned_other.verify_mode = ssl.CERT_REQUIRED
         pinned_other.load_verify_locations(cafile=str(other_cert))
         with pytest.raises(SiemError, match="TLS verification failed") as exc_info2:
-            HttpJsonSearchAdapter(cfg, lambda _s: _CANARY_TOKEN, ssl_context=pinned_other).query(_query())
+            HttpJsonSearchAdapter(cfg, _cred_ok, ssl_context=pinned_other).query(_query())
         assert _CANARY_TOKEN not in str(exc_info2.value)
 
     weak_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     weak_ctx.check_hostname = False
     weak_ctx.verify_mode = ssl.CERT_NONE
     with pytest.raises(SiemError, match="insecure SSL context"):
-        HttpJsonSearchAdapter(_cfg("https://127.0.0.1:443/api/search"), lambda _s: _CANARY_TOKEN, ssl_context=weak_ctx)
+        HttpJsonSearchAdapter(_cfg("https://127.0.0.1:443/api/search"), _cred_ok, ssl_context=weak_ctx)
 
 
 # -- R8 & SIEM-04: Version allowlist, malformed JSON, completeness & partial precedence -----------------------
@@ -768,11 +835,10 @@ def test_r8_siem04_completeness_malformed_partial_failures_and_partial_precedenc
             return _json_resp(b)
 
         with _fake_https_server(_sc_handler, server_ctx) as (url, _):
-            res = HttpJsonSearchAdapter(_cfg(url), lambda _s: _CANARY_TOKEN, ssl_context=client_ctx).query(_query())
+            res = HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx).query(_query())
         assert res.completeness is expected_status
         assert res.can_claim_scoped_zero is expected_scoped_zero
 
-    # Multi-page where page 1 reports partial_failures and page 2 hits truncation -> PARTIAL takes precedence!
     mp = [
         {"records": [{"timestamp": "t1"}], "complete": True, "partial_failures": ["s1"], "next_cursor": "c2"},
         {"records": [{"timestamp": "t2"}, {"timestamp": "t3"}], "complete": True, "truncated": True},
@@ -785,9 +851,7 @@ def test_r8_siem04_completeness_malformed_partial_failures_and_partial_precedenc
         return _json_resp(b)
 
     with _fake_https_server(_mp_handler, server_ctx) as (url, _):
-        res_mp = HttpJsonSearchAdapter(_cfg(url), lambda _s: _CANARY_TOKEN, ssl_context=client_ctx).query(
-            _query(max_hits=2)
-        )
+        res_mp = HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx).query(_query(max_hits=2))
     assert res_mp.completeness is Completeness.PARTIAL
     assert res_mp.can_claim_scoped_zero is False
 
@@ -812,4 +876,4 @@ def test_r8_malformed_duplicate_key_nan_and_deep_json_rejected(
         ) as (url, _),
         pytest.raises(SiemError, match="malformed JSON"),
     ):
-        HttpJsonSearchAdapter(_cfg(url), lambda _s: _CANARY_TOKEN, ssl_context=client_ctx).query(_query())
+        HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx).query(_query())

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import inspect
 import json
 import math
 import re
@@ -12,51 +13,43 @@ import socket
 import ssl
 import time
 import urllib.parse
-import zlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import Enum
-from threading import Event, Thread, Timer
+from threading import Event, Lock, Thread, Timer
 from types import MappingProxyType
 from typing import Any, Protocol
 
 from safo import bounded, egress_broker, netguard
-from safo.hunt_siem_sanitize import is_selective_predicate, sanitize_value, token_variants
+from safo.hunt_siem_sanitize import (
+    Completeness as Completeness,
+)
+from safo.hunt_siem_sanitize import (
+    SiemError as SiemError,
+)
+from safo.hunt_siem_sanitize import (
+    _BudgetStop,
+    _req,
+    is_selective_predicate,
+    read_and_parse_response,
+    sanitize_value,
+    token_variants,
+)
 
 MAX_WINDOW_SECONDS, MAX_QUERY_HITS, MAX_QUERY_COST_UNITS = 900, 500, 1000
 MAX_QUERY_TIME_SECONDS, MAX_QUERY_BYTES, MAX_ALLOWED_PAGES = 30.0, 2 * 1024 * 1024, 100
 APPROVED_ADAPTER_VERSIONS: Mapping[str, frozenset[str]] = MappingProxyType({"http-json-search": frozenset({"1.0.0"})})
 ALLOWED_AUTH_HEADERS = frozenset({"authorization", "x-api-key", "x-auth-token", "apikey"})
+READONLY_SEARCH_PATH_RE = re.compile(r"^(?:/[A-Za-z0-9._-]+){0,4}/(?:_search|_msearch|search|query)$")
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _VER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$")
 _FIELD_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
 _BAD_PATH_RE = re.compile(r"(?:%2e|%2f|%5c|%00|\\)", re.IGNORECASE)
+_FORBIDDEN_SEGS = frozenset(
+    {"_doc", "_update", "_delete", "_delete_by_query", "_update_by_query", "_bulk", "admin", "rules", "indices", "exec"}
+)
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
-
-
-class Completeness(Enum):
-    COMPLETE, PARTIAL, INCOMPLETE, TRUNCATED = "complete", "partial", "incomplete", "truncated"
-
-
-class SiemError(ValueError):
-    """Sanitized read-only SIEM refusal that never carries secrets or raw server output."""
-
-    def __init__(self, message: str) -> None:
-        clean = "".join(ch if 0x20 <= ord(ch) < 0x7F else " " for ch in str(message)).strip()[:240]
-        super().__init__(clean or "SIEM operation refused")
-
-
-class _BudgetStop(Exception):
-    def __init__(self, completeness: Completeness, reason: str, wire_bytes: int = 0) -> None:
-        self.completeness, self.reason, self.wire_bytes = completeness, reason, wire_bytes
-        super().__init__(reason)
-
-
-def _req(cond: bool, msg: str) -> None:
-    if not cond:
-        raise SiemError(msg)
 
 
 def _flt_ok(val: object, low: float, high: float, strict_low: bool = False) -> bool:
@@ -112,11 +105,12 @@ class SiemQuery:
         validate_query(self)
 
 
-def validate_query(req: SiemQuery, allowed_scopes: tuple[str, ...] = ()) -> None:
+def validate_query(req: SiemQuery, allowed_scopes: tuple[str, ...] | None = None) -> None:
     """Validate all query bounds and selectivity before any credential lookup or I/O."""
     _req(isinstance(req, SiemQuery), "invalid query")
     _req(isinstance(req.scope, str) and bool(_ID_RE.fullmatch(req.scope)), "invalid query scope")
-    _req(not allowed_scopes or req.scope in allowed_scopes, "query scope is not allowlisted")
+    if allowed_scopes is not None:
+        _req(bool(allowed_scopes) and req.scope in allowed_scopes, "query scope is not allowlisted")
     _req(isinstance(req.template_id, str) and bool(_ID_RE.fullmatch(req.template_id)), "invalid template_id")
     s_u, e_u = req.start_utc, req.end_utc
     _req(isinstance(s_u, datetime) and isinstance(e_u, datetime), "query time window requires UTC datetimes")
@@ -164,9 +158,9 @@ class SiemConfig:
     capabilities: AdapterCapabilities
     credential_provider_name: str
     secret_name: str
+    allowed_scopes: tuple[str, ...]
     auth_header: str = "Authorization"
     auth_prefix: str = "Bearer "
-    allowed_scopes: tuple[str, ...] = ()
     max_pages: int = 20
     connect_timeout_s: float = 5.0
     approved_versions: Mapping[str, frozenset[str]] | None = None
@@ -181,9 +175,17 @@ class SiemConfig:
         _req(p.scheme == "https", "endpoint_url requires https")
         _req(not netguard.literal_blocked(host), "endpoint host IP is blocked")
         unq = urllib.parse.unquote(p.path)
-        bad_seg = any(seg in (".", "..") or "\\" in seg or "\x00" in seg for seg in unq.split("/"))
-        path_ok = bool(p.path) and p.path != "/" and "//" not in p.path and not _BAD_PATH_RE.search(p.path)
-        _req(path_ok and not bad_seg, "endpoint_url has invalid or traversal path")
+        segs = unq.split("/")
+        bad_seg = any(
+            seg in (".", "..") or "\\" in seg or "\x00" in seg or seg.lower() in _FORBIDDEN_SEGS for seg in segs
+        )
+        path_ok = (
+            bool(p.path)
+            and "//" not in p.path
+            and not _BAD_PATH_RE.search(p.path)
+            and bool(READONLY_SEARCH_PATH_RE.fullmatch(unq))
+        )
+        _req(path_ok and not bad_seg, "endpoint_url path is not an allowlisted read-only search route")
         try:
             port = p.port
         except ValueError:
@@ -195,7 +197,10 @@ class SiemConfig:
         _req(isinstance(self.auth_header, str) and self.auth_header.lower() in ALLOWED_AUTH_HEADERS, "bad auth_header")
         _req(isinstance(self.auth_prefix, str) and all(0x20 <= ord(c) < 0x7F for c in self.auth_prefix), "bad prefix")
         sc = self.allowed_scopes
-        _req(isinstance(sc, tuple) and all(isinstance(s, str) and bool(_ID_RE.fullmatch(s)) for s in sc), "bad scopes")
+        _req(
+            isinstance(sc, tuple) and bool(sc) and all(isinstance(s, str) and bool(_ID_RE.fullmatch(s)) for s in sc),
+            "allowed_scopes must be non-empty",
+        )
         _req(type(self.max_pages) is int and 1 <= self.max_pages <= MAX_ALLOWED_PAGES, "invalid max_pages")
         _req(_flt_ok(self.connect_timeout_s, 0.1, 30.0), "invalid connect_timeout_s")
         verify_adapter_version(self.capabilities, self.approved_versions)
@@ -209,7 +214,6 @@ class SiemAdapter(Protocol):
 
 def _build_page_payload(req: SiemQuery, rem_t: float, rem_h: int, rem_c: int, cursor: str | None) -> bytes:
     _req(rem_t > 0 and rem_h > 0 and rem_c > 0, "query budget exhausted before wire serialization")
-    lim_in = {"time_limit_seconds": round(rem_t, 3), "hit_limit": rem_h, "cost_limit": rem_c}
     body: dict[str, Any] = {
         "scope": req.scope,
         "template_id": req.template_id,
@@ -217,7 +221,7 @@ def _build_page_payload(req: SiemQuery, rem_t: float, rem_h: int, rem_c: int, cu
         "end_utc": req.end_utc.astimezone(UTC).isoformat(),
         "predicate": req.predicate,
         "fields": list(req.fields),
-        "limits": lim_in,
+        "limits": {"time_limit_seconds": round(rem_t, 3), "hit_limit": rem_h, "cost_limit": rem_c},
     }
     if cursor is not None:
         body["cursor"] = cursor
@@ -231,67 +235,41 @@ def _build_page_payload(req: SiemQuery, rem_t: float, rem_h: int, rem_c: int, cu
     return raw
 
 
-def _read_and_parse(
-    resp: http.client.HTTPResponse, max_w: int, max_d: int, dl: float, clock: Callable[[], float]
-) -> tuple[dict[str, Any], int, int]:
-    cl = resp.getheader("Content-Length")
-    if cl is not None:
-        _req(cl.strip().isdigit(), "upstream sent invalid Content-Length")
-        if int(cl.strip()) > max_w:
-            raise _BudgetStop(Completeness.TRUNCATED, "byte_limit_exceeded", 0)
-    enc = (resp.getheader("Content-Encoding") or "identity").strip().lower()
-    _req(enc in ("identity", "gzip", "deflate"), "upstream sent unsupported Content-Encoding")
-    wbits = 16 + zlib.MAX_WBITS if enc == "gzip" else zlib.MAX_WBITS
-    decomp: Any = None if enc == "identity" else zlib.decompressobj(wbits)
-    wire, dec, chunks = 0, 0, list[bytes]()
+def _accepts_cancel_kwarg(fn: Callable[..., str]) -> bool:
     try:
-        while raw := resp.read(min(16_384, max_w - wire + 1)):
-            if dl - clock() <= 0:
-                raise _BudgetStop(Completeness.INCOMPLETE, "deadline_exceeded", wire)
-            wire += len(raw)
-            if wire > max_w:
-                raise _BudgetStop(Completeness.TRUNCATED, "byte_limit_exceeded", max_w)
-            out = decomp.decompress(raw, max_d - dec + 1) if decomp is not None else raw
-            if (decomp is not None and decomp.unconsumed_tail) or dec + len(out) > max_d:
-                raise _BudgetStop(Completeness.TRUNCATED, "byte_limit_exceeded", wire)
-            dec, chunks = dec + len(out), [*chunks, out]
-        if dl - clock() <= 0:
-            raise _BudgetStop(Completeness.INCOMPLETE, "deadline_exceeded", wire)
-        if decomp is not None:
-            tail = decomp.flush(max_d - dec + 1)
-            if dec + len(tail) > max_d:
-                raise _BudgetStop(Completeness.TRUNCATED, "byte_limit_exceeded", wire)
-            _req(decomp.eof and not decomp.unused_data, "upstream sent truncated or trailing compressed payload")
-            dec, chunks = dec + len(tail), [*chunks, tail]
-    except zlib.error:
-        raise SiemError("upstream sent corrupt compressed payload") from None
-    try:
-        data = bounded.loads(b"".join(chunks), limit=max_d)
-    except (UnicodeDecodeError, ValueError):
-        raise SiemError("upstream returned malformed JSON payload") from None
-    _req(isinstance(data, dict), "upstream response must be a JSON object")
-    recs, th, nc = data.get("records"), data.get("total_hits"), data.get("next_cursor")
-    _req(isinstance(recs, list) and all(isinstance(i, dict) for i in recs), "upstream response missing valid records")
-    _req(th is None or (type(th) is int and th >= 0), "upstream response has invalid total_hits")
-    _req(nc is None or (isinstance(nc, str) and bool(nc) and len(nc) <= 512), "upstream response invalid next_cursor")
-    return data, wire, dec
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return "cancel_event" in sig.parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
 
-def _fetch_cred(cred_fn: Callable[[str], str], secret_name: str, timeout_s: float) -> str:
+def _fetch_cred(cred_fn: Callable[..., str], provider_name: str, secret_name: str, timeout_s: float, slot: Lock) -> str:
     if timeout_s <= 0:
         raise _BudgetStop(Completeness.INCOMPLETE, "deadline_exceeded", 0)
-    done, box = Event(), list[tuple[bool, Any]]()
+    if not slot.acquire(blocking=False):
+        raise SiemError("credential provider busy")
+    done, cancel, box = Event(), Event(), list[tuple[bool, Any]]()
+    pass_cancel = _accepts_cancel_kwarg(cred_fn)
 
     def _run() -> None:
         try:
-            box.append((True, cred_fn(secret_name)))
+            res = (
+                cred_fn(provider_name, secret_name, cancel_event=cancel)
+                if pass_cancel
+                else cred_fn(provider_name, secret_name)
+            )
+            box.append((True, res))
         except Exception as exc:
             box.append((False, exc))
         finally:
             done.set()
+            slot.release()
 
     Thread(target=_run, daemon=True).start()
     if not done.wait(timeout=timeout_s):
+        cancel.set()
         raise _BudgetStop(Completeness.INCOMPLETE, "deadline_exceeded", 0)
     ok, val = box[0]
     if not ok:
@@ -301,13 +279,47 @@ def _fetch_cred(cred_fn: Callable[[str], str], secret_name: str, timeout_s: floa
     return val
 
 
+class _PinnedIPHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection dialing pre-validated IPs directly while preserving TLS SNI and Host."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        pinned_ips: tuple[str, ...],
+        *,
+        timeout: float,
+        context: ssl.SSLContext,
+        deadline: float,
+        clock: Callable[[], float],
+    ) -> None:
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._pinned_ips, self._tls_ctx, self._deadline, self._clock = pinned_ips, context, deadline, clock
+
+    def connect(self) -> None:
+        last: OSError | None = None
+        for ip in self._pinned_ips:
+            left = self._deadline - self._clock()
+            if left <= 0:
+                raise TimeoutError("connect deadline passed")
+            t_out = left if self.timeout is None else min(float(self.timeout), left)
+            try:
+                raw = socket.create_connection((ip, self.port), t_out)
+                raw.settimeout(t_out)
+                self.sock = self._tls_ctx.wrap_socket(raw, server_hostname=self.host)
+                return
+            except OSError as err:
+                last = err
+        raise last or OSError("pinned connect failed")
+
+
 class HttpJsonSearchAdapter:
     """Hardened, vendor-neutral, read-only HTTPS JSON SIEM search adapter."""
 
     def __init__(
         self,
         config: SiemConfig,
-        credential_provider: Callable[[str], str],
+        credential_provider: Callable[..., str],
         *,
         ssl_context: ssl.SSLContext | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -321,6 +333,7 @@ class HttpJsonSearchAdapter:
             except egress_broker.EgressBrokerError:
                 raise SiemError("insecure SSL context refused") from None
         self._config, self._cred_fn, self._ssl_ctx, self._clock = config, credential_provider, ssl_context, clock
+        self._cred_slot = Lock()
         p = urllib.parse.urlsplit(config.endpoint_url)
         self._host, self._path, self._port = p.hostname or "", p.path, p.port or 443
 
@@ -331,7 +344,9 @@ class HttpJsonSearchAdapter:
     def capabilities(self) -> AdapterCapabilities:
         return self._config.capabilities
 
-    def _send(self, payload: bytes, tok: str, dl: float, max_w: int, max_d: int) -> tuple[dict[str, Any], int, int]:
+    def _send(
+        self, payload: bytes, tok: str, pinned_ips: tuple[str, ...], dl: float, max_w: int, max_d: int
+    ) -> tuple[dict[str, Any], int, int]:
         rem = dl - self._clock()
         if rem <= 0:
             raise _BudgetStop(Completeness.INCOMPLETE, "deadline_exceeded", 0)
@@ -340,8 +355,9 @@ class HttpJsonSearchAdapter:
         except egress_broker.EgressBrokerError:
             raise SiemError("trusted system CA bundle unavailable") from None
         t_out = min(float(self._config.connect_timeout_s), rem)
-        conn = netguard.PinnedHTTPSConnection(self._host, self._port, timeout=t_out, context=ctx)
-        conn.bind_deadline(dl, clock=self._clock)
+        conn = _PinnedIPHTTPSConnection(
+            self._host, self._port, pinned_ips, timeout=t_out, context=ctx, deadline=dl, clock=self._clock
+        )
         hdrs = {"Content-Type": "application/json", "Accept": "application/json", "Accept-Encoding": "identity"}
         hdrs[self._config.auth_header] = f"{self._config.auth_prefix}{tok}"
         timer: Timer | None = None
@@ -359,7 +375,7 @@ class HttpJsonSearchAdapter:
                 with conn.getresponse() as resp:
                     _req(resp.status not in _REDIRECTS, "upstream redirect refused")
                     _req(resp.status == 200, f"upstream search failed with status {resp.status}")
-                    return _read_and_parse(resp, max_w, max_d, dl, self._clock)
+                    return read_and_parse_response(resp, max_w, max_d, dl, self._clock)
         except (SiemError, _BudgetStop):
             raise
         except ssl.SSLError:
@@ -384,11 +400,25 @@ class HttpJsonSearchAdapter:
             _req(math.isfinite(deadline) and deadline > now, "query deadline already expired")
             eff_dl = min(eff_dl, deadline)
         try:
-            tok = _fetch_cred(self._cred_fn, self._config.secret_name, eff_dl - self._clock())
+            pinned_ips = tuple(netguard.validated_addresses(self._host, self._port, deadline=eff_dl, clock=self._clock))
+        except netguard.BlockedDestinationError:
+            raise SiemError("endpoint destination IP is blocked") from None
+        except TimeoutError:
+            return SiemPage((), Completeness.INCOMPLETE, None, None, 0, 0, "deadline_exceeded")
+        except OSError:
+            raise SiemError("endpoint DNS resolution failed") from None
+        try:
+            tok = _fetch_cred(
+                self._cred_fn,
+                self._config.credential_provider_name,
+                self._config.secret_name,
+                eff_dl - self._clock(),
+                self._cred_slot,
+            )
         except _BudgetStop as stop:
             return SiemPage((), stop.completeness, None, None, 0, 0, stop.reason)
-        variants = token_variants(tok)
-        allowed, records, cursor, seen = frozenset(request.fields), list[UntrustedSiemRecord](), None, set[str]()
+        variants, allowed = token_variants(tok), frozenset(request.fields)
+        records, cursor, seen = list[UntrustedSiemRecord](), None, set[str]()
         pages = wire_b = dec_b = cost = 0
         total_hits, exp_pages, partial, gap, trunc, ok_complete, reason = None, None, False, False, False, True, ""
 
@@ -408,7 +438,7 @@ class HttpJsonSearchAdapter:
             payload = _build_page_payload(request, rem_t, rem_h, rem_c, cursor)
             try:
                 body, wlen, dlen = self._send(
-                    payload, tok, eff_dl, request.max_bytes - wire_b, request.max_bytes - dec_b
+                    payload, tok, pinned_ips, eff_dl, request.max_bytes - wire_b, request.max_bytes - dec_b
                 )
             except _BudgetStop as stop:
                 wire_b = min(request.max_bytes, wire_b + stop.wire_bytes)
