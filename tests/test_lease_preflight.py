@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from safo import cli
+from safo import cli, openrouter_config
 from safo.approvalbroker import client, lease_cli, lease_preflight, leases
 from safo.approvalbroker.leases import LeaseError, LeaseStore
 from test_approval_leases import GRANT, FakeSigner, Terminal, approve
@@ -667,3 +667,221 @@ def test_subq_savant_1_4_verified_floor_accepted(tmp_path: Path) -> None:
     )
     assert report.scopes[0].model == "subq-savant-1.4"
     assert report.scopes[0].rate_source == "subq-savant-1.4 (subq.json)"
+
+
+def _openrouter_item(tmp_path: Path, cache: Path | None = None) -> lease_preflight.ScopePreflight:
+    scope = "openrouter-api-overflow"
+    return lease_preflight.build_preflight_report(
+        scopes=[scope],
+        ttl="1h",
+        budget_usd="1",
+        max_calls=2,
+        active_leases=[_lease_record(scope), _lease_record(KIMI_SCOPE)],
+        config_dir=tmp_path,
+        balance_cache_path=cache,
+        now=NOW,
+    ).scopes[0]
+
+
+def _openrouter_provider(source: str = "credits") -> str:
+    return openrouter_config.cache_provider(source, openrouter_config.parse_config(None).selector_tag)
+
+
+def test_openrouter_auto_code_and_balance(tmp_path: Path) -> None:
+    item = _openrouter_item(tmp_path, _balance_cache(tmp_path, available=1.50, provider=_openrouter_provider()))
+    assert item.model == "openrouter/auto-code"
+    assert item.typical_call_microusd == 100_000
+    assert item.worst_case_call_microusd == 430_080
+    assert item.total_committed_microusd == 1_750_000
+    assert item.projected_balance_usd == pytest.approx(-0.25)
+    assert any("exceeds available openrouter balance" in warning for warning in item.warnings)
+
+
+@pytest.mark.parametrize("provider", ["moonshot", "openrouter"])
+def test_openrouter_wrong_account_or_stale_balance(tmp_path: Path, provider: str) -> None:
+    cache_provider = _openrouter_provider() if provider == "openrouter" else provider
+    cache = _balance_cache(tmp_path, provider=cache_provider, captured_at=NOW - 3600)
+    item = _openrouter_item(tmp_path, cache)
+    assert (item.balance is None) == (provider == "moonshot")
+    assert any("run safo-openrouter-balance" in warning for warning in item.warnings)
+
+
+def test_openrouter_uses_configured_rates_and_refuses_invalid_config(tmp_path: Path) -> None:
+    model = "qwen/qwen3-coder"
+    path = _write_0600(
+        tmp_path / "openrouter.json",
+        {"model": model, "prices": {model: {"input": 500_000, "output": 2_000_000}}},
+    )
+    item = _openrouter_item(tmp_path)
+    assert item.model == model
+    assert item.typical_call_microusd == 9_000
+    path.chmod(0o644)
+    with pytest.raises(LeaseError, match="0600"):
+        _openrouter_item(tmp_path)
+    _write_0600(path, {"model": "unknown"})
+    with pytest.raises(LeaseError, match=r"openrouter\.json"):
+        _openrouter_item(tmp_path)
+
+
+def test_openrouter_key_limit_distinguished_from_account_balance(tmp_path: Path) -> None:
+    cache = _balance_cache(tmp_path, provider=_openrouter_provider("key"))
+    report = lease_preflight.build_preflight_report(
+        scopes=["openrouter-api-overflow"],
+        ttl="1h",
+        budget_usd="1",
+        max_calls=2,
+        balance_cache_path=cache,
+        now=NOW,
+    )
+    rendered = "\n".join(lease_preflight.format_preflight_report(report))
+    assert "key allowance (openrouter" in rendered
+    assert "Account credits may be lower" in rendered
+    assert "live balance" not in rendered
+
+
+def test_openrouter_xdg_cache_preserves_kimi_home_balance(tmp_path: Path) -> None:
+    report = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE, "openrouter-api-overflow"],
+        ttl="2h",
+        budget_usd="2",
+        max_calls=10,
+        balance_cache_path=_balance_cache(tmp_path / "xdg", provider=_openrouter_provider(), available=10),
+        fallback_balance_cache_path=_balance_cache(tmp_path, available=15),
+        now=NOW,
+    )
+    assert [item.projected_balance_usd for item in report.scopes] == [13, 8]
+
+
+@pytest.mark.parametrize(("available", "expected"), [(0.10, 0.0), (0.30, 0.20)])
+def test_exact_headroom(tmp_path: Path, available: float, expected: float) -> None:
+    item = lease_preflight.build_preflight_report(
+        scopes=["openrouter-api-overflow"],
+        ttl="1h",
+        budget_usd="0.10",
+        max_calls=1,
+        balance_cache_path=_balance_cache(tmp_path, provider=_openrouter_provider(), available=available),
+        now=NOW,
+    ).scopes[0]
+    assert type(item.projected_balance_usd) is float
+    assert item.projected_balance_usd == expected
+    assert not any("exhaust" in warning for warning in item.warnings)
+
+
+def test_openrouter_exhausted_key_allowance(tmp_path: Path) -> None:
+    cache = _balance_cache(tmp_path, provider=_openrouter_provider("key"), available=1.50)
+    warnings = " ".join(_openrouter_item(tmp_path, cache).warnings)
+    assert "will exhaust key allowance" in warnings
+    assert "will exhaust credits" not in warnings
+
+
+def test_openrouter_untagged_cache_rejected_without_config(tmp_path: Path) -> None:
+    cache = _balance_cache(tmp_path, provider="openrouter", available=25.0)
+    item = _openrouter_item(tmp_path, cache)
+    assert item.balance is None and item.projected_balance_usd is None
+    assert any("has no OpenRouter config selector" in w and "safo-openrouter-balance" in w for w in item.warnings)
+
+
+def test_openrouter_large_balance_preserves_microdollar_precision(tmp_path: Path) -> None:
+    provider = _openrouter_provider()
+    raw = (
+        f'{{"accounts":[{{"provider":"{provider}","currency":"USD",'
+        f'"available":20000000000.000001,"cash":20000000000.000001,"voucher":0,"captured_at":{NOW - 60}}}]}}\n'
+    ).encode()
+    cache = _write_0600(tmp_path / ".cache" / "safo" / "api-balance.json", raw)
+    item = lease_preflight.build_preflight_report(
+        scopes=["openrouter-api-overflow"],
+        ttl="1h",
+        budget_usd="0.000001",
+        max_calls=1,
+        active_leases=[_lease_record("openrouter-api-overflow", cap=5_000_000_000_000_000, spent=0) for _ in range(4)],
+        balance_cache_path=cache,
+        now=NOW,
+    ).scopes[0]
+    assert item.projected_balance_usd == 0.0
+    assert not any("will exhaust" in w for w in item.warnings)
+
+
+@pytest.mark.parametrize("location", ["primary", "missing_file", "missing_provider"])
+def test_openrouter_mismatched_cache_skips_headroom(tmp_path: Path, location: str) -> None:
+    cache = _balance_cache(tmp_path, provider="openrouter")
+    data = json.loads(cache.read_bytes())
+    data["accounts"][0]["selector_tag"] = "0123456789abcdef"
+    _write_0600(cache, data)
+    primary = {
+        "primary": cache,
+        "missing_file": tmp_path / "absent",
+        "missing_provider": _balance_cache(tmp_path / "xdg"),
+    }
+    item = lease_preflight.build_preflight_report(
+        scopes=["openrouter-api-overflow"],
+        ttl="1h",
+        budget_usd="1",
+        max_calls=1,
+        balance_cache_path=primary[location],
+        fallback_balance_cache_path=cache,
+        now=NOW,
+    ).scopes[0]
+    assert item.balance is None and item.projected_balance_usd is None
+    assert any("different OpenRouter config selector" in w and "safo-openrouter-balance" in w for w in item.warnings)
+
+
+@pytest.mark.parametrize("field", ["doppler_project", "doppler_config", "doppler_secret"])
+def test_openrouter_cache_bound_to_selector_only(tmp_path: Path, field: str) -> None:
+    cache = _balance_cache(tmp_path, provider="openrouter")
+    config = _write_0600(tmp_path / "openrouter.json", {field: "OTHER" if field == "doppler_secret" else "other"})
+    assert _openrouter_item(tmp_path, cache).balance is None
+    data = json.loads(cache.read_bytes())
+    data["accounts"][0]["selector_tag"] = openrouter_config.parse_config(None).selector_tag
+    _write_0600(cache, data)
+    assert _openrouter_item(tmp_path, cache).balance is None
+    data["accounts"][0]["selector_tag"] = openrouter_config.parse_config(
+        config.read_bytes(), tier="pinned"
+    ).selector_tag
+    _write_0600(cache, data)
+    assert _openrouter_item(tmp_path, cache).projected_balance_usd == 23.25
+
+
+@pytest.mark.parametrize(("source", "code"), [("credits", "c"), ("key", "k")])
+def test_openrouter_tagged_cache_provider(tmp_path: Path, source: str, code: str) -> None:
+    tag = openrouter_config.parse_config(None).selector_tag
+    provider = openrouter_config.cache_provider(source, tag)
+    assert provider == f"openrouter-{code}-{tag}"
+    assert openrouter_config.parse_cache_provider(provider) == (source, tag)
+    assert openrouter_config.parse_cache_provider(provider + "x") is None
+    cache = _balance_cache(tmp_path, provider=provider, available=1.50)
+    item = _openrouter_item(tmp_path, cache)
+    assert item.projected_balance_usd == -0.25
+    assert item.balance is not None and item.balance.key_limit == (source == "key")
+    _write_0600(tmp_path / "openrouter.json", {"doppler_secret": "OTHER"})
+    item = _openrouter_item(tmp_path, cache)
+    assert item.balance is None and item.projected_balance_usd is None
+    assert any("different OpenRouter config selector" in w for w in item.warnings)
+
+
+def test_critical_threshold_is_strict(tmp_path: Path) -> None:
+    item = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="1h",
+        budget_usd="0.13",
+        max_calls=1,
+        balance_cache_path=_balance_cache(tmp_path, available=1.13),
+        now=NOW,
+    ).scopes[0]
+    assert item.projected_balance_usd == 1.0
+    assert any("is low" in w for w in item.warnings)
+    assert not any("critically low" in w for w in item.warnings)
+
+
+def test_stacked_microdollar_overcommitment(tmp_path: Path) -> None:
+    # At this scale a single microdollar is smaller than the gap between floats.
+    item = lease_preflight.build_preflight_report(
+        scopes=[KIMI_SCOPE],
+        ttl="1h",
+        budget_usd="0.000001",
+        max_calls=1,
+        active_leases=[_lease_record(KIMI_SCOPE, cap=5_000_000_000_000_000, spent=0) for _ in range(4)],
+        balance_cache_path=_balance_cache(tmp_path, available=20_000_000_000),
+        now=NOW,
+    ).scopes[0]
+    assert item.projected_balance_usd == -0.000001
+    assert any("will exhaust credits" in w for w in item.warnings)

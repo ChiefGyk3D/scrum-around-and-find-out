@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safo import bounded, kimi_transport, trust
+from safo import bounded, kimi_transport, openrouter_config, trust
 from safo.context import LocalContext
 from safo.errors import ConfigError
 from safo.modes.budgets import account_home
@@ -237,8 +237,8 @@ def _open_or_create_private_dir(parent: Path) -> int:
             os.close(dir_fd)
 
 
-def _read_existing_other_accounts(dir_fd: int, name: str) -> list[dict[str, Any]]:
-    """Read existing 0600 cache file inside dir_fd and return non-moonshot account rows."""
+def _read_existing_other_accounts(dir_fd: int, name: str, provider: str) -> list[dict[str, Any]]:
+    """Read the existing 0600 cache and keep rows for all other providers."""
     try:
         fd = os.open(name, _FILE_READ_FLAGS, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -280,10 +280,16 @@ def _read_existing_other_accounts(dir_fd: int, name: str) -> list[dict[str, Any]
     if len(existing["accounts"]) > MAX_ACCOUNTS:
         raise BalanceError("existing cache file exceeds account limit")
     others: list[dict[str, Any]] = []
+    replace_openrouter = openrouter_config.parse_cache_provider(provider) is not None
     for item in existing["accounts"]:
         if not isinstance(item, dict) or not isinstance(item.get("provider"), str):
             raise BalanceError("existing cache file has unexpected schema")
-        if item["provider"].casefold() != PROVIDER:
+        existing_provider = item["provider"].casefold()
+        if replace_openrouter and (
+            existing_provider == "openrouter" or openrouter_config.parse_cache_provider(existing_provider) is not None
+        ):
+            continue
+        if existing_provider != provider.casefold():
             others.append(item)
     return others
 
@@ -323,7 +329,7 @@ def _cache_lock(dir_fd: int, name: str, *, timeout: float = LOCK_TIMEOUT_SECONDS
 
 
 def write_balance_cache(cache_path: Path, record: BalanceRecord) -> None:
-    """Atomically write a strict 0600 balance cache, preserving non-moonshot providers."""
+    """Atomically write a strict 0600 balance cache, preserving other providers."""
     expanded = cache_path.expanduser()
     if ".." in cache_path.parts or ".." in expanded.parts or not expanded.name or expanded.name in (".", ".."):
         raise BalanceError("unsafe cache file path")
@@ -332,7 +338,7 @@ def write_balance_cache(cache_path: Path, record: BalanceRecord) -> None:
     tmp_name: str | None = None
     try:
         with _cache_lock(dir_fd, absolute.name):
-            others = _read_existing_other_accounts(dir_fd, absolute.name)
+            others = _read_existing_other_accounts(dir_fd, absolute.name, record.provider)
             accounts = [*others, record.to_dict()]
             if len(accounts) > MAX_ACCOUNTS:
                 raise BalanceError("cache payload exceeds account limit")

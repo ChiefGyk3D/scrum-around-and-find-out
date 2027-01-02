@@ -65,6 +65,7 @@
 - [Guard exemptions](exemptions.md)
 - [Approval broker and task leases](approval-broker.md)
 - [Approval broker skeleton](approval-broker-skeleton.md)
+- [Choosing hardware keys](hardware-keys.md)
 - [Key approval](key-approval.md)
 - [Key approval UX](key-approval-ux.md)
 - [Key approval rollout](key-approval-apply.md)
@@ -93,6 +94,7 @@
 - [Gemini broker threat model](gemini-broker-threat-model.md)
 - [SubQ overflow](overflow-subq.md)
 - [Brokered Kimi overflow](kimi-overflow.md)
+- [Brokered OpenRouter overflow](openrouter-overflow.md)
 - [Brokered safo-ssh](ssh-runner.md)
 
 ## Ship

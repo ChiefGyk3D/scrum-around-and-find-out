@@ -3,7 +3,7 @@
 
 Axis 1: Per-class provider allowlist matrix (`public`, `internal`, `private`, `sensitive`).
         Fail-closed defaults keep `private` and `sensitive` strictly local-only; `sensitive`
-        never permits cloud providers, and free/overflow tiers (`gemini-free`, `kimi`, `subq`)
+        never permits cloud providers, and free/overflow tiers (`gemini-free`, `kimi`, `subq`, `openrouter`)
         are restricted to `public` only. Unbound sessions and unlisted repositories are
         unclassified and fail closed to local-only regardless of `private` allowlist settings.
 Axis 2: Per-class rule strictness (`block` | `warn` | `off`) for non-immutable policy rules only.
@@ -51,10 +51,11 @@ VALID_PROVIDERS: tuple[str, ...] = (
     "kimi",
     "kimi-api-overflow",
     "subq",
+    "openrouter",
     "copilot",
     "chatgpt",
 )
-PUBLIC_ONLY_PROVIDERS: frozenset[str] = frozenset({"gemini-free", "kimi", "subq"})
+PUBLIC_ONLY_PROVIDERS: frozenset[str] = frozenset({"gemini-free", "kimi", "subq", "openrouter"})
 DEFAULT_PROVIDER_ALLOWLIST: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("public", VALID_PROVIDERS),
     ("internal", ("local", "claude", "codex", "antigravity", "copilot", "chatgpt", "kimi-api-overflow")),
