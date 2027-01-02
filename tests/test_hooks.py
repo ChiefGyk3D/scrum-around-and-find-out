@@ -4403,3 +4403,14 @@ def test_1298_public_repo_research_and_self_subagents_resolve_without_false_loca
         client=safo_hooks.ANTIGRAVITY_CLIENT,
     )
     assert safo_hooks.LOCAL_ONLY in unbound.rules
+
+
+def test_model_trust_paths_share_geminisign_constants_and_keep_hooks_isolation() -> None:
+    """Companion guard-fix test (#1421): geminisign owns canonical /etc/safo paths while hooks stays monkeypatchable."""
+    from safo import geminisign
+
+    assert Path("/etc/safo/model-allowed-signers") == geminisign.MODEL_SIGNERS
+    assert Path("/etc/safo/model-revoked-signers") == geminisign.MODEL_REVOKED
+    assert not str(safo_hooks.MODEL_SIGNERS).startswith("/etc/safo")
+    assert not str(safo_hooks.MODEL_REVOKED).startswith("/etc/safo")
+    assert safo_hooks.enrolled_key_count() == 0

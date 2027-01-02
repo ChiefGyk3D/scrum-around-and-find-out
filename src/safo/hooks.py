@@ -949,8 +949,8 @@ def approval_policy() -> tuple[str, frozenset[str]]:
         return "invalid", frozenset()
 
 
-MODEL_SIGNERS = Path("/etc/safo/model-allowed-signers")
-MODEL_REVOKED = Path("/etc/safo/model-revoked-signers")
+MODEL_SIGNERS = geminisign.MODEL_SIGNERS
+MODEL_REVOKED = geminisign.MODEL_REVOKED
 
 
 def enrolled_key_count() -> int | None:

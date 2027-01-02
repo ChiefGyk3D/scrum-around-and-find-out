@@ -59,8 +59,8 @@ USED_LOG_CAP = 1_048_576
 LOCK_NAME = ".repo-add.lock"
 TXN_JOURNAL_NAME = ".repo-add.txn"
 DEFAULT_LOCK_TIMEOUT = 5.0
-DEFAULT_SIGNERS = Path("/etc/safo/model-approval-signers")
-DEFAULT_REVOKED = Path("/etc/safo/model-approval-revoked")
+DEFAULT_SIGNERS = geminisign.MODEL_SIGNERS
+DEFAULT_REVOKED = geminisign.MODEL_REVOKED
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC

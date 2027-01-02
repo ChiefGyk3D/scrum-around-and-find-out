@@ -43,6 +43,8 @@ from safo.gemini import RefusedError
 
 NAMESPACE = "safo-gemini-approval"
 MODEL_APPROVAL_NAMESPACE = "safo-model-approval-v1"
+MODEL_SIGNERS = Path("/etc/safo/model-allowed-signers")
+MODEL_REVOKED = Path("/etc/safo/model-revoked-signers")
 # A key touch that lets ONE dispatch past a one-shot guard rule (#1084). A signature made here is refused by every
 # other verifier (model approval, manifest, gemini approval) and the reverse. The keys are the model-approval keys.
 EXEMPT_USE_NAMESPACE = "safo-exemption-use-v1"

@@ -19,8 +19,8 @@ rollback on error, and cryptographic or OS-boundary owner authorization.
   validation failure or no-op re-runs, and prints a copy-paste one-line command when run without authorization.
 - **Hardening level chosen:** Cryptographic or OS-boundary owner authorization for every write: root-owned
   `approvalbroker` Unix domain socket (`--use-broker`), single-use hardware-key-signed receipts (`--approval-token`),
-  or in-band hardware-key signing at an owner terminal verified against root-owned `/etc/safo/model-approval-signers`
-  and `/etc/safo/model-approval-revoked`. Unauthenticated bare PTY confirmation is not accepted.
+  or in-band hardware-key signing at an owner terminal verified against root-owned `/etc/safo/model-allowed-signers`
+  and `/etc/safo/model-revoked-signers`. Unauthenticated bare PTY confirmation is not accepted.
 
 ## Commands
 
@@ -67,7 +67,7 @@ safo repo approve OWNER/REPO --data-class public --stage development --area Core
 
 `safo repo approve` displays the comment-stripped unified diff, resolved backup directory, and `action_digest`, prompts
 for terminal confirmation and a hardware-key touch, verifies the OpenSSH signature against
-`/etc/safo/model-approval-signers` and `/etc/safo/model-approval-revoked`, writes the receipt at mode `0600`, and
+`/etc/safo/model-allowed-signers` and `/etc/safo/model-revoked-signers`, writes the receipt at mode `0600`, and
 prints the exact one-line `safo repo add ... --approval-token <nonce>` command (preserving any explicit `--config-dir`,
 `--agents`, `--agents-local`, `--board`, `--backup-dir`, and `--approval-state-dir` flags).
 
