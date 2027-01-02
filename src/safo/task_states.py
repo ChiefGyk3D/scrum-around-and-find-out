@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Caller-bound A2A-style task state machine with bounded suspend/resume.
 
+Trust boundary: `TaskCoordinator` and `AuthGrantAuthority` run exclusively inside the trusted
+coordinator/broker process. Workers are out-of-process callers that only receive serialized
+`TaskBinding` values over an IPC/API boundary and never hold an in-process Python reference to
+`TaskCoordinator` or `AuthGrantAuthority`.
+
 Every task binds `(task_id, caller_id, nonce, binding_mac)` using HMAC-SHA256 over a
 per-coordinator secret key (`secrets.token_bytes(32)`, never logged or serialized into
-snapshots) so a worker cannot hijack, suspend, inspect, or resume another worker's task ID.
-AUTH_REQUIRED grants can only be issued through an independent `AuthGrantAuthority` capability
-holding a separate approver secret, preventing workers from self-approving suspended tasks.
+snapshots) so an out-of-process worker cannot hijack, suspend, inspect, or resume another
+worker's task ID as a bearer token. AUTH_REQUIRED grants are issued only through
+`AuthGrantAuthority`, whose token preimage is never stored on `TaskCoordinator`.
 """
 
 from __future__ import annotations
