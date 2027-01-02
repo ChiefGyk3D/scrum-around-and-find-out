@@ -50,6 +50,10 @@ WEIGHT_CACHE_WRITE = 1.25
 DEFAULT_CONFIG = AgyTranscriptConfig()
 
 
+def _weighted(inp: int, out: int, cache_read: int, cache_write: int) -> float:
+    return inp * WEIGHT_INPUT + out * WEIGHT_OUTPUT + cache_read * WEIGHT_CACHE_READ + cache_write * WEIGHT_CACHE_WRITE
+
+
 @dataclass
 class AgyTally:
     """Numeric token and turn sums for one role or model bucket."""
@@ -69,12 +73,7 @@ class AgyTally:
 
     @property
     def weight(self) -> float:
-        return (
-            self.inp * WEIGHT_INPUT
-            + self.out * WEIGHT_OUTPUT
-            + self.cache_read * WEIGHT_CACHE_READ
-            + self.cache_write * WEIGHT_CACHE_WRITE
-        )
+        return _weighted(self.inp, self.out, self.cache_read, self.cache_write)
 
 
 @dataclass(frozen=True)
@@ -124,12 +123,7 @@ class AgySection:
 
     @property
     def weight(self) -> float:
-        return (
-            self.input_tokens * WEIGHT_INPUT
-            + self.output_tokens * WEIGHT_OUTPUT
-            + self.cache_read_tokens * WEIGHT_CACHE_READ
-            + self.cache_write_tokens * WEIGHT_CACHE_WRITE
-        )
+        return _weighted(self.input_tokens, self.output_tokens, self.cache_read_tokens, self.cache_write_tokens)
 
 
 class UsageSource(Protocol):
@@ -193,7 +187,9 @@ def _count_subagent_calls(row: Mapping[str, Any]) -> int:
     calls = row.get("tool_calls")
     if not isinstance(calls, list):
         return 0
-    return sum(1 for tc in calls if isinstance(tc, dict) and tc.get("name") in SUBAGENT_TOOLS)
+    return sum(
+        1 for tc in calls if isinstance(tc, dict) and isinstance(tc.get("name"), str) and tc["name"] in SUBAGENT_TOOLS
+    )
 
 
 def _read_agy_handle(
@@ -209,7 +205,6 @@ def _read_agy_handle(
     best: dict[str, tuple[int, AgyTurn]] = {}
     resp_to_key: dict[str, str] = {}
     step_to_key: dict[int, str] = {}
-    stamps: list[dt.datetime] = []
     seen_user = False
     explicit_subagent = False
 
@@ -224,6 +219,9 @@ def _read_agy_handle(
             continue
 
         row_type = row.get("type")
+        if row_type is not None and not isinstance(row_type, str):
+            skips.malformed += 1
+            continue
         if row.get("is_subagent") is True or row.get("role") == "subagent":
             explicit_subagent = True
         parent_id = row.get("parent_conversation_id")
@@ -260,7 +258,8 @@ def _read_agy_handle(
         when = _parse_moment(row.get("created_at") or row.get("timestamp"))
         day = when.astimezone(dt.UTC).date() if when is not None else None
         if when is not None:
-            stamps.append(when)
+            result.start = when if result.start is None or when < result.start else result.start
+            result.end = when if result.end is None or when > result.end else result.end
         if result.first_day is None and day is not None:
             result.first_day = day
 
@@ -274,6 +273,10 @@ def _read_agy_handle(
         elif valid_step is not None and valid_step in step_to_key:
             key = step_to_key[valid_step]
         else:
+            if len(best) >= config.max_turns_per_file:
+                raise AgyBoundError(
+                    f"antigravity: a transcript exceeds {config.max_turns_per_file} turns; nothing was reported"
+                )
             key = f"k:{len(best)}"
         if valid_resp is not None:
             resp_to_key[valid_resp] = key
@@ -302,9 +305,6 @@ def _read_agy_handle(
 
     result.turns = [t for _, t in sorted(best.values(), key=lambda pair: pair[0])]
     result.is_subagent = explicit_subagent or result.user_turns == 0
-    if stamps:
-        result.start = min(stamps)
-        result.end = max(stamps)
     return result
 
 
@@ -314,7 +314,8 @@ def extract_contextrot_usage(row: Mapping[str, Any]) -> tuple[str, int, int] | N
     Returns None when the row is not a token-bearing Antigravity row. Raises ValueError on malformed
     counters or missing step/response identity so the caller marks the observation degraded.
     """
-    if row.get("type") not in TOKEN_ROW_TYPES:
+    row_type = row.get("type")
+    if not isinstance(row_type, str) or row_type not in TOKEN_ROW_TYPES:
         return None
     if not any(k in row for k in ("input_tokens", "output_tokens", "cache_read_tokens")):
         return None

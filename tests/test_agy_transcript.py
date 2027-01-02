@@ -258,6 +258,8 @@ def test_oversized_corrupt_duplicate_key_and_deep_json_lines_are_skipped(tmp_pat
     dup_key = '{"type": "PLANNER_RESPONSE", "input_tokens": 1, "input_tokens": 2, "output_tokens": 1}'
     bad_val = json.dumps({"type": "PLANNER_RESPONSE", "step_index": 5, "input_tokens": -5, "output_tokens": 1})
     bool_val = json.dumps({"type": "PLANNER_RESPONSE", "step_index": 6, "input_tokens": True, "output_tokens": 1})
+    unhashable_type = json.dumps({"type": [], "input_tokens": 1, "output_tokens": 1})
+    unhashable_tool = planner_row(2, inp=5, read=0, out=1, tool_calls=[{"name": {"nested": True}}])
     oversize = '{"type":"GENERIC","content":"' + ("x" * 2048) + '"}'
     rows: list[Any] = [
         user_row(0),
@@ -267,8 +269,10 @@ def test_oversized_corrupt_duplicate_key_and_deep_json_lines_are_skipped(tmp_pat
         dup_key,
         bad_val,
         bool_val,
+        unhashable_type,
         oversize,
         planner_row(1, inp=25, read=50, out=3),
+        unhashable_tool,
     ]
     write_transcript(brain, "conv-mixed", rows)
 
@@ -276,10 +280,10 @@ def test_oversized_corrupt_duplicate_key_and_deep_json_lines_are_skipped(tmp_pat
     skips = Skips()
     section = AntigravityUsageSource(cfg).scan(brain, WEEK, skips, Clock())
     assert section.files == 1
-    assert section.input_tokens == 25
-    assert section.output_tokens == 3
+    assert section.input_tokens == 30
+    assert section.output_tokens == 4
     assert skips.oversize == 1
-    assert skips.malformed == 6
+    assert skips.malformed == 7
 
 
 def test_depth_and_file_count_and_file_size_caps_raise_bound_error(tmp_path: Path) -> None:
@@ -306,6 +310,18 @@ def test_depth_and_file_count_and_file_size_caps_raise_bound_error(tmp_path: Pat
     write_transcript(brain3, "c1", [planner_row(1)])
     with pytest.raises(AgyBoundError, match="size cap"):
         AntigravityUsageSource(AgyTranscriptConfig(max_file_bytes=32)).scan(brain3, WEEK, Skips(), Clock())
+
+    brain4 = tmp_path / "brain4"
+    write_transcript(brain4, "c1", [planner_row(1), planner_row(2), planner_row(3)])
+    with pytest.raises(AgyBoundError, match="exceeds 2 turns"):
+        AntigravityUsageSource(AgyTranscriptConfig(max_turns_per_file=2)).scan(brain4, WEEK, Skips(), Clock())
+
+    brain5 = tmp_path / "brain5"
+    brain5.mkdir()
+    for i in range(4):
+        (brain5 / f"d{i}").mkdir()
+    with pytest.raises(AgyBoundError, match="more than 3 entries"):
+        AntigravityUsageSource(AgyTranscriptConfig(max_entries_per_dir=3)).scan(brain5, WEEK, Skips(), Clock())
 
 
 # --- integration: safo spend, safo lead-curve, contextrot ---
@@ -509,6 +525,7 @@ def test_contextrot_observe_session_antigravity_rows_and_degradation(tmp_path: P
     bad_rows = [
         user_row(0, MON),
         planner_row(1, inp=100, read=200, out=5),
+        {"type": [], "input_tokens": 1},
         {"type": "PLANNER_RESPONSE", "step_index": 2, "input_tokens": -1, "output_tokens": 5},
     ]
     bad_log.write_text("".join(json.dumps(r) + "\n" for r in bad_rows), encoding="utf-8")

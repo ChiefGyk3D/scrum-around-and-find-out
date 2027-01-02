@@ -108,11 +108,12 @@ def observe_session(
         if session_id and row.get("sessionId", session_id) != session_id:
             degraded = incomplete = True
             continue
-        if row.get("type") == "USER_INPUT":
+        row_type = row.get("type")
+        if row_type == "USER_INPUT":
             if offset >= since:
                 turns += 1
             continue
-        if row.get("type") in TOKEN_ROW_TYPES:
+        if isinstance(row_type, str) and row_type in TOKEN_ROW_TYPES:
             try:
                 extracted = extract_contextrot_usage(row)
             except ValueError:

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Protocol
 
-from safo.bounded import MAX_BYTES, MAX_DEPTH, NotRegularFileError
+from safo.bounded import MAX_BYTES, NotRegularFileError
 from safo.errors import ConfigError
 
 DEFAULT_FILENAMES: tuple[str, ...] = ("transcript_full.jsonl", "transcript.jsonl")
@@ -19,6 +19,8 @@ DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
     {"scratch", ".user_uploaded", ".tempmediaStorage", ".git", ".venv", "node_modules"}
 )
 DEFAULT_MAX_FILES = 50_000
+DEFAULT_MAX_ENTRIES_PER_DIR = 50_000
+DEFAULT_MAX_TURNS_PER_FILE = 100_000
 DEFAULT_MAX_DEPTH = 8
 DEFAULT_MAX_FILE_BYTES = 512 * 1024 * 1024
 DEFAULT_MAX_LINE_BYTES = MAX_BYTES  # 1 MiB, aligned with safo.bounded.MAX_BYTES
@@ -46,10 +48,11 @@ class AgyTranscriptConfig:
     filenames: tuple[str, ...] = DEFAULT_FILENAMES
     skip_dirs: frozenset[str] = DEFAULT_SKIP_DIRS
     max_files: int = DEFAULT_MAX_FILES
+    max_entries_per_dir: int = DEFAULT_MAX_ENTRIES_PER_DIR
+    max_turns_per_file: int = DEFAULT_MAX_TURNS_PER_FILE
     max_depth: int = DEFAULT_MAX_DEPTH
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES
-    max_json_depth: int = MAX_DEPTH
 
 
 @dataclass(frozen=True)
@@ -107,8 +110,18 @@ def walk_antigravity(
     def _descend(dir_fd: int, rel_parts: tuple[str, ...], depth: int) -> None:
         clock.check()
         try:
+            raw_entries: list[os.DirEntry[str]] = []
             with os.scandir(dir_fd) as it:
-                entries = sorted(it, key=lambda e: e.name)
+                for idx, item in enumerate(it, 1):
+                    if idx % 2000 == 0:
+                        clock.check()
+                    if idx > config.max_entries_per_dir:
+                        raise AgyBoundError(
+                            f"antigravity: a folder has more than {config.max_entries_per_dir} entries; "
+                            "nothing was reported"
+                        )
+                    raw_entries.append(item)
+            entries = sorted(raw_entries, key=lambda e: e.name)
         except OSError:
             skips.refused += 1
             return
