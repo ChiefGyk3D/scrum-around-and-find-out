@@ -260,6 +260,24 @@ empty, and its parent path must have safe ownership and permissions. The command
 creates both trust files and verifies them after enrollment. Use `--label` and
 `--key` to choose a label and handle; `--print-script` requires an existing
 handle. Later enrollments use `safo approve keys add` without bootstrap.
+By default, `safo approve keys add` creates the local key handle with an empty
+handle passphrase (`-N ""`) because `-O verify-required` already enforces the
+hardware FIDO2 PIN and physical touch. Pass `--passphrase` to opt in to a
+separate passphrase on the local key handle file.
+
+When multiple enrolled keys are present and no explicit `--key` or
+`SAFO_APPROVAL_KEY` is set, `safo approve` uses a bounded read-only
+`ykman list --serials` check (1 second timeout) to prioritize any enrolled
+candidate whose label contains a matching `-NNN-` or `-NNN` serial suffix
+token. Full serial numbers are never stored or logged, and missing or failing
+`ykman` falls back cleanly. If auto-detect narrows attached keys to one
+enrolled candidate, that key is tried first without an extra prompt. When two
+or more enrolled keys remain ambiguous at an interactive terminal, `safo approve`
+shows a quick-pick menu (number + Enter, or Enter for default) with the last-used enrolled key label
+(stored as a non-authoritative hint in `$XDG_STATE_HOME/safo/last-approval-key`,
+mode 0600) highlighted as the Enter default. Ordering is purely a UI hint:
+every signature still verifies against `/etc/safo/model-allowed-signers` with
+hardware user presence and `verify-required`.
 
 The method report notes environment overrides. Changing the method refuses them unless `--file PATH` explicitly selects an existing absolute regular file. The local override file in the home config directory is checked with the selected base; preview with `--check`.
 

@@ -27,7 +27,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 
-from safo import askgate, askpass, gemini, geminisign, hooks, key_enroll_ux, keyapproval
+from safo import askgate, askpass, gemini, geminisign, hooks, key_enroll_ux, key_select, keyapproval
 from safo.agentsfile import approval_method_source, load_with_base
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
@@ -199,6 +199,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--floor", choices=("key",))
     parser.add_argument("--print-script", action="store_true")
     parser.add_argument("--bootstrap", action="store_true")
+    parser.add_argument(
+        "--passphrase",
+        action="store_true",
+        help="prompt for a passphrase on the local key handle during keys add",
+    )
     parser.add_argument("--accept-passwordless-sudo", action="store_true")
     parser.add_argument("--key", default=None)
     parser.add_argument("--i-understand-lockout", action="store_true")
@@ -492,6 +497,7 @@ def _sign_first(
     signature that does not verify against the roster key it was selected for, moves on; if none signs, one error
     names every key tried."""
     tried = list(skipped)
+    candidates = key_select.choose_candidate_order(ctx, candidates)
     trust = geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED)
     for handle, label, enrolled in candidates:
         if _clock() >= expiry:
@@ -529,6 +535,7 @@ def _sign_first(
         if verified.fingerprint != enrolled.fingerprint:
             tried.append(f"{label}: does not match its enrolled key")
             continue
+        key_select.write_last_key_label(ctx.home, label, ctx.env)
         return signature
     raise ConfigError("no enrolled key signed; no approval was written; tried: " + "; ".join(tried))
 
@@ -1013,8 +1020,12 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
     env = _signing_environment(ctx.env, "", "", "", gui=False, no_gui=True, tty=True)
     try:
         if not existing:
+            keygen_cmd = ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required"]
+            if not getattr(args, "passphrase", False):
+                keygen_cmd.extend(["-N", ""])
+            keygen_cmd.extend(["-C", "", "-f", str(path)])
             result = subprocess.run(  # noqa: S603
-                ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-C", "", "-f", str(path)],  # noqa: S607
+                keygen_cmd,
                 env=env,
                 check=False,
             )
@@ -2223,6 +2234,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             or args.allow_unlocked_replace
             or args.print_script
             or args.bootstrap
+            or getattr(args, "passphrase", False)
             or args.accept_passwordless_sudo
             or args.key
             or args.i_understand_lockout
@@ -2236,6 +2248,8 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if args.challenge == "doctor":
         return _doctor(ctx, args)
     if args.challenge == "keys":
+        if getattr(args, "passphrase", False) and args.key_command != "add":
+            raise ConfigError("passphrase is only for keys add")
         if args.key_command == "setup":
             from safo.key_enroll_ux import setup_keys
 
@@ -2326,7 +2340,14 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
                 f"{'revoked' if roster.is_revoked(enrolled) else 'active'} {comment}"
             )
         return 0
-    if args.key_command or args.key_label or args.label or args.check or args.print_script:
+    if (
+        args.key_command
+        or args.key_label
+        or args.label
+        or args.check
+        or args.print_script
+        or getattr(args, "passphrase", False)
+    ):
         raise ConfigError("use approve keys list")
     base = ctx.env.get("XDG_STATE_HOME", "")
     if not base or not Path(base).is_absolute():

@@ -157,7 +157,19 @@ def test_add_rejects_wrong_key_type(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     def fake(argv: list[str], **kwargs: object) -> object:
         from subprocess import CompletedProcess
 
-        assert argv == ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-C", "", "-f", str(handle)]
+        assert argv == [
+            "ssh-keygen",
+            "-t",
+            "ed25519-sk",
+            "-O",
+            "verify-required",
+            "-N",
+            "",
+            "-C",
+            "",
+            "-f",
+            str(handle),
+        ]
         Path(str(handle) + ".pub").write_text("ssh-ed25519 a2V5\n")
         return CompletedProcess(argv, 0)
 
@@ -188,7 +200,19 @@ def test_add_rejects_duplicate_fingerprint(tmp_path: Path, monkeypatch: pytest.M
     handle = tmp_path / "handle"
 
     def fake(argv: list[str], **kwargs: object) -> CompletedProcess[str]:
-        assert argv == ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-C", "", "-f", str(handle)]
+        assert argv == [
+            "ssh-keygen",
+            "-t",
+            "ed25519-sk",
+            "-O",
+            "verify-required",
+            "-N",
+            "",
+            "-C",
+            "",
+            "-f",
+            str(handle),
+        ]
         Path(str(handle) + ".pub").write_text(f"sk-ssh-ed25519@openssh.com {encoded}\n")
         return CompletedProcess(argv, 0)
 
