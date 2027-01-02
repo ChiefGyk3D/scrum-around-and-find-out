@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import math
@@ -519,6 +520,38 @@ def record_siem_page(
     except hunt_ledger.HuntLedgerError as exc:
         raise HuntCliError("failed to record query outcome in ledger") from exc
     return evidence_ref, comp, stmt, restricted_lines, int(ledger_rec["seq"])
+
+
+def record_failed_query(
+    ledger: hunt_ledger.HuntLedger,
+    stored: StoredGrant,
+    source_alias: str,
+    template_id: str,
+    start_utc: int,
+    end_utc: int,
+    now_utc: int,
+    actor: str,
+) -> None:
+    """Best-effort immutable INCOMPLETE audit entry when a dispatched SIEM query fails."""
+    stmt = hunt_ledger.format_query_outcome(stored.scope_alias, start_utc, end_utc, "INCOMPLETE", 0, None)
+    outcome: dict[str, Any] = {
+        "source_alias": source_alias,
+        "scope_alias": stored.scope_alias,
+        "template_version": template_id,
+        "completeness": "INCOMPLETE",
+        "evidence_ref": f"siem-err-{secrets.token_hex(6)}",
+        "outcome_statement": stmt,
+        "window_start_utc": start_utc,
+        "window_end_utc": end_utc,
+        "started_utc": now_utc,
+        "finished_utc": now_utc,
+        "rows_received": 0,
+        "exact_total": None,
+    }
+    with contextlib.suppress(hunt_ledger.HuntLedgerError):
+        ledger.append(
+            "query_outcome", outcome, actor, new_operation_id("qfail"), stored.grant.scope.profile_digest, now_utc
+        )
 
 
 def build_custody_payload(

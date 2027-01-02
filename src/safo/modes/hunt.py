@@ -238,14 +238,20 @@ def _cmd_query(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
             deadline = time.monotonic() + min(float(args.max_elapsed), rem_ttl)
             page = adapter.query(siem_query, deadline=deadline)
         except hunt_siem.SiemError as exc:
+            hunt_session.record_failed_query(
+                ledger, stored, args.source, args.template, args.start_utc, args.end_utc, now_utc, args.actor
+            )
             raise HuntCliError(f"hunt query failed: {exc}") from exc
         except (OSError, ValueError) as exc:
+            hunt_session.record_failed_query(
+                ledger, stored, args.source, args.template, args.start_utc, args.end_utc, now_utc, args.actor
+            )
             raise HuntCliError("hunt query adapter error") from exc
         finished_utc = max(now_utc, int(ctx.now.timestamp()))
         post = tracker.check_in_flight(grant, reservation.reservation_id, now=hunt_session.now_clock(finished_utc))
         if not post.allowed:
             raise HuntCliError(f"hunt query aborted before release: {post.reason_code}")
-        actual_cost = max(1, int(page.pages_fetched))
+        actual_cost = max(1, int(page.cost_used), int(page.pages_fetched))
         try:
             tracker.settle(
                 grant.session_id,

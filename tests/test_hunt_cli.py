@@ -750,3 +750,40 @@ def test_revert_proof_unapproved_root_expired_wildcard_and_tamper(
     code, _, err = _run_hunt(["hunt", "close", "--state-dir", str(state_dir), "--hunt-id", hunt_id])
     assert code != 0 and "ledger integrity check failed" in err
     assert tracker.is_revoked(hunt_id) is True
+
+    # Over-budget backend cost_used triggers BudgetExceededError and revokes grant
+    cost_state = tmp_path / "cost-state"
+    code, out, err = _start_hunt(cost_state, approved_root)
+    assert code == 0, err
+    cost_id = _parse_kv(out)["hunt_id"]
+    monkeypatch.setitem(
+        hunt_session.ADAPTER_REGISTRY,
+        "http-json-search",
+        lambda _p: _FakeSiemAdapter([hunt_siem.SiemPage((), Completeness.COMPLETE, 0, None, 1, 64, "", 99)]),
+    )
+    code, _, err = _run_hunt(
+        [
+            "hunt",
+            "query",
+            "--state-dir",
+            str(cost_state),
+            "--hunt-id",
+            cost_id,
+            "--source",
+            "siem-auth",
+            "--template",
+            "auth-failures",
+            "--start-utc",
+            str(BASE_TS - 300),
+            "--end-utc",
+            str(BASE_TS),
+            "--predicate",
+            "event_type=auth_fail",
+            "--field",
+            "event_type",
+            "--cost",
+            "1",
+        ]
+    )
+    assert code != 0 and "exceeded reserved budget" in err
+    assert hunt_policy.BudgetTracker(cost_state / "budget", hunt_policy.BudgetLimits()).is_revoked(cost_id) is True

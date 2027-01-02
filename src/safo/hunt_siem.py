@@ -142,6 +142,7 @@ class SiemPage:
     pages_fetched: int
     bytes_received: int
     reason: str = ""
+    cost_used: int = 0
 
     @property
     def can_claim_scoped_zero(self) -> bool:
@@ -430,7 +431,7 @@ class HttpJsonSearchAdapter:
         total_hits, exp_pages, partial, gap, trunc, ok_complete, reason = None, None, False, False, False, True, ""
 
         def _mk(st: Completeness, rsn: str, cur: str | None = None, th: int | None = None) -> SiemPage:
-            return SiemPage(tuple(records), st, th, cur, pages, wire_b, rsn)
+            return SiemPage(tuple(records), st, th, cur, pages, wire_b, rsn, cost)
 
         while True:
             rem_t, rem_h, rem_c = eff_dl - self._clock(), request.max_hits - len(records), request.max_cost_units - cost
