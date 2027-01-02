@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import stat
+import time
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,10 @@ DIR_MODE = stat.S_IRWXU
 FILE_MODE = stat.S_IRUSR | stat.S_IWUSR
 FORBIDDEN_PERM = stat.S_IRWXG | stat.S_IRWXO | stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX
 STATE_FILE = "budget-state.json"
+MAX_STATE_BYTES = 128 * 1024
+REVOCATION_HEADROOM_BYTES = 4096
+MAX_ACTIVE_SESSIONS = 512
+SESSION_RETENTION_SECONDS = 7200
 COUNTERS = ("queries_used", "hits_used", "bytes_used", "cost_used", "in_flight")
 RES_METRIC_KEYS = frozenset({"hits", "bytes", "cost"})
 RES_KEYS = frozenset({"hits", "bytes", "cost", "source_alias"})
@@ -84,9 +89,11 @@ def load_json_private(dir_fd: int, name: str) -> Any | None:
         return bounded.loads(handle.read(bounded.MAX_BYTES + 1))
 
 
-def save_json_atomic(dir_fd: int, name: str, state: dict[str, Any]) -> None:
-    """Atomically write JSON under dir_fd, fsync file, os.replace, and fsync parent dir_fd."""
+def save_json_atomic(dir_fd: int, name: str, state: dict[str, Any], *, max_bytes: int = MAX_STATE_BYTES) -> None:
+    """Atomically write bounded JSON under dir_fd, fsync file, os.replace, and fsync parent dir_fd."""
     payload = json.dumps(state, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(payload) > max_bytes:
+        raise PolicyStorageError(errno.EFBIG, "budget state exceeds max_state_bytes")
     tmp = f".{name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, FILE_MODE, dir_fd=dir_fd)
     try:
@@ -113,9 +120,16 @@ def _safe_id(value: Any, name: str) -> str:
     return value
 
 
-def default_session_state(session_id: str) -> dict[str, Any]:
+def default_session_state(session_id: str, now_utc: int | None = None) -> dict[str, Any]:
+    ts = int(time.time()) if now_utc is None else now_utc
     s: dict[str, Any] = dict.fromkeys(COUNTERS, 0)
-    return s | {"session_id": session_id, "revoked": False, "revoked_at": None, "reservations": {}}
+    return s | {
+        "session_id": session_id,
+        "revoked": False,
+        "revoked_at": None,
+        "updated_at_utc": ts,
+        "reservations": {},
+    }
 
 
 def default_source_state(source_alias: str) -> dict[str, Any]:
@@ -130,6 +144,8 @@ def validate_session_state(data: Any, session_id: str) -> dict[str, Any]:
         raise ValueError("corrupt budget state")
     for key in COUNTERS:
         _nonneg_int(data.get(key), key)
+    if "updated_at_utc" in data:
+        _nonneg_int(data["updated_at_utc"], "updated_at_utc")
     res_map = data["reservations"]
     if len(res_map) != data["in_flight"] or data["in_flight"] > data["queries_used"]:
         raise ValueError("corrupt budget state")
@@ -171,3 +187,47 @@ def validate_store_state(data: Any) -> dict[str, Any]:
         _safe_id(alias, "source_alias")
         validate_source_state(src_data, alias)
     return data
+
+
+def prune_expired_sessions(store: dict[str, Any], now_utc: int) -> None:
+    """Prune idle sessions older than HARD_MAX_TTL_SECONDS + 3600 so no live grant can be affected."""
+    sessions: dict[str, Any] = store["sessions"]
+    stale = [
+        sid
+        for sid, s in sessions.items()
+        if s["in_flight"] == 0 and s.get("updated_at_utc", 0) + SESSION_RETENTION_SECONDS < now_utc
+    ]
+    for sid in stale:
+        del sessions[sid]
+
+
+def load_or_migrate_store(dir_fd: int, *, max_bytes: int = MAX_STATE_BYTES) -> dict[str, Any]:
+    """Load budget-state.json or fail-closed migrate legacy *.budget.json files."""
+    raw = load_json_private(dir_fd, STATE_FILE)
+    if raw is not None:
+        return validate_store_state(raw)
+    legacy = sorted(n for n in os.listdir(dir_fd) if n.endswith(".budget.json"))
+    if not legacy:
+        return default_store_state()
+    store = default_store_state()
+    now_ts = int(time.time())
+    for name in legacy:
+        try:
+            data = load_json_private(dir_fd, name)
+            if data is None:
+                raise ValueError("missing legacy file")
+            if name.startswith("source."):
+                alias = _safe_id(name.removeprefix("source.").removesuffix(".budget.json"), "source_alias")
+                store["sources"][alias] = validate_source_state(data, alias)
+            else:
+                sid = _safe_id(name.removesuffix(".budget.json"), "session_id")
+                validated = validate_session_state(data, sid)
+                validated.setdefault("updated_at_utc", now_ts)
+                store["sessions"][sid] = validated
+        except (OSError, ValueError) as exc:
+            raise PolicyStorageError(errno.EIO, f"failed to migrate legacy state {name}") from exc
+    save_json_atomic(dir_fd, STATE_FILE, store, max_bytes=max_bytes)
+    for name in legacy:
+        os.unlink(name, dir_fd=dir_fd)
+    os.fsync(dir_fd)
+    return store

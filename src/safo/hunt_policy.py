@@ -19,30 +19,7 @@ from typing import Any
 
 from safo import hunt_policy_cmd as hcmd
 from safo import hunt_policy_fs as hfs
-from safo.hunt_policy_fs import PolicyStorageError
-
-__all__ = [
-    "DEFAULT_MAX_TTL_SECONDS",
-    "DEFAULT_MAX_WINDOW_SECONDS",
-    "DEFAULT_TTL_SECONDS",
-    "HARD_MAX_TTL_SECONDS",
-    "HARD_MAX_WINDOW_SECONDS",
-    "MAX_LIMIT_VALUE",
-    "BudgetExceededError",
-    "BudgetLimits",
-    "BudgetReservation",
-    "BudgetTracker",
-    "CallerContext",
-    "ClockSample",
-    "GrantScope",
-    "HuntGrant",
-    "OperationKind",
-    "PolicyDecision",
-    "PolicyStorageError",
-    "QueryRequest",
-    "authorize_operation",
-    "validate_query_request",
-]
+from safo.hunt_policy_fs import PolicyStorageError as PolicyStorageError
 
 DEFAULT_TTL_SECONDS, DEFAULT_MAX_TTL_SECONDS, HARD_MAX_TTL_SECONDS = 900, 3600, 3600
 DEFAULT_MAX_WINDOW_SECONDS, HARD_MAX_WINDOW_SECONDS, MAX_LIMIT_VALUE = 900, 3600, 10**12
@@ -332,10 +309,18 @@ def validate_query_request(req: QueryRequest, lim: BudgetLimits, scope: GrantSco
 class BudgetTracker:
     """File-locked atomic shared session and per-source budget tracker."""
 
-    def __init__(self, state_dir: Path, limits: BudgetLimits, *, source_limits: BudgetLimits | None = None) -> None:
-        self.state_dir = state_dir
-        self.limits = limits
-        self.source_limits = source_limits or limits
+    def __init__(
+        self,
+        state_dir: Path,
+        limits: BudgetLimits,
+        *,
+        source_limits: BudgetLimits | None = None,
+        max_active_sessions: int = hfs.MAX_ACTIVE_SESSIONS,
+        max_state_bytes: int = hfs.MAX_STATE_BYTES,
+    ) -> None:
+        self.state_dir, self.limits, self.source_limits = state_dir, limits, source_limits or limits
+        self.max_active_sessions = _int_range(max_active_sessions, "max_active_sessions")
+        self.max_state_bytes = _int_range(max_state_bytes, "max_state_bytes", high=hfs.MAX_STATE_BYTES)
         dir_fd, ident = hfs.open_private_dir(state_dir)
         os.close(dir_fd)
         self._dir_identity: tuple[int, int] = ident
@@ -356,22 +341,23 @@ class BudgetTracker:
             os.close(dir_fd)
 
     def _load_store(self, dir_fd: int) -> dict[str, Any]:
-        raw = hfs.load_json_private(dir_fd, hfs.STATE_FILE)
-        return hfs.default_store_state() if raw is None else hfs.validate_store_state(raw)
+        return hfs.load_or_migrate_store(dir_fd, max_bytes=self.max_state_bytes + hfs.REVOCATION_HEADROOM_BYTES)
 
-    def _get_session(self, store: dict[str, Any], session_id: str) -> dict[str, Any]:
+    def _save_store(self, dir_fd: int, store: dict[str, Any], *, headroom: bool = False) -> None:
+        cap = self.max_state_bytes + (hfs.REVOCATION_HEADROOM_BYTES if headroom else 0)
+        hfs.save_json_atomic(dir_fd, hfs.STATE_FILE, store, max_bytes=cap)
+
+    def _get_session(self, store: dict[str, Any], session_id: str, now_utc: int | None = None) -> dict[str, Any]:
         _match(session_id, _TOKEN_RE, "session_id", no_dotdot=True)
         sessions: dict[str, Any] = store["sessions"]
-        if session_id not in sessions:
-            sessions[session_id] = hfs.default_session_state(session_id)
-        return dict(sessions[session_id]) if not isinstance(sessions[session_id], dict) else sessions[session_id]
+        s: dict[str, Any] = sessions.setdefault(session_id, hfs.default_session_state(session_id, now_utc))
+        return s
 
     def _get_source(self, store: dict[str, Any], source_alias: str) -> dict[str, Any]:
         _match(source_alias, _TOKEN_RE, "source_alias", no_dotdot=True)
         sources: dict[str, Any] = store["sources"]
-        if source_alias not in sources:
-            sources[source_alias] = hfs.default_source_state(source_alias)
-        return dict(sources[source_alias]) if not isinstance(sources[source_alias], dict) else sources[source_alias]
+        src_s: dict[str, Any] = sources.setdefault(source_alias, hfs.default_source_state(source_alias))
+        return src_s
 
     def _release_remaining_sources(self, store: dict[str, Any], s: dict[str, Any]) -> None:
         for res in s["reservations"].values():
@@ -389,20 +375,21 @@ class BudgetTracker:
     def reserve(
         self, grant: HuntGrant, caller: CallerContext, r: QueryRequest, now: ClockSample | None = None
     ) -> tuple[PolicyDecision, BudgetReservation | None]:
-        lim, slim, src, tmpl, q = (
-            self.limits,
-            self.source_limits,
-            r.source_alias,
-            r.template_id,
-            OperationKind.SIEM_QUERY,
-        )
+        lim, slim = self.limits, self.source_limits
+        src, tmpl, q, rc = r.source_alias, r.template_id, OperationKind.SIEM_QUERY, _not_revoked
         with self._locked_dir() as dir_fd:
             store = self._load_store(dir_fd)
-            s = self._get_session(store, grant.session_id)
+            now_utc = (
+                int(time.time()) if now is None or isinstance(now[0], bool) or not isinstance(now[0], int) else now[0]
+            )
+            hfs.prune_expired_sessions(store, now_utc)
+            if grant.session_id not in store["sessions"] and len(store["sessions"]) >= self.max_active_sessions:
+                return PolicyDecision(False, "session_capacity_exhausted"), None
+            s = self._get_session(store, grant.session_id, now_utc)
             if s["revoked"]:
                 return PolicyDecision(False, "grant_revoked"), None
             d = authorize_operation(
-                grant, caller, q, revocation_checker=_not_revoked, source_alias=src, template_id=tmpl, now=now
+                grant, caller, q, revocation_checker=rc, source_alias=src, template_id=tmpl, now=now
             )
             if not d.allowed:
                 return d, None
@@ -424,10 +411,13 @@ class BudgetTracker:
             for k, a in zip(hfs.COUNTERS[:4], adds, strict=True):
                 s[k] += a
                 src_s[k] += a
-            s["in_flight"] += 1
-            src_s["in_flight"] += 1
+            s["in_flight"], src_s["in_flight"], s["updated_at_utc"] = (
+                s["in_flight"] + 1,
+                src_s["in_flight"] + 1,
+                now_utc,
+            )
             s["reservations"][rid] = {"hits": r.hits, "bytes": r.bytes_limit, "cost": r.cost, "source_alias": src}
-            hfs.save_json_atomic(dir_fd, hfs.STATE_FILE, store)
+            self._save_store(dir_fd, store)
             return PolicyDecision(True, "ok"), BudgetReservation(rid, grant.session_id, r.hits, r.bytes_limit, r.cost)
 
     def check_in_flight(self, grant: HuntGrant, res_id: str, now: ClockSample | None = None) -> PolicyDecision:
@@ -461,21 +451,22 @@ class BudgetTracker:
             if src_s is not None:
                 src_s["in_flight"] = max(0, src_s["in_flight"] - 1)
             if exceeded:
+                ts = int(time.time())
                 self._release_remaining_sources(store, s)
-                s.update(revoked=True, revoked_at=int(time.time()), in_flight=0, reservations={})
-                hfs.save_json_atomic(dir_fd, hfs.STATE_FILE, store)
+                s.update(revoked=True, revoked_at=ts, updated_at_utc=ts, in_flight=0, reservations={})
+                self._save_store(dir_fd, store, headroom=True)
                 raise BudgetExceededError("actual usage exceeded reserved or configured session cap")
-            s["in_flight"] = len(s["reservations"])
-            hfs.save_json_atomic(dir_fd, hfs.STATE_FILE, store)
+            s["in_flight"], s["updated_at_utc"] = len(s["reservations"]), int(time.time())
+            self._save_store(dir_fd, store, headroom=True)
 
     def revoke(self, session_id: str, now_utc: int | None = None) -> None:
         ts = int(time.time()) if now_utc is None else _int_range(now_utc, "now_utc")
         with self._locked_dir() as dir_fd:
             store = self._load_store(dir_fd)
-            s = self._get_session(store, session_id)
+            s = self._get_session(store, session_id, ts)
             self._release_remaining_sources(store, s)
-            s.update(revoked=True, revoked_at=ts, in_flight=0, reservations={})
-            hfs.save_json_atomic(dir_fd, hfs.STATE_FILE, store)
+            s.update(revoked=True, revoked_at=ts, updated_at_utc=ts, in_flight=0, reservations={})
+            self._save_store(dir_fd, store, headroom=True)
 
     def snapshot(self, session_id: str) -> dict[str, Any]:
         with self._locked_dir() as dir_fd:

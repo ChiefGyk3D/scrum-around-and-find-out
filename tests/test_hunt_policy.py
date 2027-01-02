@@ -1007,3 +1007,114 @@ def test_daybreak_b1_1_and_l1_1_single_file_atomic_and_multi_source_release(
     assert atomic_tracker.snapshot(grant_3.session_id)["queries_used"] == 0
     assert atomic_tracker.source_snapshot("siem-prod-ro")["queries_used"] == 0
     assert atomic_tracker.source_snapshot("siem-prod-ro")["in_flight"] == 0
+
+
+def test_daybreak_f1_1_migrates_legacy_budget_files_and_fails_closed_on_corrupt(tmp_path: Path) -> None:
+    # Legacy revoked session + source files migrated atomically into budget-state.json
+    mig_dir = tmp_path / "legacy-mig"
+    mig_dir.mkdir(mode=DIR_MODE)
+    legacy_sess = mig_dir / "hunt-old-001.budget.json"
+    legacy_sess.write_text(
+        json.dumps(
+            {
+                "session_id": "hunt-old-001",
+                "revoked": True,
+                "revoked_at": BASE_UTC,
+                "queries_used": 2,
+                "hits_used": 20,
+                "bytes_used": 200,
+                "cost_used": 2,
+                "in_flight": 0,
+                "reservations": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(legacy_sess, FILE_MODE)
+    legacy_src = mig_dir / "source.siem-prod-ro.budget.json"
+    legacy_src.write_text(
+        json.dumps(
+            {
+                "source_alias": "siem-prod-ro",
+                "queries_used": 2,
+                "hits_used": 20,
+                "bytes_used": 200,
+                "cost_used": 2,
+                "in_flight": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(legacy_src, FILE_MODE)
+
+    tracker = hp.BudgetTracker(mig_dir, hp.BudgetLimits())
+    assert tracker.is_revoked("hunt-old-001") is True
+    assert (mig_dir / "budget-state.json").exists()
+    assert not legacy_sess.exists()
+    assert not legacy_src.exists()
+    assert tracker.source_snapshot("siem-prod-ro")["queries_used"] == 2
+
+    # Corrupt legacy file fails closed with PolicyStorageError and is NOT deleted
+    bad_dir = tmp_path / "legacy-corrupt"
+    bad_dir.mkdir(mode=DIR_MODE)
+    bad_legacy = bad_dir / "hunt-bad-001.budget.json"
+    bad_legacy.write_text('{"session_id":"wrong-id","revoked":true}', encoding="utf-8")
+    os.chmod(bad_legacy, FILE_MODE)
+    bad_tracker = hp.BudgetTracker(bad_dir, hp.BudgetLimits())
+    with pytest.raises(hp.PolicyStorageError):
+        bad_tracker.is_revoked("hunt-bad-001")
+    assert bad_legacy.exists()
+    assert not (bad_dir / "budget-state.json").exists()
+
+
+def test_daybreak_b1_2_prunes_expired_sessions_and_enforces_size_and_capacity_with_revoke_headroom(
+    tmp_path: Path,
+) -> None:
+    # (a) Expired idle/revoked sessions older than HARD_MAX_TTL_SECONDS + 3600 are pruned automatically
+    prune_dir = tmp_path / "prune-state"
+    tracker = hp.BudgetTracker(prune_dir, hp.BudgetLimits(max_queries=5, max_concurrent_reads=2))
+    tracker.revoke("hunt-stale-001", now_utc=BASE_UTC)
+    assert tracker.is_revoked("hunt-stale-001")
+
+    later = BASE_UTC + hp.HARD_MAX_TTL_SECONDS + 3601
+    fresh_grant = _grant(session_id="hunt-fresh-001", now=(later, BASE_MONO + 8000.0))
+    dec, res = tracker.reserve(
+        fresh_grant,
+        _caller(),
+        _request(start_utc=later - 300, end_utc=later, hits=10, bytes_limit=100, cost=1),
+        now=(later + 5, BASE_MONO + 8005.0),
+    )
+    assert dec.allowed and res is not None
+    raw_store = bounded.loads((prune_dir / "budget-state.json").read_text(encoding="utf-8"))
+    assert "hunt-stale-001" not in raw_store["sessions"]
+    assert "hunt-fresh-001" in raw_store["sessions"]
+
+    # (b) Hard pre-write size cap refuses oversized budget-state.json cleanly
+    tiny_dir = tmp_path / "tiny-cap"
+    tiny_tracker = hp.BudgetTracker(tiny_dir, hp.BudgetLimits(), max_state_bytes=120)
+    with pytest.raises(hp.PolicyStorageError):
+        tiny_tracker.reserve(
+            _grant(session_id="hunt-big-001"),
+            _caller(),
+            _request(hits=10, bytes_limit=100, cost=1),
+            now=(BASE_UTC + 5, BASE_MONO + 5.0),
+        )
+    assert not (tiny_dir / "budget-state.json").exists()
+
+    # (c) Active session cap denies new sessions while revoke() on existing session still succeeds
+    cap_dir = tmp_path / "cap-sessions"
+    cap_tracker = hp.BudgetTracker(
+        cap_dir, hp.BudgetLimits(max_queries=5, max_concurrent_reads=2), max_active_sessions=1
+    )
+    g1 = _grant(session_id="hunt-cap-1")
+    g2 = _grant(session_id="hunt-cap-2")
+    d1, r1 = cap_tracker.reserve(
+        g1, _caller(), _request(hits=10, bytes_limit=100, cost=1), now=(BASE_UTC + 5, BASE_MONO + 5.0)
+    )
+    assert d1.allowed and r1 is not None
+    d2, r2 = cap_tracker.reserve(
+        g2, _caller(), _request(hits=10, bytes_limit=100, cost=1), now=(BASE_UTC + 5, BASE_MONO + 5.0)
+    )
+    assert not d2.allowed and d2.reason_code == "session_capacity_exhausted" and r2 is None
+    cap_tracker.revoke(g1.session_id, now_utc=BASE_UTC + 6)
+    assert cap_tracker.is_revoked(g1.session_id) is True
