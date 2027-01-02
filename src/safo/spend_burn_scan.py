@@ -220,7 +220,7 @@ def scan_antigravity_burn(root: Path, week: str, summary: BurnSummary, clock: Cl
                                 psize = strict_count(raw_b)
                             except ValueError:
                                 summary.skips.malformed += 1
-                                continue
+                                psize = None
                         elif "args" in tc:
                             psize = payload_bytes_of(tc["args"])
                         elif "arguments" in tc:
@@ -241,7 +241,7 @@ def scan_antigravity_burn(root: Path, week: str, summary: BurnSummary, clock: Cl
                             psize = strict_count(raw_b)
                         except ValueError:
                             summary.skips.malformed += 1
-                            continue
+                            psize = None
                     elif "output" in row:
                         psize = payload_bytes_of(row["output"])
                     elif "result" in row:

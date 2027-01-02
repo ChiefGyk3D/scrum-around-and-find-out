@@ -591,3 +591,24 @@ def test_missing_tool_payload_fields_report_unavailable_never_zero(world: BurnWo
     assert tb["by_tool"]["read_file"]["payload_bytes"] == "unavailable"
     assert tb["by_tool"]["read_file"]["estimated_tokens"] == "unavailable"
     assert "unavailable bytes" in stdout
+
+    # Mixed valid and invalid Antigravity payload_bytes also marks bucket and total unavailable
+    _put_jsonl(
+        world.agy / "c-bad-bytes" / "transcript_full.jsonl",
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": MON,
+                "tool_calls": [
+                    {"name": "run_command", "payload_bytes": 100},
+                    {"name": "run_command", "payload_bytes": -5},
+                ],
+            }
+        ],
+    )
+    report2, _ = world.report("--week", WEEK)
+    tb2 = report2["burn_breakdown"]["tool_payload_buckets"]
+    assert tb2["by_tool"]["run_command"]["calls"] == 2
+    assert tb2["by_tool"]["run_command"]["payload_bytes"] == "unavailable"
+    assert tb2["by_tool"]["run_command"]["estimated_tokens"] == "unavailable"
