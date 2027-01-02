@@ -23,12 +23,15 @@ from safo.local_pool_state import (
     apply_state_to_scheduler,
     default_pool_state_path,
     load_pool_state,
+    mutate_pool_state,
     save_pool_state,
 )
 
 GROUP_WRITE_FILE_MODE = stat.S_IRUSR | stat.S_IWUSR | stat.S_IWGRP
 GROUP_READ_FILE_MODE = stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP
 WORLD_READ_FILE_MODE = stat.S_IRUSR | stat.S_IWUSR | stat.S_IROTH
+OWNER_EXEC_FILE_MODE = stat.S_IRWXU
+GROUP_READ_DIR_MODE = stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP
 
 
 def _write_trusted_file(parent: Path, name: str, text: str) -> Path:
@@ -130,7 +133,7 @@ def test_state_refuses_symlink_on_load_and_save(tmp_path: Path) -> None:
     link.symlink_to(real)
     with pytest.raises(ConfigError, match="symbolic link"):
         load_pool_state(link)
-    with pytest.raises(ConfigError, match="regular file"):
+    with pytest.raises(ConfigError, match="symbolic link"):
         save_pool_state(link, LocalPoolState(gaming_mode=True, updated_at="2027-01-02T14:00:00Z"))
 
 
@@ -349,3 +352,86 @@ def test_cli_rejects_bad_pool_subcommands_and_unrelated_flags(_private_home: Pat
     ):
         code, _, _ = cli(*bad_argv, home=_private_home)
         assert code == 2, bad_argv
+
+
+def test_state_enforces_exact_0600_file_and_0700_dir_modes(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_file = _write_trusted_file(
+        state_dir,
+        "local-pool-state.json",
+        json.dumps(LocalPoolState(gaming_mode=False, paused_nodes=(), updated_at="2027-01-02T14:00:00Z").to_dict()),
+    )
+    os.chmod(state_file, OWNER_EXEC_FILE_MODE)
+    with pytest.raises(ConfigError, match="exact 0600"):
+        load_pool_state(state_file)
+    os.chmod(state_file, OWNER_FILE_MODE)
+
+    os.chmod(state_dir, GROUP_READ_DIR_MODE)
+    with pytest.raises(ConfigError, match="exact 0700"):
+        load_pool_state(state_file)
+    with pytest.raises(ConfigError, match="exact 0700"):
+        save_pool_state(state_file, LocalPoolState(gaming_mode=True, updated_at="2027-01-02T14:00:00Z"))
+
+
+def test_concurrent_mutations_preserve_both_updates_via_flock(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    state_path = tmp_path / "state" / "local-pool-state.json"
+
+    def _pause_node(name: str) -> None:
+        mutate_pool_state(
+            state_path,
+            lambda cur: LocalPoolState(
+                gaming_mode=cur.gaming_mode,
+                paused_nodes=tuple(sorted({*cur.paused_nodes, name})),
+                updated_at="2027-01-02T14:00:00Z",
+            ),
+        )
+
+    def _enable_gaming() -> None:
+        mutate_pool_state(
+            state_path,
+            lambda cur: LocalPoolState(
+                gaming_mode=True,
+                paused_nodes=cur.paused_nodes,
+                updated_at="2027-01-02T14:00:00Z",
+            ),
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [
+            pool.submit(_pause_node, "node-a"),
+            pool.submit(_pause_node, "node-b"),
+            pool.submit(_enable_gaming),
+            pool.submit(_pause_node, "node-c"),
+        ]
+        for fut in futs:
+            fut.result()
+
+    final = load_pool_state(state_path)
+    assert final.gaming_mode is True
+    assert final.paused_nodes == ("node-a", "node-b", "node-c")
+
+
+def test_cli_redacts_url_shaped_model_and_marks_offline_projection(_private_home: Path) -> None:
+    url_model_yaml = (
+        "nodes:\n"
+        "  - name: ws\n"
+        "    url: http://127.0.0.1:11434\n"
+        "    backend: ollama\n"
+        "    tags: [gaming-yield]\n"
+        "    models:\n"
+        "      - name: http://leak.example/model\n"
+        "        num_ctx: 8192\n"
+    )
+    cfg = _write_trusted_file(_private_home / "cfg", "local-llm.yaml", url_model_yaml)
+    state = _private_home / "state" / "local-pool-state.json"
+    code, out, err = cli(
+        "local", "pool", "gaming", "on", "--config", str(cfg), "--state", str(state), "--json", home=_private_home
+    )
+    assert code == 0, (out, err)
+    assert "http://" not in out and "leak.example" not in out
+    payload = json.loads(out)
+    assert payload["unload_dispatched"] is False
+    assert payload["live_health_probed"] is False
+    assert payload["unload_actions"][0]["model"] == "<redacted-url>"

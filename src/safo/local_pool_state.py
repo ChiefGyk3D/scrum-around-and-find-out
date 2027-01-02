@@ -4,20 +4,22 @@
 Stores operator control state (`gaming_mode`, `paused_nodes`, `updated_at`, `schema_version`)
 in a private 0600 JSON file (default `~/.local/state/safo/local-pool-state.json`).
 Reads use O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC through trusted parent directories, verify
-regular file, owner, mode, size cap, and snapshot invariants, and parse through
-`safo.bounded.loads` (rejecting duplicate keys, nonfinite numbers, and excessive depth).
-Writes use an exclusive temp file in the same 0700 parent directory + fsync + atomic replace.
+regular file, owner, exact 0600 mode, size cap, and snapshot invariants, and parse through
+`safo.bounded.loads`. Writes and read-modify-write mutations hold an exclusive flock in the
+same 0700 parent directory and replace via an exclusive temp file + fsync + os.replace.
 """
 
 from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import re
 import secrets
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,7 @@ _GROUP_OR_OTHER_ACCESS = stat.S_IRWXG | stat.S_IRWXO
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+_LOCK_FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
 
 _ALLOWED_STATE_KEYS = frozenset({"schema_version", "gaming_mode", "paused_nodes", "updated_at"})
 _NODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -107,16 +110,13 @@ def parse_pool_state(data: object) -> LocalPoolState:
     version = data["schema_version"]
     if isinstance(version, bool) or not isinstance(version, int) or version != SCHEMA_VERSION:
         raise ConfigError(f"pool state: unsupported schema_version (expected {SCHEMA_VERSION})")
-
     gaming_mode = data["gaming_mode"]
     if not isinstance(gaming_mode, bool):
         raise ConfigError("pool state: gaming_mode must be a boolean")
 
     paused_raw = data["paused_nodes"]
-    if not isinstance(paused_raw, list):
-        raise ConfigError("pool state: paused_nodes must be a list")
-    if len(paused_raw) > MAX_NODES:
-        raise ConfigError(f"pool state: paused_nodes exceeds maximum count ({MAX_NODES})")
+    if not isinstance(paused_raw, list) or len(paused_raw) > MAX_NODES:
+        raise ConfigError(f"pool state: paused_nodes must be a list of at most {MAX_NODES} names")
     seen: set[str] = set()
     for idx, item in enumerate(paused_raw):
         if not isinstance(item, str) or not _NODE_NAME_RE.fullmatch(item):
@@ -125,11 +125,10 @@ def parse_pool_state(data: object) -> LocalPoolState:
             raise ConfigError(f"pool state: paused_nodes[{idx}] is a duplicate node name")
         seen.add(item)
 
-    updated_at = _validate_updated_at(data["updated_at"])
     return LocalPoolState(
         gaming_mode=gaming_mode,
         paused_nodes=tuple(sorted(seen)),
-        updated_at=updated_at,
+        updated_at=_validate_updated_at(data["updated_at"]),
         schema_version=SCHEMA_VERSION,
     )
 
@@ -141,10 +140,18 @@ def _check_state_file_stat(info: os.stat_result, *, context: str) -> None:
         raise ConfigError(f"{context}: pool state file is not owned by this user")
     if info.st_mode & _GROUP_OR_OTHER_ACCESS:
         raise ConfigError(f"{context}: pool state file must not be accessible or writable by group or others")
+    if stat.S_IMODE(info.st_mode) != OWNER_FILE_MODE:
+        raise ConfigError(f"{context}: pool state file must have exact 0600 permissions")
+
+
+def _check_state_dir_stat(info: os.stat_result, *, context: str) -> None:
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise ConfigError(f"{context}: state directory must be owned by this user")
+    if stat.S_IMODE(info.st_mode) != OWNER_DIR_MODE:
+        raise ConfigError(f"{context}: state directory must have exact 0700 permissions")
 
 
 def _open_parent_dir_readonly(parts: tuple[str, ...]) -> int | None:
-    """Walk parent directories without following symlinks; return None if any component is missing."""
     dir_fd = os.open(parts[0], _DIR_FLAGS)
     try:
         if not trust.trusted_directory(os.fstat(dir_fd)):
@@ -168,7 +175,6 @@ def _open_parent_dir_readonly(parts: tuple[str, ...]) -> int | None:
 
 
 def _open_or_create_parent_dir(parts: tuple[str, ...]) -> int:
-    """Walk parent directories, creating missing ones with mode 0700 without following symlinks."""
     dir_fd = os.open(parts[0], _DIR_FLAGS)
     try:
         if not trust.trusted_directory(os.fstat(dir_fd)):
@@ -197,9 +203,7 @@ def _open_or_create_parent_dir(parts: tuple[str, ...]) -> int:
                 os.fchmod(dir_fd, OWNER_DIR_MODE)
             if not trust.trusted_directory(os.fstat(dir_fd)):
                 raise ConfigError("pool state: a parent directory is writable by group or others or not owned by user")
-        parent_info = os.fstat(dir_fd)
-        if parent_info.st_uid != os.geteuid() or (parent_info.st_mode & trust.GROUP_OR_OTHER_WRITE):
-            raise ConfigError("pool state: state directory must be owned by this user and not group/other writable")
+        _check_state_dir_stat(os.fstat(dir_fd), context="pool state")
         return dir_fd
     except BaseException:
         os.close(dir_fd)
@@ -215,22 +219,13 @@ def _path_parts(path: Path) -> tuple[str, ...]:
     return parts
 
 
-def load_pool_state(path: Path | None = None) -> LocalPoolState:
-    """Safely load persisted pool state; returns default state when the file does not exist yet."""
-    target = path if path is not None else default_pool_state_path()
-    parts = _path_parts(target)
-    dir_fd = _open_parent_dir_readonly(parts)
-    if dir_fd is None:
-        return LocalPoolState()
+def _read_state_in_dir(dir_fd: int, target_name: str) -> LocalPoolState:
     try:
-        try:
-            file_fd = os.open(parts[-1], _READ_FLAGS, dir_fd=dir_fd)
-        except FileNotFoundError:
-            return LocalPoolState()
-        except OSError:
-            raise ConfigError("pool state: cannot open state file without following a symbolic link") from None
-    finally:
-        os.close(dir_fd)
+        file_fd = os.open(target_name, _READ_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return LocalPoolState()
+    except OSError:
+        raise ConfigError("pool state: cannot open state file without following a symbolic link") from None
 
     try:
         before = os.fstat(file_fd)
@@ -272,6 +267,20 @@ def load_pool_state(path: Path | None = None) -> LocalPoolState:
     return parse_pool_state(parsed)
 
 
+def load_pool_state(path: Path | None = None) -> LocalPoolState:
+    """Safely load persisted pool state; returns default state when the file does not exist yet."""
+    target = path if path is not None else default_pool_state_path()
+    parts = _path_parts(target)
+    dir_fd = _open_parent_dir_readonly(parts)
+    if dir_fd is None:
+        return LocalPoolState()
+    try:
+        _check_state_dir_stat(os.fstat(dir_fd), context="pool state")
+        return _read_state_in_dir(dir_fd, parts[-1])
+    finally:
+        os.close(dir_fd)
+
+
 def _write_all(fd: int, payload: bytes) -> None:
     view = memoryview(payload)
     written = 0
@@ -282,17 +291,12 @@ def _write_all(fd: int, payload: bytes) -> None:
         written += count
 
 
-def save_pool_state(path: Path | None, state: LocalPoolState) -> LocalPoolState:
-    """Atomically persist pool state with 0600 permissions inside a 0700 parent directory."""
+def _atomic_write_in_dir(dir_fd: int, target_name: str, state: LocalPoolState) -> LocalPoolState:
     normalized = parse_pool_state(state.to_dict())
-    target = path if path is not None else default_pool_state_path()
-    parts = _path_parts(target)
-    target_name = parts[-1]
     payload = (json.dumps(normalized.to_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8")
     if len(payload) > MAX_STATE_BYTES:
         raise ConfigError(f"pool state: serialized state exceeds {MAX_STATE_BYTES} bytes")
 
-    dir_fd = _open_or_create_parent_dir(parts)
     tmp_name = f".{target_name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
     created_tmp = False
     try:
@@ -323,9 +327,54 @@ def save_pool_state(path: Path | None, state: LocalPoolState) -> LocalPoolState:
         if created_tmp:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name, dir_fd=dir_fd)
+    return normalized
+
+
+def _open_lock_in_dir(dir_fd: int, target_name: str) -> int:
+    lock_name = f".{target_name}.lock"
+    try:
+        lock_fd = os.open(lock_name, _LOCK_FLAGS, OWNER_FILE_MODE, dir_fd=dir_fd)
+    except OSError:
+        raise ConfigError("pool state: cannot open state lock file safely") from None
+    try:
+        info = os.fstat(lock_fd)
+        _check_state_file_stat(info, context="pool state lock")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    except BaseException:
+        os.close(lock_fd)
+        raise
+    return lock_fd
+
+
+def mutate_pool_state(
+    path: Path | None,
+    mutator: Callable[[LocalPoolState], LocalPoolState],
+    *,
+    dry_run: bool = False,
+) -> LocalPoolState:
+    """Atomically read-modify-write pool state under an exclusive flock to prevent lost updates."""
+    target = path if path is not None else default_pool_state_path()
+    if dry_run:
+        return parse_pool_state(mutator(load_pool_state(target)).to_dict())
+    parts = _path_parts(target)
+    dir_fd = _open_or_create_parent_dir(parts)
+    try:
+        lock_fd = _open_lock_in_dir(dir_fd, parts[-1])
+        try:
+            current = _read_state_in_dir(dir_fd, parts[-1])
+            updated = mutator(current)
+            return _atomic_write_in_dir(dir_fd, parts[-1], updated)
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+    finally:
         os.close(dir_fd)
 
-    return normalized
+
+def save_pool_state(path: Path | None, state: LocalPoolState) -> LocalPoolState:
+    """Atomically persist pool state with 0600 permissions inside a 0700 parent directory."""
+    return mutate_pool_state(path, lambda _current: state)
 
 
 def apply_state_to_scheduler(scheduler: LocalPoolScheduler, state: LocalPoolState) -> list[str]:
@@ -334,15 +383,12 @@ def apply_state_to_scheduler(scheduler: LocalPoolScheduler, state: LocalPoolStat
     scheduler.set_gaming_mode(state.gaming_mode)
     paused_set = set(state.paused_nodes)
     known_names = {node.name for node in scheduler.queue_status().nodes}
-
     for name in sorted(known_names):
         if name not in paused_set:
             scheduler.resume_node(name)
-
     for name in state.paused_nodes:
         if name not in known_names:
             warnings.append(f"ignored unknown paused node '{name}' from pool state")
             continue
         scheduler.pause_node(name)
-
     return warnings
