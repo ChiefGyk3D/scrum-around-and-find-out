@@ -204,8 +204,8 @@ def _open_pinned_regular(
 
 
 def _reject_virtual_fs(path: Path) -> None:
-    parts = path.absolute().parts
-    if len(parts) >= 2 and parts[0] == "/" and parts[1] in _VIRTUAL_FS_ROOTS:
+    absolute = path.absolute()
+    if absolute.anchor.startswith("//") or absolute.as_posix().lstrip("/").split("/", 1)[0] in _VIRTUAL_FS_ROOTS:
         raise EvidenceError("refusing virtual filesystem source path")
 
 

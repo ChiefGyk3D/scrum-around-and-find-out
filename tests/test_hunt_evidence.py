@@ -499,11 +499,15 @@ def test_source_root_confinement_and_mount_crossing_refused(tmp_path: Path, monk
     with pytest.raises(EvidenceError, match="parent traversal"):
         preserve_file(Path("../outside.log"), staging, source_alias="esc-rel", source_root=root)
 
-    # Virtual filesystem paths refused both with and without source_root.
+    # Virtual filesystem paths refused both with and without source_root (including POSIX // anchor).
     with pytest.raises(EvidenceError, match="virtual filesystem"):
         preserve_file(Path("/proc/version"), staging, source_alias="proc-refused")
     with pytest.raises(EvidenceError, match="virtual filesystem"):
+        preserve_file(Path("//dev/shm/file"), staging, source_alias="dblslash-refused")
+    with pytest.raises(EvidenceError, match="virtual filesystem"):
         preserve_file(Path("x"), staging, source_alias="devshm-refused", source_root=Path("/dev/shm"))
+    with pytest.raises(EvidenceError, match="virtual filesystem"):
+        preserve_file(Path("x"), staging, source_alias="dblslash-root-refused", source_root=Path("//dev/shm"))
     with pytest.raises(EvidenceError, match="virtual filesystem"):
         preserve_file(Path("version"), staging, source_alias="proc-root-refused", source_root=Path("/proc"))
 
