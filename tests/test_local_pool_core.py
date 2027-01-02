@@ -416,6 +416,115 @@ def test_private_and_sensitive_fail_closed_when_all_nodes_paused() -> None:
         with pytest.raises(PoolUnavailableError, match="no cloud fallback"):
             sched.dispatch_next()
 
+    # Private/sensitive jobs remain queued (not dropped) and dispatch once a node recovers
+    assert sched.queue_status().queued == 2
+    sched.resume_node("always-on-box")
+    lease1 = sched.dispatch_next()
+    assert isinstance(lease1, DispatchLease)
+    assert lease1.job_id == "job-private"
+    sched.complete_job(lease1.job_id, success=True)
+    lease2 = sched.dispatch_next()
+    assert isinstance(lease2, DispatchLease)
+    assert lease2.job_id == "job-sensitive"
+
+
+def test_inflight_success_does_not_close_open_circuit() -> None:
+    clock = _FakeClock(start=100.0)
+    model = ModelSpec("m1", 8192)
+    cfg = LocalPoolConfig(
+        nodes=(
+            LocalNodeConfig("node-a", "http://127.0.0.1:11434", "ollama", (model,), priority=10, max_concurrency=3),
+        ),
+        failure_threshold=2,
+        cooldown_seconds=30.0,
+    )
+    sched = LocalPoolScheduler(cfg, clock=clock)
+    for jid in ("slow-ok", "fail-1", "fail-2"):
+        sched.enqueue(PoolJob(jid, "m1", 8192, DataClass.PUBLIC, JobPriority.BULK_DIGEST))
+        assert isinstance(sched.dispatch_next(), DispatchLease)
+
+    # Two failures open the circuit while slow-ok is still in flight
+    sched.complete_job("fail-1", success=False)
+    sched.complete_job("fail-2", success=False)
+    assert sched.queue_status().nodes[0].circuit_state == CircuitState.OPEN
+
+    # Completing slow-ok successfully must NOT close the OPEN circuit or bypass cooldown
+    sched.complete_job("slow-ok", success=True)
+    assert sched.queue_status().nodes[0].circuit_state == CircuitState.OPEN
+    assert sched.queue_status().nodes[0].availability == NodeAvailability.UNAVAILABLE
+
+
+def test_unload_failure_retains_warm_state_for_retry() -> None:
+    attempts = 0
+
+    def flaky_unload(_action: UnloadAction) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient unload failure")
+
+    cfg = _two_node_config()
+    sched = LocalPoolScheduler(cfg, unload_callback=flaky_unload)
+    sched.report_warm_models("workstation-gpu", [("model-alpha:12b", 32768)])
+
+    with pytest.raises(RuntimeError, match="transient unload failure"):
+        sched.set_gaming_mode(True)
+
+    # Warm model is retained after callback failure and cleared on retry
+    ws = next(n for n in sched.queue_status().nodes if n.name == "workstation-gpu")
+    assert ws.warm_models == (("model-alpha:12b", 32768),)
+
+    retry_unloads = sched.set_gaming_mode(True)
+    assert len(retry_unloads) == 1
+    ws_after = next(n for n in sched.queue_status().nodes if n.name == "workstation-gpu")
+    assert ws_after.warm_models == ()
+
+
+def test_saturated_head_job_does_not_block_runnable_job_on_other_node() -> None:
+    cfg = LocalPoolConfig(
+        nodes=(
+            LocalNodeConfig(
+                "node-a", "http://127.0.0.1:11434", "ollama", (ModelSpec("model-a", 8192),), max_concurrency=1
+            ),
+            LocalNodeConfig(
+                "node-b", "http://127.0.0.1:11435", "ollama", (ModelSpec("model-b", 8192),), max_concurrency=1
+            ),
+        )
+    )
+    sched = LocalPoolScheduler(cfg)
+    sched.enqueue(PoolJob("a-1", "model-a", 8192, DataClass.PRIVATE, JobPriority.PRIVACY_REQUIRED))
+    assert isinstance(sched.dispatch_next(), DispatchLease)
+
+    # a-2 is higher priority but node-a is saturated; b-1 on free node-b must still dispatch
+    sched.enqueue(PoolJob("a-2", "model-a", 8192, DataClass.PRIVATE, JobPriority.PRIVACY_REQUIRED))
+    sched.enqueue(PoolJob("b-1", "model-b", 8192, DataClass.PUBLIC, JobPriority.BULK_DIGEST))
+    lease_b = sched.dispatch_next()
+    assert isinstance(lease_b, DispatchLease)
+    assert lease_b.job_id == "b-1"
+    assert lease_b.node_name == "node-b"
+    assert sched.queue_status().queued == 1
+
+
+def test_concurrent_dispatch_respects_max_concurrency() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg = LocalPoolConfig(
+        nodes=(
+            LocalNodeConfig("node-a", "http://127.0.0.1:11434", "ollama", (ModelSpec("m1", 8192),), max_concurrency=2),
+        )
+    )
+    sched = LocalPoolScheduler(cfg)
+    for i in range(10):
+        sched.enqueue(PoolJob(f"j-{i}", "m1", 8192, DataClass.PRIVATE, JobPriority.PRIVACY_REQUIRED))
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda _: sched.dispatch_next(), range(10)))
+
+    leases = [r for r in results if isinstance(r, DispatchLease)]
+    assert len(leases) == 2
+    assert sched.queue_status().active == 2
+    assert sched.queue_status().queued == 8
+
 
 def test_public_optional_draft_returns_audited_busy_skip_when_saturated() -> None:
     cfg = LocalPoolConfig(
