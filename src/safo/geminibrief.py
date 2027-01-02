@@ -531,6 +531,10 @@ _CLI_OPT_OR_ACTION_FOLLOW_RE = re.compile(
     r"^[ \t]+(?:-[A-Za-z0-9-]|[$`]|(?:ask|approve|quota|paid|paid-dryrun)(?![\w-]))",
     re.IGNORECASE,
 )
+_SEG_TRAILING_ACTION_RE = re.compile(
+    r"--(?:paid|approval|cap|max-usd|job)(?![\w-])|(?<![\w-])(?:ask|approve|quota|paid|paid-dryrun)(?![\w-])|[$`]",
+    re.IGNORECASE,
+)
 _SAFO_GLOBAL_VAL_OPTS = frozenset({"--board", "--gh-user"})
 _SAFO_GLOBAL_FLAG_OPTS = frozenset({"--dry-run", "--version", "--help", "-h"})
 
@@ -562,8 +566,13 @@ def _strip_non_wrapper_gemini(text: str) -> str:
             seg = parts[idx]
             if not seg or _SHELL_PREFIX_SEG_RE.search(seg):
                 continue
+            last_action_end = -1
+            for act in _SEG_TRAILING_ACTION_RE.finditer(seg):
+                last_action_end = act.start()
 
-            def _replace_display(match: re.Match[str], s: str = seg) -> str:
+            def _replace_display(match: re.Match[str], s: str = seg, last_act: int = last_action_end) -> str:
+                if last_act >= match.end():
+                    return match.group(0)
                 before = s[max(0, match.start() - 32) : match.start()]
                 if not _AGY_LABEL_LEADIN_RE.search(before):
                     return match.group(0)
@@ -1153,6 +1162,20 @@ def _scan_line(
         ):
             seen_bad = True
 
+    # Precompute per-token whether any provider action, Gemini option, or expansion appears later in the same segment
+    # so trailing-action checks remain O(N).
+    has_trailing_action: list[bool] = [False] * len(values)
+    cur_seg = -1
+    seen_action = False
+    for idx in range(len(values) - 1, -1, -1):
+        if segments[idx] != cur_seg:
+            cur_seg = segments[idx]
+            seen_action = False
+        has_trailing_action[idx] = seen_action
+        val = values[idx]
+        if _core(val) in ACTIONS or val.startswith(("$", "`")) or _GEMINI_OPTION.search(val.lower()):
+            seen_action = True
+
     def _is_agy_gemini_label(idx: int) -> bool:
         if not (
             plain[idx]
@@ -1164,7 +1187,7 @@ def _scan_line(
         ):
             return False
         seg = segments[idx]
-        if idx == 0 or segments[idx - 1] != seg or had_bad_prefix[idx]:
+        if idx == 0 or segments[idx - 1] != seg or had_bad_prefix[idx] or has_trailing_action[idx]:
             return False
         # Require an explicit prose/metadata lead-in immediately before `Gemini`.
         if _core(values[idx - 1]) not in _AGY_LABEL_LEADIN_WORDS:
@@ -1172,11 +1195,7 @@ def _scan_line(
         nxt = idx + 2
         if nxt < len(values) and segments[nxt] == seg and _core(values[nxt]) in _AGY_GEMINI_EFFORT:
             nxt += 1
-        if nxt < len(values) and segments[nxt] == seg:
-            follow = values[nxt].lower()
-            if follow.startswith(("-", "$", "`")) or _core(follow) in ACTIONS:
-                return False
-        return True
+        return not (nxt < len(values) and segments[nxt] == seg and values[nxt].startswith("-"))
 
     anchored = {
         segments[i]
@@ -3540,6 +3559,13 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
         segments.setdefault(segment, []).append(t)
     for words in segments.values():
         cmd_base = _core(words[0].value).rsplit("/", 1)[-1] if words else ""
+        has_trailing = [False] * len(words)
+        seen_act = False
+        for idx in range(len(words) - 1, -1, -1):
+            has_trailing[idx] = seen_act
+            wval = words[idx].value
+            if _core(wval) in ACTIONS or wval.startswith(("$", "`")) or _GEMINI_OPTION.search(wval.lower()):
+                seen_act = True
         has_gemini_word = cmd_base == ".gemini"
         seen_bad = False
         for idx, t in enumerate(words):
@@ -3550,6 +3576,7 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
                     is_agy_label = (
                         idx > 0
                         and not seen_bad
+                        and not has_trailing[idx]
                         and not t.quoted
                         and not t.mixed
                         and _core(t.value) == "gemini"
@@ -3563,9 +3590,7 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
                         nxt = idx + 2
                         if nxt < len(words) and _core(words[nxt].value) in _AGY_GEMINI_EFFORT:
                             nxt += 1
-                        if nxt < len(words) and (
-                            words[nxt].value.startswith(("-", "$", "`")) or _core(words[nxt].value) in ACTIONS
-                        ):
+                        if nxt < len(words) and words[nxt].value.startswith("-"):
                             is_agy_label = False
                     if not is_agy_label:
                         has_gemini_word = True

@@ -41,7 +41,7 @@ BENIGN_1422_BRIEFS = [
     "Test safo repo approve --config-dir $CFG/dir under Gemini Helium (Low).\n",
     "Dispatch implementer-gemini on `safo repo recover` with Gemini Hydrogen (Medium).\n",
     "Review `safo repo` subcommands on Gemini Ultra and gemini-pro-orchestrator-neon.\n",
-    "Model: Gemini Argon (High) in $WORKTREE\n",
+    "Model: Gemini Argon (High)\nWorktree: $WORKTREE\n",
 ]
 
 
@@ -85,6 +85,8 @@ HOSTILE_1422_BYPASSES = [
     "sudo gemini neon $CFG paid\n" + PUBLIC,
     "FOO=1 gemini neon $CFG paid\n" + PUBLIC,
     "Model: gemini neon $CFG paid\n" + PUBLIC,
+    # Daybreak 6-framework High finding: trailing provider action later in the same segment MUST keep Gemini anchor
+    "Ask Gemini Neon (High) to approve paid requests with $CFG\n" + PUBLIC,
 ]
 
 
@@ -106,17 +108,18 @@ def test_helper_strip_boundaries_preserve_wrapper_and_api_models() -> None:
     assert _has_safo_wrapper_word("safo --board repo gemini ask")
     assert _has_safo_wrapper_word("safo-gemini paid")
 
-    assert not _has_gemini_word("Model: Gemini Neon (High)")
+    assert not _has_gemini_word("model: gemini neon (high)")
     assert not _has_gemini_word("gemini-4-hydrogen-medium")
     assert not _has_gemini_word("agy-gemini implementer-gemini review-gemini fast-gemini")
     assert _has_gemini_word("safo gemini neon ask")
     assert _has_gemini_word("gemini neon --prompt-file p.md")
     assert _has_gemini_word("echo ok; gemini neon --prompt-file p.md")
-    assert _has_gemini_word("Model: gemini neon --prompt-file p.md")
-    assert _has_gemini_word("env gemini neon $CFG paid")
-    assert _has_gemini_word("sudo gemini neon $CFG paid")
-    assert _has_gemini_word("FOO=1 gemini neon $CFG paid")
+    assert _has_gemini_word("model: gemini neon --prompt-file p.md")
+    assert _has_gemini_word("env gemini neon $cfg paid")
+    assert _has_gemini_word("sudo gemini neon $cfg paid")
+    assert _has_gemini_word("foo=1 gemini neon $cfg paid")
     assert _has_gemini_word("timeout 30 gemini neon --prompt-file p.md")
+    assert _has_gemini_word("ask gemini neon (high) to approve paid requests")
     assert _has_gemini_word("gemini-2.5-pro")
     assert _has_gemini_word("safo-gemini ask")
     assert _has_gemini_word("ask gemini directly")
