@@ -77,6 +77,13 @@ writer's authority. File permissions and a hash chain alone cannot prevent repla
 Each event carries schema version, session ID, sequence, UTC time, actor alias, operation ID, event
 type, policy digest, typed payload, previous hash and event hash. Start with a fixed zero digest.
 Compute SHA-256 over canonical JSON of all fields except the event hash, including the previous hash.
+To ensure SAFO and SHIT compute identical digests, serialize the canonical payload as UTF-8/ASCII
+JSON with lexicographically sorted keys (`sort_keys=True`), no insignificant whitespace
+(`separators=(",", ":")`), ASCII-escaped non-ASCII characters (`ensure_ascii=True`), `allow_nan=False`,
+and integer timestamps and counts (no floats), matching `canonical()` in `src/safo/geminisign.py`
+(with RFC 8785 JCS as an equivalent profile if standardized cross-language). Verify byte-for-byte
+digest parity with shared cross-edition golden test vectors checked in both the SAFO and SHIT test
+suites.
 Forbid duplicate keys, floats and unknown fields. Bind the immutable receipt to session, sequence and
 digest. Verify through the latest receipt on status, resume checks and close. Missing tails, partial
 lines, forks and unavailable receipts block output and trigger operator review. Never rewrite a
