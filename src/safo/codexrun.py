@@ -254,6 +254,18 @@ class _Parser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="safo-codex-run", allow_abbrev=False, add_help=True)
     parser.add_argument("--reviewed-commit", metavar="SHA", help="record the reviewed commit for a security run")
+    parser.add_argument(
+        "--review-worktree",
+        default=None,
+        metavar="PATH",
+        help="verify clean HEAD == --reviewed-commit on the host and inject its trusted git diff",
+    )
+    parser.add_argument(
+        "--review-base",
+        default=None,
+        metavar="REF",
+        help="base Git ref for --review-worktree trusted diff (default: origin/main)",
+    )
     parser.add_argument("--class", dest="cls", required=True, choices=sorted(SPECS))
     parser.add_argument("--prompt-file", required=True)
     parser.add_argument("--attach", action="append", default=[], metavar="FILE")
@@ -284,6 +296,15 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
         args.cls != "security" or not re.fullmatch("[0-9a-f]{40}", args.reviewed_commit)
     ):
         raise CodexRunError("--reviewed-commit requires class security and 40 lowercase hexadecimal digits")
+    if args.review_worktree is not None and (args.cls != "security" or args.reviewed_commit is None):
+        raise CodexRunError("--review-worktree requires --class security and --reviewed-commit; nothing was run")
+    if args.review_base is not None:
+        if args.review_worktree is None:
+            raise CodexRunError("--review-base requires --review-worktree; nothing was run")
+        try:
+            codexrun_header.validate_review_base(args.review_base)
+        except ValueError as err:
+            raise CodexRunError(f"{err}; nothing was run") from None
     if args.cls in NEEDS_WORKTREE and not args.worktree:
         raise CodexRunError(f"class {args.cls} needs --worktree; nothing was run")
     if args.cls not in NEEDS_WORKTREE and args.worktree:
@@ -2836,11 +2857,28 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             raise CodexRunError("--attach requires read confinement with --class security; nothing was run")
         prompt = attach_sources(prompt, args.attach, home)
         scan_prompt(prompt, home)
-    if cls == "security" and args.reviewed_commit is not None:
+    verified_review_diff = False
+    review_worktree = getattr(args, "review_worktree", None)
+    if cls == "security" and review_worktree is not None and args.reviewed_commit is not None:
+        checked_review_wt = check_worktree(review_worktree, home, "review", [])
+        review_base = getattr(args, "review_base", None) or codexrun_header.DEFAULT_REVIEW_BASE
+        remaining = MAX_PROMPT_BYTES - len(prompt.data)
         try:
-            codexrun_header.verify_review_input_targets_commit(prompt.data, args.reviewed_commit)
+            diff_block = codexrun_header.build_verified_commit_diff(
+                checked_review_wt,
+                args.reviewed_commit,
+                review_base,
+                max_bytes=remaining,
+            )
         except (codexrun_header.ReviewedCommitConflictError, ValueError) as err:
             raise CodexRunError(f"{err}; nothing was run") from None
+        combined = prompt.data + diff_block
+        if len(combined) > MAX_PROMPT_BYTES:
+            raise CodexRunError(_TOO_LARGE)
+        prompt = Prompt(combined, hashlib.sha256(combined).hexdigest())
+        scan_prompt(prompt, home)
+        verified_review_diff = True
+    if cls == "security" and args.reviewed_commit is not None:
         prompt = append_review_gate_contract(prompt, args.reviewed_commit)
     if confined and not confinement_works(cfg):
         raise CodexRunError(
@@ -2924,7 +2962,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
                     reason = f"{reason}; {warning_reason}" if reason else warning_reason
                 else:
                     output.write(sys.stderr, f"safo-codex-run: {warning_reason}")
-        if cls == "security" and final == EXIT_OK and args.reviewed_commit is not None:
+        if cls == "security" and final == EXIT_OK and args.reviewed_commit is not None and verified_review_diff:
             try:
                 codexrun_header.prepend_reviewed_commit(result, args.reviewed_commit)
             except codexrun_header.ReviewedCommitConflictError as err:

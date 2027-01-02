@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Atomic `Reviewed-Commit:` header prepending for `safo-codex-run --class security` reports (#1273)."""
+"""Trusted diff binding and atomic `Reviewed-Commit:` header prepending for `safo-codex-run` (#1273)."""
 
 from __future__ import annotations
 
@@ -8,17 +8,23 @@ import os
 import re
 import secrets
 import stat
+from pathlib import Path
 
 from safo import review_gate, trust
+from safo.gitconfig import base_git_env
+from safo.idea_gate_io import run_bounded
 
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SAFE_BASE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+DEFAULT_REVIEW_BASE = "origin/main"
 MAX_REPORT_BYTES = 4 * 1024 * 1024
+GIT_TIMEOUT_SECONDS = 15
 _PRIVATE_FILE_MODE = stat.S_IRUSR | stat.S_IWUSR
 _GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
 
 
 class ReviewedCommitConflictError(ValueError):
-    """The result file cannot safely accept a `Reviewed-Commit:` header."""
+    """The review input or result file cannot safely bind `Reviewed-Commit:`."""
 
 
 def _validate_commit_sha(reviewed_commit: str) -> str:
@@ -27,32 +33,128 @@ def _validate_commit_sha(reviewed_commit: str) -> str:
     return reviewed_commit
 
 
-def verify_review_input_targets_commit(raw_input: bytes, reviewed_commit: str) -> None:
-    """Verify caller-supplied review input references `reviewed_commit` before contract framing (#1273).
+def validate_review_base(base_ref: str) -> str:
+    """Validate `--review-base` as a safe Git ref name (no leading `-`, traversal, or control characters)."""
+    if (
+        not isinstance(base_ref, str)
+        or not base_ref
+        or SAFE_BASE_REF_RE.fullmatch(base_ref) is None
+        or ".." in base_ref
+        or "@{" in base_ref
+        or base_ref == "HEAD"
+        or base_ref.endswith(("/", ".", ".lock"))
+        or "//" in base_ref
+    ):
+        raise ValueError("invalid --review-base Git reference")
+    return base_ref
 
-    Fails closed when the raw prompt and attachments (prior to `append_review_gate_contract`) do not contain the
-    exact 40-character lowercase `reviewed_commit` SHA as a standalone hex token, or when they already declare a
-    conflicting `Reviewed-Commit:` / `Commit:` header for a different 40-hex commit.
+
+def _run_sealed_git(worktree: str, *args: str, out_cap: int) -> bytes:
+    result = run_bounded(
+        [
+            "/usr/bin/git",
+            "-C",
+            worktree,
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.allow=never",
+            "--no-replace-objects",
+            *args,
+        ],
+        env={**base_git_env(os.devnull), "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        out_cap=out_cap,
+        err_cap=0,
+        timeout=GIT_TIMEOUT_SECONDS,
+    )
+    if result.timed_out:
+        raise ReviewedCommitConflictError("git inspection of --review-worktree timed out")
+    if result.out_capped:
+        raise ReviewedCommitConflictError("git diff for --review-worktree exceeds maximum size")
+    if result.rc != 0:
+        raise ReviewedCommitConflictError("git inspection of --review-worktree failed")
+    return result.out
+
+
+def _verify_clean_head(worktree: str, sha: str) -> None:
+    head = _run_sealed_git(worktree, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}", out_cap=128)
+    head_sha = head.decode("ascii", "strict").strip()
+    if head_sha != sha:
+        raise ReviewedCommitConflictError("--review-worktree HEAD does not match --reviewed-commit")
+    status = _run_sealed_git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all", out_cap=65536)
+    if status:
+        raise ReviewedCommitConflictError("--review-worktree is dirty; commit or clean changes before review")
+
+
+def build_verified_commit_diff(
+    worktree: Path | str,
+    reviewed_commit: str,
+    base_ref: str = DEFAULT_REVIEW_BASE,
+    *,
+    max_bytes: int,
+) -> bytes:
+    """Verify `worktree` is clean at `reviewed_commit` and return a wrapper-generated UTF-8 diff block.
+
+    Runs on the host with sealed Git settings before Codex starts (Codex itself stays in its isolated empty folder).
+    Refuses symlinked worktree roots, dirty trees, mismatched HEAD, invalid base refs, empty diffs, and oversized diffs.
     """
     sha = _validate_commit_sha(reviewed_commit)
+    ref = validate_review_base(base_ref)
+    if max_bytes < 1:
+        raise ReviewedCommitConflictError("no byte budget remaining for trusted commit diff")
+
+    worktree_str = os.fspath(worktree)
     try:
-        text = raw_input.decode("utf-8")
+        dir_fd = os.open(worktree_str, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as err:
+        raise ReviewedCommitConflictError("--review-worktree must be an existing non-symlink directory") from err
+    try:
+        info = os.fstat(dir_fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise ReviewedCommitConflictError("--review-worktree must be owned by this user")
+    finally:
+        os.close(dir_fd)
+
+    _verify_clean_head(worktree_str, sha)
+    base_raw = _run_sealed_git(
+        worktree_str, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}", out_cap=128
+    )
+    base_sha = base_raw.decode("ascii", "strict").strip()
+    if COMMIT_SHA_RE.fullmatch(base_sha) is None:
+        raise ReviewedCommitConflictError("--review-base did not resolve to a valid 40-hex commit")
+
+    diff_raw = _run_sealed_git(
+        worktree_str,
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        f"{base_sha}...{sha}",
+        "--",
+        out_cap=max_bytes,
+    )
+    if not diff_raw.strip():
+        raise ReviewedCommitConflictError("trusted git diff between --review-base and --reviewed-commit is empty")
+    try:
+        diff_text = diff_raw.decode("utf-8")
     except UnicodeDecodeError as err:
-        raise ReviewedCommitConflictError("the review input is not valid UTF-8") from err
+        raise ReviewedCommitConflictError("trusted git diff is not valid UTF-8") from err
 
-    if re.search(rf"(?<![0-9a-fA-F]){re.escape(sha)}(?![0-9a-fA-F])", text) is None:
-        raise ReviewedCommitConflictError("the review input does not reference the --reviewed-commit SHA")
-
-    for line in text.splitlines():
-        if not review_gate.BINDING_PREFIX_RE.match(line):
-            continue
-        match = review_gate.BINDING_FULL_RE.fullmatch(line.strip())
-        if match is None:
-            continue
-        kind = match[1] or match[2] or match[3]
-        digest = match[4] or match[5] or match[6]
-        if kind == "Commit" and digest != sha:
-            raise ReviewedCommitConflictError("the review input declares a conflicting Reviewed-Commit SHA")
+    _verify_clean_head(worktree_str, sha)
+    block = (
+        "\n\n--- TRUSTED GIT DIFF (wrapper-generated) ---\n"
+        f"Reviewed-Commit: {sha}\n"
+        f"Reviewed-Base: {base_sha}\n"
+        f"{diff_text}"
+        f"{'' if diff_text.endswith(chr(10)) else chr(10)}"
+        "--- END TRUSTED GIT DIFF ---\n"
+    ).encode()
+    if len(block) > max_bytes:
+        raise ReviewedCommitConflictError("trusted git diff exceeds prompt byte budget")
+    return block
 
 
 def _inspect_existing_bindings(raw: bytes, reviewed_commit: str) -> bool:

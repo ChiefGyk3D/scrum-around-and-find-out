@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""#1273: safo-codex-run auto-prepends Reviewed-Commit header to security .out reports."""
+"""#1273: trusted diff binding and Reviewed-Commit auto-prepending for safo-codex-run."""
 
 from __future__ import annotations
 
@@ -39,19 +39,45 @@ def world(tmp_path: Path) -> World:
     return make_world(tmp_path)
 
 
-def _install_custom_codex(world: World, body: str, exit_code: int = 0) -> None:
-    """Replace the fake codex binary so it writes `body` to `-o` and exits with `exit_code`."""
+def _install_custom_codex(world: World, body: str, exit_code: int = 0) -> Path:
+    """Replace the fake codex binary so it records stdin, writes `body` to `-o`, and exits with `exit_code`."""
+    stdin_capture = world.bin / "state" / "last_stdin.txt"
     script = (
         f"#!{os.path.abspath(sys.executable)}\n"
         "import sys\n"
         "argv = sys.argv[1:]\n"
         'out = argv[argv.index("-o") + 1]\n'
+        f"open({str(stdin_capture)!r}, 'wb').write(sys.stdin.buffer.read())\n"
         f"open(out, 'wb').write({body.encode('utf-8')!r})\n"
         f"sys.exit({exit_code})\n"
     )
     fake = world.bin / "codex"
     fake.write_text(script)
     fake.chmod(0o755)
+    return stdin_capture
+
+
+def _make_review_worktree(world: World, name: str = "gate") -> tuple[Path, str, str]:
+    """Create a real linked git worktree under `world.dev/agents/` with one committed change off `main`."""
+    repo = world.dev / f"{name}-repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "app.py").write_text("x = 1\n")
+    git(repo, "add", "app.py")
+    git(repo, "commit", "-q", "-m", "init")
+    base_sha = git(repo, "rev-parse", "HEAD").strip()
+    wt = world.dev / "agents" / f"{name}-wt"
+    subprocess.run(  # noqa: S603 - fixed git command in test fixture
+        ["git", *IDENTITY, "-C", str(repo), "worktree", "add", "-q", "-b", "feat/test", str(wt)],  # noqa: S607
+        check=True,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+    )
+    (wt / "app.py").write_text("x = 2\n")
+    git(wt, "add", "app.py")
+    git(wt, "commit", "-q", "-m", "change")
+    head_sha = git(wt, "rev-parse", "HEAD").strip()
+    return wt, head_sha, base_sha
 
 
 def _run(world: World, cls: str, *extra: str, prompt: Path | None = None) -> int:
@@ -59,10 +85,6 @@ def _run(world: World, cls: str, *extra: str, prompt: Path | None = None) -> int
     if cls in ("implementer", "review"):
         argv += ["--worktree", str(world.worktree)]
     return codexrun.main([*argv, *extra], env=world.env, home=str(world.home))
-
-
-def _prompt_for_commit(world: World, sha: str, name: str = "commit-prompt.txt") -> Path:
-    return world.write_prompt(f"Review commit {sha}.\n", name=name)
 
 
 def _latest_out(world: World) -> Path:
@@ -226,76 +248,67 @@ def test_prepend_fails_when_path_replaced_after_publish(tmp_path: Path, monkeypa
         codexrun_header.prepend_reviewed_commit(str(report), VALID_SHA)
 
 
-# -- Direct unit tests for verify_review_input_targets_commit ---------------------------------------------------------
+# -- Direct unit tests for build_verified_commit_diff & validate_review_base ------------------------------------------
 
 
-def test_verify_input_accepts_prompt_containing_target_sha() -> None:
-    codexrun_header.verify_review_input_targets_commit(f"Review diff for {VALID_SHA}\n".encode(), VALID_SHA)
+@pytest.mark.parametrize(
+    "bad_ref",
+    ["", "-n", "--exec=evil", "HEAD", "origin/main..feat", "main@{1}", "origin/main ", "origin/main\n", "main.lock"],
+)
+def test_validate_review_base_rejects_unsafe_refs(bad_ref: str) -> None:
+    with pytest.raises(ValueError, match="invalid --review-base"):
+        codexrun_header.validate_review_base(bad_ref)
 
 
-def test_verify_input_refuses_prompt_without_target_sha() -> None:
-    with pytest.raises(codexrun_header.ReviewedCommitConflictError, match="does not reference"):
-        codexrun_header.verify_review_input_targets_commit(b"Review the change.\n", VALID_SHA)
+def test_build_verified_commit_diff_returns_delimited_diff(world: World) -> None:
+    wt, head_sha, base_sha = _make_review_worktree(world, "direct")
+    block = codexrun_header.build_verified_commit_diff(wt, head_sha, "main", max_bytes=65536).decode("utf-8")
+    assert f"Reviewed-Commit: {head_sha}\n" in block
+    assert f"Reviewed-Base: {base_sha}\n" in block
+    assert "-x = 1" in block
+    assert "+x = 2" in block
 
 
-def test_verify_input_refuses_substring_of_longer_hex_token() -> None:
-    with pytest.raises(codexrun_header.ReviewedCommitConflictError, match="does not reference"):
-        codexrun_header.verify_review_input_targets_commit(f"sha256={VALID_SHA}ff\n".encode(), VALID_SHA)
+def test_build_verified_commit_diff_refuses_symlink_worktree(world: World, tmp_path: Path) -> None:
+    wt, head_sha, _ = _make_review_worktree(world, "sym")
+    link = tmp_path / "wt-link"
+    link.symlink_to(wt)
+    with pytest.raises(codexrun_header.ReviewedCommitConflictError, match="non-symlink"):
+        codexrun_header.build_verified_commit_diff(link, head_sha, "main", max_bytes=65536)
 
 
-def test_verify_input_refuses_conflicting_reviewed_commit_header_in_prompt() -> None:
-    raw = f"Reviewed-Commit: {OTHER_SHA}\nAlso mentions {VALID_SHA}\n".encode()
-    with pytest.raises(codexrun_header.ReviewedCommitConflictError, match="conflicting Reviewed-Commit SHA"):
-        codexrun_header.verify_review_input_targets_commit(raw, VALID_SHA)
+def test_build_verified_commit_diff_refuses_oversized_diff(world: World) -> None:
+    wt, head_sha, _ = _make_review_worktree(world, "cap")
+    with pytest.raises(codexrun_header.ReviewedCommitConflictError, match="exceeds"):
+        codexrun_header.build_verified_commit_diff(wt, head_sha, "main", max_bytes=32)
 
 
 # -- End-to-end tests with codexrun.main and review_gate.record_receipt -----------------------------------------------
 
 
-def test_security_run_refuses_prompt_missing_reviewed_commit_sha(
-    world: World, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _install_custom_codex(world, CLEAN_BODY, exit_code=0)
+def test_security_run_with_review_worktree_injects_diff_prepends_and_gate_accepts(world: World, tmp_path: Path) -> None:
+    wt, head_sha, base_sha = _make_review_worktree(world, "e2e")
+    stdin_capture = _install_custom_codex(world, CLEAN_BODY, exit_code=0)
 
-    assert _run(world, "security", "--reviewed-commit", VALID_SHA) == codexrun.EXIT_REFUSED
-    assert world.ledger_all() == []
-    assert "does not reference" in capsys.readouterr().err
-
-
-def test_security_run_refuses_prompt_with_conflicting_reviewed_commit_header(
-    world: World, capsys: pytest.CaptureFixture[str]
-) -> None:
-    bad_prompt = world.write_prompt(f"Reviewed-Commit: {OTHER_SHA}\nTarget {VALID_SHA}\n", name="conflict.txt")
-    _install_custom_codex(world, CLEAN_BODY, exit_code=0)
-
-    assert _run(world, "security", "--reviewed-commit", VALID_SHA, prompt=bad_prompt) == codexrun.EXIT_REFUSED
-    assert world.ledger_all() == []
-    assert "conflicting Reviewed-Commit SHA" in capsys.readouterr().err
-
-
-def test_security_run_prepends_header_and_review_gate_accepts(world: World, tmp_path: Path) -> None:
-    repo = world.dev / "gate-repo"
-    repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
-    (repo / "app.py").write_text("x = 1\n")
-    git(repo, "add", "app.py")
-    git(repo, "commit", "-q", "-m", "init")
-    wt = world.dev / "agents" / "gate-wt"
-    subprocess.run(  # noqa: S603 - fixed git command in test fixture
-        ["git", *IDENTITY, "-C", str(repo), "worktree", "add", "-q", "-b", "feat/test", str(wt)],  # noqa: S607
-        check=True,
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
+    assert (
+        _run(
+            world,
+            "security",
+            "--reviewed-commit",
+            head_sha,
+            "--review-worktree",
+            str(wt),
+            "--review-base",
+            "main",
+        )
+        == 0
     )
-    (wt / "app.py").write_text("x = 2\n")
-    git(wt, "add", "app.py")
-    git(wt, "commit", "-q", "-m", "change")
-    head_sha = git(wt, "rev-parse", "HEAD").strip()
-    diff_text = git(wt, "diff", "main...HEAD")
-    prompt = world.write_prompt(f"Review commit {head_sha}.\n\n{diff_text}\n", name="gate-prompt.txt")
 
-    _install_custom_codex(world, CLEAN_BODY, exit_code=0)
-    assert _run(world, "security", "--reviewed-commit", head_sha, prompt=prompt) == 0
+    sent = stdin_capture.read_text()
+    assert "--- TRUSTED GIT DIFF (wrapper-generated) ---" in sent
+    assert f"Reviewed-Commit: {head_sha}" in sent
+    assert f"Reviewed-Base: {base_sha}" in sent
+    assert "+x = 2" in sent
 
     finished = world.ledger()[-1]
     assert finished["exit"] == 0
@@ -318,12 +331,82 @@ def test_security_run_prepends_header_and_review_gate_accepts(world: World, tmp_
     assert receipt["ledger_out"] == str(out_path)
 
 
-def test_security_run_idempotent_when_model_already_emitted_header(world: World) -> None:
-    expected = f"Reviewed-Commit: {VALID_SHA}\n{CLEAN_BODY}"
-    _install_custom_codex(world, expected, exit_code=0)
-    prompt = _prompt_for_commit(world, VALID_SHA)
+def test_security_run_without_review_worktree_does_not_stamp_unverified_prompt(world: World) -> None:
+    """Fail closed: --reviewed-commit without --review-worktree must NOT stamp Reviewed-Commit onto .out."""
+    _install_custom_codex(world, CLEAN_BODY, exit_code=0)
 
-    assert _run(world, "security", "--reviewed-commit", VALID_SHA, prompt=prompt) == 0
+    assert _run(world, "security", "--reviewed-commit", VALID_SHA) == 0
+    out_path = Path(world.ledger()[-1]["out"])
+    assert out_path.read_text() == CLEAN_BODY
+    assert "Reviewed-Commit:" not in out_path.read_text()
+
+
+def test_security_run_refuses_dirty_review_worktree(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    wt, head_sha, _ = _make_review_worktree(world, "dirty")
+    (wt / "untracked.py").write_text("secret = 1\n")
+    _install_custom_codex(world, CLEAN_BODY, exit_code=0)
+
+    rc = _run(world, "security", "--reviewed-commit", head_sha, "--review-worktree", str(wt), "--review-base", "main")
+    assert rc == codexrun.EXIT_REFUSED
+    assert world.ledger_all() == []
+    assert "dirty" in capsys.readouterr().err
+
+
+def test_security_run_refuses_mismatched_head(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    wt, _, _ = _make_review_worktree(world, "mismatch")
+    _install_custom_codex(world, CLEAN_BODY, exit_code=0)
+
+    rc = _run(world, "security", "--reviewed-commit", OTHER_SHA, "--review-worktree", str(wt), "--review-base", "main")
+    assert rc == codexrun.EXIT_REFUSED
+    assert world.ledger_all() == []
+    assert "does not match" in capsys.readouterr().err
+
+
+def test_security_run_refuses_invalid_review_base_option_injection(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wt, head_sha, _ = _make_review_worktree(world, "badbase")
+    _install_custom_codex(world, CLEAN_BODY, exit_code=0)
+
+    rc = _run(
+        world,
+        "security",
+        "--reviewed-commit",
+        head_sha,
+        "--review-worktree",
+        str(wt),
+        "--review-base=--output=/tmp/pwn",
+    )
+    assert rc == codexrun.EXIT_REFUSED
+    assert world.ledger_all() == []
+    assert "invalid --review-base" in capsys.readouterr().err
+
+
+def test_security_run_refuses_empty_diff(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    wt, _, base_sha = _make_review_worktree(world, "empty")
+    git(wt, "checkout", "-q", base_sha)
+    _install_custom_codex(world, CLEAN_BODY, exit_code=0)
+
+    rc = _run(world, "security", "--reviewed-commit", base_sha, "--review-worktree", str(wt), "--review-base", "main")
+    assert rc == codexrun.EXIT_REFUSED
+    assert world.ledger_all() == []
+    assert "empty" in capsys.readouterr().err
+
+
+def test_cli_flag_combinations_refused(world: World) -> None:
+    assert _run(world, "security", "--review-worktree", str(world.worktree)) == codexrun.EXIT_REFUSED
+    assert _run(world, "review", "--review-worktree", str(world.worktree)) == codexrun.EXIT_REFUSED
+    assert _run(world, "security", "--review-base", "main") == codexrun.EXIT_REFUSED
+    assert world.ledger_all() == []
+
+
+def test_security_run_idempotent_when_model_already_emitted_header(world: World) -> None:
+    wt, head_sha, _ = _make_review_worktree(world, "idem")
+    expected = f"Reviewed-Commit: {head_sha}\n{CLEAN_BODY}"
+    _install_custom_codex(world, expected, exit_code=0)
+
+    rc = _run(world, "security", "--reviewed-commit", head_sha, "--review-worktree", str(wt), "--review-base", "main")
+    assert rc == 0
     out_path = Path(world.ledger()[-1]["out"])
     assert out_path.read_text() == expected
     assert out_path.read_text().count("Reviewed-Commit:") == 1
@@ -332,11 +415,12 @@ def test_security_run_idempotent_when_model_already_emitted_header(world: World)
 def test_security_run_fails_closed_on_conflicting_commit_in_report(
     world: World, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    wt, head_sha, _ = _make_review_worktree(world, "conflict")
     conflicting = f"Reviewed-Commit: {OTHER_SHA}\n{CLEAN_BODY}"
     _install_custom_codex(world, conflicting, exit_code=0)
-    prompt = _prompt_for_commit(world, VALID_SHA)
 
-    assert _run(world, "security", "--reviewed-commit", VALID_SHA, prompt=prompt) == codexrun.EXIT_INCOMPLETE
+    rc = _run(world, "security", "--reviewed-commit", head_sha, "--review-worktree", str(wt), "--review-base", "main")
+    assert rc == codexrun.EXIT_INCOMPLETE
     finished = world.ledger()[-1]
     assert finished["exit"] == codexrun.EXIT_INCOMPLETE
     assert "out" not in finished
@@ -345,36 +429,31 @@ def test_security_run_fails_closed_on_conflicting_commit_in_report(
 
 
 def test_security_run_does_not_prepend_on_nonzero_exit(world: World) -> None:
+    wt, head_sha, _ = _make_review_worktree(world, "nz")
     _install_custom_codex(world, CLEAN_BODY, exit_code=3)
-    prompt = _prompt_for_commit(world, VALID_SHA)
 
-    assert _run(world, "security", "--reviewed-commit", VALID_SHA, prompt=prompt) == codexrun.EXIT_CODEX_FAILED
+    rc = _run(world, "security", "--reviewed-commit", head_sha, "--review-worktree", str(wt), "--review-base", "main")
+    assert rc == codexrun.EXIT_CODEX_FAILED
     assert _latest_out(world).read_text() == CLEAN_BODY
 
 
-def test_security_run_does_not_prepend_when_flag_omitted(world: World) -> None:
-    _install_custom_codex(world, CLEAN_BODY, exit_code=0)
-
-    assert _run(world, "security") == 0
-    out_path = Path(world.ledger()[-1]["out"])
-    assert out_path.read_text() == CLEAN_BODY
-
-
 def test_security_run_does_not_prepend_on_incomplete_empty_output(world: World) -> None:
+    wt, head_sha, _ = _make_review_worktree(world, "inc")
     world.mode("empty")
-    prompt = _prompt_for_commit(world, VALID_SHA)
 
-    assert _run(world, "security", "--reviewed-commit", VALID_SHA, prompt=prompt) == codexrun.EXIT_INCOMPLETE
+    rc = _run(world, "security", "--reviewed-commit", head_sha, "--review-worktree", str(wt), "--review-base", "main")
+    assert rc == codexrun.EXIT_INCOMPLETE
     assert _latest_out(world).read_bytes() == b""
 
 
 def test_security_run_fails_closed_on_symlinked_result(world: World) -> None:
+    wt, head_sha, _ = _make_review_worktree(world, "symout")
     target = world.bin / "state" / "target"
     target.write_text(CLEAN_BODY)
     world.mode("result-symlink")
-    prompt = _prompt_for_commit(world, VALID_SHA)
 
-    assert _run(world, "security", "--reviewed-commit", VALID_SHA, prompt=prompt) == codexrun.EXIT_INCOMPLETE
+    rc = _run(world, "security", "--reviewed-commit", head_sha, "--review-worktree", str(wt), "--review-base", "main")
+    assert rc == codexrun.EXIT_INCOMPLETE
     finished = world.ledger()[-1]
     assert finished["exit"] == codexrun.EXIT_INCOMPLETE
     assert "out" not in finished
