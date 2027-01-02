@@ -116,19 +116,20 @@ def test_url_credential_query_param_and_userinfo_are_redacted() -> None:
     canary_short_key = "SYNTHETIC" + "_KEY_PARAM_77"
     canary_client = "SYNTHETIC" + "_CLIENT_SEC_55"
     canary_encoded = "SYNTHETIC" + "_ENC_TOK_44"
+    canary_sep = "SYNTHETIC" + "_SEP_TOK_33"
     canary_pass = "PASS" + "_CANARY_88"
     chunk = (
         f"Fetch https://example.org/?api_key={canary_key} or https://example.org/?key={canary_short_key} "
         f"or https://example.org/?client_secret={canary_client} or https://example.org/?%74oken={canary_encoded} "
-        f"or https://admin:{canary_pass}@example.org/v1"
+        f"or https://example.org/?a=1%26token={canary_sep} or https://admin:{canary_pass}@example.org/v1"
     )
     res = screen_retrieved_chunk(chunk)
     assert res.allowed is False
     assert res.quarantined is True
-    assert res.redaction_count == 5
+    assert res.redaction_count == 6
     assert "secret:url-credential-param" in res.flags
     assert "secret:url-userinfo" in res.flags
-    for secret in (canary_key, canary_short_key, canary_client, canary_encoded, canary_pass):
+    for secret in (canary_key, canary_short_key, canary_client, canary_encoded, canary_sep, canary_pass):
         assert secret not in res.sanitized_text
 
 

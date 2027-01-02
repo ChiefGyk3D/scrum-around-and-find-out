@@ -158,7 +158,7 @@ def _validate_text(text: str, *, max_bytes: int | None = None) -> None:
 
 
 def _redact_encoded_url_params(text: str) -> tuple[str, int]:
-    """Redact URL query/fragment params whose percent-decoded key is credential-like."""
+    """Redact URL query/fragment params whose percent-decoded keys or separators carry credentials."""
     total = 0
 
     def _scrub_url(match: re.Match[str]) -> str:
@@ -170,11 +170,18 @@ def _redact_encoded_url_params(text: str) -> tuple[str, int]:
             if "=" not in parts[i]:
                 continue
             k, v = parts[i].split("=", 1)
-            if len(v) >= 4 and _SENSITIVE_URL_KEY_RE.match(unquote(k)):
+            if len(v) >= 4 and _SENSITIVE_URL_KEY_RE.match(unquote(unquote(k))):
                 parts[i] = "[REDACTED:url-credential-param]"
                 total += 1
                 changed = True
-        return "".join(parts) if changed else raw
+        scrubbed = "".join(parts) if changed else raw
+        # Fail closed if percent-encoded separators (e.g. %26token=...) hid a credential parameter.
+        decoded = unquote(unquote(scrubbed))
+        if _SENSITIVE_URL_QUERY_RE.search(decoded):
+            base = re.split(r"[?#]", scrubbed, maxsplit=1)[0]
+            total += 1
+            return f"{base}?[REDACTED:url-credential-param]"
+        return scrubbed
 
     return _URL_RE.sub(_scrub_url, text), total
 

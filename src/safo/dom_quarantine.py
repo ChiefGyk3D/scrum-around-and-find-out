@@ -196,10 +196,8 @@ class _DomQuarantineParser(HTMLParser):
             if not _is_hidden_style(decls):
                 continue
             for sel in sel_group.split(","):
-                s = sel.strip().lower()
-                m = re.fullmatch(r"(?:[a-z0-9*-]+)?([.#])([a-z0-9_-]+)", s)
-                if m is not None:
-                    (self._hidden_classes if m.group(1) == "." else self._hidden_ids).add(m.group(2))
+                for prefix, ident in re.findall(r"([.#])([a-z0-9_-]+)", sel.strip().lower()):
+                    (self._hidden_classes if prefix == "." else self._hidden_ids).add(ident)
 
     def _is_suppressed(self) -> bool:
         return self.truncated or self._skip_depth > 0 or self._hidden_depth > 0
