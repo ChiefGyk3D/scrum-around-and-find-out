@@ -1136,6 +1136,23 @@ def _scan_line(
             and _core(values[idx + 1]) == "repo"
         )
 
+    # Precompute per-token whether any shell prefix, variable assignment, or wrapper `safo` appeared earlier in the
+    # same segment so repeated `Gemini <family>` tokens stay strictly O(N).
+    had_bad_prefix: list[bool] = []
+    cur_seg = -1
+    seen_bad = False
+    for idx, v in enumerate(values):
+        if segments[idx] != cur_seg:
+            cur_seg = segments[idx]
+            seen_bad = False
+        had_bad_prefix.append(seen_bad)
+        if (
+            (_is_safo(v) and not _is_non_wrapper_safo_repo(idx))
+            or _core(v).rsplit("/", 1)[-1] in _SHELL_PREFIX_WORDS
+            or "=" in v
+        ):
+            seen_bad = True
+
     def _is_agy_gemini_label(idx: int) -> bool:
         if not (
             plain[idx]
@@ -1147,18 +1164,10 @@ def _scan_line(
         ):
             return False
         seg = segments[idx]
-        prev_in_seg = [j for j in range(idx) if segments[j] == seg]
-        if not prev_in_seg:
+        if idx == 0 or segments[idx - 1] != seg or had_bad_prefix[idx]:
             return False
-        # Require an explicit prose/metadata lead-in immediately before `Gemini` and reject shell prefixes/assignments.
-        if _core(values[prev_in_seg[-1]]) not in _AGY_LABEL_LEADIN_WORDS:
-            return False
-        if any(
-            (_is_safo(values[j]) and not _is_non_wrapper_safo_repo(j))
-            or _core(values[j]).rsplit("/", 1)[-1] in _SHELL_PREFIX_WORDS
-            or "=" in values[j]
-            for j in prev_in_seg
-        ):
+        # Require an explicit prose/metadata lead-in immediately before `Gemini`.
+        if _core(values[idx - 1]) not in _AGY_LABEL_LEADIN_WORDS:
             return False
         nxt = idx + 2
         if nxt < len(values) and segments[nxt] == seg and _core(values[nxt]) in _AGY_GEMINI_EFFORT:
@@ -3531,34 +3540,37 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
         segments.setdefault(segment, []).append(t)
     for words in segments.values():
         cmd_base = _core(words[0].value).rsplit("/", 1)[-1] if words else ""
-
-        def _is_agy_label_in_words(idx: int, ws: list[Tok]) -> bool:
-            t = ws[idx]
-            if idx == 0 or t.quoted or t.mixed or _core(t.value) != "gemini":
-                return False
-            if idx + 1 >= len(ws) or ws[idx + 1].quoted or ws[idx + 1].mixed:
-                return False
-            if _core(ws[idx + 1].value) not in _AGY_GEMINI_FAMILY:
-                return False
-            if _core(ws[idx - 1].value) not in _AGY_LABEL_LEADIN_WORDS:
-                return False
-            if any(
-                _is_safo(prev.value) or _core(prev.value).rsplit("/", 1)[-1] in _SHELL_PREFIX_WORDS or "=" in prev.value
-                for prev in ws[:idx]
-            ):
-                return False
-            nxt = idx + 2
-            if nxt < len(ws) and _core(ws[nxt].value) in _AGY_GEMINI_EFFORT:
-                nxt += 1
-            return not (
-                nxt < len(ws) and (ws[nxt].value.startswith(("-", "$", "`")) or _core(ws[nxt].value) in ACTIONS)
-            )
-
-        has_gemini_word = cmd_base == ".gemini" or any(
-            _is_safo_gemini(t.value)
-            or (_core(t.value).rsplit("/", 1)[-1] == "gemini" and not _is_agy_label_in_words(idx, words))
-            for idx, t in enumerate(words)
-        )
+        has_gemini_word = cmd_base == ".gemini"
+        seen_bad = False
+        for idx, t in enumerate(words):
+            if not has_gemini_word:
+                if _is_safo_gemini(t.value):
+                    has_gemini_word = True
+                elif _core(t.value).rsplit("/", 1)[-1] == "gemini":
+                    is_agy_label = (
+                        idx > 0
+                        and not seen_bad
+                        and not t.quoted
+                        and not t.mixed
+                        and _core(t.value) == "gemini"
+                        and idx + 1 < len(words)
+                        and not words[idx + 1].quoted
+                        and not words[idx + 1].mixed
+                        and _core(words[idx + 1].value) in _AGY_GEMINI_FAMILY
+                        and _core(words[idx - 1].value) in _AGY_LABEL_LEADIN_WORDS
+                    )
+                    if is_agy_label:
+                        nxt = idx + 2
+                        if nxt < len(words) and _core(words[nxt].value) in _AGY_GEMINI_EFFORT:
+                            nxt += 1
+                        if nxt < len(words) and (
+                            words[nxt].value.startswith(("-", "$", "`")) or _core(words[nxt].value) in ACTIONS
+                        ):
+                            is_agy_label = False
+                    if not is_agy_label:
+                        has_gemini_word = True
+            if _is_safo(t.value) or _core(t.value).rsplit("/", 1)[-1] in _SHELL_PREFIX_WORDS or "=" in t.value:
+                seen_bad = True
         if not (marker or has_gemini_word):
             continue
         if not marker and _is_prose(words, callables):
