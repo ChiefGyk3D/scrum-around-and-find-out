@@ -65,46 +65,48 @@ def _ctx(
 
 
 def test_attached_serials_extracts_only_last_three_digits(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen_cmd: list[Any] = []
+    seen_cmd: list[tuple[list[str], float]] = []
 
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        seen_cmd.append((cmd, kwargs))
-        return subprocess.CompletedProcess(cmd, 0, stdout="12345678\n99887456\nnot-a-serial\n", stderr="")
+    def fake_read(cmd: list[str], *, timeout: float) -> str | None:
+        seen_cmd.append((cmd, timeout))
+        return "12345678\n99887456\nnot-a-serial\n"
 
     monkeypatch.setattr(shutil, "which", lambda name, path=None: "/usr/bin/ykman")
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(key_select, "_read_bounded_stdout", fake_read)
 
     suffixes = key_select.attached_serials({"PATH": "/usr/bin"})
     assert suffixes == frozenset({"678", "456"})
     assert all(len(item) == 3 for item in suffixes)
     assert "12345678" not in suffixes and "99887456" not in suffixes
-    assert len(seen_cmd) == 1
-    cmd, kwargs = seen_cmd[0]
-    assert cmd == ["/usr/bin/ykman", "list", "--serials"]
-    assert kwargs["timeout"] == key_select.YKMAN_TIMEOUT_SECONDS
-    assert kwargs["stdin"] is subprocess.DEVNULL
-    assert kwargs["stderr"] is subprocess.DEVNULL
-    assert kwargs["shell"] is False
+    assert seen_cmd == [(["/usr/bin/ykman", "list", "--serials"], key_select.YKMAN_TIMEOUT_SECONDS)]
 
 
-def test_attached_serials_handles_missing_timeout_and_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_attached_serials_handles_missing_timeout_oversize_and_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(shutil, "which", lambda name, path=None: None)
     assert key_select.attached_serials({"PATH": "/usr/bin"}) == frozenset()
 
-    monkeypatch.setattr(shutil, "which", lambda name, path=None: "/usr/bin/ykman")
+    # Real bounded pipe read: oversized output is aborted and reaped without reading unbounded memory.
+    noisy_ykman = tmp_path / "ykman-noisy"
+    noisy_ykman.write_text("#!/bin/sh\nhead -c 65536 /dev/zero | tr '\\0' '1'\n")
+    noisy_ykman.chmod(0o700)
+    monkeypatch.setattr(shutil, "which", lambda name, path=None: str(noisy_ykman))
+    assert key_select.attached_serials({"PATH": str(tmp_path)}, timeout=1.0) == frozenset()
 
-    def fake_timeout(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        raise subprocess.TimeoutExpired(cmd=["/usr/bin/ykman"], timeout=1.0)
+    # Real bounded pipe read: slow process is killed on timeout.
+    slow_ykman = tmp_path / "ykman-slow"
+    slow_ykman.write_text("#!/bin/sh\nsleep 5\n")
+    slow_ykman.chmod(0o700)
+    monkeypatch.setattr(shutil, "which", lambda name, path=None: str(slow_ykman))
+    assert key_select.attached_serials({"PATH": str(tmp_path)}, timeout=0.1) == frozenset()
 
-    monkeypatch.setattr(subprocess, "run", fake_timeout)
-    assert key_select.attached_serials({"PATH": "/usr/bin"}) == frozenset()
-
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, stdout="12345678\n", stderr=""),
-    )
-    assert key_select.attached_serials({"PATH": "/usr/bin"}) == frozenset()
+    # Real bounded pipe read: non-zero exit returns empty set.
+    fail_ykman = tmp_path / "ykman-fail"
+    fail_ykman.write_text("#!/bin/sh\necho 12345678\nexit 1\n")
+    fail_ykman.chmod(0o700)
+    monkeypatch.setattr(shutil, "which", lambda name, path=None: str(fail_ykman))
+    assert key_select.attached_serials({"PATH": str(tmp_path)}, timeout=1.0) == frozenset()
 
 
 def test_label_matches_suffix_tokens() -> None:

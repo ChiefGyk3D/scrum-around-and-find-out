@@ -11,10 +11,13 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import suppress
@@ -36,6 +39,40 @@ _STATE_SUBDIR = "safo"
 _LAST_KEY_FILENAME = "last-approval-key"
 
 
+def _read_bounded_stdout(cmd: list[str], *, timeout: float) -> str | None:
+    """Run cmd with no shell and bound both pipe reads and exit by one monotonic deadline."""
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(  # noqa: S603 - resolved absolute binary, fixed args, no shell
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        shell=False,
+        start_new_session=True,
+    ) as child:
+        try:
+            if child.stdout is None:
+                return None
+            fd = child.stdout.fileno()
+            data = bytearray()
+            while len(data) <= _MAX_YKMAN_OUTPUT_BYTES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                    return None
+                chunk = os.read(fd, (_MAX_YKMAN_OUTPUT_BYTES + 1) - len(data))
+                if not chunk:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or child.wait(timeout=remaining) != 0:
+                        return None
+                    return data.decode("utf-8", errors="ignore")
+                data.extend(chunk)
+            return None
+        finally:
+            if child.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+
+
 def attached_serials(
     env: Mapping[str, str] | None = None,
     *,
@@ -43,30 +80,21 @@ def attached_serials(
 ) -> frozenset[str]:
     """Return last-3-digit serial suffixes of attached YubiKeys, or empty on any error.
 
-    Runs ``ykman list --serials`` with a strict bounded timeout. Full serial
-    numbers are never stored, returned, or logged.
+    Runs ``ykman list --serials`` with a strict bounded timeout and bounded
+    pipe read. Full serial numbers are never stored, returned, or logged.
     """
     search_path = env.get("PATH") if env is not None else None
     binary = shutil.which("ykman", path=search_path)
     if not binary or not os.path.isabs(binary):
         return frozenset()
     try:
-        result = subprocess.run(  # noqa: S603 - resolved absolute binary, fixed args, no shell
-            [binary, "list", "--serials"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=timeout,
-            check=False,
-            shell=False,
-        )
+        stdout = _read_bounded_stdout([binary, "list", "--serials"], timeout=timeout)
     except (OSError, UnicodeError, subprocess.SubprocessError, ValueError):
         return frozenset()
-    if result.returncode != 0 or not result.stdout:
+    if not stdout:
         return frozenset()
     suffixes: set[str] = set()
-    for line in result.stdout[:_MAX_YKMAN_OUTPUT_BYTES].splitlines()[:_MAX_YKMAN_LINES]:
+    for line in stdout.splitlines()[:_MAX_YKMAN_LINES]:
         raw = line.strip()
         if _SERIAL_LINE.fullmatch(raw):
             suffixes.add(raw[-3:])
