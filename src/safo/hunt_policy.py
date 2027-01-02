@@ -3,51 +3,57 @@
 
 from __future__ import annotations
 
-import errno
 import fcntl
 import hmac
-import json
 import math
 import os
 import re
 import secrets
-import stat
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-from safo import bounded
+from safo import hunt_policy_cmd as hcmd
+from safo import hunt_policy_fs as hfs
+from safo.hunt_policy_fs import PolicyStorageError
+
+__all__ = [
+    "DEFAULT_MAX_TTL_SECONDS",
+    "DEFAULT_MAX_WINDOW_SECONDS",
+    "DEFAULT_TTL_SECONDS",
+    "HARD_MAX_TTL_SECONDS",
+    "HARD_MAX_WINDOW_SECONDS",
+    "MAX_LIMIT_VALUE",
+    "BudgetExceededError",
+    "BudgetLimits",
+    "BudgetReservation",
+    "BudgetTracker",
+    "CallerContext",
+    "ClockSample",
+    "GrantScope",
+    "HuntGrant",
+    "OperationKind",
+    "PolicyDecision",
+    "PolicyStorageError",
+    "QueryRequest",
+    "authorize_operation",
+    "validate_query_request",
+]
 
 DEFAULT_TTL_SECONDS, DEFAULT_MAX_TTL_SECONDS, HARD_MAX_TTL_SECONDS = 900, 3600, 3600
 DEFAULT_MAX_WINDOW_SECONDS, HARD_MAX_WINDOW_SECONDS, MAX_LIMIT_VALUE = 900, 3600, 10**12
 
 type ClockSample = tuple[int, float]
 
-_DIR_MODE, _FILE_MODE = stat.S_IRWXU, stat.S_IRUSR | stat.S_IWUSR
-_FORBIDDEN_PERM = stat.S_IRWXG | stat.S_IRWXO | stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX
-
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_SHELL_META_RE = re.compile(r"[;|&`$()<>\x00-\x1f\x7f]")
-_TRUSTED_BIN_DIRS = frozenset({"/usr/bin", "/bin"})
-_SEARCH_FLAGS = "-n -i -F -c -l -m --fixed-strings --ignore-case --line-number --count --files-with-matches --max-count"
-_CMD_FLAG_TABLE = (
-    f"grep:{_SEARCH_FLAGS} -E -H|zgrep:{_SEARCH_FLAGS} -E -H|rg:{_SEARCH_FLAGS} --no-heading|"
-    "ls:-l -a -d -1 -h|stat:-c --format|sha256sum:-b -t|head:-n -c --lines --bytes|tail:-n -c --lines --bytes|"
-    "wc:-l -c -w --lines --bytes --words|cat:-n -v --number|file:-b -i --brief --mime|ps:-e -f -o --no-headers|"
-    "ss:-t -u -l -n -p -a|journalctl:-u -n --since --until --no-pager --utc -o|id:-u -g -n|"
-    "uname:-a -r -m -s|date:-u --utc"
-)
-_ALLOWED_CMD_FLAGS = {k: frozenset(v.split()) for pair in _CMD_FLAG_TABLE.split("|") for k, v in (pair.split(":", 1),)}
-_VAL_SPEC = "-m --max-count -c --format -n --lines --bytes -o -u --since --until"
-_VALUE_FLAGS = frozenset(_VAL_SPEC.split())
-_COUNTERS = ("queries_used", "hits_used", "bytes_used", "cost_used", "in_flight")
-_RES_KEYS, _WILDCARDS = frozenset(("hits", "bytes", "cost")), frozenset((".*", ".+", "?", "ALL", "ANY"))
+_SHELL_META_RE = hcmd.SHELL_META_RE
+_WILDCARDS = frozenset({".*", ".+", "?", "ALL", "ANY"})
 
 
 class BudgetExceededError(ValueError):
@@ -78,6 +84,17 @@ def _match(value: str, pattern: re.Pattern[str], name: str, *, no_dotdot: bool =
     if not isinstance(value, str) or not pattern.fullmatch(value) or (no_dotdot and ".." in value):
         raise ValueError(f"invalid {name}")
     return value
+
+
+def _validate_evidence_root(value: str) -> str:
+    if not isinstance(value, str) or not value or _SHELL_META_RE.search(value):
+        raise ValueError("invalid evidence_root")
+    if value.startswith("/"):
+        p = PurePosixPath(value)
+        if len(p.parts) < 2 or ".." in p.parts or p.as_posix() != value:
+            raise ValueError("invalid evidence_root path")
+        return value
+    return _match(value, _TOKEN_RE, "evidence_root", no_dotdot=True)
 
 
 def _not_revoked(_session_id: str) -> bool:
@@ -127,8 +144,10 @@ class GrantScope:
         if not self.source_aliases or not ops or not all(isinstance(o, OperationKind) for o in ops):
             raise ValueError("invalid scope")
         _match(self.profile_digest, _HEX64_RE, "profile_digest")
-        for item in (*self.source_aliases, *self.evidence_roots, *self.allowed_templates):
+        for item in (*self.source_aliases, *self.allowed_templates):
             _match(item, _TOKEN_RE, "scope_token", no_dotdot=True)
+        for root in self.evidence_roots:
+            _validate_evidence_root(root)
         _int_range(self.max_window_seconds, "max_window_seconds", high=HARD_MAX_WINDOW_SECONDS)
 
 
@@ -234,27 +253,6 @@ def _check_grant_time(grant: HuntGrant, now: ClockSample | None) -> PolicyDecisi
     return PolicyDecision(False, "grant_expired") if expired else None
 
 
-def _check_command_args(args: Sequence[str]) -> PolicyDecision | None:
-    if not args:
-        return PolicyDecision(False, "command_not_allowlisted")
-    if any(not isinstance(a, str) or not a or _SHELL_META_RE.search(a) for a in args):
-        return PolicyDecision(False, "shell_metachar_denied")
-    if any(".." in Path(a).parts for a in args):
-        return PolicyDecision(False, "path_traversal_denied")
-    cmd, p = args[0], Path(args[0])
-    if "/" in cmd and (str(p.parent) not in _TRUSTED_BIN_DIRS or cmd != f"{p.parent}/{p.name}"):
-        return PolicyDecision(False, "command_path_denied")
-    if (allowed := _ALLOWED_CMD_FLAGS.get(p.name if "/" in cmd else cmd)) is None:
-        return PolicyDecision(False, "command_not_allowlisted")
-    for arg in args[1:]:
-        if arg == "--":
-            break
-        flag = arg.split("=", 1)[0]
-        if arg.startswith("-") and (flag not in allowed or ("=" in arg and flag not in _VALUE_FLAGS)):
-            return PolicyDecision(False, "flag_not_allowlisted")
-    return None
-
-
 def authorize_operation(
     grant: HuntGrant,
     caller: CallerContext,
@@ -287,8 +285,8 @@ def authorize_operation(
         return PolicyDecision(False, "profile_mismatch")
     if not isinstance(operation, OperationKind) or operation not in sc.allowed_operations:
         return PolicyDecision(False, "operation_denied")
-    if command_args is not None and (cmd_err := _check_command_args(command_args)) is not None:
-        return cmd_err
+    if command_args is not None and (cmd_code := hcmd.check_command_args(command_args, sc.evidence_roots)) is not None:
+        return PolicyDecision(False, cmd_code)
     is_q, is_p = operation == OperationKind.SIEM_QUERY, operation == OperationKind.EVIDENCE_PRESERVE
     for req_flag, val, allow, code in (
         (is_q, source_alias, sc.source_aliases, "scope_denied"),
@@ -331,99 +329,45 @@ def validate_query_request(req: QueryRequest, lim: BudgetLimits, scope: GrantSco
     return PolicyDecision(True, "ok")
 
 
-def _owner_only_file(fd: int) -> None:
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode):
-        raise bounded.NotRegularFileError(errno.EINVAL, "expected regular file")
-    if st.st_nlink != 1 or st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & _FORBIDDEN_PERM) != 0:
-        raise PermissionError("file must be single-link owner-only without special bits")
-
-
-def _open_private_dir(path: Path) -> int:
-    if not path.exists() and not path.is_symlink():
-        path.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
-    dir_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        st = os.fstat(dir_fd)
-        if st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & _FORBIDDEN_PERM) != 0:
-            raise PermissionError("state_dir must be owner-only without special bits")
-        os.fchmod(dir_fd, _DIR_MODE)
-    except BaseException:
-        os.close(dir_fd)
-        raise
-    return dir_fd
-
-
-def _validate_state(data: Any, session_id: str) -> dict[str, Any]:
-    if not isinstance(data, dict) or data.get("session_id") != session_id:
-        raise ValueError("corrupt budget state")
-    if not isinstance(data.get("revoked"), bool) or not isinstance(data.get("reservations"), dict):
-        raise ValueError("corrupt budget state")
-    for key in _COUNTERS:
-        _int_range(data.get(key), key, low=0)
-    res_map = data["reservations"]
-    if len(res_map) != data["in_flight"] or data["in_flight"] > data["queries_used"]:
-        raise ValueError("corrupt budget state")
-    sums = dict.fromkeys(_RES_KEYS, 0)
-    for rk, rv in res_map.items():
-        _match(rk, _TOKEN_RE, "reservation_id", no_dotdot=True)
-        if not isinstance(rv, dict) or set(rv) != _RES_KEYS:
-            raise ValueError("corrupt budget state")
-        sums = {k: sums[k] + _int_range(rv[k], k, low=0) for k in _RES_KEYS}
-    if any(sums[k] > data[f"{k}_used"] for k in _RES_KEYS):
-        raise ValueError("corrupt budget state")
-    return data
-
-
 class BudgetTracker:
-    """File-locked atomic shared budget tracker under a mode-0700 state directory."""
+    """File-locked atomic shared session and per-source budget tracker."""
 
-    def __init__(self, state_dir: Path, limits: BudgetLimits) -> None:
-        self.state_dir, self.limits = state_dir, limits
-        os.close(_open_private_dir(state_dir))
+    def __init__(self, state_dir: Path, limits: BudgetLimits, *, source_limits: BudgetLimits | None = None) -> None:
+        self.state_dir = state_dir
+        self.limits = limits
+        self.source_limits = source_limits or limits
+        dir_fd, ident = hfs.open_private_dir(state_dir)
+        os.close(dir_fd)
+        self._dir_identity: tuple[int, int] = ident
 
     @contextmanager
-    def _locked(self, session_id: str) -> Iterator[tuple[int, str, dict[str, Any]]]:
-        _match(session_id, _TOKEN_RE, "session_id", no_dotdot=True)
-        dir_fd, lock_fd = _open_private_dir(self.state_dir), -1
+    def _locked_dir(self) -> Iterator[int]:
+        dir_fd, _ = hfs.open_private_dir(self.state_dir, self._dir_identity)
+        lock_fd = -1
         flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
         try:
-            lock_fd = os.open(f"{session_id}.budget.lock", flags, _FILE_MODE, dir_fd=dir_fd)
-            _owner_only_file(lock_fd)
+            lock_fd = os.open("budget.lock", flags, hfs.FILE_MODE, dir_fd=dir_fd)
+            hfs.owner_only_file(lock_fd)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            yield dir_fd, f"{session_id}.budget.json", self._load(dir_fd, f"{session_id}.budget.json", session_id)
+            yield dir_fd
         finally:
             if lock_fd >= 0:
                 os.close(lock_fd)
             os.close(dir_fd)
 
-    def _load(self, dir_fd: int, state_name: str, session_id: str) -> dict[str, Any]:
-        try:
-            fd = os.open(state_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-        except FileNotFoundError:
-            s: dict[str, Any] = dict.fromkeys(_COUNTERS, 0)
-            return s | {"session_id": session_id, "revoked": False, "revoked_at": None, "reservations": {}}
-        with os.fdopen(fd, "rb") as handle:
-            _owner_only_file(handle.fileno())
-            return _validate_state(bounded.loads(handle.read(bounded.MAX_BYTES + 1)), session_id)
+    def _load_session(self, dir_fd: int, session_id: str) -> dict[str, Any]:
+        _match(session_id, _TOKEN_RE, "session_id", no_dotdot=True)
+        raw = hfs.load_json_private(dir_fd, f"{session_id}.budget.json")
+        return hfs.default_session_state(session_id) if raw is None else hfs.validate_session_state(raw, session_id)
 
-    def _save(self, dir_fd: int, state_name: str, state: dict[str, Any]) -> None:
-        payload = json.dumps(state, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        tmp = f".{state_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, _FILE_MODE, dir_fd=dir_fd)
-        try:
-            with os.fdopen(fd, "wb") as h:
-                h.write(payload)
-                h.flush()
-                os.fsync(h.fileno())
-        except BaseException:
-            os.unlink(tmp, dir_fd=dir_fd)
-            raise
-        os.replace(tmp, state_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    def _load_source(self, dir_fd: int, source_alias: str) -> dict[str, Any]:
+        _match(source_alias, _TOKEN_RE, "source_alias", no_dotdot=True)
+        raw = hfs.load_json_private(dir_fd, f"source.{source_alias}.budget.json")
+        return hfs.default_source_state(source_alias) if raw is None else hfs.validate_source_state(raw, source_alias)
 
     def is_revoked(self, session_id: str) -> bool:
-        with self._locked(session_id) as (_, _, s):
-            return bool(s["revoked"])
+        with self._locked_dir() as dir_fd:
+            return bool(self._load_session(dir_fd, session_id)["revoked"])
 
     def authorize_operation(self, grant: HuntGrant, caller: CallerContext, op: object, **kw: Any) -> PolicyDecision:
         return authorize_operation(grant, caller, op, revocation_checker=self.is_revoked, **kw)
@@ -431,65 +375,103 @@ class BudgetTracker:
     def reserve(
         self, grant: HuntGrant, caller: CallerContext, r: QueryRequest, now: ClockSample | None = None
     ) -> tuple[PolicyDecision, BudgetReservation | None]:
-        lim, src, tmpl, q, rc = self.limits, r.source_alias, r.template_id, OperationKind.SIEM_QUERY, _not_revoked
-        with self._locked(grant.session_id) as (dir_fd, name, s):
+        lim, slim, src, tmpl, q = (
+            self.limits,
+            self.source_limits,
+            r.source_alias,
+            r.template_id,
+            OperationKind.SIEM_QUERY,
+        )
+        with self._locked_dir() as dir_fd:
+            s = self._load_session(dir_fd, grant.session_id)
             if s["revoked"]:
                 return PolicyDecision(False, "grant_revoked"), None
             d = authorize_operation(
-                grant, caller, q, revocation_checker=rc, source_alias=src, template_id=tmpl, now=now
+                grant, caller, q, revocation_checker=_not_revoked, source_alias=src, template_id=tmpl, now=now
             )
             if not d.allowed:
                 return d, None
             if not (valid := validate_query_request(r, lim, grant.scope)).allowed:
                 return valid, None
+            src_s = self._load_source(dir_fd, src)
+            adds = (1, r.hits, r.bytes_limit, r.cost)
             if s["in_flight"] >= lim.max_concurrent_reads:
                 return PolicyDecision(False, "concurrency_exhausted"), None
-            adds = (1, r.hits, r.bytes_limit, r.cost)
+            if src_s["in_flight"] >= slim.max_concurrent_reads:
+                return PolicyDecision(False, "source_concurrency_exhausted"), None
             caps = (lim.max_queries, lim.max_total_hits, lim.max_total_bytes, lim.max_total_cost)
-            if any(s[k] + a > c for k, a, c in zip(_COUNTERS[:4], adds, caps, strict=True)):
+            if any(s[k] + a > c for k, a, c in zip(hfs.COUNTERS[:4], adds, caps, strict=True)):
                 return PolicyDecision(False, "budget_exhausted"), None
+            scaps = (slim.max_queries, slim.max_total_hits, slim.max_total_bytes, slim.max_total_cost)
+            if any(src_s[k] + a > c for k, a, c in zip(hfs.COUNTERS[:4], adds, scaps, strict=True)):
+                return PolicyDecision(False, "source_budget_exhausted"), None
             rid = f"res-{secrets.token_hex(12)}"
-            for k, a in zip(_COUNTERS[:4], adds, strict=True):
+            for k, a in zip(hfs.COUNTERS[:4], adds, strict=True):
                 s[k] += a
+                src_s[k] += a
             s["in_flight"] += 1
-            s["reservations"][rid] = {"hits": r.hits, "bytes": r.bytes_limit, "cost": r.cost}
-            self._save(dir_fd, name, s)
+            src_s["in_flight"] += 1
+            s["reservations"][rid] = {"hits": r.hits, "bytes": r.bytes_limit, "cost": r.cost, "source_alias": src}
+            hfs.save_json_atomic(dir_fd, f"source.{src}.budget.json", src_s)
+            hfs.save_json_atomic(dir_fd, f"{grant.session_id}.budget.json", s)
             return PolicyDecision(True, "ok"), BudgetReservation(rid, grant.session_id, r.hits, r.bytes_limit, r.cost)
 
     def check_in_flight(self, grant: HuntGrant, res_id: str, now: ClockSample | None = None) -> PolicyDecision:
-        with self._locked(grant.session_id) as (_, _, s):
+        with self._locked_dir() as dir_fd:
+            s = self._load_session(dir_fd, grant.session_id)
             if s["revoked"]:
                 return PolicyDecision(False, "grant_revoked")
             err, ok = _check_grant_time(grant, now), res_id in s["reservations"]
             return err if err is not None else PolicyDecision(ok, "ok" if ok else "reservation_inactive")
 
     def settle(self, session_id: str, res_id: str, actual: Mapping[str, int] | None = None) -> None:
-        if actual and not set(actual).issubset(_RES_KEYS):
+        if actual and not set(actual).issubset(hfs.RES_METRIC_KEYS):
             raise ValueError("unknown settlement field")
         parsed = {k: _int_range(v, f"actual_{k}", low=0) for k, v in (actual or {}).items()}
         lim = self.limits
         caps = {"hits": lim.max_total_hits, "bytes": lim.max_total_bytes, "cost": lim.max_total_cost}
-        with self._locked(session_id) as (dir_fd, name, s):
+        with self._locked_dir() as dir_fd:
+            s = self._load_session(dir_fd, session_id)
             if (res := s["reservations"].pop(res_id, None)) is None:
                 return
+            src = res.get("source_alias")
+            src_s = self._load_source(dir_fd, src) if isinstance(src, str) else None
             exceeded = False
             for k, val in parsed.items():
                 new_total = s[f"{k}_used"] - res[k] + val
                 exceeded = exceeded or val > res[k] or new_total > caps[k]
                 s[f"{k}_used"] = max(0, new_total)
+                if src_s is not None:
+                    src_s[f"{k}_used"] = max(0, src_s[f"{k}_used"] - res[k] + val)
+            if src_s is not None and isinstance(src, str):
+                src_s["in_flight"] = max(0, src_s["in_flight"] - 1)
+                hfs.save_json_atomic(dir_fd, f"source.{src}.budget.json", src_s)
             if exceeded:
                 s.update(revoked=True, revoked_at=int(time.time()), in_flight=0, reservations={})
-                self._save(dir_fd, name, s)
+                hfs.save_json_atomic(dir_fd, f"{session_id}.budget.json", s)
                 raise BudgetExceededError("actual usage exceeded reserved or configured session cap")
             s["in_flight"] = len(s["reservations"])
-            self._save(dir_fd, name, s)
+            hfs.save_json_atomic(dir_fd, f"{session_id}.budget.json", s)
 
     def revoke(self, session_id: str, now_utc: int | None = None) -> None:
         ts = int(time.time()) if now_utc is None else _int_range(now_utc, "now_utc")
-        with self._locked(session_id) as (dir_fd, name, s):
+        with self._locked_dir() as dir_fd:
+            s = self._load_session(dir_fd, session_id)
+            by_src: dict[str, int] = {}
+            for res in s["reservations"].values():
+                if isinstance(src := res.get("source_alias"), str):
+                    by_src[src] = by_src.get(src, 0) + 1
+            for src, count in by_src.items():
+                src_s = self._load_source(dir_fd, src)
+                src_s["in_flight"] = max(0, src_s["in_flight"] - count)
+                hfs.save_json_atomic(dir_fd, f"source.{src}.budget.json", src_s)
             s.update(revoked=True, revoked_at=ts, in_flight=0, reservations={})
-            self._save(dir_fd, name, s)
+            hfs.save_json_atomic(dir_fd, f"{session_id}.budget.json", s)
 
     def snapshot(self, session_id: str) -> dict[str, Any]:
-        with self._locked(session_id) as (_, _, state):
-            return dict(state)
+        with self._locked_dir() as dir_fd:
+            return dict(self._load_session(dir_fd, session_id))
+
+    def source_snapshot(self, source_alias: str) -> dict[str, Any]:
+        with self._locked_dir() as dir_fd:
+            return dict(self._load_source(dir_fd, source_alias))

@@ -44,7 +44,7 @@ def _scope(**overrides: Any) -> hp.GrantScope:
         "source_aliases": frozenset({"siem-prod-ro", "edr-ro"}),
         "allowed_operations": frozenset(hp.OperationKind),
         "profile_digest": PROFILE_DIGEST,
-        "evidence_roots": frozenset({"ev-root-1"}),
+        "evidence_roots": frozenset({"ev-root-1", "/var/log/hunt"}),
         "allowed_templates": frozenset({"auth-failures-v1", "dns-beacons-v1"}),
         "max_window_seconds": 900,
     }
@@ -127,11 +127,11 @@ def test_positive_control_admits_scoped_reads_and_atomic_budget(tmp_path: Path) 
         assert dec.reason_code == "ok"
 
     for good_cmd in (
-        ["grep", "-n", "error", "/var/log/app.log"],
-        ["/usr/bin/grep", "-n", "error", "/var/log/app.log"],
-        ["/bin/ls", "-l", "/var/log"],
-        ["rg", "--max-count=10", "pattern", "/var/log/app.log"],
-        ["grep", "-n", "--", "-literal-pattern", "/var/log/app.log"],
+        ["/usr/bin/grep", "-n", "error", "/var/log/hunt/app.log"],
+        ["/bin/ls", "-l", "/var/log/hunt"],
+        ["/usr/bin/rg", "--max-count=10", "pattern", "/var/log/hunt/app.log"],
+        ["/usr/bin/grep", "-n", "--", "-literal-pattern", "/var/log/hunt/app.log"],
+        ["/usr/bin/id", "-u"],
     ):
         cmd_dec = hp.authorize_operation(
             grant, caller, hp.OperationKind.STATUS_READ, revocation_checker=_no_revoke, command_args=good_cmd, now=now
@@ -144,7 +144,8 @@ def test_positive_control_admits_scoped_reads_and_atomic_budget(tmp_path: Path) 
     assert dec.allowed and res is not None
     assert stat.S_IMODE(os.lstat(state_dir).st_mode) == DIR_MODE
     assert stat.S_IMODE(os.lstat(state_dir / f"{grant.session_id}.budget.json").st_mode) == FILE_MODE
-    assert stat.S_IMODE(os.lstat(state_dir / f"{grant.session_id}.budget.lock").st_mode) == FILE_MODE
+    assert stat.S_IMODE(os.lstat(state_dir / "source.siem-prod-ro.budget.json").st_mode) == FILE_MODE
+    assert stat.S_IMODE(os.lstat(state_dir / "budget.lock").st_mode) == FILE_MODE
 
     assert tracker.check_in_flight(grant, res.reservation_id, now=(BASE_UTC + 65, BASE_MONO + 65.0)).allowed
     tracker.settle(grant.session_id, res.reservation_id, actual={"hits": 42, "bytes": 4096, "cost": 2})
@@ -465,35 +466,43 @@ def test_r2_denies_write_and_non_allowlisted_operations(bad_op: object) -> None:
     "args,expected_code",
     [
         ([], "command_not_allowlisted"),
-        (["touch", "/tmp/file"], "command_not_allowlisted"),
-        (["sudo", "ls"], "command_not_allowlisted"),
-        (["python3.12", "-c", "pass"], "command_not_allowlisted"),
-        (["python3.12", "-c", "print(1)"], "shell_metachar_denied"),
-        (["rm", "-rf", "/"], "command_not_allowlisted"),
-        (["sed", "-i", "s/a/b/", "file"], "command_not_allowlisted"),
+        (["grep", "-n", "error", "/var/log/hunt/app.log"], "command_path_denied"),
+        (["rg", "pattern", "/var/log/hunt/app.log"], "command_path_denied"),
+        (["ls", "-l", "/var/log/hunt"], "command_path_denied"),
+        (["/usr/bin/touch", "/var/log/hunt/file"], "command_not_allowlisted"),
+        (["/usr/bin/sudo", "/bin/ls"], "command_not_allowlisted"),
+        (["/usr/bin/python3.12", "-c", "pass"], "command_not_allowlisted"),
+        (["/usr/bin/python3.12", "-c", "print(1)"], "shell_metachar_denied"),
+        (["/bin/rm", "-rf", "/"], "command_not_allowlisted"),
+        (["/usr/bin/sed", "-i", "s/a/b/", "/var/log/hunt/a"], "command_not_allowlisted"),
         (["/usr/bin/systemctl", "restart", "sshd"], "command_not_allowlisted"),
-        (["/tmp/rg", "pattern", "file"], "command_path_denied"),
-        (["./rg", "pattern", "file"], "command_path_denied"),
-        (["/usr/local/bin/rg", "pattern", "file"], "command_path_denied"),
-        (["/usr/bin//grep", "pattern", "file"], "command_path_denied"),
-        (["../rg", "pattern", "file"], "path_traversal_denied"),
-        (["ls", "; rm -rf /"], "shell_metachar_denied"),
-        (["ls", "&& echo pwn"], "shell_metachar_denied"),
-        (["ls", "| cat /etc/passwd"], "shell_metachar_denied"),
-        (["ls", "$(id)"], "shell_metachar_denied"),
-        (["ls", "`id`"], "shell_metachar_denied"),
-        (["ls", "> /tmp/out"], "shell_metachar_denied"),
-        (["ls", "line1\nline2"], "shell_metachar_denied"),
-        (["ls", "arg\x00evil"], "shell_metachar_denied"),
-        (["cat", "../secret.txt"], "path_traversal_denied"),
-        (["rg", "--pre=/tmp/payload", "pattern", "file"], "flag_not_allowlisted"),
-        (["rg", "--pre", "/tmp/payload", "pattern", "file"], "flag_not_allowlisted"),
-        (["grep", "--unknown-flag", "pat", "file"], "flag_not_allowlisted"),
-        (["grep", "--line-number=1", "pat", "file"], "flag_not_allowlisted"),
-        (["ls", "-o", "out.txt"], "flag_not_allowlisted"),
-        (["grep", "--output=out.txt", "a", "/var/log/a"], "flag_not_allowlisted"),
-        (["grep", "--in-place=.bak", "a", "/var/log/a"], "flag_not_allowlisted"),
-        (["grep", "-exec", "sh"], "flag_not_allowlisted"),
+        (["/tmp/rg", "pattern", "/var/log/hunt/a"], "command_path_denied"),
+        (["./rg", "pattern", "/var/log/hunt/a"], "command_path_denied"),
+        (["/usr/local/bin/rg", "pattern", "/var/log/hunt/a"], "command_path_denied"),
+        (["/usr/bin//grep", "pattern", "/var/log/hunt/a"], "command_path_denied"),
+        (["../rg", "pattern", "/var/log/hunt/a"], "path_traversal_denied"),
+        (["/bin/ls", "; rm -rf /"], "shell_metachar_denied"),
+        (["/bin/ls", "&& echo pwn"], "shell_metachar_denied"),
+        (["/bin/ls", "| cat /etc/passwd"], "shell_metachar_denied"),
+        (["/bin/ls", "$(id)"], "shell_metachar_denied"),
+        (["/bin/ls", "`id`"], "shell_metachar_denied"),
+        (["/bin/ls", "> /tmp/out"], "shell_metachar_denied"),
+        (["/bin/ls", "line1\nline2"], "shell_metachar_denied"),
+        (["/bin/ls", "arg\x00evil"], "shell_metachar_denied"),
+        (["/bin/cat", "../secret.txt"], "path_traversal_denied"),
+        (["/usr/bin/grep", "-n", "secret", "/etc/shadow"], "operand_path_denied"),
+        (["/bin/cat", "/root/.ssh/id_rsa"], "operand_path_denied"),
+        (["/bin/cat", "relative.log"], "operand_path_denied"),
+        (["/bin/ls", "-l", "/etc"], "operand_path_denied"),
+        (["/usr/bin/grep", "-n", "secret", "--", "/etc/shadow"], "operand_path_denied"),
+        (["/usr/bin/rg", "--pre=/tmp/payload", "pattern", "/var/log/hunt/a"], "flag_not_allowlisted"),
+        (["/usr/bin/rg", "--pre", "/tmp/payload", "pattern", "/var/log/hunt/a"], "flag_not_allowlisted"),
+        (["/usr/bin/grep", "--unknown-flag", "pat", "/var/log/hunt/a"], "flag_not_allowlisted"),
+        (["/usr/bin/grep", "--line-number=1", "pat", "/var/log/hunt/a"], "flag_not_allowlisted"),
+        (["/bin/ls", "-o", "out.txt"], "flag_not_allowlisted"),
+        (["/usr/bin/grep", "--output=out.txt", "a", "/var/log/hunt/a"], "flag_not_allowlisted"),
+        (["/usr/bin/grep", "--in-place=.bak", "a", "/var/log/hunt/a"], "flag_not_allowlisted"),
+        (["/usr/bin/grep", "-exec", "sh"], "flag_not_allowlisted"),
     ],
 )
 def test_r2_h3_positive_command_allowlist_denies_unapproved_commands_and_flags(
@@ -819,3 +828,82 @@ def test_r3_h5_and_f1_refuses_unsafe_storage_hardlinks_and_corrupt_reservations(
     os.mkfifo(fifo_dir / "hunt-session-001.budget.json", FILE_MODE)
     with pytest.raises(bounded.NotRegularFileError):
         fifo_tracker.snapshot("hunt-session-001")
+
+
+def test_copilot_storage_symlink_ancestor_dir_swap_and_parent_fsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Thread 5120516876: symlinked ancestor above state_dir is refused
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir(mode=DIR_MODE)
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(real_parent)
+    with pytest.raises(hp.PolicyStorageError):
+        hp.BudgetTracker(link_parent / "state-dir", hp.BudgetLimits())
+
+    # Thread 5120516888: replacing state_dir with a fresh 0700 directory fails closed
+    pinned_dir = tmp_path / "pinned-state"
+    tracker = hp.BudgetTracker(pinned_dir, hp.BudgetLimits())
+    tracker.revoke("hunt-session-001", now_utc=BASE_UTC)
+    assert tracker.is_revoked("hunt-session-001")
+
+    moved_aside = tmp_path / "moved-aside"
+    os.rename(pinned_dir, moved_aside)
+    pinned_dir.mkdir(mode=DIR_MODE)
+    with pytest.raises(hp.PolicyStorageError):
+        tracker.is_revoked("hunt-session-001")
+
+    # Thread 5120516900: os.fsync is called on parent dir_fd after os.replace
+    events: list[str] = []
+    real_replace = os.replace
+    real_fsync = os.fsync
+
+    def _spy_replace(*args: Any, **kwargs: Any) -> None:
+        events.append("replace")
+        real_replace(*args, **kwargs)
+
+    def _spy_fsync(fd: int) -> None:
+        mode = os.fstat(fd).st_mode
+        events.append("fsync_dir" if stat.S_ISDIR(mode) else "fsync_file")
+        real_fsync(fd)
+
+    fsync_dir = tmp_path / "fsync-state"
+    fsync_tracker = hp.BudgetTracker(fsync_dir, hp.BudgetLimits())
+    monkeypatch.setattr(os, "replace", _spy_replace)
+    monkeypatch.setattr(os, "fsync", _spy_fsync)
+    fsync_tracker.revoke("hunt-fsync-001", now_utc=BASE_UTC)
+    assert events == ["fsync_file", "replace", "fsync_dir"]
+
+
+def test_copilot_shared_per_source_concurrency_and_rate_quotas_across_sessions(tmp_path: Path) -> None:
+    # Thread 5120516912: two distinct sessions share per-source concurrency and query quotas
+    state_dir = tmp_path / "shared-src"
+    session_lim = hp.BudgetLimits(max_queries=5, max_concurrent_reads=5)
+    source_lim = hp.BudgetLimits(max_queries=2, max_concurrent_reads=1)
+    tracker = hp.BudgetTracker(state_dir, session_lim, source_limits=source_lim)
+
+    grant_a = _grant(session_id="hunt-sess-a")
+    grant_b = _grant(session_id="hunt-sess-b")
+    caller = _caller()
+    req = _request(source_alias="siem-prod-ro", hits=10, bytes_limit=1024, cost=1)
+    now = (BASE_UTC + 10, BASE_MONO + 10.0)
+
+    # Session A reserves the only concurrent slot on siem-prod-ro
+    da, ra = tracker.reserve(grant_a, caller, req, now=now)
+    assert da.allowed and ra is not None
+
+    # Session B is denied by shared source concurrency cap
+    db1, rb1 = tracker.reserve(grant_b, caller, req, now=now)
+    assert not db1.allowed and db1.reason_code == "source_concurrency_exhausted" and rb1 is None
+
+    # Settling Session A frees the source concurrency slot; Session B takes query 2 of 2
+    tracker.settle(grant_a.session_id, ra.reservation_id, actual={"hits": 5, "bytes": 512, "cost": 1})
+    db2, rb2 = tracker.reserve(grant_b, caller, req, now=now)
+    assert db2.allowed and rb2 is not None
+    tracker.settle(grant_b.session_id, rb2.reservation_id, actual={"hits": 5, "bytes": 512, "cost": 1})
+
+    # Third query across sessions is denied by shared source max_queries=2
+    da2, ra2 = tracker.reserve(grant_a, caller, req, now=now)
+    assert not da2.allowed and da2.reason_code == "source_budget_exhausted" and ra2 is None
+    assert tracker.source_snapshot("siem-prod-ro")["queries_used"] == 2
+    assert tracker.source_snapshot("siem-prod-ro")["in_flight"] == 0
