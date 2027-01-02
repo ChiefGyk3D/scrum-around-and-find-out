@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Vendor-neutral read-only SIEM adapter interface and hardened bounded HTTP transport."""
+"""Vendor-neutral read-only SIEM adapter interface and hardened bounded HTTPS transport."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import http.client
-import ipaddress
 import json
 import math
 import re
@@ -23,18 +23,17 @@ from types import MappingProxyType
 from typing import Any, Protocol
 
 from safo import bounded, egress_broker, netguard
+from safo.hunt_siem_sanitize import is_selective_predicate, sanitize_value, token_variants
 
 MAX_WINDOW_SECONDS, MAX_QUERY_HITS, MAX_QUERY_COST_UNITS = 900, 500, 1000
 MAX_QUERY_TIME_SECONDS, MAX_QUERY_BYTES, MAX_ALLOWED_PAGES = 30.0, 2 * 1024 * 1024, 100
 APPROVED_ADAPTER_VERSIONS: Mapping[str, frozenset[str]] = MappingProxyType({"http-json-search": frozenset({"1.0.0"})})
+ALLOWED_AUTH_HEADERS = frozenset({"authorization", "x-api-key", "x-auth-token", "apikey"})
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _VER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$")
 _FIELD_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
-_HDR_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
-_UNSEL_RE = re.compile(r"^(?:[*%?.+\s]+|true|1\s*={1,2}\s*1|match_all|all)$", re.IGNORECASE)
-_WILD_CLAUSE_RE = re.compile(r"^[A-Za-z0-9_.-]+\s*[:=]\s*[*%?.+]+$")
-_LOOPBACK = frozenset({"127.0.0.1", "::1"})
+_BAD_PATH_RE = re.compile(r"(?:%2e|%2f|%5c|%00|\\)", re.IGNORECASE)
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 
 
@@ -121,20 +120,16 @@ def validate_query(req: SiemQuery, allowed_scopes: tuple[str, ...] = ()) -> None
     _req(not allowed_scopes or req.scope in allowed_scopes, "query scope is not allowlisted")
     _req(isinstance(req.template_id, str) and bool(_ID_RE.fullmatch(req.template_id)), "invalid template_id")
     s_u, e_u = req.start_utc, req.end_utc
-    _req(isinstance(s_u, datetime) and isinstance(e_u, datetime) and bool(s_u.tzinfo) and bool(e_u.tzinfo), "bad UTC")
+    _req(isinstance(s_u, datetime) and isinstance(e_u, datetime), "query time window requires UTC datetimes")
+    _req(s_u.utcoffset() is not None and e_u.utcoffset() is not None, "query time window requires tz-aware UTC")
     _req(type(req.max_window_seconds) is int and 1 <= req.max_window_seconds <= MAX_WINDOW_SECONDS, "bad window")
     win = (e_u.astimezone(UTC) - s_u.astimezone(UTC)).total_seconds()
     _req(math.isfinite(win) and 0 < win <= req.max_window_seconds, "query time window invalid or exceeds limit")
     pred = req.predicate.strip() if isinstance(req.predicate, str) else ""
-    clauses = [p.strip() for p in re.split(r"\b(?:AND|OR)\b", pred, flags=re.IGNORECASE) if p.strip()]
-    bad = (
-        not pred
-        or len(pred) > 2048
-        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in pred)
-        or not any(c.isalnum() for c in pred)
+    bad_ch = any(ord(c) < 0x20 or ord(c) == 0x7F or c in "|;`" for c in pred)
+    _req(
+        bool(pred) and len(pred) <= 2048 and not bad_ch and is_selective_predicate(pred), "unselective query predicate"
     )
-    _req(not bad and not _UNSEL_RE.fullmatch(pred) and bool(clauses), "query predicate is unselective")
-    _req(not all(_WILD_CLAUSE_RE.fullmatch(c) or _UNSEL_RE.fullmatch(c) for c in clauses), "wildcard predicate refused")
     _req(isinstance(req.fields, tuple) and 1 <= len(req.fields) <= 64, "query fields must be non-empty")
     _req(all(isinstance(f, str) and bool(_FIELD_RE.fullmatch(f)) for f in req.fields), "invalid or wildcard field")
     _req(type(req.max_hits) is int and 1 <= req.max_hits <= MAX_QUERY_HITS, "invalid max_hits")
@@ -144,8 +139,14 @@ def validate_query(req: SiemQuery, allowed_scopes: tuple[str, ...] = ()) -> None
 
 
 @dataclass(frozen=True)
+class UntrustedSiemRecord:
+    untrusted_data: bool
+    fields: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
 class SiemPage:
-    records: tuple[Mapping[str, Any], ...]
+    records: tuple[UntrustedSiemRecord, ...]
     completeness: Completeness
     total_hits: int | None
     next_cursor: str | None
@@ -162,32 +163,40 @@ class SiemPage:
 class SiemConfig:
     endpoint_url: str
     capabilities: AdapterCapabilities
+    credential_provider_name: str
+    secret_name: str
     auth_header: str = "Authorization"
     auth_prefix: str = "Bearer "
     allowed_scopes: tuple[str, ...] = ()
     max_pages: int = 20
     connect_timeout_s: float = 5.0
     approved_versions: Mapping[str, frozenset[str]] | None = None
-    allow_insecure_loopback_test: bool = False
 
     def __post_init__(self) -> None:
         url = self.endpoint_url
         _req(isinstance(url, str) and bool(url) and all(0x20 < ord(c) < 0x7F for c in url), "invalid endpoint_url")
         p = urllib.parse.urlsplit(url)
-        _req(p.username is None and p.password is None and not p.query and not p.fragment and bool(p.hostname), "URL")
-        _req(type(self.allow_insecure_loopback_test) is bool, "allow_insecure_loopback_test must be a boolean")
-        http_ok = p.scheme == "http" and self.allow_insecure_loopback_test and p.hostname in _LOOPBACK
-        _req(p.scheme == "https" or http_ok, "endpoint_url requires https")
-        _req(bool(p.path) and p.path != "/" and ".." not in p.path.split("/"), "endpoint_url requires non-root path")
+        host = p.hostname
+        if not host or p.username is not None or p.password is not None or p.query or p.fragment:
+            raise SiemError("endpoint_url contains forbidden components or missing host")
+        _req(p.scheme == "https", "endpoint_url requires https")
+        _req(not netguard.literal_blocked(host), "endpoint host IP is blocked")
+        unq = urllib.parse.unquote(p.path)
+        bad_seg = any(seg in (".", "..") or "\\" in seg or "\x00" in seg for seg in unq.split("/"))
+        path_ok = bool(p.path) and p.path != "/" and "//" not in p.path and not _BAD_PATH_RE.search(p.path)
+        _req(path_ok and not bad_seg, "endpoint_url has invalid or traversal path")
         try:
             port = p.port
         except ValueError:
             raise SiemError("endpoint_url has invalid port") from None
         _req(port is None or 1 <= port <= 65535, "endpoint_url has invalid port")
-        _req(isinstance(self.auth_header, str) and bool(_HDR_RE.fullmatch(self.auth_header)), "invalid auth_header")
+        cp, sn = self.credential_provider_name, self.secret_name
+        _req(isinstance(cp, str) and bool(_ID_RE.fullmatch(cp)), "bad credential_provider_name")
+        _req(isinstance(sn, str) and bool(_ID_RE.fullmatch(sn)), "bad secret_name")
+        _req(isinstance(self.auth_header, str) and self.auth_header.lower() in ALLOWED_AUTH_HEADERS, "bad auth_header")
         _req(isinstance(self.auth_prefix, str) and all(0x20 <= ord(c) < 0x7F for c in self.auth_prefix), "bad prefix")
-        _req(isinstance(self.allowed_scopes, tuple), "invalid allowed_scopes")
-        _req(all(isinstance(s, str) and bool(_ID_RE.fullmatch(s)) for s in self.allowed_scopes), "bad allowed_scopes")
+        sc = self.allowed_scopes
+        _req(isinstance(sc, tuple) and all(isinstance(s, str) and bool(_ID_RE.fullmatch(s)) for s in sc), "bad scopes")
         _req(type(self.max_pages) is int and 1 <= self.max_pages <= MAX_ALLOWED_PAGES, "invalid max_pages")
         _req(_flt_ok(self.connect_timeout_s, 0.1, 30.0), "invalid connect_timeout_s")
         verify_adapter_version(self.capabilities, self.approved_versions)
@@ -201,6 +210,7 @@ class SiemAdapter(Protocol):
 
 def _build_page_payload(req: SiemQuery, rem_t: float, rem_h: int, rem_c: int, cursor: str | None) -> bytes:
     _req(rem_t > 0 and rem_h > 0 and rem_c > 0, "query budget exhausted before wire serialization")
+    lim_in = {"time_limit_seconds": round(rem_t, 3), "hit_limit": rem_h, "cost_limit": rem_c}
     body: dict[str, Any] = {
         "scope": req.scope,
         "template_id": req.template_id,
@@ -208,7 +218,7 @@ def _build_page_payload(req: SiemQuery, rem_t: float, rem_h: int, rem_c: int, cu
         "end_utc": req.end_utc.astimezone(UTC).isoformat(),
         "predicate": req.predicate,
         "fields": list(req.fields),
-        "limits": {"time_limit_seconds": round(rem_t, 3), "hit_limit": rem_h, "cost_limit": rem_c},
+        "limits": lim_in,
     }
     if cursor is not None:
         body["cursor"] = cursor
@@ -252,6 +262,7 @@ def _read_and_parse(
             tail = decomp.flush(max_d - dec + 1)
             if dec + len(tail) > max_d:
                 raise _BudgetStop(Completeness.TRUNCATED, "byte_limit_exceeded", wire)
+            _req(decomp.eof and not decomp.unused_data, "upstream sent truncated or trailing compressed payload")
             dec, chunks = dec + len(tail), [*chunks, tail]
     except zlib.error:
         raise SiemError("upstream sent corrupt compressed payload") from None
@@ -267,13 +278,30 @@ def _read_and_parse(
     return data, wire, dec
 
 
+def _fetch_cred(cred_fn: Callable[[str], str], secret_name: str, timeout_s: float) -> str:
+    if timeout_s <= 0:
+        raise _BudgetStop(Completeness.INCOMPLETE, "deadline_exceeded", 0)
+    ex, timed_out = concurrent.futures.ThreadPoolExecutor(max_workers=1), False
+    try:
+        tok = ex.submit(cred_fn, secret_name).result(timeout=timeout_s)
+    except concurrent.futures.TimeoutError:
+        timed_out = True
+        raise _BudgetStop(Completeness.INCOMPLETE, "deadline_exceeded", 0) from None
+    except Exception:
+        raise SiemError("credential provider failed") from None
+    finally:
+        ex.shutdown(wait=not timed_out, cancel_futures=True)
+    _req(isinstance(tok, str) and bool(tok) and all(0x20 <= ord(c) < 0x7F for c in tok), "invalid token")
+    return tok
+
+
 class HttpJsonSearchAdapter:
     """Hardened, vendor-neutral, read-only HTTPS JSON SIEM search adapter."""
 
     def __init__(
         self,
         config: SiemConfig,
-        credential_provider: Callable[[], str],
+        credential_provider: Callable[[str], str],
         *,
         ssl_context: ssl.SSLContext | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -288,8 +316,7 @@ class HttpJsonSearchAdapter:
                 raise SiemError("insecure SSL context refused") from None
         self._config, self._cred_fn, self._ssl_ctx, self._clock = config, credential_provider, ssl_context, clock
         p = urllib.parse.urlsplit(config.endpoint_url)
-        self._scheme, self._host, self._path = p.scheme, p.hostname or "", p.path
-        self._port = p.port or (443 if self._scheme == "https" else 80)
+        self._host, self._path, self._port = p.hostname or "", p.path, p.port or 443
 
     def __repr__(self) -> str:
         return f"HttpJsonSearchAdapter(adapter_id={self._config.capabilities.adapter_id!r})"
@@ -302,17 +329,12 @@ class HttpJsonSearchAdapter:
         rem = dl - self._clock()
         if rem <= 0:
             raise _BudgetStop(Completeness.INCOMPLETE, "deadline_exceeded", 0)
+        try:
+            ctx = self._ssl_ctx or egress_broker._default_ssl_context()
+        except egress_broker.EgressBrokerError:
+            raise SiemError("trusted system CA bundle unavailable") from None
         t_out = min(float(self._config.connect_timeout_s), rem)
-        conn: netguard.PinnedHTTPSConnection | netguard.LocalPinnedHTTPConnection
-        if self._scheme == "https":
-            try:
-                ctx = self._ssl_ctx or egress_broker._default_ssl_context()
-            except egress_broker.EgressBrokerError:
-                raise SiemError("trusted system CA bundle unavailable") from None
-            conn = netguard.PinnedHTTPSConnection(self._host, self._port, timeout=t_out, context=ctx)
-        else:
-            _req(self._config.allow_insecure_loopback_test and ipaddress.ip_address(self._host).is_loopback, "no HTTP")
-            conn = netguard.LocalPinnedHTTPConnection(self._host, self._port, timeout=t_out)
+        conn = netguard.PinnedHTTPSConnection(self._host, self._port, timeout=t_out, context=ctx)
         conn.bind_deadline(dl, clock=self._clock)
         hdrs = {"Content-Type": "application/json", "Accept": "application/json", "Accept-Encoding": "identity"}
         hdrs[self._config.auth_header] = f"{self._config.auth_prefix}{tok}"
@@ -335,6 +357,8 @@ class HttpJsonSearchAdapter:
         except (SiemError, _BudgetStop):
             raise
         except ssl.SSLError:
+            if dl - self._clock() <= 0:
+                raise _BudgetStop(Completeness.INCOMPLETE, "deadline_exceeded", 0) from None
             raise SiemError("upstream TLS verification failed") from None
         except (TimeoutError, OSError, http.client.HTTPException) as exc:
             if isinstance(exc, TimeoutError) or dl - self._clock() <= 0:
@@ -353,9 +377,13 @@ class HttpJsonSearchAdapter:
         if deadline is not None:
             _req(math.isfinite(deadline) and deadline > now, "query deadline already expired")
             eff_dl = min(eff_dl, deadline)
-        tok = self._cred_fn()
-        _req(isinstance(tok, str) and bool(tok) and all(0x20 <= ord(c) < 0x7F for c in tok), "invalid token")
-        records, cursor, seen, pages, wire_b, dec_b, cost = list[Mapping[str, Any]](), None, set[str](), 0, 0, 0, 0
+        try:
+            tok = _fetch_cred(self._cred_fn, self._config.secret_name, eff_dl - self._clock())
+        except _BudgetStop as stop:
+            return SiemPage((), stop.completeness, None, None, 0, 0, stop.reason)
+        variants = token_variants(tok)
+        allowed, records, cursor, seen = frozenset(request.fields), list[UntrustedSiemRecord](), None, set[str]()
+        pages = wire_b = dec_b = cost = 0
         total_hits, exp_pages, partial, gap, trunc, ok_complete, reason = None, None, False, False, False, True, ""
 
         def _mk(st: Completeness, rsn: str, cur: str | None = None, th: int | None = None) -> SiemPage:
@@ -365,9 +393,12 @@ class HttpJsonSearchAdapter:
             rem_t, rem_h, rem_c = eff_dl - self._clock(), request.max_hits - len(records), request.max_cost_units - cost
             if rem_t <= 0:
                 return _mk(Completeness.INCOMPLETE, "deadline_exceeded", cursor)
+            cap_st = Completeness.PARTIAL if partial else Completeness.TRUNCATED
+            if wire_b >= request.max_bytes or dec_b >= request.max_bytes:
+                return _mk(cap_st, "byte_limit_exceeded", cursor, total_hits)
             if rem_h <= 0 or rem_c <= 0 or pages >= self._config.max_pages:
                 rsn = "hit_limit_reached" if rem_h <= 0 else ("cost_limit_reached" if rem_c <= 0 else "page_limit")
-                return _mk(Completeness.TRUNCATED, rsn, cursor, total_hits)
+                return _mk(cap_st, rsn, cursor, total_hits)
             payload = _build_page_payload(request, rem_t, rem_h, rem_c, cursor)
             try:
                 body, wlen, dlen = self._send(
@@ -375,17 +406,20 @@ class HttpJsonSearchAdapter:
                 )
             except _BudgetStop as stop:
                 wire_b = min(request.max_bytes, wire_b + stop.wire_bytes)
-                return _mk(stop.completeness, stop.reason, cursor)
+                st = cap_st if stop.completeness is Completeness.TRUNCATED else stop.completeness
+                return _mk(st, stop.reason, cursor)
             wire_b, dec_b, pages = wire_b + wlen, dec_b + dlen, pages + 1
             recs: list[dict[str, Any]] = body["records"]
-            records.extend(recs[:rem_h])
+            for r in recs[:rem_h]:
+                san = {k: sanitize_value(r[k], variants) for k in r if k in allowed}
+                records.append(UntrustedSiemRecord(True, MappingProxyType(san)))
             if len(recs) > rem_h:
                 trunc, reason = True, "hit_limit_reached"
             total_hits = body["total_hits"] if body.get("total_hits") is not None else total_hits
             c_used = body.get("cost_used", 1)
             cost += c_used if type(c_used) is int and c_used >= 1 else 1
             pf = body.get("partial_failures")
-            if (isinstance(pf, list) and pf) or (type(pf) is int and pf > 0):
+            if not (pf is None or pf is False or (type(pf) is int and pf == 0) or (isinstance(pf, list) and not pf)):
                 partial, reason = True, reason or "partial_source_failure"
             if body.get("truncated") is True:
                 trunc, reason = True, reason or "backend_truncated"
@@ -402,9 +436,9 @@ class HttpJsonSearchAdapter:
             seen.add(nxt)
             cursor = nxt
             if trunc:
-                return _mk(Completeness.TRUNCATED, reason, cursor, total_hits)
+                return _mk(Completeness.PARTIAL if partial else Completeness.TRUNCATED, reason, cursor, total_hits)
 
-        if (exp_pages and pages < exp_pages) or (total_hits is not None and len(records) < total_hits and not trunc):
+        if (exp_pages and pages < exp_pages) or (total_hits is not None and not trunc and len(records) != total_hits):
             gap, reason = True, reason or "missing_page"
         st = Completeness.PARTIAL if partial else (Completeness.TRUNCATED if trunc else Completeness.COMPLETE)
         if st is Completeness.COMPLETE and (gap or not ok_complete):
