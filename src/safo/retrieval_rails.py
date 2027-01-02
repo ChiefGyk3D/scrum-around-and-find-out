@@ -2,12 +2,9 @@
 """Pure-Python Tier-0 retrieval screening and reversible entity pseudonymization.
 
 Offline, zero-dependency defenses for retrieved context (Gap 34 of #1308):
-- `screen_retrieved_chunk`: strips Unicode smuggling / ANSI escapes via
-  `safo.unicode_quarantine`, enforces strict byte caps, flags prompt-injection
-  overrides, redacts high-signal secrets fail-closed without echoing raw secrets,
-  and wraps untrusted content in cryptographic nonce delimiters.
-- `EntityVault`: deterministic per-session in-memory pseudonymizer for IPv4,
-  IPv6, email addresses, sensitive/internal URLs, and custom terms.
+`screen_retrieved_chunk` (Unicode quarantine, byte cap, injection flags,
+fail-closed secret redaction, nonce delimiters) and `EntityVault` (session-bound
+deterministic pseudonymizer for IPv4/IPv6, emails, sensitive URLs, custom terms).
 """
 
 from __future__ import annotations
@@ -21,26 +18,13 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from safo.errors import SafoError
-from safo.unicode_quarantine import (
-    QuarantineError,
-    quarantine_text,
-    wrap_untrusted_payload,
-)
+from safo.unicode_quarantine import QuarantineError, quarantine_text, wrap_untrusted_payload
 
-DEFAULT_MAX_CHUNK_BYTES = 262_144
-DEFAULT_MAX_CUSTOM_TERMS = 256
-DEFAULT_MAX_TERM_BYTES = 256
+DEFAULT_MAX_CHUNK_BYTES, DEFAULT_MAX_CUSTOM_TERMS, DEFAULT_MAX_TERM_BYTES = 262_144, 256, 256
 DEFAULT_MAX_VAULT_ENTRIES = 10_000
 DEFAULT_RETRIEVAL_LABEL = "RETRIEVED_DATA"
 
-CapabilityStatus = Literal[
-    "ready",
-    "disabled",
-    "unavailable",
-    "degraded",
-    "misconfigured",
-    "unauthorized",
-]
+CapabilityStatus = Literal["ready", "disabled", "unavailable", "degraded", "misconfigured", "unauthorized"]
 CapabilityWiring = Literal["library_only", "cli_wired", "hook_wired"]
 
 
@@ -115,7 +99,7 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "url-credential-param",
         re.compile(
-            r"(?i)(?<=[?&;#])(?:api[_-]?key|access[_-]?token|id[_-]?token|refresh[_-]?token|"
+            r"(?i)(?<=[?&;#])(?:api[_-]?key|apikey|key|access[_-]?token|id[_-]?token|refresh[_-]?token|"
             r"token|secret|password|passwd|auth|sig)=[^\s&#'\"`<>]{4,}"
         ),
     ),
@@ -149,7 +133,7 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-_URL_RE = re.compile(r"https?://[^\s<>'\"`)\]]+")
+_URL_RE = re.compile(r"https?://(?:\[[0-9A-Fa-f:.]+\][^\s<>'\"`)]*|[^\s<>'\"`)\]]+)")
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b")
 _IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
 _IPV6_RE = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])")
@@ -277,8 +261,7 @@ class EntityVault:
         max_entries: int = DEFAULT_MAX_VAULT_ENTRIES,
     ) -> None:
         _require_positive_int(max_entries, "max_entries")
-        self._max_entries = max_entries
-        self._case_sensitive_terms = bool(case_sensitive_terms)
+        self._max_entries, self._case_sensitive_terms = max_entries, bool(case_sensitive_terms)
         self._session_tag = secrets.token_hex(4)
         self._raw_to_placeholder: dict[tuple[str, str], str] = {}
         self._placeholder_to_raw: dict[str, str] = {}
@@ -290,29 +273,20 @@ class EntityVault:
     def _set_custom_terms(self, custom_terms: Iterable[str]) -> None:
         cleaned: list[str] = []
         seen: set[str] = set()
-        for term in custom_terms:
+        for count, term in enumerate(custom_terms):
+            if count >= DEFAULT_MAX_CUSTOM_TERMS:
+                raise RetrievalRailError("custom terms exceed maximum allowed count")
             if not isinstance(term, str) or not term.strip():
                 raise RetrievalRailError("custom terms must be non-empty strings")
-            try:
-                term_bytes = len(term.encode("utf-8"))
-            except UnicodeEncodeError as exc:
-                raise RetrievalRailError("custom term contains invalid Unicode surrogates") from exc
-            if term_bytes > DEFAULT_MAX_TERM_BYTES:
-                raise RetrievalRailError("custom term exceeds maximum byte length")
+            _validate_text(term, max_bytes=DEFAULT_MAX_TERM_BYTES)
             key = term if self._case_sensitive_terms else term.lower()
             if key not in seen:
-                if len(cleaned) >= DEFAULT_MAX_CUSTOM_TERMS:
-                    raise RetrievalRailError("custom terms exceed maximum allowed count")
                 seen.add(key)
                 cleaned.append(term)
         cleaned.sort(key=len, reverse=True)
         self._custom_terms = tuple(cleaned)
-        if cleaned:
-            joined = "|".join(re.escape(t) for t in cleaned)
-            flags = 0 if self._case_sensitive_terms else re.IGNORECASE
-            self._custom_re = re.compile(joined, flags)
-        else:
-            self._custom_re = None
+        flags = 0 if self._case_sensitive_terms else re.IGNORECASE
+        self._custom_re = re.compile("|".join(re.escape(t) for t in cleaned), flags) if cleaned else None
 
     @property
     def entry_count(self) -> int:
@@ -341,59 +315,85 @@ class EntityVault:
         self._placeholder_to_raw[placeholder] = raw
         return placeholder
 
-    def pseudonymize(self, text: str) -> str:
-        """Replace sensitive entities consistently with session-bound opaque placeholders."""
+    def pseudonymize_scoped(self, text: str) -> tuple[str, frozenset[str]]:
+        """Pseudonymize text and return `(masked_text, issued_placeholders)` for scoped restoration."""
         _validate_text(text)
-        # Escape any pre-existing placeholder-like tokens so untrusted input cannot forge vault tokens.
         safe_text = _PLACEHOLDER_RE.sub(lambda m: f"<ESCAPED_{m.group(0)[1:]}", text)
+        issued: set[str] = set()
+
+        def _issue(kind: str, raw: str) -> str:
+            tok = self._intern(kind, raw)
+            issued.add(tok)
+            return tok
 
         def _replace_url(match: re.Match[str]) -> str:
             raw = match.group(0).rstrip(".,;:")
             trail = match.group(0)[len(raw) :]
-            if not _is_sensitive_url(raw):
-                return match.group(0)
-            return self._intern("URL", raw) + trail
-
-        def _replace_email(match: re.Match[str]) -> str:
-            return self._intern("EMAIL", match.group(0))
+            return (_issue("URL", raw) + trail) if _is_sensitive_url(raw) else match.group(0)
 
         def _replace_ipv4(match: re.Match[str]) -> str:
-            candidate = match.group(0)
+            c = match.group(0)
             try:
-                ipaddress.IPv4Address(candidate)
+                ipaddress.IPv4Address(c)
             except ValueError:
-                return candidate
-            return self._intern("IPV4", candidate)
+                return c
+            return _issue("IPV4", c)
 
         def _replace_ipv6(match: re.Match[str]) -> str:
-            candidate = match.group(0)
-            if "::" not in candidate and candidate.count(":") < 2:
-                return candidate
+            c = match.group(0)
+            if "::" not in c and c.count(":") < 2:
+                return c
             try:
-                ipaddress.IPv6Address(candidate)
+                ipaddress.IPv6Address(c)
             except ValueError:
-                return candidate
-            return self._intern("IPV6", candidate)
+                return c
+            return _issue("IPV6", c)
 
         out = _URL_RE.sub(_replace_url, safe_text)
-        out = _EMAIL_RE.sub(_replace_email, out)
+        out = _EMAIL_RE.sub(lambda m: _issue("EMAIL", m.group(0)), out)
         out = _IPV4_RE.sub(_replace_ipv4, out)
         out = _IPV6_RE.sub(_replace_ipv6, out)
         if self._custom_re is not None:
-            out = self._custom_re.sub(lambda m: self._intern("ENTITY", m.group(0)), out)
-        return out
+            out = self._custom_re.sub(lambda m: _issue("ENTITY", m.group(0)), out)
+        return out, frozenset(issued)
 
-    def depseudonymize(self, text: str) -> str:
-        """Restore ONLY placeholders present in this vault; leave unknown tokens untouched."""
+    def pseudonymize(self, text: str) -> str:
+        """Replace sensitive entities consistently with session-bound opaque placeholders."""
+        return self.pseudonymize_scoped(text)[0]
+
+    def depseudonymize(
+        self,
+        text: str,
+        *,
+        allowed_placeholders: Iterable[str] | None = None,
+        single_use: bool = False,
+    ) -> str:
+        """Restore placeholders present in this vault, optionally scoped and single-use."""
         _validate_text(text)
         if not self._placeholder_to_raw:
             return text
-        return _PLACEHOLDER_RE.sub(lambda m: self._placeholder_to_raw.get(m.group(0), m.group(0)), text)
+        allowed = None if allowed_placeholders is None else frozenset(allowed_placeholders)
+        used: set[str] = set()
+
+        def _restore(match: re.Match[str]) -> str:
+            tok = match.group(0)
+            if allowed is not None and tok not in allowed:
+                return tok
+            raw = self._placeholder_to_raw.get(tok)
+            if raw is None:
+                return tok
+            if single_use:
+                used.add(tok)
+            return raw
+
+        out = _PLACEHOLDER_RE.sub(_restore, text)
+        for tok in used:
+            self._placeholder_to_raw.pop(tok, None)
+        return out
 
     def clear(self) -> None:
         """Clear all stored entity mappings and counters."""
         self._raw_to_placeholder.clear()
         self._placeholder_to_raw.clear()
         self._counters.clear()
-        self._custom_terms = ()
-        self._custom_re = None
+        self._custom_terms, self._custom_re = (), None

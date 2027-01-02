@@ -113,15 +113,20 @@ def test_secret_canaries_are_redacted_and_quarantined_without_echo() -> None:
 
 def test_url_credential_query_param_and_userinfo_are_redacted() -> None:
     canary_key = "SYNTHETIC" + "_API_CANARY_99"
+    canary_short_key = "SYNTHETIC" + "_KEY_PARAM_77"
     canary_pass = "PASS" + "_CANARY_88"
-    chunk = f"Fetch https://example.org/?api_key={canary_key} or https://admin:{canary_pass}@example.org/v1"
+    chunk = (
+        f"Fetch https://example.org/?api_key={canary_key} or https://example.org/?key={canary_short_key} "
+        f"or https://admin:{canary_pass}@example.org/v1"
+    )
     res = screen_retrieved_chunk(chunk)
     assert res.allowed is False
     assert res.quarantined is True
-    assert res.redaction_count == 2
+    assert res.redaction_count == 3
     assert "secret:url-credential-param" in res.flags
     assert "secret:url-userinfo" in res.flags
     assert canary_key not in res.sanitized_text
+    assert canary_short_key not in res.sanitized_text
     assert canary_pass not in res.sanitized_text
 
 
@@ -210,6 +215,24 @@ def test_entity_vault_depseudonymize_blocks_forged_and_untagged_placeholders() -
     assert "192.0.2.10" not in vault.depseudonymize(smuggled)
 
 
+def test_entity_vault_scoped_and_single_use_blocks_token_replay_and_handles_ipv6_url() -> None:
+    vault = EntityVault()
+    ipv6_url = "https://[fd00::1]/?token=" + "CANARY_IPV6_99"
+    masked, issued = vault.pseudonymize_scoped(f"call {ipv6_url} from 192.0.2.55")
+    assert "CANARY_IPV6_99" not in masked
+    assert "[fd00::1]" not in masked
+    assert len(issued) == 2
+
+    # Scoped single-use restoration restores only issued tokens once, blocking replay.
+    restored = vault.depseudonymize(masked, allowed_placeholders=issued, single_use=True)
+    assert restored == f"call {ipv6_url} from 192.0.2.55"
+    # Second replay attempt cannot restore burned tokens.
+    replayed = vault.depseudonymize(masked, allowed_placeholders=issued, single_use=True)
+    assert replayed == masked
+    assert "CANARY_IPV6_99" not in replayed
+    assert "192.0.2.55" not in replayed
+
+
 def test_entity_vault_repr_leaks_zero_raw_entities_and_clear_resets() -> None:
     vault = EntityVault(custom_terms=["SuperSecretProject"])
     vault.pseudonymize("Reach bob@internal.example at 198.51.100.77 for SuperSecretProject")
@@ -239,10 +262,12 @@ def test_entity_vault_enforces_max_entries_and_validates_inputs() -> None:
     with pytest.raises(RetrievalRailError, match="positive integer"):
         EntityVault(max_entries=0)
 
-    # Infinite custom-term generator must fail closed without hanging.
+    # Infinite custom-term generators (distinct or duplicate) must fail closed without hanging.
     with pytest.raises(RetrievalRailError, match="maximum allowed count"):
         EntityVault(custom_terms=(f"term-{i}" for i in itertools.count()))
+    with pytest.raises(RetrievalRailError, match="maximum allowed count"):
+        EntityVault(custom_terms=itertools.repeat("duplicate"))
 
     # Oversized custom term must be rejected.
-    with pytest.raises(RetrievalRailError, match="maximum byte length"):
+    with pytest.raises(RetrievalRailError, match="byte limit"):
         EntityVault(custom_terms=["A" * 512])

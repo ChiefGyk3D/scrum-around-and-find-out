@@ -90,6 +90,7 @@ _ALPHA_ZERO_RE = re.compile(r"^(?:rgba?|hsla?)\([^)]*(?:,|/)\s*0(?:\.0+)?%?\s*\)
 _CLIP_ZERO_RE = re.compile(r"^rect\(\s*0(?:px|em|rem|%)?(?:[,\s]+0(?:px|em|rem|%)?){3}\s*\)$")
 _CLIP_PATH_HIDE_RE = re.compile(r"^inset\(\s*(?:50|100)%")
 _TRANSFORM_HIDE_RE = re.compile(r"(?:scale[xy3d]*\(\s*0(?:\.0+)?(?:[,\s\)]|$)|translate[xy3d]*\([^)]*-\d{3,})")
+_FILTER_HIDE_RE = re.compile(r"opacity\(\s*0(?:\.0+)?%?\s*\)")
 
 _ATTR_INJECTION_RE = re.compile(
     r"(?i)(?:"
@@ -130,7 +131,6 @@ def _is_hidden_style(style: str) -> bool:
         return False
     cleaned = _CSS_COMMENT_RE.sub("", _unescape_css(style)).lower()
     zero_w = zero_h = overflow_hidden = False
-
     for decl in cleaned.split(";"):
         if ":" not in decl:
             continue
@@ -146,9 +146,12 @@ def _is_hidden_style(style: str) -> bool:
             return True
         if prop in {"left", "top", "text-indent"} and (n := _parse_leading_number(val)) is not None and n <= -999.0:
             return True
-        if prop == "transform" and _TRANSFORM_HIDE_RE.search(val):
-            return True
-        if (prop == "clip" and _CLIP_ZERO_RE.match(val)) or (prop == "clip-path" and _CLIP_PATH_HIDE_RE.match(val)):
+        if (
+            (prop == "transform" and _TRANSFORM_HIDE_RE.search(val))
+            or (prop == "filter" and _FILTER_HIDE_RE.search(val))
+            or (prop == "clip" and _CLIP_ZERO_RE.match(val))
+            or (prop == "clip-path" and _CLIP_PATH_HIDE_RE.match(val))
+        ):
             return True
         if prop in {"width", "max-width"}:
             zero_w = zero_w or ((n := _parse_leading_number(val)) is not None and n <= 0.0)
@@ -241,8 +244,8 @@ class _DomQuarantineParser(HTMLParser):
             self._hidden_depth += 1
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() not in _VOID_TAGS:
-            # HTML5 non-void elements cannot self-close; treat as opening tag so hidden/script text stays suppressed.
+        lowered = tag.lower()
+        if lowered not in _VOID_TAGS:
             self.handle_starttag(tag, attrs)
             return
         if self.truncated:
@@ -251,7 +254,6 @@ class _DomQuarantineParser(HTMLParser):
         if self._nodes > self._max_nodes:
             self.truncated = True
             return
-        lowered = tag.lower()
         self._classify_attrs(lowered, attrs)
         if lowered in {"br", "hr"} and not self._is_suppressed():
             self.chunks.append("\n")
@@ -304,9 +306,8 @@ def quarantine_dom_html(
     """Extract visible text from untrusted HTML, strip hidden channels, and wrap with nonce."""
     if not isinstance(html, str):
         raise DomQuarantineError("expected an HTML string")
-    _require_positive_int(max_bytes, "max_bytes")
-    _require_positive_int(max_nodes, "max_nodes")
-    _require_positive_int(max_depth, "max_depth")
+    for val, name in ((max_bytes, "max_bytes"), (max_nodes, "max_nodes"), (max_depth, "max_depth")):
+        _require_positive_int(val, name)
     try:
         encoded = html.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -320,7 +321,8 @@ def quarantine_dom_html(
     visible_raw = _normalize_visible_text(parser.chunks)
     try:
         qres = quarantine_text(visible_raw, max_bytes=max(max_bytes, len(visible_raw.encode("utf-8")) + 1))
-        screened_visible, inj_count = _ATTR_INJECTION_RE.subn("[QUARANTINED_INJECTION]", qres.cleaned_text)
+        injection_detected = _ATTR_INJECTION_RE.search(qres.cleaned_text) is not None
+        screened_visible = "" if injection_detected else qres.cleaned_text
         wrapped = wrap_untrusted_payload(
             screened_visible,
             label=label,
@@ -344,5 +346,5 @@ def quarantine_dom_html(
             ansi=qres.stripped_ansi,
         ),
         truncated=byte_truncated or parser.truncated,
-        injection_detected=inj_count > 0,
+        injection_detected=injection_detected,
     )
