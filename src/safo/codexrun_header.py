@@ -128,6 +128,55 @@ def _verify_clean_head(worktree: str, sha: str) -> None:
         raise ReviewedCommitConflictError("--review-worktree is dirty; commit or clean changes before review")
 
 
+def _check_no_suppressed_diffs(worktree: str, base_sha: str, sha: str) -> None:
+    """Refuse binary files and `.gitattributes` `-diff` / `binary` rules that suppress changed source lines."""
+    numstat = _run_sealed_git(
+        worktree,
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        "--no-renames",
+        f"{base_sha}...{sha}",
+        "--",
+        out_cap=MAX_REPORT_BYTES,
+    )
+    entries = numstat.split(b"\0")
+    if entries and entries[-1] == b"":
+        entries.pop()
+    if not entries:
+        raise ReviewedCommitConflictError("trusted git diff between --review-base and --reviewed-commit is empty")
+    changed_paths: list[str] = []
+    for entry in entries:
+        parts = entry.split(b"\t", 2)
+        if len(parts) != 3:
+            raise ReviewedCommitConflictError("malformed git numstat output for --review-worktree")
+        added, deleted, path_bytes = parts
+        if added == b"-" or deleted == b"-":
+            raise ReviewedCommitConflictError("trusted git diff contains binary or diff-suppressed files")
+        try:
+            changed_paths.append(path_bytes.decode("utf-8"))
+        except UnicodeDecodeError as err:
+            raise ReviewedCommitConflictError("changed file path in --review-worktree is not valid UTF-8") from err
+
+    chunk_size = 200
+    for idx in range(0, len(changed_paths), chunk_size):
+        chunk = changed_paths[idx : idx + chunk_size]
+        attrs = _run_sealed_git(worktree, "check-attr", "-z", "diff", "binary", "--", *chunk, out_cap=MAX_REPORT_BYTES)
+        tokens = attrs.split(b"\0")
+        if tokens and tokens[-1] == b"":
+            tokens.pop()
+        if len(tokens) % 3 != 0:
+            raise ReviewedCommitConflictError("malformed git check-attr output for --review-worktree")
+        for pos in range(0, len(tokens), 3):
+            attr_name = tokens[pos + 1]
+            attr_value = tokens[pos + 2]
+            if (attr_name == b"diff" and attr_value == b"unset") or (attr_name == b"binary" and attr_value == b"set"):
+                raise ReviewedCommitConflictError("repository gitattributes suppress diff output for changed files")
+
+
 def build_verified_commit_diff(
     worktree: Path | str,
     reviewed_commit: str,
@@ -166,12 +215,14 @@ def build_verified_commit_diff(
     if COMMIT_SHA_RE.fullmatch(base_sha) is None:
         raise ReviewedCommitConflictError("--review-base did not resolve to a valid 40-hex commit")
 
+    _check_no_suppressed_diffs(worktree_str, base_sha, sha)
     diff_raw = _run_sealed_git(
         worktree_str,
         "diff",
         "--no-ext-diff",
         "--no-textconv",
         "--ignore-submodules=none",
+        "--no-renames",
         f"{base_sha}...{sha}",
         "--",
         out_cap=max_bytes,
@@ -182,6 +233,8 @@ def build_verified_commit_diff(
         diff_text = diff_raw.decode("utf-8")
     except UnicodeDecodeError as err:
         raise ReviewedCommitConflictError("trusted git diff is not valid UTF-8") from err
+    if any(line.startswith("Binary files ") and line.endswith(" differ") for line in diff_text.splitlines()):
+        raise ReviewedCommitConflictError("trusted git diff contains binary or diff-suppressed files")
 
     _check_inert_repo_config(worktree_str)
     _verify_clean_head(worktree_str, sha)

@@ -300,6 +300,18 @@ def test_build_verified_commit_diff_refuses_hidden_tracked_changes(world: World,
         codexrun_header.build_verified_commit_diff(wt, head_sha, "main", max_bytes=65536)
 
 
+@pytest.mark.parametrize("attr_rule", ["*.py -diff", "*.py binary"])
+def test_build_verified_commit_diff_refuses_gitattributes_diff_suppression(world: World, attr_rule: str) -> None:
+    suffix = attr_rule.split()[-1].lstrip("-")
+    wt, _, _ = _make_review_worktree(world, f"attr-{suffix}")
+    (wt / ".gitattributes").write_text(f"{attr_rule}\n")
+    git(wt, "add", ".gitattributes")
+    git(wt, "commit", "-q", "-m", "suppress diff via gitattributes")
+    head_sha = git(wt, "rev-parse", "HEAD").strip()
+    with pytest.raises(codexrun_header.ReviewedCommitConflictError, match=r"binary or diff-suppressed|gitattributes"):
+        codexrun_header.build_verified_commit_diff(wt, head_sha, "main", max_bytes=65536)
+
+
 # -- End-to-end tests with codexrun.main and review_gate.record_receipt -----------------------------------------------
 
 
