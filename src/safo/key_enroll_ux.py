@@ -178,7 +178,7 @@ def setup_keys(ctx: LocalContext, args: argparse.Namespace) -> int:
     from safo.modes import approve
 
     incompatible = (
-        "list latest check accept_weaker allow_unlocked_replace file floor print_script bootstrap "
+        "list latest check accept_weaker allow_unlocked_replace file floor print_script bootstrap passphrase "
         "accept_passwordless_sudo i_understand_lockout gui no_gui"
     )
     if any(getattr(args, name) for name in incompatible.split()) or any(

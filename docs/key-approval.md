@@ -273,7 +273,7 @@ token. Full serial numbers are never stored or logged, and missing or failing
 `ykman` falls back cleanly. If auto-detect narrows attached keys to one
 enrolled candidate, that key is tried first without an extra prompt. When two
 or more enrolled keys remain ambiguous at an interactive terminal, `safo approve`
-shows a 1-keystroke numbered quick-pick with the last-used enrolled key label
+shows a quick-pick menu (number + Enter, or Enter for default) with the last-used enrolled key label
 (stored as a non-authoritative hint in `$XDG_STATE_HOME/safo/last-approval-key`,
 mode 0600) highlighted as the Enter default. Ordering is purely a UI hint:
 every signature still verifies against `/etc/safo/model-allowed-signers` with

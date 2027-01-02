@@ -2248,6 +2248,8 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if args.challenge == "doctor":
         return _doctor(ctx, args)
     if args.challenge == "keys":
+        if getattr(args, "passphrase", False) and args.key_command != "add":
+            raise ConfigError("passphrase is only for keys add")
         if args.key_command == "setup":
             from safo.key_enroll_ux import setup_keys
 
@@ -2256,8 +2258,6 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             raise ConfigError("use approve keys list")
         if args.bootstrap and args.key_command != "add":
             raise ConfigError("bootstrap is only for keys add")
-        if getattr(args, "passphrase", False) and args.key_command != "add":
-            raise ConfigError("passphrase is only for keys add")
         if args.bootstrap:
             problem = bootstrap_problem(
                 hooks.MODEL_SIGNERS.parent, hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED, TRUST_OWNER_UID, TRUST_WALK_ROOT

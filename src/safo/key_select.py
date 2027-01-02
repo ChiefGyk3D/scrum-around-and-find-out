@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Hardware key ordering hints, last-used preference, and 1-keystroke quick-pick.
+"""Hardware key ordering hints, last-used preference, and interactive quick-pick.
 
 All ordering helpers in this module are non-authoritative UI hints. Full
 cryptographic verification against the root-owned allowed-signers roster,
@@ -83,8 +83,10 @@ def attached_serials(
     Runs ``ykman list --serials`` with a strict bounded timeout and bounded
     pipe read. Full serial numbers are never stored, returned, or logged.
     """
-    search_path = env.get("PATH") if env is not None else None
-    binary = shutil.which("ykman", path=search_path)
+    raw_path = env.get("PATH") if env is not None else os.environ.get("PATH")
+    if not raw_path:
+        return frozenset()
+    binary = shutil.which("ykman", path=raw_path)
     if not binary or not os.path.isabs(binary):
         return frozenset()
     try:
@@ -133,25 +135,47 @@ def state_hint_path(home: Path, env: Mapping[str, str] | None = None) -> Path:
 
 
 def _open_state_dir(directory: Path, *, create: bool) -> int | None:
-    """Open the safo state directory without following symlinks, verifying ownership."""
+    """Walk every component from root with O_NOFOLLOW and verify ownership on the final dir."""
+    if not directory.is_absolute() or ".." in directory.parts:
+        return None
+    parts = [part for part in directory.parts if part not in ("", "/", ".")]
+    if not parts:
+        return None
     try:
-        if create and not os.path.lexists(directory):
-            directory.parent.mkdir(parents=True, exist_ok=True)
-            with suppress(FileExistsError):
-                os.mkdir(directory, 0o700)
-        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError:
         return None
     try:
-        info = os.fstat(dir_fd)
+        for part in parts:
+            try:
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=cur_fd,
+                )
+            except FileNotFoundError:
+                if not create:
+                    os.close(cur_fd)
+                    return None
+                with suppress(FileExistsError):
+                    os.mkdir(part, stat.S_IRWXU, dir_fd=cur_fd)
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=cur_fd,
+                )
+            os.close(cur_fd)
+            cur_fd = next_fd
+        info = os.fstat(cur_fd)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-            os.close(dir_fd)
+            os.close(cur_fd)
             return None
         if create:
-            os.fchmod(dir_fd, 0o700)
-        return dir_fd
+            # Owner-only directory (0700): stricter than 0644, execute bit required for traversal.
+            os.fchmod(cur_fd, stat.S_IRWXU)
+        return cur_fd
     except OSError:
-        os.close(dir_fd)
+        os.close(cur_fd)
         return None
 
 
@@ -241,13 +265,14 @@ def choose_candidate_order(
     interactive: bool | None = None,
     owner_command: str = "safo approve",
 ) -> list[Candidate]:
-    """Order signing candidates using attached-key auto-detect and optional 1-keystroke quick-pick.
+    """Order signing candidates using attached-key auto-detect and interactive quick-pick.
 
     - If auto-detect narrows attached keys to exactly 1 matching enrolled key,
       that key is moved to index 0 and no menu is shown.
     - Otherwise, when 2+ distinct enrolled keys exist and an interactive owner
-      TTY is available, show a compact numbered menu (Enter = default) and move
-      the chosen key to index 0 with remaining candidates as fallback.
+      TTY is available, show a compact numbered menu (number + Enter, or Enter
+      for default) with the last-used key first when present, and move the
+      chosen key to index 0 with remaining candidates as fallback.
     - Never hangs or prompts when non-interactive / no TTY.
     """
     if len(candidates) <= 1:
@@ -274,6 +299,10 @@ def choose_candidate_order(
     if not interactive:
         return ordered
 
+    if hint is not None and hint in unique_labels and unique_labels[0] != hint:
+        unique_labels = [hint, *[label for label in unique_labels if label != hint]]
+        ordered = [c for c in ordered if c[1] == hint] + [c for c in ordered if c[1] != hint]
+
     default_label = unique_labels[0]
     default_note = "last used" if hint is not None and default_label == hint else "default"
     ctx.say(f"Select signing key (Enter = 1, {default_note}):")
@@ -292,7 +321,7 @@ def choose_candidate_order(
     choice_text = answer.strip()
     if not choice_text:
         return ordered
-    if not choice_text.isdigit():
+    if not (choice_text.isascii() and choice_text.isdigit()):
         raise ConfigError(f"invalid key selection; choose 1..{len(unique_labels)}")
     choice = int(choice_text)
     if choice < 1 or choice > len(unique_labels):

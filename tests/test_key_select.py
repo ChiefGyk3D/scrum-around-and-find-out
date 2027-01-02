@@ -81,6 +81,15 @@ def test_attached_serials_extracts_only_last_three_digits(monkeypatch: pytest.Mo
     assert seen_cmd == [(["/usr/bin/ykman", "list", "--serials"], key_select.YKMAN_TIMEOUT_SECONDS)]
 
 
+def test_attached_serials_missing_or_empty_path_ignores_ambient_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_which(*args: Any, **kwargs: Any) -> str | None:
+        pytest.fail("shutil.which must not be called when ctx.env has no PATH")
+
+    monkeypatch.setattr(shutil, "which", fail_which)
+    assert key_select.attached_serials({}) == frozenset()
+    assert key_select.attached_serials({"PATH": ""}) == frozenset()
+
+
 def test_attached_serials_handles_missing_timeout_oversize_and_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -184,6 +193,18 @@ def test_last_key_label_refuses_symlinks_fifo_oversize_and_invalid_labels(tmp_pa
     assert key_select.write_last_key_label(tmp_path, "yk-222", link_env) is False
     assert key_select.read_last_key_label(tmp_path, link_env) is None
 
+    # Symlinked XDG_STATE_HOME ancestor itself refused on both write and read
+    real_base = tmp_path / "real-state-base"
+    real_base.mkdir(mode=0o700)
+    symlink_base = tmp_path / "symlink-state-base"
+    symlink_base.symlink_to(real_base)
+    symlink_base_env = {"XDG_STATE_HOME": str(symlink_base)}
+    assert key_select.write_last_key_label(tmp_path, "yk-222", symlink_base_env) is False
+    assert not (real_base / "safo").exists()
+    (real_base / "safo").mkdir(mode=0o700)
+    (real_base / "safo" / "last-approval-key").write_text("yk-222\n")
+    assert key_select.read_last_key_label(tmp_path, symlink_base_env) is None
+
     # Invalid label (path / spaces / control chars) refused on write and read
     assert key_select.write_last_key_label(tmp_path, "../evil", env) is False
     assert key_select.write_last_key_label(tmp_path, "bad label", env) is False
@@ -230,10 +251,21 @@ def test_choose_candidate_order_quick_pick_and_default_enter(tmp_path: Path) -> 
     )
     assert [c[1] for c in res_pick] == ["yk-333", "pico-fido", "yk-111"]
 
-    # Invalid choice raises ConfigError
-    ctx_bad = _ctx(tmp_path, stdin=Terminal("9\n"), out=Terminal())
-    with pytest.raises(ConfigError, match="invalid key selection"):
-        key_select.choose_candidate_order(ctx_bad, [c1, c2], attached_suffixes=frozenset(), last_label=None)
+    # When 2+ attached keys are ambiguous and last-used is a different enrolled key,
+    # last-used is placed at [1] so pressing Enter selects it as documented.
+    out_ambig = Terminal()
+    ctx_ambig = _ctx(tmp_path, stdin=Terminal("\n"), out=out_ambig)
+    res_ambig = key_select.choose_candidate_order(
+        ctx_ambig, [c1, c2, c3], attached_suffixes={"111", "333"}, last_label="pico-fido"
+    )
+    assert [c[1] for c in res_ambig] == ["pico-fido", "yk-111", "yk-333"]
+    assert "[1] pico-fido (last used)" in out_ambig.getvalue()
+
+    # Invalid choice (including non-ASCII superscript digit) raises ConfigError
+    for bad_input in ("9\n", "²\n"):
+        ctx_bad = _ctx(tmp_path, stdin=Terminal(bad_input), out=Terminal())
+        with pytest.raises(ConfigError, match="invalid key selection"):
+            key_select.choose_candidate_order(ctx_bad, [c1, c2], attached_suffixes=frozenset(), last_label=None)
 
 
 def test_choose_candidate_order_never_prompts_when_non_interactive(tmp_path: Path) -> None:
@@ -326,14 +358,15 @@ def test_keys_add_defaults_to_empty_passphrase_and_opt_in_flag(tmp_path: Path, m
 
 def test_passphrase_flag_rejected_outside_keys_add(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _setup_keys_add_env(tmp_path, monkeypatch)
-    err = io.StringIO()
-    code = cli.main(
-        ["approve", "keys", "list", "--passphrase"],
-        env={"HOME": str(tmp_path)},
-        out=Terminal(),
-        err=err,
-    )
-    assert code != 0 and "passphrase is only for keys add" in err.getvalue()
+    for subcmd in ("list", "setup"):
+        err = io.StringIO()
+        code = cli.main(
+            ["approve", "keys", subcmd, "--passphrase"],
+            env={"HOME": str(tmp_path)},
+            out=Terminal(),
+            err=err,
+        )
+        assert code != 0 and "passphrase is only for keys add" in err.getvalue()
 
 
 # ---------------------------------------------------------------------------
