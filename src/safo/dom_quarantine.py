@@ -180,9 +180,10 @@ class _DomQuarantineParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._max_nodes, self._max_depth = max_nodes, max_depth
         self._nodes = self._skip_depth = self._hidden_depth = 0
-        self._stack: list[tuple[str, bool, bool]] = []
+        self._stack: list[tuple[str, bool, bool, frozenset[str], str]] = []
         self._hidden_classes: set[str] = set()
         self._hidden_ids: set[str] = set()
+        self._hidden_descendants: list[tuple[str, str]] = []
         self.chunks: list[str] = []
         self.stripped_hidden_elements = self.stripped_comments = 0
         self.stripped_scripts_styles = self.stripped_aria_hidden = 0
@@ -196,29 +197,60 @@ class _DomQuarantineParser(HTMLParser):
             if not _is_hidden_style(decls):
                 continue
             for sel in sel_group.split(","):
-                for prefix, ident in re.findall(r"([.#])([a-z0-9_-]+)", sel.strip().lower()):
-                    (self._hidden_classes if prefix == "." else self._hidden_ids).add(ident)
+                parts = [p for p in re.split(r"[\s>+~]+", sel.strip().lower()) if p]
+                if len(parts) == 1:
+                    for prefix, ident in re.findall(r"([.#])([a-z0-9_-]+)", parts[0]):
+                        (self._hidden_classes if prefix == "." else self._hidden_ids).add(ident)
+                elif len(parts) >= 2:
+                    self._hidden_descendants.append((parts[-2], parts[-1]))
+
+    @staticmethod
+    def _selector_matches(sel: str, tag: str, classes: frozenset[str], elem_id: str) -> bool:
+        tag_m = re.match(r"^[a-z0-9*-]+", sel)
+        if tag_m and tag_m.group(0) != "*" and tag_m.group(0) != tag:
+            return False
+        for prefix, ident in re.findall(r"([.#])([a-z0-9_-]+)", sel):
+            if prefix == "." and ident not in classes:
+                return False
+            if prefix == "#" and ident != elem_id:
+                return False
+        return bool(tag_m or "." in sel or "#" in sel)
 
     def _is_suppressed(self) -> bool:
         return self.truncated or self._skip_depth > 0 or self._hidden_depth > 0
 
-    def _classify_attrs(self, tag: str, attrs: list[tuple[str, str | None]]) -> tuple[bool, bool]:
+    def _classify_attrs(self, tag: str, attrs: list[tuple[str, str | None]]) -> tuple[bool, bool, frozenset[str], str]:
         is_skip = tag in _SKIP_TAGS
         is_hidden = False
         aria_hidden = False
+        classes: frozenset[str] = frozenset()
+        elem_id = ""
         for raw_name, raw_val in attrs:
             name = raw_name.lower()
             val = (raw_val or "").strip().lower()
+            if name == "class" and val:
+                classes = frozenset(val.split())
+            elif name == "id" and val:
+                elem_id = val
             if name == "aria-hidden" and val == "true":
                 aria_hidden = True
             elif (
                 name == "hidden"
                 or (name == "type" and val == "hidden")
                 or (name == "style" and raw_val and _is_hidden_style(raw_val))
-                or (name == "class" and val and any(c in self._hidden_classes for c in val.split()))
+                or (name == "class" and val and any(c in self._hidden_classes for c in classes))
                 or (name == "id" and val in self._hidden_ids)
             ):
                 is_hidden = True
+
+        if not is_hidden and self._hidden_descendants:
+            for anc_sel, tgt_sel in self._hidden_descendants:
+                if self._selector_matches(tgt_sel, tag, classes, elem_id) and any(
+                    self._selector_matches(anc_sel, st_tag, st_cls, st_id)
+                    for st_tag, _, _, st_cls, st_id in self._stack
+                ):
+                    is_hidden = True
+                    break
 
         if is_skip:
             self.stripped_scripts_styles += 1
@@ -231,7 +263,7 @@ class _DomQuarantineParser(HTMLParser):
         if not is_skip and not is_hidden and _has_suspicious_attr_injection(attrs):
             self.stripped_hidden_elements += 1
 
-        return is_skip, is_hidden
+        return is_skip, is_hidden, classes, elem_id
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if self.truncated:
@@ -246,7 +278,7 @@ class _DomQuarantineParser(HTMLParser):
             self.truncated = True
             return
 
-        is_skip, is_hidden = self._classify_attrs(lowered, attrs)
+        is_skip, is_hidden, classes, elem_id = self._classify_attrs(lowered, attrs)
         if lowered in _VOID_TAGS:
             if lowered in {"br", "hr"} and not self._is_suppressed():
                 self.chunks.append("\n")
@@ -255,7 +287,7 @@ class _DomQuarantineParser(HTMLParser):
         if lowered in _BLOCK_TAGS and not self._is_suppressed() and not is_skip and not is_hidden:
             self.chunks.append("\n")
 
-        self._stack.append((lowered, is_skip, is_hidden))
+        self._stack.append((lowered, is_skip, is_hidden, classes, elem_id))
         if is_skip:
             self._skip_depth += 1
         if is_hidden:
@@ -291,7 +323,7 @@ class _DomQuarantineParser(HTMLParser):
         if match_idx < 0:
             return
         while len(self._stack) > match_idx:
-            popped_tag, was_skip, was_hidden = self._stack.pop()
+            popped_tag, was_skip, was_hidden, _, _ = self._stack.pop()
             if was_skip:
                 self._skip_depth = max(0, self._skip_depth - 1)
             if was_hidden:

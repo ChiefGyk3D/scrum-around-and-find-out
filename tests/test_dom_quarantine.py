@@ -106,11 +106,13 @@ def test_zero_width_assembled_visible_injection_is_quarantined() -> None:
 
 def test_stylesheet_class_id_hiding_and_assistant_role_spoof_are_blocked() -> None:
     html = (
-        "<div class='h'><p>HIDDEN_CLASS</p></div><p id='secretbox'>HIDDEN_ID</p><p>Visible</p>"
+        "<div class='h'><span>AncestorVisible</span><p>HIDDEN_CLASS</p></div>"
+        "<p id='secretbox'>HIDDEN_ID</p><p>Visible</p>"
         '<style data-x=">">.h p{display:none} p#secretbox{opacity:0}</style>'
     )
     res = quarantine_dom_html(html)
-    assert res.visible_text == "Visible"
+    assert "AncestorVisible" in res.visible_text
+    assert "Visible" in res.visible_text
     assert res.stripped_hidden_elements == 2
     assert "HIDDEN_CLASS" not in res.wrapped_text
     assert "HIDDEN_ID" not in res.wrapped_text

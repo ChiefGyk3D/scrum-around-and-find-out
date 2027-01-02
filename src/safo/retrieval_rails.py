@@ -157,8 +157,22 @@ def _validate_text(text: str, *, max_bytes: int | None = None) -> None:
         raise RetrievalRailError("retrieved chunk exceeds byte limit")
 
 
+_PERCENT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
+
+
+def _unquote_bounded(raw: str, *, max_passes: int = 8) -> tuple[str, bool]:
+    """Decode percent-encoding until stable within `max_passes`; report if still encoded."""
+    current = raw
+    for _ in range(max_passes):
+        nxt = unquote(current)
+        if nxt == current:
+            return current, False
+        current = nxt
+    return current, _PERCENT_HEX_RE.search(current) is not None
+
+
 def _redact_encoded_url_params(text: str) -> tuple[str, int]:
-    """Redact URL query/fragment params whose percent-decoded keys or separators carry credentials."""
+    """Redact URL query/fragment params whose decoded keys or separators carry credentials."""
     total = 0
 
     def _scrub_url(match: re.Match[str]) -> str:
@@ -170,14 +184,14 @@ def _redact_encoded_url_params(text: str) -> tuple[str, int]:
             if "=" not in parts[i]:
                 continue
             k, v = parts[i].split("=", 1)
-            if len(v) >= 4 and _SENSITIVE_URL_KEY_RE.match(unquote(unquote(k))):
+            decoded_k, still_enc_k = _unquote_bounded(k)
+            if len(v) >= 4 and (still_enc_k or _SENSITIVE_URL_KEY_RE.match(decoded_k)):
                 parts[i] = "[REDACTED:url-credential-param]"
                 total += 1
                 changed = True
         scrubbed = "".join(parts) if changed else raw
-        # Fail closed if percent-encoded separators (e.g. %26token=...) hid a credential parameter.
-        decoded = unquote(unquote(scrubbed))
-        if _SENSITIVE_URL_QUERY_RE.search(decoded):
+        decoded, still_enc = _unquote_bounded(scrubbed)
+        if still_enc or _SENSITIVE_URL_QUERY_RE.search(decoded):
             base = re.split(r"[?#]", scrubbed, maxsplit=1)[0]
             total += 1
             return f"{base}?[REDACTED:url-credential-param]"
@@ -263,9 +277,9 @@ def _is_sensitive_url(raw_url: str) -> bool:
         return True
     if parsed.username or parsed.password:
         return True
-    if _SENSITIVE_URL_QUERY_RE.search(unquote(parsed.query)) or _SENSITIVE_URL_QUERY_RE.search(
-        unquote(parsed.fragment)
-    ):
+    q_dec, q_still = _unquote_bounded(parsed.query)
+    f_dec, f_still = _unquote_bounded(parsed.fragment)
+    if q_still or f_still or _SENSITIVE_URL_QUERY_RE.search(q_dec) or _SENSITIVE_URL_QUERY_RE.search(f_dec):
         return True
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
