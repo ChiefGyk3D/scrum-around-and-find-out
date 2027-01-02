@@ -542,6 +542,9 @@ def _strip_dot_gemini_paths(text: str) -> str:
     return _DOT_GEMINI_PATH.sub(" ", text)
 
 
+_AGY_SEG_SPLIT_RE = re.compile(r"([;&|`])")
+
+
 def _strip_non_wrapper_gemini(text: str) -> str:
     """Remove `.gemini/` hidden dot-directory paths and Antigravity Gemini model-tier labels (`Gemini Neon (High)`,
     `gemini-4-neon-high`, `agy-gemini`, `implementer-gemini`) so Antigravity dispatch metadata does not arm brief-wide
@@ -550,24 +553,28 @@ def _strip_non_wrapper_gemini(text: str) -> str:
     `command`, `exec`, `FOO=1`, `safo`, etc.), and never when followed by a CLI flag, expansion (`$`/backtick), or
     action word, so commands like `gemini neon --prompt-file p.md` and `env gemini neon $CFG paid` remain intact."""
     cleaned = _AGY_GEMINI_SLUG_LABEL.sub(" ", _strip_dot_gemini_paths(text))
+    if not _AGY_GEMINI_DISPLAY_LABEL.search(cleaned):
+        return cleaned
+    out_lines: list[str] = []
+    for line in cleaned.splitlines(keepends=True):
+        parts = _AGY_SEG_SPLIT_RE.split(line)
+        for idx in range(0, len(parts), 2):
+            seg = parts[idx]
+            if not seg or _SHELL_PREFIX_SEG_RE.search(seg):
+                continue
 
-    def _replace_display(match: re.Match[str]) -> str:
-        line_start = cleaned.rfind("\n", 0, match.start()) + 1
-        before = cleaned[line_start : match.start()]
-        if not _AGY_LABEL_LEADIN_RE.search(before):
-            return match.group(0)
-        # Check the current command segment (after the last shell separator) for any shell prefix or wrapper command.
-        seg_start = max((before.rfind(sep) for sep in (";", "|", "&", "(", "`")), default=-1)
-        seg_before = before[seg_start + 1 :]
-        if _SHELL_PREFIX_SEG_RE.search(seg_before):
-            return match.group(0)
-        line_end = cleaned.find("\n", match.end())
-        after = cleaned[match.end() :] if line_end == -1 else cleaned[match.end() : line_end]
-        if _CLI_OPT_OR_ACTION_FOLLOW_RE.search(after):
-            return match.group(0)
-        return " "
+            def _replace_display(match: re.Match[str], s: str = seg) -> str:
+                before = s[max(0, match.start() - 32) : match.start()]
+                if not _AGY_LABEL_LEADIN_RE.search(before):
+                    return match.group(0)
+                after = s[match.end() : match.end() + 32]
+                if _CLI_OPT_OR_ACTION_FOLLOW_RE.search(after):
+                    return match.group(0)
+                return " "
 
-    return _AGY_GEMINI_DISPLAY_LABEL.sub(_replace_display, cleaned)
+            parts[idx] = _AGY_GEMINI_DISPLAY_LABEL.sub(_replace_display, seg)
+        out_lines.append("".join(parts))
+    return "".join(out_lines)
 
 
 def _has_gemini_word(text: str) -> bool:
