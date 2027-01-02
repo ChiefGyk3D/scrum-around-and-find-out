@@ -64,7 +64,7 @@ def test_tier0_capability_is_offline_zero_deps() -> None:
     assert TIER0_PROTOCOL_CAPABILITY["tier"] == 0
     assert TIER0_PROTOCOL_CAPABILITY["offline"] is True
     assert TIER0_PROTOCOL_CAPABILITY["external_deps"] == ()
-    assert TIER0_PROTOCOL_CAPABILITY["state"] == "available"
+    assert TIER0_PROTOCOL_CAPABILITY["state"] == "library_only"
 
 
 def test_canonical_tool_hash_is_order_independent_and_detects_rug_pulls() -> None:
@@ -274,6 +274,11 @@ def test_validate_tool_call_enforces_allowlist_schema_types_and_bounds() -> None
     assert res_huge_int.allowed is False
     assert any("wrong type" in r for r in res_huge_int.reasons)
 
+    # Lone surrogate in argument key must be denied cleanly, never raise UnicodeEncodeError.
+    res_surrogate_key = validate_tool_call("search_docs", {"query": "ok", "filters": {"\ud800": 1}}, policy)
+    assert res_surrogate_key.allowed is False
+    assert any("surrogate" in r for r in res_surrogate_key.reasons)
+
 
 def test_inspect_mcp_response_quarantines_unicode_and_passes_clean_payload() -> None:
     raw = json.dumps(
@@ -389,3 +394,12 @@ def test_inspect_mcp_response_quarantines_canary_and_hostile_envelopes() -> None
     res_good_err = inspect_mcp_response(good_err)
     assert res_good_err.quarantined is False
     assert res_good_err.jsonrpc_id == 1
+
+    # Secret split across adjacent strings in an array must still be quarantined.
+    split_tok = _synth_github_token()
+    raw_split = json.dumps({"jsonrpc": "2.0", "id": 9, "result": [split_tok[:4], split_tok[4:]]}).encode("utf-8")
+    res_split = inspect_mcp_response(raw_split)
+    assert res_split.quarantined is True
+    assert res_split.payload is None
+    assert res_split.jsonrpc_id is None
+    assert "github-token" in res_split.secret_classes

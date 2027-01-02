@@ -22,11 +22,8 @@ from typing import Any, Literal
 from safo import bounded, unicode_quarantine
 from safo.errors import SafoError
 
-DEFAULT_MAX_PIN_BYTES = 262_144
-DEFAULT_MAX_CALL_BYTES = 65_536
-DEFAULT_MAX_STRING_LEN = 8_192
-DEFAULT_CALL_MAX_DEPTH = 8
-DEFAULT_CALL_MAX_NODES = 1_024
+DEFAULT_MAX_PIN_BYTES, DEFAULT_MAX_CALL_BYTES, DEFAULT_MAX_STRING_LEN = 262_144, 65_536, 8_192
+DEFAULT_CALL_MAX_DEPTH, DEFAULT_CALL_MAX_NODES = 8, 1_024
 
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
@@ -53,7 +50,7 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 JsonTypeName = Literal["string", "integer", "number", "boolean", "array", "object", "null"]
 MismatchReason = Literal["unpinned", "removed", "hash_mismatch", "duplicate_tool", "invalid_schema"]
-TIER0_PROTOCOL_CAPABILITY: dict[str, Any] = {"tier": 0, "offline": True, "external_deps": (), "state": "available"}
+TIER0_PROTOCOL_CAPABILITY: dict[str, Any] = {"tier": 0, "offline": True, "external_deps": (), "state": "library_only"}
 
 
 class McpProtocolError(SafoError):
@@ -125,6 +122,15 @@ def _require_pos_ints(*pairs: tuple[int, str]) -> None:
 def _normalize_json_tree(value: Any, *, max_depth: int, max_nodes: int, max_string_len: int | None = None) -> Any:
     nodes = 0
 
+    def _check_str(text: str, kind: str) -> str:
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise McpProtocolError(f"invalid Unicode surrogate in JSON {kind}") from exc
+        if max_string_len is not None and len(text) > max_string_len:
+            raise McpProtocolError(f"{kind} exceeds maximum length")
+        return text
+
     def _walk(node: Any, depth: int) -> Any:
         nonlocal nodes
         if depth > max_depth:
@@ -139,13 +145,7 @@ def _normalize_json_tree(value: Any, *, max_depth: int, max_nodes: int, max_stri
                 raise McpProtocolError("non-finite float is not allowed")
             return node
         if isinstance(node, str):
-            try:
-                node.encode("utf-8")
-            except UnicodeEncodeError as exc:
-                raise McpProtocolError("invalid Unicode surrogate in JSON string") from exc
-            if max_string_len is not None and len(node) > max_string_len:
-                raise McpProtocolError("string argument exceeds maximum length")
-            return node
+            return _check_str(node, "string")
         if isinstance(node, list | tuple):
             return [_walk(item, depth + 1) for item in node]
         if isinstance(node, Mapping):
@@ -153,9 +153,7 @@ def _normalize_json_tree(value: Any, *, max_depth: int, max_nodes: int, max_stri
             for k, v in node.items():
                 if not isinstance(k, str):
                     raise McpProtocolError("JSON object keys must be strings")
-                if max_string_len is not None and len(k) > max_string_len:
-                    raise McpProtocolError("object key exceeds maximum length")
-                out[k] = _walk(v, depth + 1)
+                out[_check_str(k, "key")] = _walk(v, depth + 1)
             return out
         raise McpProtocolError(f"unsupported non-JSON type: {type(node).__name__}")
 
@@ -171,28 +169,23 @@ def canonical_tool_hash(
 ) -> str:
     """Compute a deterministic SHA-256 digest of a canonicalized MCP tool definition."""
     _require_pos_ints((max_depth, "max_depth"), (max_nodes, "max_nodes"), (max_bytes, "max_bytes"))
-
     if isinstance(tool_schema, str | bytes):
         try:
-            parsed = bounded.loads(tool_schema, limit=max_bytes)
+            schema_obj: Any = bounded.loads(tool_schema, limit=max_bytes)
         except (ValueError, UnicodeError) as exc:
             raise McpProtocolError(f"invalid tool schema JSON: {exc}") from exc
-        schema_obj: Any = parsed
     else:
         schema_obj = tool_schema
     if not isinstance(schema_obj, Mapping):
         raise McpProtocolError("tool schema must be a JSON object")
-
     name = schema_obj.get("name")
     if not isinstance(name, str) or not _TOOL_NAME_RE.fullmatch(name):
         raise McpProtocolError("tool schema requires a valid tool name")
     for field, kind in (("description", str), ("inputSchema", Mapping), ("annotations", Mapping)):
         if field in schema_obj and not isinstance(schema_obj[field], kind):
             raise McpProtocolError(f"tool schema {field} has invalid type")
-
     normalized = _normalize_json_tree(schema_obj, max_depth=max_depth, max_nodes=max_nodes)
-    canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-    encoded = canonical.encode("utf-8")
+    encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode()
     if len(encoded) > max_bytes:
         raise McpProtocolError("canonical tool schema exceeds byte limit")
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
@@ -260,11 +253,9 @@ def _read_regular_pin_file(path: Path | str, max_bytes: int) -> bytes:
     """Read a regular pin file via bounded.read_bounded (O_NOFOLLOW, O_NONBLOCK, S_ISREG)."""
     _require_pos_ints((max_bytes, "max_bytes"))
     raw_str = str(path)
-    if "\x00" in raw_str:
-        raise McpProtocolError("pin file path contains NUL byte")
     p = Path(raw_str)
-    if ".." in p.parts:
-        raise McpProtocolError("pin file path must not contain parent traversal")
+    if "\x00" in raw_str or ".." in p.parts:
+        raise McpProtocolError("pin file path contains NUL byte or parent traversal")
     try:
         data = bounded.read_bounded(p, max_bytes + 1)
     except bounded.NotRegularFileError as exc:
@@ -301,12 +292,9 @@ class ToolPinStore:
             raise McpProtocolError(f"invalid pin file JSON: {exc}") from exc
         if not isinstance(doc, Mapping) or set(doc.keys()) - _PIN_FILE_ALLOWED_KEYS:
             raise McpProtocolError("pin file must be a JSON object without unknown top-level keys")
-        if doc.get("version") != 1 or type(doc.get("version")) is not int:
-            raise McpProtocolError("pin file version must be integer 1")
-        tools_map = doc.get("tools")
-        if not isinstance(tools_map, Mapping):
-            raise McpProtocolError("pin file 'tools' must be a mapping of tool name to digest")
-        return cls(tools_map)
+        if doc.get("version") != 1 or type(doc.get("version")) is not int or not isinstance(doc.get("tools"), Mapping):
+            raise McpProtocolError("pin file requires integer version 1 and a 'tools' mapping")
+        return cls(doc["tools"])
 
 
 def _matches_json_type(value: Any, expected: JsonTypeName, *, nullable: bool) -> bool:
@@ -344,11 +332,12 @@ def validate_tool_call(tool_name: str, arguments: Mapping[str, Any], policy: Too
             (policy.max_payload_bytes, "max_payload_bytes"),
             (policy.max_nodes, "max_nodes"),
         )
-        normalized = _normalize_json_tree(
+        norm = _normalize_json_tree(
             arguments, max_depth=policy.max_depth, max_nodes=policy.max_nodes, max_string_len=policy.max_string_length
         )
-        raw_args = json.dumps(normalized, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
-        if len(raw_args) > policy.max_payload_bytes:
+        if len(json.dumps(norm, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()) > (
+            policy.max_payload_bytes
+        ):
             reasons.append("arguments payload exceeds max_payload_bytes")
     except McpProtocolError as exc:
         reasons.append(str(exc))
@@ -375,15 +364,25 @@ def _scan_secrets_in_tree(value: Any, canary_tokens: Sequence[str]) -> set[str]:
     hits: set[str] = set()
     active_canaries = tuple(c for c in canary_tokens if isinstance(c, str) and c)
 
+    def _check(text: str) -> None:
+        hits.update(name for name, pat in _SECRET_PATTERNS if pat.search(text))
+        if any(c in text for c in active_canaries):
+            hits.add("canary-token")
+
+    def _check_seq(items: list[str]) -> None:
+        if len(items) > 1:
+            _check("".join(items))
+            _check("\n".join(items))
+
     def _walk(node: Any) -> None:
         if isinstance(node, str):
-            hits.update(name for name, pat in _SECRET_PATTERNS if pat.search(node))
-            if any(c in node for c in active_canaries):
-                hits.add("canary-token")
+            _check(node)
         elif isinstance(node, list | tuple):
+            _check_seq([x for x in node if isinstance(x, str)])
             for item in node:
                 _walk(item)
         elif isinstance(node, Mapping):
+            _check_seq([v for v in node.values() if isinstance(v, str)])
             for k, v in node.items():
                 _walk(k)
                 _walk(v)
