@@ -35,6 +35,7 @@ def test_the_scan_covers_the_docs_the_examples_and_the_readme() -> None:
         ("serial: ABC123XYZ9", "machine identifier"),
         ("asset tag # 0042A9", "machine identifier"),
         ("de K1ABC listening", "callsign-shaped token"),
+        ("grid FN42", "Maidenhead grid square"),
         ("grid FN42ab", "Maidenhead grid square"),
         ("aa:bb:cc:dd:ee:ff", "MAC address"),
         ("/home/someone/src", "home-directory path"),
@@ -248,3 +249,18 @@ def test_the_exemption_file_names_pass_only_in_the_exemptions_document() -> None
             # the guard bites: the same text anywhere else is a hostname finding
             for other in ("docs/home.md", "README.md", "docs/exemptions.md.bak", "docs/x/exemptions.md", ""):
                 assert hostname_hits(f"deny {token} now", other), (other, token)
+
+
+def test_ip68_passes_only_in_the_hardware_keys_document() -> None:
+    from privacy import HARDWARE_KEY_DOCS, HARDWARE_KEY_GRIDS
+
+    assert HARDWARE_KEY_DOCS == ("docs/hardware-keys.md",)
+    assert "IP68" in HARDWARE_KEY_GRIDS
+    assert len(HARDWARE_KEY_GRIDS) == 1
+    for doc in HARDWARE_KEY_DOCS:
+        for token in HARDWARE_KEY_GRIDS:
+            assert findings(f"{token} water and dust protection", doc) == [], (doc, token)
+            # the guard bites: the same token anywhere else is still a Maidenhead grid square finding
+            for other in ("docs/home.md", "README.md", "docs/hardware-keys.md.bak", "docs/x/hardware-keys.md", ""):
+                hits = findings(f"{token} water and dust protection", other)
+                assert any(h.startswith("Maidenhead grid square:") for h in hits), (other, token, hits)

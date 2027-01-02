@@ -201,6 +201,8 @@ a same-user process from an earlier step can mutate the Action's venv or read cr
 The approval token that `safo hooks` checks is a speed bump, not proof that the maintainer said yes: a prompt-injected
 model can write it. The other accepted residuals are listed in [docs/limits.md](docs/limits.md).
 
+[Choosing hardware keys](docs/hardware-keys.md) covers FIDO2 compatibility, backup keys and what happens without a key.
+
 ## Threat model
 
 SAFO has a threat model as a whole: assets, actors, trust boundaries, 25 ranked risks, and a mitigation, a verification and
@@ -374,6 +376,7 @@ replaced are gone.
 - [System policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/System-policy) ([repository guide](docs/system-policy.md))
 - [Approval broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker) covers task leases and the proposed root-owned boundary.
 - [Approval broker skeleton](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker-skeleton): refusal-only socket activation
+- [Choosing hardware keys](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Hardware-keys): FIDO2 compatibility, backup keys, trust boundaries, and planned HSM signing ([`docs/hardware-keys.md`](docs/hardware-keys.md))
 - [Key approval](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval): approval for gated model tiers
 - [Key approval rollout](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-apply): applying the policy
 - [Key management](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Wiki-key-management): enrolling, revoking and recovering hardware keys

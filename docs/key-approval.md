@@ -5,6 +5,8 @@ The phrase `use the weaker token method` and the terminal requirement are accide
 
 ## Guided setup
 
+See the [hardware key guide](hardware-keys.md) for help choosing a FIDO2 key and a spare, including the risks of using token approval without a key.
+
 Run `safo approve setup` without options in a real terminal to inspect readiness and configure approval. Choose key (or press Enter) to select hardware-key approval; choose token to use the weaker typed-word method. The wizard checks for a usable roster key with a matching local public key and a usable private handle file before recording the key method; an explicitly configured public path can be used with an agent. If none is present, it offers enrollment into the existing roster or bootstraps a new roster. When offered a spare, answer yes to enroll it now or no to finish. Enroll two keys on two different physical devices and store the spare apart. A safe re-run shows readiness and offers only missing steps; existing keys, roster and configuration are preserved. If input or output is not a terminal, setup changes nothing and prints these commands with explanations for a real terminal:
 
 ```

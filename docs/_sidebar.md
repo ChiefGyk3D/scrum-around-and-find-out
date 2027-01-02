@@ -65,6 +65,7 @@
 - [Guard exemptions](exemptions.md)
 - [Approval broker and task leases](approval-broker.md)
 - [Approval broker skeleton](approval-broker-skeleton.md)
+- [Choosing hardware keys](hardware-keys.md)
 - [Key approval](key-approval.md)
 - [Key approval UX](key-approval-ux.md)
 - [Key approval rollout](key-approval-apply.md)
