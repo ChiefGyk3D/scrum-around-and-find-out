@@ -2545,7 +2545,8 @@ def test_attach_framing_and_scan_in_memory(tmp_path: Path, monkeypatch: pytest.M
 
 def test_security_reviewed_commit(world: World) -> None:
     sha = "ab" * 20
-    assert go(world, "security", "--reviewed-commit", sha) == 0
+    prompt = world.write_prompt(f"Review commit {sha}. {PROMPT_CANARY}\n", name="reviewed.txt")
+    assert go(world, "security", "--reviewed-commit", sha, prompt=prompt) == 0
     assert [row["reviewed_commit"] for row in world.ledger_all()] == [sha, sha]
 
 

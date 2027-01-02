@@ -54,11 +54,15 @@ def _install_custom_codex(world: World, body: str, exit_code: int = 0) -> None:
     fake.chmod(0o755)
 
 
-def _run(world: World, cls: str, *extra: str) -> int:
-    argv = ["--class", cls, "--prompt-file", str(world.prompt)]
+def _run(world: World, cls: str, *extra: str, prompt: Path | None = None) -> int:
+    argv = ["--class", cls, "--prompt-file", str(prompt or world.prompt)]
     if cls in ("implementer", "review"):
         argv += ["--worktree", str(world.worktree)]
     return codexrun.main([*argv, *extra], env=world.env, home=str(world.home))
+
+
+def _prompt_for_commit(world: World, sha: str, name: str = "commit-prompt.txt") -> Path:
+    return world.write_prompt(f"Review commit {sha}.\n", name=name)
 
 
 def _latest_out(world: World) -> Path:
@@ -222,7 +226,51 @@ def test_prepend_fails_when_path_replaced_after_publish(tmp_path: Path, monkeypa
         codexrun_header.prepend_reviewed_commit(str(report), VALID_SHA)
 
 
+# -- Direct unit tests for verify_review_input_targets_commit ---------------------------------------------------------
+
+
+def test_verify_input_accepts_prompt_containing_target_sha() -> None:
+    codexrun_header.verify_review_input_targets_commit(f"Review diff for {VALID_SHA}\n".encode(), VALID_SHA)
+
+
+def test_verify_input_refuses_prompt_without_target_sha() -> None:
+    with pytest.raises(codexrun_header.ReviewedCommitConflictError, match="does not reference"):
+        codexrun_header.verify_review_input_targets_commit(b"Review the change.\n", VALID_SHA)
+
+
+def test_verify_input_refuses_substring_of_longer_hex_token() -> None:
+    with pytest.raises(codexrun_header.ReviewedCommitConflictError, match="does not reference"):
+        codexrun_header.verify_review_input_targets_commit(f"sha256={VALID_SHA}ff\n".encode(), VALID_SHA)
+
+
+def test_verify_input_refuses_conflicting_reviewed_commit_header_in_prompt() -> None:
+    raw = f"Reviewed-Commit: {OTHER_SHA}\nAlso mentions {VALID_SHA}\n".encode()
+    with pytest.raises(codexrun_header.ReviewedCommitConflictError, match="conflicting Reviewed-Commit SHA"):
+        codexrun_header.verify_review_input_targets_commit(raw, VALID_SHA)
+
+
 # -- End-to-end tests with codexrun.main and review_gate.record_receipt -----------------------------------------------
+
+
+def test_security_run_refuses_prompt_missing_reviewed_commit_sha(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install_custom_codex(world, CLEAN_BODY, exit_code=0)
+
+    assert _run(world, "security", "--reviewed-commit", VALID_SHA) == codexrun.EXIT_REFUSED
+    assert world.ledger_all() == []
+    assert "does not reference" in capsys.readouterr().err
+
+
+def test_security_run_refuses_prompt_with_conflicting_reviewed_commit_header(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad_prompt = world.write_prompt(f"Reviewed-Commit: {OTHER_SHA}\nTarget {VALID_SHA}\n", name="conflict.txt")
+    _install_custom_codex(world, CLEAN_BODY, exit_code=0)
+
+    assert _run(world, "security", "--reviewed-commit", VALID_SHA, prompt=bad_prompt) == codexrun.EXIT_REFUSED
+    assert world.ledger_all() == []
+    assert "conflicting Reviewed-Commit SHA" in capsys.readouterr().err
 
 
 def test_security_run_prepends_header_and_review_gate_accepts(world: World, tmp_path: Path) -> None:
@@ -243,9 +291,11 @@ def test_security_run_prepends_header_and_review_gate_accepts(world: World, tmp_
     git(wt, "add", "app.py")
     git(wt, "commit", "-q", "-m", "change")
     head_sha = git(wt, "rev-parse", "HEAD").strip()
+    diff_text = git(wt, "diff", "main...HEAD")
+    prompt = world.write_prompt(f"Review commit {head_sha}.\n\n{diff_text}\n", name="gate-prompt.txt")
 
     _install_custom_codex(world, CLEAN_BODY, exit_code=0)
-    assert _run(world, "security", "--reviewed-commit", head_sha) == 0
+    assert _run(world, "security", "--reviewed-commit", head_sha, prompt=prompt) == 0
 
     finished = world.ledger()[-1]
     assert finished["exit"] == 0
@@ -271,8 +321,9 @@ def test_security_run_prepends_header_and_review_gate_accepts(world: World, tmp_
 def test_security_run_idempotent_when_model_already_emitted_header(world: World) -> None:
     expected = f"Reviewed-Commit: {VALID_SHA}\n{CLEAN_BODY}"
     _install_custom_codex(world, expected, exit_code=0)
+    prompt = _prompt_for_commit(world, VALID_SHA)
 
-    assert _run(world, "security", "--reviewed-commit", VALID_SHA) == 0
+    assert _run(world, "security", "--reviewed-commit", VALID_SHA, prompt=prompt) == 0
     out_path = Path(world.ledger()[-1]["out"])
     assert out_path.read_text() == expected
     assert out_path.read_text().count("Reviewed-Commit:") == 1
@@ -283,8 +334,9 @@ def test_security_run_fails_closed_on_conflicting_commit_in_report(
 ) -> None:
     conflicting = f"Reviewed-Commit: {OTHER_SHA}\n{CLEAN_BODY}"
     _install_custom_codex(world, conflicting, exit_code=0)
+    prompt = _prompt_for_commit(world, VALID_SHA)
 
-    assert _run(world, "security", "--reviewed-commit", VALID_SHA) == codexrun.EXIT_INCOMPLETE
+    assert _run(world, "security", "--reviewed-commit", VALID_SHA, prompt=prompt) == codexrun.EXIT_INCOMPLETE
     finished = world.ledger()[-1]
     assert finished["exit"] == codexrun.EXIT_INCOMPLETE
     assert "out" not in finished
@@ -294,8 +346,9 @@ def test_security_run_fails_closed_on_conflicting_commit_in_report(
 
 def test_security_run_does_not_prepend_on_nonzero_exit(world: World) -> None:
     _install_custom_codex(world, CLEAN_BODY, exit_code=3)
+    prompt = _prompt_for_commit(world, VALID_SHA)
 
-    assert _run(world, "security", "--reviewed-commit", VALID_SHA) == codexrun.EXIT_CODEX_FAILED
+    assert _run(world, "security", "--reviewed-commit", VALID_SHA, prompt=prompt) == codexrun.EXIT_CODEX_FAILED
     assert _latest_out(world).read_text() == CLEAN_BODY
 
 
@@ -309,8 +362,9 @@ def test_security_run_does_not_prepend_when_flag_omitted(world: World) -> None:
 
 def test_security_run_does_not_prepend_on_incomplete_empty_output(world: World) -> None:
     world.mode("empty")
+    prompt = _prompt_for_commit(world, VALID_SHA)
 
-    assert _run(world, "security", "--reviewed-commit", VALID_SHA) == codexrun.EXIT_INCOMPLETE
+    assert _run(world, "security", "--reviewed-commit", VALID_SHA, prompt=prompt) == codexrun.EXIT_INCOMPLETE
     assert _latest_out(world).read_bytes() == b""
 
 
@@ -318,8 +372,9 @@ def test_security_run_fails_closed_on_symlinked_result(world: World) -> None:
     target = world.bin / "state" / "target"
     target.write_text(CLEAN_BODY)
     world.mode("result-symlink")
+    prompt = _prompt_for_commit(world, VALID_SHA)
 
-    assert _run(world, "security", "--reviewed-commit", VALID_SHA) == codexrun.EXIT_INCOMPLETE
+    assert _run(world, "security", "--reviewed-commit", VALID_SHA, prompt=prompt) == codexrun.EXIT_INCOMPLETE
     finished = world.ledger()[-1]
     assert finished["exit"] == codexrun.EXIT_INCOMPLETE
     assert "out" not in finished

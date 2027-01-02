@@ -2837,6 +2837,10 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         prompt = attach_sources(prompt, args.attach, home)
         scan_prompt(prompt, home)
     if cls == "security" and args.reviewed_commit is not None:
+        try:
+            codexrun_header.verify_review_input_targets_commit(prompt.data, args.reviewed_commit)
+        except (codexrun_header.ReviewedCommitConflictError, ValueError) as err:
+            raise CodexRunError(f"{err}; nothing was run") from None
         prompt = append_review_gate_contract(prompt, args.reviewed_commit)
     if confined and not confinement_works(cfg):
         raise CodexRunError(

@@ -27,6 +27,34 @@ def _validate_commit_sha(reviewed_commit: str) -> str:
     return reviewed_commit
 
 
+def verify_review_input_targets_commit(raw_input: bytes, reviewed_commit: str) -> None:
+    """Verify caller-supplied review input references `reviewed_commit` before contract framing (#1273).
+
+    Fails closed when the raw prompt and attachments (prior to `append_review_gate_contract`) do not contain the
+    exact 40-character lowercase `reviewed_commit` SHA as a standalone hex token, or when they already declare a
+    conflicting `Reviewed-Commit:` / `Commit:` header for a different 40-hex commit.
+    """
+    sha = _validate_commit_sha(reviewed_commit)
+    try:
+        text = raw_input.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise ReviewedCommitConflictError("the review input is not valid UTF-8") from err
+
+    if re.search(rf"(?<![0-9a-fA-F]){re.escape(sha)}(?![0-9a-fA-F])", text) is None:
+        raise ReviewedCommitConflictError("the review input does not reference the --reviewed-commit SHA")
+
+    for line in text.splitlines():
+        if not review_gate.BINDING_PREFIX_RE.match(line):
+            continue
+        match = review_gate.BINDING_FULL_RE.fullmatch(line.strip())
+        if match is None:
+            continue
+        kind = match[1] or match[2] or match[3]
+        digest = match[4] or match[5] or match[6]
+        if kind == "Commit" and digest != sha:
+            raise ReviewedCommitConflictError("the review input declares a conflicting Reviewed-Commit SHA")
+
+
 def _inspect_existing_bindings(raw: bytes, reviewed_commit: str) -> bool:
     """Return True if `Reviewed-Commit: <sha>` must be prepended, False if already bound to `reviewed_commit`.
 
