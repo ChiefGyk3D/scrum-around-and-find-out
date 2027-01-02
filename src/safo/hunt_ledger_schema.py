@@ -22,9 +22,11 @@ ATTACK_ID_RE = re.compile(r"^T[0-9]{4}(?:\.[0-9]{3})?$")
 DATE_UTC_RE = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 CLEAN_WORD_RE = re.compile(r"\bclean\b", re.I)
 ZERO_CLAIM_RE = re.compile(
-    r"\b(?:no\s+match(?:es)?|zero\s+hits?|none\s+found|0\s+hits?|0\s+matches|clean|nothing\s+found)\b",
+    r"\b(?:no\s+(?:match(?:es)?|hits?|results?|events?|findings?)|zero\s+(?:hits?|matches?|results?)|"
+    r"none\s+found|0\s+(?:hits?|matches|results?|events?)|clean|nothing\s+found)\b",
     re.I,
 )
 _SECRET_KEY_RE = re.compile(r"(?:token|secret|password|passwd|api_?key|private_?key|credential|authorization)", re.I)
@@ -42,7 +44,7 @@ _RK = re.compile(
 _RI = re.compile(
     r"\b(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|"
     r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2})\b|"
-    r"(?i:\b(?:(?:fc|fd)[0-9a-f]{2}|fe80):[0-9a-f:]+\b)"
+    r"(?i:(?<![0-9a-f:])(?:(?:fc|fd)[0-9a-f]{2}|fe80):[0-9a-f:]+(?![0-9a-f:]))"
 )
 _RH = re.compile(r"(?i:\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:local|lan|internal|corp|home|ts\.net)\b)")
 _RS = re.compile(r"(?i:\b(?:serial|asset[\s_-]*tag)\s*[:=#]\s*[A-Za-z0-9-]{4,}\b)")
@@ -54,7 +56,10 @@ _SENSITIVE = (("secret", _RK), ("private_ip", _RI), ("hostname", _RH), ("serial"
 
 COVERAGE_STATUSES = frozenset({"covered", "partly", "not_covered"})
 COMPLETENESS_VALUES = frozenset({"COMPLETE", "PARTIAL", "INCOMPLETE", "STALE"})
-_ENV_S = "schema_version session_id seq utc_ts actor_alias operation_id event_type policy_digest payload prev_hash"
+_ENV_S = (
+    "schema_version session_id seq utc_ts actor_alias operation_id event_type policy_digest "
+    "retention_until_utc legal_hold payload prev_hash"
+)
 _RCPT_S = "schema_version session_id head_seq head_hash entry_count updated_utc retention_until_utc legal_hold"
 ENVELOPE_KEYS = frozenset(_ENV_S.split()) | {"event_hash"}
 RECEIPT_KEYS = frozenset(_RCPT_S.split())
@@ -253,7 +258,7 @@ def validate_payload(et: str, p: Mapping[str, Any]) -> None:
     """Validate an event payload against its strict allowlisted schema and domain invariants."""
     _req(et in _SPEC and isinstance(p, Mapping), "unsupported event type or non-mapping payload")
     is_inj = et == "instruction_finding"
-    assert_clean_payload(p, allow_excerpt_key=is_inj, check_instructions=not is_inj)
+    assert_clean_payload(p, allow_excerpt_key=is_inj, check_instructions=True)
     s_str, u_str, b_str, _ = _SPEC[et].split("|")
     _req(set(p) == PAYLOAD_KEYS[et], f"schema key mismatch for {et}")
     _req(all(_ne(p[k]) for k in s_str.split()) and all(_uint(p[k]) for k in u_str.split()), f"bad field: {et}")
@@ -295,7 +300,10 @@ def validate_payload(et: str, p: Mapping[str, Any]) -> None:
         cc_ok = isinstance(cc, Mapping) and set(cc) == COVERAGE_STATUSES and all(_uint(cc[k]) for k in cc)
         _req(ok_l and rc_ok and all(_ne(r[k]) for r in rcs for k in r) and cc_ok, "invalid shift_handoff")
     elif et == "instruction_finding":
-        _req(p["line_number"] >= 1 and p["untrusted_data"] and p["restricted"], "invalid instruction_finding")
+        ok_ids = bool(SAFE_ID_RE.fullmatch(p["evidence_id"])) and bool(SAFE_ID_RE.fullmatch(p["finding_type"]))
+        _req(
+            ok_ids and p["line_number"] >= 1 and p["untrusted_data"] and p["restricted"], "invalid instruction_finding"
+        )
     elif et == "correction":
         _req(p["target_seq"] >= 1, "target_seq must be >= 1")
 
@@ -304,8 +312,26 @@ def project_for_model(event: Mapping[str, Any]) -> dict[str, Any]:
     """Return a model-safe projection; never exposes raw or sanitized instruction text."""
     et, p = event.get("event_type"), event.get("payload", {})
     if et == "instruction_finding" and isinstance(p, Mapping):
-        keep = {k: p[k] for k in ("finding_type", "evidence_id", "line_number")}
-        return {"seq": event.get("seq"), "event_type": et, "untrusted_data": True, **keep}
+        ev_id, ftype, lno = p.get("evidence_id"), p.get("finding_type"), p.get("line_number")
+        ok = (
+            isinstance(ev_id, str)
+            and bool(SAFE_ID_RE.fullmatch(ev_id))
+            and not is_instruction_like(ev_id)
+            and isinstance(ftype, str)
+            and bool(SAFE_ID_RE.fullmatch(ftype))
+            and not is_instruction_like(ftype)
+            and type(lno) is int
+            and lno >= 1
+        )
+        _req(ok, "invalid instruction_finding metadata for model projection")
+        return {
+            "seq": event.get("seq"),
+            "event_type": et,
+            "untrusted_data": True,
+            "finding_type": ftype,
+            "evidence_id": ev_id,
+            "line_number": lno,
+        }
     pl = dict(p) if isinstance(p, Mapping) else {}
     assert_clean_payload(pl, allow_excerpt_key=False, check_sensitive=True, check_instructions=True)
     return {"seq": event.get("seq"), "event_type": et, "utc_ts": event.get("utc_ts"), "payload": pl}

@@ -268,7 +268,7 @@ class HuntLedger:
             raw = fh.read(MAX_LEDGER_BYTES + 1)
         _req(0 < len(raw) <= MAX_LEDGER_BYTES and raw.endswith(b"\n"), "ledger truncated/empty", LedgerIntegrityError)
         events: list[dict[str, Any]] = []
-        prev = GENESIS_HASH
+        prev, prev_hold, prev_ret = GENESIS_HASH, False, 0
         for idx, lb in enumerate(raw.split(b"\n")[:-1], start=1):
             _req(0 < len(lb) <= MAX_LINE_BYTES, f"bad line size at seq {idx}", LedgerIntegrityError)
             e = self._load(lb, ENVELOPE_KEYS, f"seq {idx}")
@@ -276,10 +276,12 @@ class HuntLedger:
             ok = ok and e["session_id"] == self.session_id and type(e["seq"]) is int and e["seq"] == idx
             ok = ok and _uint(e["utc_ts"]) and _ne(e["actor_alias"]) and _ne(e["operation_id"])
             ok = ok and e["event_type"] in EVENT_TYPES and isinstance(e["payload"], dict)
+            ok = ok and type(e["legal_hold"]) is bool and _uint(e["retention_until_utc"])
+            ok = ok and (not prev_hold or e["legal_hold"]) and e["retention_until_utc"] >= prev_ret
             ok = ok and e["prev_hash"] == prev and e["event_hash"] == event_digest(e)
             ok = ok and isinstance(e["policy_digest"], str) and bool(HEX64_RE.fullmatch(e["policy_digest"]))
             _req(ok, f"hash chain or envelope mismatch at seq {idx}", LedgerIntegrityError)
-            prev = e["event_hash"]
+            prev, prev_hold, prev_ret = e["event_hash"], e["legal_hold"], e["retention_until_utc"]
             events.append(e)
         return events
 
@@ -344,6 +346,8 @@ class HuntLedger:
                 "operation_id": operation_id,
                 "event_type": event_type,
                 "policy_digest": policy_digest,
+                "retention_until_utc": self.retention_until_utc,
+                "legal_hold": self.legal_hold,
                 "payload": dict(payload),
                 "prev_hash": prev,
             }
@@ -408,20 +412,24 @@ class HuntLedger:
                     "cannot recover >1 unreceipted genesis entries",
                     LedgerIntegrityError,
                 )
-                head = events[0]
-                return self._write_receipt(
-                    rfd, 1, head["event_hash"], head["utc_ts"], self.retention_until_utc, self.legal_hold
+            else:
+                pseq = prev_rcpt["head_seq"]
+                ok_prefix = len(events) == pseq + 1 and events[pseq - 1]["event_hash"] == prev_rcpt["head_hash"]
+                _req(
+                    ok_prefix,
+                    "refusing recovery: ledger does not extend previous receipt by exactly 1 event",
+                    LedgerIntegrityError,
                 )
-            pseq = prev_rcpt["head_seq"]
-            ok_prefix = len(events) == pseq + 1 and events[pseq - 1]["event_hash"] == prev_rcpt["head_hash"]
-            _req(
-                ok_prefix,
-                "refusing recovery: ledger does not extend previous receipt by exactly 1 event",
-                LedgerIntegrityError,
-            )
             head = events[-1]
-            hold = bool(prev_rcpt["legal_hold"]) or self.legal_hold
-            ret = max(int(prev_rcpt["retention_until_utc"]), self.retention_until_utc)
+            validate_payload(head["event_type"], head["payload"])
+            rec_hold = bool(head["legal_hold"]) or (bool(prev_rcpt["legal_hold"]) if prev_rcpt else False)
+            rec_ret = max(int(head["retention_until_utc"]), int(prev_rcpt["retention_until_utc"]) if prev_rcpt else 0)
+            if rec_hold and not self.legal_hold:
+                raise LedgerIntegrityError("cannot downgrade legal_hold during recovery")
+            if self.retention_until_utc < rec_ret:
+                raise LedgerIntegrityError("cannot lower retention_until_utc during recovery")
+            hold = rec_hold or self.legal_hold
+            ret = max(rec_ret, self.retention_until_utc)
             return self._write_receipt(rfd, head["seq"], head["event_hash"], head["utc_ts"], ret, hold)
 
     def read_restricted_findings(self, *, authorized: bool = False) -> list[dict[str, Any]]:
