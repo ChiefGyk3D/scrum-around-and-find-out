@@ -21,12 +21,8 @@ from types import MappingProxyType
 from typing import Any, Protocol
 
 from safo import bounded, egress_broker, netguard
-from safo.hunt_siem_sanitize import (
-    Completeness as Completeness,
-)
-from safo.hunt_siem_sanitize import (
-    SiemError as SiemError,
-)
+from safo.hunt_siem_sanitize import Completeness as Completeness
+from safo.hunt_siem_sanitize import SiemError as SiemError
 from safo.hunt_siem_sanitize import (
     _BudgetStop,
     _req,
@@ -237,12 +233,10 @@ def _build_page_payload(req: SiemQuery, rem_t: float, rem_h: int, rem_c: int, cu
 
 def _accepts_cancel_kwarg(fn: Callable[..., str]) -> bool:
     try:
-        sig = inspect.signature(fn)
+        params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    return "cancel_event" in sig.parameters or any(
-        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
+    return "cancel_event" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _fetch_cred(cred_fn: Callable[..., str], provider_name: str, secret_name: str, timeout_s: float, slot: Lock) -> str:
@@ -267,7 +261,12 @@ def _fetch_cred(cred_fn: Callable[..., str], provider_name: str, secret_name: st
             done.set()
             slot.release()
 
-    Thread(target=_run, daemon=True).start()
+    worker = Thread(target=_run, daemon=True)
+    try:
+        worker.start()
+    except Exception:
+        slot.release()
+        raise
     if not done.wait(timeout=timeout_s):
         cancel.set()
         raise _BudgetStop(Completeness.INCOMPLETE, "deadline_exceeded", 0)
@@ -305,8 +304,16 @@ class _PinnedIPHTTPSConnection(http.client.HTTPSConnection):
             t_out = left if self.timeout is None else min(float(self.timeout), left)
             try:
                 raw = socket.create_connection((ip, self.port), t_out)
-                raw.settimeout(t_out)
-                self.sock = self._tls_ctx.wrap_socket(raw, server_hostname=self.host)
+                rem_tls = self._deadline - self._clock()
+                if rem_tls <= 0:
+                    raw.close()
+                    raise TimeoutError("deadline_exceeded")
+                raw.settimeout(rem_tls)
+                try:
+                    self.sock = self._tls_ctx.wrap_socket(raw, server_hostname=self.host)
+                except OSError:
+                    raw.close()
+                    raise
                 return
             except OSError as err:
                 last = err

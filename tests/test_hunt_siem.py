@@ -877,3 +877,44 @@ def test_r8_malformed_duplicate_key_nan_and_deep_json_rejected(
         pytest.raises(SiemError, match="malformed JSON"),
     ):
         HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx).query(_query())
+
+
+def test_daybreak_r2_tls_handshake_deadline_and_thread_start_slot_release(
+    monkeypatch: pytest.MonkeyPatch,
+    tls_bundle: tuple[ssl.SSLContext, ssl.SSLContext, Path],
+) -> None:
+    server_ctx, client_ctx, _ = tls_bundle
+
+    # 1. Thread.start() raising RuntimeError must release _cred_slot so the next query succeeds
+    with _fake_https_server(
+        lambda _r, _h: _json_resp({"records": [], "total_hits": 0, "complete": True}), server_ctx
+    ) as (url, _):
+        adapter = HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx)
+        orig_start = threading.Thread.start
+        failed_once = {"done": False}
+
+        def _flaky_start(self_t: threading.Thread) -> None:
+            if not failed_once["done"]:
+                failed_once["done"] = True
+                raise RuntimeError("simulated thread start failure")
+            orig_start(self_t)
+
+        monkeypatch.setattr(threading.Thread, "start", _flaky_start)
+        with pytest.raises(RuntimeError, match="simulated thread start failure"):
+            adapter.query(_query())
+        res_ok = adapter.query(_query())
+    assert res_ok.completeness is Completeness.COMPLETE
+
+    # 2. Deadline expiring right after TCP connect fails closed before TLS wrap_socket
+    ticks = iter([100.0, 100.0, 100.0, 100.0, 100.0, 200.0, 200.0, 200.0])
+
+    def _clock() -> float:
+        return next(ticks, 200.0)
+
+    with _fake_https_server(
+        lambda _r, _h: _json_resp({"records": [], "total_hits": 0, "complete": True}), server_ctx
+    ) as (url, _):
+        adapter_dl = HttpJsonSearchAdapter(_cfg(url), _cred_ok, ssl_context=client_ctx, clock=_clock)
+        res_dl = adapter_dl.query(_query(max_time_seconds=5.0))
+    assert res_dl.completeness is Completeness.INCOMPLETE
+    assert res_dl.reason == "deadline_exceeded"
