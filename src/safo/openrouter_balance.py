@@ -27,9 +27,8 @@ class UnknownResetPeriod(ValueError):
 
 
 def _data(raw: bytes) -> dict[str, Any]:
-    bounded.loads(raw, openrouter_transport.MAX_BALANCE_RESPONSE)
     try:
-        payload = json.loads(raw.decode("utf-8"), parse_float=Decimal)
+        payload = bounded.loads(raw, openrouter_transport.MAX_BALANCE_RESPONSE, parse_float=Decimal)
     except (ValueError, UnicodeError, ArithmeticError) as exc:
         raise ValueError from exc
     if not isinstance(payload, dict) or "error" in payload:

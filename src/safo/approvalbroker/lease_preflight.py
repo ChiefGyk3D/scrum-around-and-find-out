@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import re
@@ -249,8 +248,7 @@ def _evaluate_balance(
     if raw is None:
         return fail("missing")
     try:
-        bounded.loads(raw, MAX_CACHE_BYTES)
-        payload = json.loads(raw.decode("utf-8"), parse_float=Decimal)
+        payload = bounded.loads(raw, MAX_CACHE_BYTES, parse_float=Decimal)
     except (ValueError, UnicodeError, ArithmeticError):
         return fail("contains invalid JSON")
     accounts = payload.get("accounts") if isinstance(payload, dict) else None
