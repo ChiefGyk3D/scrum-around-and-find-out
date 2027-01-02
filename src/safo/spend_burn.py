@@ -155,7 +155,9 @@ def build_burn_report(summary: BurnSummary) -> dict[str, Any]:
             "tool_error_retries": summary.tool_error_retries,
             "retry_burn_tokens": summary.retry_burn_tokens if summary.retry_token_records > 0 else UNAVAILABLE,
             "retry_burn_estimated_tokens": (
-                summary.retry_burn_estimated_tokens if summary.tool_error_retries > 0 else UNAVAILABLE
+                summary.retry_burn_estimated_tokens
+                if summary.retry_measured_payloads > 0 and summary.retry_unmeasured_payloads == 0
+                else UNAVAILABLE
             ),
         }
     else:

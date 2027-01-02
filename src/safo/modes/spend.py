@@ -253,11 +253,9 @@ def utc_day(stamp: Any) -> dt.date | None:
         return None
     try:
         moment = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    except ValueError:
+        return moment.date() if moment.tzinfo is None else moment.astimezone(dt.UTC).date()
+    except (ValueError, OverflowError):
         return None
-    if moment.tzinfo is None:
-        return moment.date()
-    return moment.astimezone(dt.UTC).date()
 
 
 def local_day(stamp: Any) -> dt.date | None:

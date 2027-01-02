@@ -88,13 +88,16 @@ def _record_tool_call(
     _add_bucket(summary.tool_buckets, MAX_TOOL_BUCKETS, name, calls=1, size=size)
     if mcp is not None:
         _add_bucket(summary.mcp_buckets, MAX_MCP_BUCKETS, mcp, calls=1, size=size)
-    if last_err is not None and last_err == name:
+    if last_err is not None and name != "other" and last_err == name:
         summary.tool_error_retries += 1
         if turn_out is not None:
             summary.retry_burn_tokens += turn_out
             summary.retry_token_records += 1
         if size is not None:
             summary.retry_burn_estimated_tokens += round(size / CHARS_PER_TOKEN)
+            summary.retry_measured_payloads += 1
+        else:
+            summary.retry_unmeasured_payloads += 1
         return None
     return last_err
 
@@ -109,8 +112,8 @@ def _record_tool_result(
         _add_bucket(summary.mcp_buckets, MAX_MCP_BUCKETS, mcp, size=size, err=err_inc)
     if is_err:
         summary.tool_errors += 1
-        return name
-    return last_err
+        return name if name != "other" else None
+    return None
 
 
 def scan_codex_burn(root: Path, week: str, summary: BurnSummary, clock: ClockCheck) -> None:
@@ -278,6 +281,8 @@ def scan_claude_burn(root: Path, week: str, summary: BurnSummary, clock: ClockCh
         first_day: dt.date | None = None
         call_map: dict[str, tuple[str, str | None]] = {}
         last_err: str | None = None
+        best_reasoning: dict[str, tuple[int, int]] = {}
+        anon_idx = 0
         with handle:
             for row in iter_jsonl_rows(handle, MAX_FILE_BYTES, MAX_LINE_BYTES, summary.skips, clock):
                 day = utc_day(row.get("timestamp"))
@@ -291,7 +296,24 @@ def scan_claude_burn(root: Path, week: str, summary: BurnSummary, clock: ClockCh
                 turn_out: int | None = None
                 if row.get("type") == "assistant" and isinstance(message.get("usage"), dict):
                     usage = message["usage"]
-                    _add_reasoning(summary, "claude", usage)
+                    try:
+                        pair = _extract_reasoning_pair(usage)
+                    except ValueError:
+                        summary.skips.malformed += 1
+                        pair = None
+                    if pair is not None:
+                        ident = message.get("id")
+                        rkey = f"m:{ident}" if type(ident) is str and ident else f"n:{anon_idx}"
+                        anon_idx += 1
+                        prev = best_reasoning.get(rkey)
+                        if prev is None:
+                            if len(best_reasoning) >= MAX_EVENTS_PER_FILE:
+                                raise BurnBoundError(
+                                    f"spend-burn: Claude file exceeds {MAX_EVENTS_PER_FILE} reasoning records"
+                                )
+                            best_reasoning[rkey] = pair
+                        elif (pair[1], pair[0]) >= (prev[1], prev[0]):
+                            best_reasoning[rkey] = pair
                     if "output_tokens" in usage and usage["output_tokens"] is not None:
                         try:
                             turn_out = strict_count(usage["output_tokens"])
@@ -323,6 +345,11 @@ def scan_claude_burn(root: Path, week: str, summary: BurnSummary, clock: ClockCh
                             block.get("is_error") is True,
                             last_err,
                         )
+        pr = summary.reasoning["claude"]
+        for r_tok, out_tok in best_reasoning.values():
+            pr.records_with_field += 1
+            pr.reasoning_tokens += r_tok
+            pr.output_tokens += out_tok
 
 
 def scan_denial_burn(

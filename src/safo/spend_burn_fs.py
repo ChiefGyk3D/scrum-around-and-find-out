@@ -92,6 +92,8 @@ class BurnSummary:
     retry_burn_tokens: int = 0
     retry_token_records: int = 0
     retry_burn_estimated_tokens: int = 0
+    retry_measured_payloads: int = 0
+    retry_unmeasured_payloads: int = 0
     guard_log_found: bool = False
     guard_decisions: int = 0
     guard_denials: int = 0
@@ -153,9 +155,9 @@ def utc_day(stamp: Any) -> dt.date | None:
         return None
     try:
         moment = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    except ValueError:
+        return moment.date() if moment.tzinfo is None else moment.astimezone(dt.UTC).date()
+    except (ValueError, OverflowError):
         return None
-    return moment.date() if moment.tzinfo is None else moment.astimezone(dt.UTC).date()
 
 
 def local_day(stamp: Any) -> dt.date | None:

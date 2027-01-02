@@ -612,3 +612,124 @@ def test_missing_tool_payload_fields_report_unavailable_never_zero(world: BurnWo
     assert tb2["by_tool"]["run_command"]["calls"] == 2
     assert tb2["by_tool"]["run_command"]["payload_bytes"] == "unavailable"
     assert tb2["by_tool"]["run_command"]["estimated_tokens"] == "unavailable"
+
+
+def test_utc_day_handles_extreme_overflow_timestamps(world: BurnWorld) -> None:
+    assert spend_burn_fs.utc_day("9999-12-31T23:59:59-05:00") is None
+    assert spend_burn_fs.utc_day("0001-01-01T00:00:00+05:00") is None
+    assert spend_burn_fs.utc_day("0001-01-01T00:00:00+23:59") is None
+    # Extreme timestamps inside transcripts do not crash safo spend
+    _put_jsonl(
+        world.codex / "2026" / "10" / "06" / "overflow.jsonl",
+        [
+            {"type": "session_meta", "payload": {"timestamp": "9999-12-31T23:59:59-05:00"}},
+            {"type": "session_meta", "payload": {"timestamp": "0001-01-01T00:00:00+05:00"}},
+        ],
+    )
+    report, _ = world.report("--week", WEEK)
+    assert "burn_breakdown" in report
+
+
+def test_retry_burn_estimated_tokens_unavailable_when_retry_payload_missing(world: BurnWorld) -> None:
+    _put_jsonl(
+        world.codex / "2026" / "10" / "06" / "retry-no-args.jsonl",
+        [
+            {"type": "session_meta", "payload": {"timestamp": TUE}},
+            {"type": "response_item", "payload": {"type": "function_call", "call_id": "c1", "name": "read_file"}},
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "call_id": "c1", "is_error": True},
+            },
+            {"type": "response_item", "payload": {"type": "function_call", "call_id": "c2", "name": "read_file"}},
+        ],
+    )
+    report, _ = world.report("--week", WEEK)
+    tr = report["burn_breakdown"]["retry_and_denial_burn"]["tool_retries"]
+    assert tr["status"] == "available"
+    assert tr["tool_errors"] == 1
+    assert tr["tool_error_retries"] == 1
+    assert tr["retry_burn_estimated_tokens"] == "unavailable"
+
+
+def test_claude_reasoning_deduplicates_by_message_id(world: BurnWorld) -> None:
+    _put_jsonl(
+        world.claude / "proj" / "dedup.jsonl",
+        [
+            {
+                "type": "assistant",
+                "timestamp": MON,
+                "message": {
+                    "id": "msg-dup-1",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {"input_tokens": 10, "output_tokens": 40, "thinking_tokens": 20},
+                    "content": [{"type": "text", "text": "part 1"}],
+                },
+            },
+            {
+                "type": "assistant",
+                "timestamp": MON,
+                "message": {
+                    "id": "msg-dup-1",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {"input_tokens": 10, "output_tokens": 100, "thinking_tokens": 50},
+                    "content": [{"type": "text", "text": "part 2"}],
+                },
+            },
+        ],
+    )
+    report, _ = world.report("--week", WEEK)
+    claude_rs = report["burn_breakdown"]["reasoning_share"]["by_provider"]["claude"]
+    assert claude_rs == {
+        "status": "available",
+        "records_with_field": 1,
+        "reasoning_tokens": 50,
+        "output_tokens": 100,
+        "reasoning_to_output_ratio": 0.5,
+    }
+
+
+def test_success_clears_last_err_and_folded_other_names_do_not_false_retry(world: BurnWorld) -> None:
+    _put_jsonl(
+        world.codex / "2026" / "10" / "06" / "no-false-retry.jsonl",
+        [
+            {"type": "session_meta", "payload": {"timestamp": TUE}},
+            # Tool A errors, then tool B succeeds, then tool A is called again -> NOT a retry
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call", "call_id": "a1", "name": "read_file", "arguments": "{}"},
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "call_id": "a1", "is_error": True, "output": "err"},
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call", "call_id": "b1", "name": "run_command", "arguments": "{}"},
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "call_id": "b1", "is_error": False, "output": "ok"},
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call", "call_id": "a2", "name": "read_file", "arguments": "{}"},
+            },
+            # Two distinct invalid names both fold to 'other' -> NOT a retry
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call", "call_id": "x1", "name": "bad/tool1", "arguments": "{}"},
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "call_id": "x1", "is_error": True, "output": "err"},
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call", "call_id": "x2", "name": "bad/tool2", "arguments": "{}"},
+            },
+        ],
+    )
+    report, _ = world.report("--week", WEEK)
+    tr = report["burn_breakdown"]["retry_and_denial_burn"]["tool_retries"]
+    assert tr["tool_errors"] == 2
+    assert tr["tool_error_retries"] == 0
