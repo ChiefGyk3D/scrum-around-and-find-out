@@ -685,14 +685,18 @@ def test_no_detector_pattern_is_missing_from_the_prefilter() -> None:
         "_BM_ASSIGN_STMT", "_BM_DOTTED_CHAIN", "_BM_CALL_HEAD", "_BM_CALL_TAIL",
         # the here-document destination text rule (#608): a shell command check, not a brief detector
         "_HEREDOC_COMPONENT",
-        # false-positive narrowing helpers (#1010, #1211, #1329, #1335, #1339):
+        # false-positive narrowing helpers (#1010, #1211, #1329, #1335, #1339, #1422):
         # they only relax a verdict the detectors already gave
         "_LITERAL_VALUE", "_PLAIN_REFERENCE", "_LIST_MARKER", "_NAME_WORD", "_PLAIN_OUTER", "_SCRIPT_REFUSED",
         "_WHOLE_REFERENCE", "_DECLARE_OPTION", "_PIECES", "_DECLARE_WORD", "_PLAIN_OPERAND",
         "_NUMBER_OPTION", "_QUOTED_NAME", "_ALIAS_WORD", "_DOT_GEMINI_PATH", "_GEMINI_BARE_WORD",
+        "_AGY_GEMINI_DISPLAY_LABEL", "_AGY_GEMINI_SLUG_LABEL", "_AGY_LABEL_LEADIN_RE",
+        "_SHELL_PREFIX_SEG_RE", "_CLI_OPT_OR_ACTION_FOLLOW_RE", "_SEG_TRAILING_ACTION_RE",
+        "_BRIEF_PAID_WORD_RE", "_AGY_SEG_SPLIT_RE",
         "_CO_AUTHORED_BY_GEMINI", "_SAFE_ANSI_WS", "_ARRAY_ASSIGN_HEAD",
         "_BENIGN_RANGE_SPAN", "_BENIGN_ANCHOR_SPAN",
-        "_NON_WRAPPER_SAFO_SIBLING", "_NON_WRAPPER_SAFO_SRC", "_SAFO_BARE_WORD", "_RUNTIME_FORMS_NO_PAREN",
+        "_NON_WRAPPER_SAFO_SIBLING", "_NON_WRAPPER_SAFO_SRC", "_NON_WRAPPER_SAFO_REPO", "_SAFO_BARE_WORD",
+        "_RUNTIME_FORMS_NO_PAREN",
         "_INVENTORY_PKG_TOKEN", "_INVENTORY_CODE_SPAN", "_INVENTORY_BULLET_OR_TABLE", "_INVENTORY_PATH_OR_MANIFEST",
         "_INVENTORY_IMPERATIVE", "_INVENTORY_FORBIDDEN", "_INVENTORY_PKG_BACKTICK",
         "_BM_SAFE_DEV_MOD", "_BM_PY_EXEC_LINE", "_BACKTICK_PROSE_TAIL",

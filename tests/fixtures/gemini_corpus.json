@@ -1581,6 +1581,48 @@
    "expect": "deny",
    "why": "the pattern line without a diff prefix is a plain pipeline into a variable command (#1357)",
    "text": "Review this script for the safo security gate.\n\n```sh\nreal_temp=$(cd -P -- \"$rtemp\" 2>/dev/null && pwd -P)\n\"$real_temp\" | \"$real_temp\"/*) ;;\n```\n"
+  },
+  {
+   "id": "b-allow-1422-safo-repo-subcommands-with-agy-gemini-label",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "non-Gemini safo repo subcommands alongside an Antigravity Gemini model label do not name a Gemini CLI step (#1422)",
+   "text": "Fix #1421: `safo repo add --config-dir $HOME/cfg` and `safo repo approve`.\nModel: Gemini Neon (High)\n"
+  },
+  {
+   "id": "b-allow-1422-safo-repo-add-same-line-agy-gemini",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "safo repo add followed by an Antigravity Gemini display label on the same line does not pair into safo gemini (#1422)",
+   "text": "Implement #1421: safo repo add with Gemini Neon High to approve signers path\n"
+  },
+  {
+   "id": "b-allow-1422-safo-repo-approve-with-agy-slug-and-python-c",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "safo repo approve with agy-gemini pool label and python3 -c does not arm standalone paid checks (#1422)",
+   "text": "Update safo repo approve.\nPool: agy-gemini\nRun python3 -c \"print(1)\"\n"
+  },
+  {
+   "id": "b-deny-1422-safo-board-repo-gemini-paid",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a global option value named repo before gemini paid stays blocked (#1422)",
+   "text": "safo --board repo gemini paid --model m\ngemini-material: public\n"
+  },
+  {
+   "id": "b-deny-1422-env-gemini-neon-expansion-paid",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a shell-prefixed gemini neon command with expansion and paid stays blocked (#1422)",
+   "text": "env gemini neon $CFG paid\ngemini-material: public\n"
+  },
+  {
+   "id": "b-deny-1422-ask-gemini-neon-trailing-approve-paid",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "an Antigravity Gemini display label followed later in the same segment by approve paid and expansion stays blocked (#1422)",
+   "text": "Ask Gemini Neon (High) to approve paid requests with $CFG\ngemini-material: public\n"
   }
  ]
 }
