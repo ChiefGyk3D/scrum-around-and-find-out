@@ -624,6 +624,9 @@ def append_row(fd: int, row: Mapping[str, object], *, lock_timeout: float | None
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+_UNSET: object = object()
+
+
 def ledger_row(
     cls: str,
     prompt: codexrun.Prompt,
@@ -638,7 +641,7 @@ def ledger_row(
     wrote_empty_cwd: bool = False,
     empty_cwd_unreadable: bool = False,
     permission_denied: bool = False,
-    output_bytes: int | None = None,
+    output_bytes: int | object | None = _UNSET,
 ) -> dict[str, object]:
     """Counts, names and a hash. Never the prompt, never the output."""
     spec = SPECS[cls]
@@ -671,7 +674,7 @@ def ledger_row(
     if permission_denied:
         row["permission_denied"] = True
         row["reason"] = "permission-denied"
-    if output_bytes is not None:
+    if output_bytes is not _UNSET:
         row["output_bytes"] = output_bytes
     return row
 
@@ -1062,7 +1065,8 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
                 sys.stderr, "safo-agy-run: warning: the empty working folder could not be inspected after the run"
             )
         metrics = report_cap.measure_report_file(result)
-        output_bytes = 0 if metrics is None else metrics.bytes
+        output_bytes = None if metrics is None else metrics.bytes
+        digest_path = report_cap.write_capped_digest(result, metrics)
         row = ledger_row(
             cls,
             prompt,
@@ -1106,11 +1110,13 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             output.write(sys.stderr, f"safo-agy-run: timed out after {args.timeout} s; the process group was killed")
         line_count = _lines(result)
         lines_label = "capped" if line_count is None else str(line_count)
+        bytes_label = "unavailable" if metrics is None else str(metrics.bytes)
         size_flag = "" if metrics is None or metrics.status == "ok" else f" report_size={metrics.status}"
+        digest_flag = f" digest={digest_path}" if digest_path else ""
         output.write(
             sys.stdout,
             f"safo-agy-run: class={cls} run={run_id} provider={spec.provider} exit={final} seconds={seconds:.0f} "
-            f"out={result} bytes={output_bytes} lines={lines_label}{size_flag}",
+            f"out={result} bytes={bytes_label} lines={lines_label}{size_flag}{digest_flag}",
         )
         return final
     finally:

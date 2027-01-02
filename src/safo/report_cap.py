@@ -3,18 +3,17 @@
 
 Pure-stdlib module with zero external dependencies. Keeps lead context bounded
 by measuring UTF-8 byte length and estimated tokens, and by trimming oversized
-reports while preserving structured evidence lines verbatim (PR/issue URLs,
-40-char commit SHAs, review-gate receipts, cleanup declarations, and DoIA
-headers). When required evidence alone exceeds the cap or input exceeds scan
-bounds, the cap fails closed and marks ``evidence_exceeded_cap=True``.
+reports (when ``config.mode == "cap"``) while preserving structured evidence
+lines verbatim (PR/issue URLs, 40-char commit SHAs, review-gate receipts,
+cleanup declarations, and DoIA headers). When required evidence alone exceeds
+the cap or input exceeds scan bounds, the cap fails closed and marks
+``evidence_exceeded_cap=True``.
 """
 
 from __future__ import annotations
 
 import math
-import os
 import re
-import stat
 from collections import deque
 from dataclasses import dataclass
 from typing import Literal
@@ -25,6 +24,7 @@ MIN_WARN_BYTES = 256
 MAX_CAP_BYTES = 1_048_576
 MAX_SCAN_LINES = 20_000
 MAX_SCAN_BYTES = 4 * 1024 * 1024
+_OVERSIZED_LINE_PROBE_CHARS = 2048
 
 ReportCapMode = Literal["measure", "warn", "cap"]
 ReportStatus = Literal["ok", "warn", "over_cap"]
@@ -72,6 +72,7 @@ class ReportMetrics:
     lines: int
     estimated_tokens: int
     status: ReportStatus
+    approximate: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,13 +105,21 @@ def _utf8_byte_len(text: str) -> int:
 
 
 def _count_lines(text: str) -> int:
+    """Count logical lines using the same Unicode line-break definition as the scanner."""
     if not text:
         return 0
-    return text.count("\n") + (0 if text.endswith("\n") else 1)
+    count = 0
+    last_end = 0
+    for match in _LINE_BREAK_RE.finditer(text):
+        count += 1
+        last_end = match.end()
+    if last_end < len(text):
+        count += 1
+    return count
 
 
 def measure_report(text: str, config: ReportCapConfig | None = None) -> ReportMetrics:
-    """Measure UTF-8 bytes, characters, lines, estimated tokens, and cap status."""
+    """Measure UTF-8 bytes, characters, logical lines, estimated tokens, and cap status."""
     if not isinstance(text, str):
         raise TypeError("text must be a str")
     cfg = ReportCapConfig() if config is None else config
@@ -124,62 +133,8 @@ def measure_report(text: str, config: ReportCapConfig | None = None) -> ReportMe
         lines=line_count,
         estimated_tokens=est_tokens,
         status=_status_for_bytes(byte_count, cfg),
+        approximate=False,
     )
-
-
-def measure_report_file(
-    path: str,
-    config: ReportCapConfig | None = None,
-    *,
-    max_read_bytes: int = MAX_CAP_BYTES,
-) -> ReportMetrics | None:
-    """Safely measure a regular report file without following symlinks or blocking on FIFOs."""
-    cfg = ReportCapConfig() if config is None else config
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        if st.st_size > max_read_bytes:
-            return ReportMetrics(
-                bytes=st.st_size,
-                chars=st.st_size,
-                lines=0,
-                estimated_tokens=math.ceil(st.st_size / 4),
-                status=_status_for_bytes(st.st_size, cfg),
-            )
-        with os.fdopen(os.dup(fd), "rb") as handle:
-            raw = handle.read(max_read_bytes + 1)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-    if len(raw) > max_read_bytes:
-        size = len(raw)
-        return ReportMetrics(
-            bytes=size,
-            chars=size,
-            lines=0,
-            estimated_tokens=math.ceil(size / 4),
-            status=_status_for_bytes(size, cfg),
-        )
-    try:
-        text = raw.decode("utf-8")
-        return measure_report(text, cfg)
-    except UnicodeDecodeError:
-        text = raw.decode("utf-8", "replace")
-        metrics = measure_report(text, cfg)
-        raw_len = len(raw)
-        return ReportMetrics(
-            bytes=raw_len,
-            chars=metrics.chars,
-            lines=metrics.lines,
-            estimated_tokens=metrics.estimated_tokens,
-            status=_status_for_bytes(raw_len, cfg),
-        )
 
 
 def _is_evidence_line(line: str) -> bool:
@@ -301,9 +256,39 @@ def _fit_prose(head_text: str, tail_text: str, budget_bytes: int) -> str:
     return f"{head}{_OMIT_MARKER}{tail}"
 
 
+def _probe_oversized_line(text: str, line_start: int, evidence: list[str]) -> int:
+    """Extract bounded head and tail evidence from an oversized single line; return next search pos."""
+    n = len(text)
+    head_end = min(n, line_start + _OVERSIZED_LINE_PROBE_CHARS)
+    head_probe = text[line_start:head_end]
+    if _is_evidence_line(head_probe):
+        evidence.append(head_probe)
+
+    # Locate the end of this oversized line only within the last 64 KiB if needed, or via bounded tail probe.
+    tail_window_start = max(head_end, n - min(65_536, n))
+    line_end_match = _LINE_BREAK_RE.search(text, tail_window_start)
+    if line_end_match is None:
+        # The oversized line extends all the way to EOF; probe its last 2,048 chars.
+        tail_probe_start = max(head_end, n - _OVERSIZED_LINE_PROBE_CHARS)
+        tail_probe = text[tail_probe_start:n]
+        if tail_probe and _is_evidence_line(tail_probe):
+            evidence.append(tail_probe)
+        return n
+
+    # Check the last 2,048 chars immediately before the first line break in the tail window.
+    seg_end = line_end_match.start()
+    tail_probe_start = max(head_end, seg_end - _OVERSIZED_LINE_PROBE_CHARS)
+    tail_probe = text[tail_probe_start:seg_end]
+    if tail_probe and _is_evidence_line(tail_probe):
+        evidence.append(tail_probe)
+    return line_end_match.end()
+
+
 def _scan_tail_evidence(text: str, start_limit: int, evidence: list[str]) -> None:
     """Scan at most the last 64 KiB of characters for trailing evidence lines."""
     n = len(text)
+    if start_limit >= n:
+        return
     tail_start = max(start_limit, n - min(65_536, n))
     if tail_start > start_limit:
         sync = _LINE_BREAK_RE.search(text, tail_start)
@@ -344,10 +329,8 @@ def _scan_lines_bounded(text: str, prose_limit_bytes: int) -> tuple[list[str], s
         match = _LINE_BREAK_RE.search(text, pos, window_end)
         if match is None and window_end < n:
             scan_truncated = True
-            head_probe = text[pos : min(n, pos + 2048)]
-            if _is_evidence_line(head_probe):
-                evidence.append(head_probe)
-            _scan_tail_evidence(text, pos, evidence)
+            after_oversized = _probe_oversized_line(text, pos, evidence)
+            _scan_tail_evidence(text, after_oversized, evidence)
             break
 
         end = n if match is None else match.start()
@@ -359,7 +342,8 @@ def _scan_lines_bounded(text: str, prose_limit_bytes: int) -> tuple[list[str], s
         scanned_bytes += line_bytes
         if scanned_bytes > MAX_SCAN_BYTES:
             scan_truncated = True
-            _scan_tail_evidence(text, pos, evidence)
+            after_oversized = _probe_oversized_line(text, pos, evidence)
+            _scan_tail_evidence(text, after_oversized, evidence)
             break
 
         pos = next_pos
@@ -384,10 +368,10 @@ def cap_report(
     full_path: str | None = None,
     config: ReportCapConfig | None = None,
 ) -> CappedReport:
-    """Cap a report to ``config.max_bytes`` UTF-8 bytes while preserving required evidence lines verbatim."""
+    """Cap a report when ``config.mode == 'cap'`` and byte length exceeds ``config.max_bytes``."""
     cfg = ReportCapConfig() if config is None else config
     metrics = measure_report(text, cfg)
-    if metrics.bytes <= cfg.max_bytes:
+    if cfg.mode != "cap" or metrics.bytes <= cfg.max_bytes:
         return CappedReport(
             text=text,
             original_bytes=metrics.bytes,
@@ -412,7 +396,6 @@ def cap_report(
 
     # Fail-closed guarantee: never silently drop required evidence lines or unscanned middle.
     if scan_truncated or (evidence and evidence_bytes + footer_budget > cfg.max_bytes):
-        exceeded = True
         if evidence and evidence_bytes + footer_budget > cfg.max_bytes:
             body = evidence_block
         else:
@@ -421,7 +404,7 @@ def cap_report(
             prose_chunk = _fit_prose(prose_head, prose_tail, prose_budget)
             body = "\n\n".join(p for p in (evidence_block, prose_chunk) if p)
         final_text, kept_bytes = _finalize_with_footer(
-            body, metrics.bytes, safe_path, exceeded=exceeded, scan_truncated=scan_truncated
+            body, metrics.bytes, safe_path, exceeded=True, scan_truncated=scan_truncated
         )
         return CappedReport(
             text=final_text,
@@ -454,3 +437,25 @@ def cap_report(
         evidence_exceeded_cap=False,
         metrics=metrics,
     )
+
+
+from safo.report_cap_io import MAX_STREAM_BYTES, measure_report_file, write_capped_digest  # noqa: E402
+
+__all__ = [
+    "DEFAULT_MAX_BYTES",
+    "DEFAULT_WARN_BYTES",
+    "MAX_CAP_BYTES",
+    "MAX_SCAN_BYTES",
+    "MAX_SCAN_LINES",
+    "MAX_STREAM_BYTES",
+    "MIN_WARN_BYTES",
+    "CappedReport",
+    "ReportCapConfig",
+    "ReportCapMode",
+    "ReportMetrics",
+    "ReportStatus",
+    "cap_report",
+    "measure_report",
+    "measure_report_file",
+    "write_capped_digest",
+]
