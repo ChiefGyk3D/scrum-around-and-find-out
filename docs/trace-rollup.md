@@ -16,7 +16,7 @@ Rows sharing `(runner, run_id)` are deduplicated: paired `started` and `finished
 
 The aggregator emits **counts, opaque IDs, runner names, and normalized `owner/repo#N` issue references only**:
 
-- `run_id`, `parent_run_id`, and `session_id` must match `^[A-Za-z0-9][A-Za-z0-9_:-]{0,127}$` (no paths, dots, URLs, or whitespace).
+- `run_id`, `parent_run_id`, and `session_id` must match `^[a-z0-9][a-z0-9_:-]{0,63}$` (lowercase opaque tokens only; no paths, dots, URLs, uppercase secret strings, or whitespace).
 - `issue` values are normalized strictly to `owner/repo#N` (GitHub issue/PR URLs are normalized to `owner/repo#N`; free text is dropped).
 - Prompt text, file paths, working directories, hostnames, commands, stdout/stderr, and titles are never copied into any output structure or refusal diagnostic.
 - Refused ledger files report only closed-set reason codes (`refused:symlink`, `refused:not_regular_file`, `refused:oversized_file`, `refused:unreadable`).
@@ -27,7 +27,7 @@ Every ledger file is opened with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
 
 Accounting anomalies are always surfaced explicitly and never silently dropped or zero-filled:
 
-- **`orphans` / `orphan_count`**: Child runs whose `parent_run_id` does not match any ingested run (`missing_parent`) or forms a self-loop / cycle (`cycle`).
+- **`orphans` / `orphan_count`**: Child runs whose `parent_run_id` does not match any ingested run (`missing_parent`), is malformed (`invalid_parent_id`), forms a self-loop or cycle (`cycle`), descends from an orphan/cycle (`orphan_ancestor`), or exceeds the tree depth cap of 64 (`max_depth_exceeded`).
 - **`incomplete_runs` / `incomplete_count`**: Runs with a `started` row and no matching terminal (`finished`) row.
 - **`skipped_lines`**: Malformed JSON, duplicate-key JSON, non-object rows, oversize lines, invalid IDs, or lines past the row cap.
 - **`refused_files`**: Input ledgers rejected because they are symlinks, FIFOs/directories/devices, oversized, or unreadable.

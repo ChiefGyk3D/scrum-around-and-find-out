@@ -307,6 +307,11 @@ def test_privacy_canary_never_leaks_prompts_paths_hostnames_or_titles(tmp_path: 
                 "status": "finished",
                 "prompt": prompt_canary,
             },
+            {
+                "run": prompt_canary,
+                "session_id": prompt_canary,
+                "status": "finished",
+            },
         ],
     )
     symlink_secret_path = tmp_path / ("secret_" + "canary_" + "link.jsonl")
@@ -319,6 +324,46 @@ def test_privacy_canary_never_leaks_prompts_paths_hostnames_or_titles(tmp_path: 
         assert canary not in serialized
 
     assert exported["totals"]["run_count"] == 1
-    assert exported["totals"]["skipped_lines"] == 1
+    assert exported["totals"]["skipped_lines"] == 2
     assert exported["totals"]["refused_files"] == 1
     assert "ChiefGyk3D/scrum-around-and-find-out#1283" in exported["by_issue"]
+
+
+def test_orphan_descendants_invalid_parent_id_and_depth_cap_are_surfaced(tmp_path: Path) -> None:
+    agy_log = _write_jsonl(
+        tmp_path / "agy-runs.jsonl",
+        [
+            {"run": "orphan-parent", "parent_run_id": "missing-99", "status": "finished", "seconds": 1.0},
+            {"run": "child-of-orphan", "parent_run_id": "orphan-parent", "status": "finished", "seconds": 2.0},
+            {"run": "child-of-cycle", "parent_run_id": "cyc-1", "status": "finished", "seconds": 1.0},
+            {"run": "cyc-1", "parent_run_id": "cyc-2", "status": "finished", "seconds": 1.0},
+            {"run": "cyc-2", "parent_run_id": "cyc-1", "status": "finished", "seconds": 1.0},
+            {"run": "bad-parent-child", "parent_run_id": "../escape/path", "status": "finished", "seconds": 3.0},
+            {"run": "d1", "status": "finished", "seconds": 1.0},
+            {"run": "d2", "parent_run_id": "d1", "status": "finished", "seconds": 1.0},
+            {"run": "d3", "parent_run_id": "d2", "status": "finished", "seconds": 1.0},
+            {"run": "d4", "parent_run_id": "d3", "status": "finished", "seconds": 1.0},
+        ],
+    )
+    exported = export_fafo_rollup_json(aggregate_ledgers(agy_path=agy_log, max_tree_depth=2))
+    # Serializable by json.dumps without RecursionError
+    serialized = json.dumps(exported)
+    assert "../escape/path" not in serialized
+
+    assert len(exported["trees"]) == 1
+    assert exported["trees"][0]["run_id"] == "d1"
+    assert exported["trees"][0]["subtree_metrics"]["run_count"] == 2
+
+    orphan_reasons = {item["run_id"]: item["orphan_reason"] for item in exported["orphans"]}
+    assert orphan_reasons == {
+        "orphan-parent": "missing_parent",
+        "child-of-orphan": "orphan_ancestor",
+        "child-of-cycle": "orphan_ancestor",
+        "cyc-1": "cycle",
+        "cyc-2": "cycle",
+        "bad-parent-child": "invalid_parent_id",
+        "d3": "max_depth_exceeded",
+        "d4": "max_depth_exceeded",
+    }
+    assert exported["totals"]["run_count"] == 10
+    assert exported["totals"]["orphan_count"] == 8

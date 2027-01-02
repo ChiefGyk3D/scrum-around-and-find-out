@@ -24,9 +24,9 @@ SCHEMA_VERSION = 1
 RunnerName = Literal["antigravity", "codex", "llm_local"]
 RUNNERS: tuple[RunnerName, ...] = ("antigravity", "codex", "llm_local")
 WEIGHTS: dict[str, float] = {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25}
-MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_LINES = 8 * 1024 * 1024, 64 * 1024, 50_000
+MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_LINES, MAX_TREE_DEPTH = 8 * 1024 * 1024, 64 * 1024, 50_000, 64
 
-_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_:-]{0,127}$")
+_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_:-]{0,63}$")
 _ISSUE_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+#[0-9]{1,9}$")
 _ISSUE_URL_RE = re.compile(r"^https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)/(?:issues|pull)/([0-9]{1,9})$")
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -154,22 +154,18 @@ def _sanitize_id(value: Any) -> str:
 def _normalize_issue(value: Any) -> str:
     if not isinstance(value, str) or not (text := value.strip()):
         return ""
-    return (
-        f"{m.group(1)}#{m.group(2)}"
-        if (m := _ISSUE_URL_RE.fullmatch(text))
-        else (text if _ISSUE_RE.fullmatch(text) else "")
-    )
+    if m := _ISSUE_URL_RE.fullmatch(text):
+        return f"{m.group(1)}#{m.group(2)}"
+    return text if _ISSUE_RE.fullmatch(text) else ""
 
 
 def _parse_ts(value: Any) -> dt.datetime | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int | float):
-        return (
-            dt.datetime.fromtimestamp(float(value), tz=dt.UTC)
-            if math.isfinite(value) and 0 <= value <= 253_402_300_799
-            else None
-        )
+        if math.isfinite(value) and 0 <= value <= 253_402_300_799:
+            return dt.datetime.fromtimestamp(float(value), tz=dt.UTC)
+        return None
     if not isinstance(value, str) or not (text := value.strip()) or len(text) > 64:
         return None
     try:
@@ -191,14 +187,19 @@ def _first_int(srcs: tuple[dict[str, Any], ...], keys: tuple[str, ...]) -> int |
 def _extract_tokens(row: dict[str, Any]) -> tuple[tuple[int, int, int, int], bool]:
     usage = row.get("usage")
     srcs = (row, usage) if isinstance(usage, dict) else (row,)
-    inp = _first_int(srcs, ("input_tokens", "prompt_tokens", "prompt_eval_count"))
-    cr = _first_int(srcs, ("cache_read_tokens", "cache_read_input_tokens", "cached_input_tokens"))
-    cw = _first_int(srcs, ("cache_write_tokens", "cache_creation_input_tokens"))
-    out = _first_int(srcs, ("output_tokens", "completion_tokens", "eval_count"))
-    if inp is None and cr is None and cw is None and out is None:
+    vals = [
+        _first_int(srcs, keys)
+        for keys in (
+            ("input_tokens", "prompt_tokens", "prompt_eval_count"),
+            ("cache_read_tokens", "cache_read_input_tokens", "cached_input_tokens"),
+            ("cache_write_tokens", "cache_creation_input_tokens"),
+            ("output_tokens", "completion_tokens", "eval_count"),
+        )
+    ]
+    if all(v is None for v in vals):
         tot = _first_int(srcs, ("tokens",))
         return ((tot, 0, 0, 0), True) if tot is not None else ((0, 0, 0, 0), False)
-    return (inp or 0, cr or 0, cw or 0, out or 0), True
+    return (vals[0] or 0, vals[1] or 0, vals[2] or 0, vals[3] or 0), True
 
 
 def _extract_seconds(row: dict[str, Any]) -> float | None:
@@ -281,7 +282,12 @@ def _ingest_runner_rows(
             merged[key] = RunRecord(runner=runner, run_id=run_id)
             order.append(key)
         rec = merged[key]
-        rec.parent_run_id = rec.parent_run_id or _sanitize_id(row.get("parent_run_id"))
+        raw_parent = row.get("parent_run_id")
+        if raw_parent is not None and raw_parent != "":
+            if pid := _sanitize_id(raw_parent):
+                rec.parent_run_id = rec.parent_run_id or pid
+            elif not rec.parent_run_id:
+                rec.orphan, rec.orphan_reason = True, "invalid_parent_id"
         rec.session_id = rec.session_id or _sanitize_id(row.get("session_id"))
         for fld in ("issue", "brief", "task_id"):
             rec.issue = rec.issue or _normalize_issue(row.get(fld))
@@ -303,12 +309,12 @@ def _ingest_runner_rows(
     return skipped
 
 
-def _build_forest(runs: list[RunRecord]) -> list[TreeNode]:
+def _build_forest(runs: list[RunRecord], *, max_depth: int = MAX_TREE_DEPTH) -> list[TreeNode]:
     by_run_id = {r.run_id: r for r in reversed(runs)}
     nodes = {(r.runner, r.run_id): TreeNode(run=r) for r in runs}
     parent_of: dict[tuple[RunnerName, str], tuple[RunnerName, str]] = {}
     for run in runs:
-        if not run.parent_run_id:
+        if run.orphan or not run.parent_run_id:
             continue
         if run.parent_run_id == run.run_id:
             run.orphan, run.orphan_reason = True, "cycle"
@@ -317,34 +323,59 @@ def _build_forest(runs: list[RunRecord]) -> list[TreeNode]:
         else:
             parent_of[(run.runner, run.run_id)] = (parent.runner, parent.run_id)
 
-    cycle_keys: set[tuple[RunnerName, str]] = set()
-    for key in list(parent_of):
-        seen: dict[tuple[RunnerName, str], int] = {}
+    # O(N) cycle and orphan-ancestor resolution: each node is visited once.
+    is_orphan_state: dict[tuple[RunnerName, str], bool] = {}
+    for key in nodes:
+        if key in is_orphan_state:
+            continue
         path: list[tuple[RunnerName, str]] = []
+        idx: dict[tuple[RunnerName, str], int] = {}
         curr: tuple[RunnerName, str] | None = key
-        while curr is not None and curr in parent_of and curr not in cycle_keys:
-            if curr in seen:
-                cycle_keys.update(path[seen[curr] :])
+        anc_orphan = False
+        while curr is not None and curr not in is_orphan_state:
+            if curr in idx:
+                for k in path[idx[curr] :]:
+                    nodes[k].run.orphan, nodes[k].run.orphan_reason, is_orphan_state[k] = True, "cycle", True
+                    parent_of.pop(k, None)
+                path, anc_orphan = path[: idx[curr]], True
                 break
-            seen[curr] = len(path)
+            idx[curr] = len(path)
             path.append(curr)
+            if nodes[curr].run.orphan:
+                is_orphan_state[curr], anc_orphan = True, True
+                path.pop()
+                break
             curr = parent_of.get(curr)
-    for key in cycle_keys:
-        parent_of.pop(key, None)
-        nodes[key].run.orphan, nodes[key].run.orphan_reason = True, "cycle"
+        anc_orphan = anc_orphan or (curr is not None and is_orphan_state.get(curr, False))
+        for k in reversed(path):
+            is_orphan_state[k] = anc_orphan
+            if anc_orphan:
+                nodes[k].run.orphan, nodes[k].run.orphan_reason = True, "orphan_ancestor"
+                parent_of.pop(k, None)
+
     roots = [n for k, n in nodes.items() if k not in parent_of and not n.run.orphan]
     for k, pkey in parent_of.items():
         nodes[pkey].children.append(nodes[k])
 
-    post: list[tuple[TreeNode, bool]] = [(r, False) for r in reversed(roots)]
+    post: list[tuple[TreeNode, bool, int]] = [(r, False, 1) for r in reversed(roots)]
     while post:
-        node, expanded = post.pop()
+        node, expanded, depth = post.pop()
         if not expanded:
-            post.append((node, True))
-            for c in reversed(node.children):
-                c.run.session_id = c.run.session_id or node.run.session_id
-                c.run.issue = c.run.issue or node.run.issue
-                post.append((c, False))
+            if depth >= max_depth and node.children:
+                trim, node.children = list(node.children), []
+                while trim:
+                    sub = trim.pop()
+                    sub.run.session_id = sub.run.session_id or node.run.session_id
+                    sub.run.issue = sub.run.issue or node.run.issue
+                    sub.run.orphan, sub.run.orphan_reason = True, "max_depth_exceeded"
+                    trim.extend(sub.children)
+                    sub.children.clear()
+            else:
+                for c in node.children:
+                    c.run.session_id = c.run.session_id or node.run.session_id
+                    c.run.issue = c.run.issue or node.run.issue
+            post.append((node, True, depth))
+            post.extend((c, False, depth + 1) for c in reversed(node.children))
         else:
             node.subtree_metrics.add_run(node.run)
             for c in node.children:
@@ -368,6 +399,7 @@ def aggregate_ledgers(
     max_file_bytes: int = MAX_FILE_BYTES,
     max_line_bytes: int = MAX_LINE_BYTES,
     max_lines: int = MAX_LINES,
+    max_tree_depth: int = MAX_TREE_DEPTH,
 ) -> RollupResult:
     """Safely read and correlate SAFO ledgers into counts-only trace trees and rollups."""
     sources: dict[RunnerName, SourceStatus] = {}
@@ -384,7 +416,7 @@ def aggregate_ledgers(
         skipped_lines += src_skip
 
     runs = [merged[k] for k in order]
-    trees = _build_forest(runs)
+    trees = _build_forest(runs, max_depth=max_tree_depth)
     totals = RollupMetrics()
     by_session: dict[str, tuple[RollupMetrics, list[str]]] = {}
     by_issue: dict[str, tuple[RollupMetrics, list[str]]] = {}
