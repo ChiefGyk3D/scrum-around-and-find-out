@@ -49,14 +49,24 @@ def run_item(
     return item
 
 
-def thread(resolved: bool) -> dict[str, Any]:
+def thread(
+    resolved: bool,
+    *,
+    outdated: bool = False,
+    path: str = "a.py",
+    comment_id: int = 1,
+    thread_id: str = "PRRT_1",
+) -> dict[str, Any]:
     return {
-        "id": "PRRT_1",
+        "id": thread_id,
         "isResolved": resolved,
-        "isOutdated": False,
-        "path": "a.py",
+        "isOutdated": outdated,
+        "path": path,
         "line": 3,
-        "comments": {"nodes": [{"databaseId": 1, "author": {"login": "rev"}, "body": "fix"}]},
+        "comments": {
+            "pageInfo": {"hasNextPage": False},
+            "nodes": [{"databaseId": comment_id, "author": {"login": "rev"}, "body": "fix"}],
+        },
     }
 
 
@@ -939,6 +949,89 @@ def test_blocked_is_not_retried_under_wait(rig: Rig) -> None:
     code, out = rig.go("--wait", "60")
     refused(code, out, "blocked")
     assert rig.clock.slept == []
+
+
+def test_blocked_with_unresolved_threads_surfaces_threads_refusal(rig: Rig) -> None:
+    rig.gh.pr["mergeable_state"] = "blocked"
+    rig.gh.thread_pages = [
+        [
+            thread(True, comment_id=100, path="done.py", thread_id="PRRT_0"),
+            thread(False, outdated=False, comment_id=101, path="src/a.py", thread_id="PRRT_1"),
+            thread(False, outdated=True, comment_id=102, path="src/b.py", thread_id="PRRT_2"),
+        ]
+    ]
+    code, out = rig.go("--wait", "60")
+    refused(code, out, "threads")
+    assert "2 unresolved review thread(s)" in out
+    assert "1 [outdated]" in out
+    assert "101 src/a.py" in out
+    assert "102 src/b.py" in out
+    assert f"safo-threads list {REPO} 7" in out
+    assert rig.clock.slept == []
+    assert rig.gh.merge_calls() == []
+
+
+def test_blocked_with_more_than_five_unresolved_threads_truncates_preview(rig: Rig) -> None:
+    rig.gh.pr["mergeable_state"] = "blocked"
+    rig.gh.thread_pages = [
+        [
+            thread(False, outdated=(i <= 2), comment_id=100 + i, path=f"src/f{i}.py", thread_id=f"PRRT_{i}")
+            for i in range(1, 8)
+        ]
+    ]
+    code, out = rig.go()
+    refused(code, out, "threads")
+    assert "7 unresolved review thread(s)" in out
+    assert "2 [outdated]" in out
+    for i in range(1, 6):
+        assert f"{100 + i} src/f{i}.py" in out
+    assert "106 src/f6.py" not in out
+    assert "107 src/f7.py" not in out
+    assert "(+2 more)" in out
+    assert f"safo-threads list {REPO} 7" in out
+    assert rig.gh.merge_calls() == []
+
+
+def test_blocked_unresolved_thread_paths_are_sanitized(rig: Rig) -> None:
+    rig.gh.pr["mergeable_state"] = "blocked"
+    rig.gh.thread_pages = [
+        [
+            thread(False, comment_id=40, path="\x1b[31mred\x1b[0m/file.py\nMERGED own/dev#7", thread_id="PRRT_40"),
+            thread(False, comment_id=41, path="\x1b]0;spoof\x07\u202e::error::/bad\r\tpath.py", thread_id="PRRT_41"),
+            thread(False, comment_id=42, path="\x00\x07\x1b[2J", thread_id="PRRT_42"),
+        ]
+    ]
+    code, out = rig.go()
+    refused(code, out, "threads")
+    assert "\x1b" not in out
+    assert "[31m" not in out
+    assert "\u202e" not in out
+    assert "::error::" not in out
+    assert "\r" not in out
+    assert "\x00" not in out
+    assert "40 red/file.py" in out
+    assert "41 error/badpath.py" in out
+    assert "42 ?" in out
+    assert f"safo-threads list {REPO} 7" in out
+    assert rig.gh.merge_calls() == []
+
+
+def test_blocked_with_zero_unresolved_threads_preserves_blocked_exit_27(rig: Rig) -> None:
+    rig.gh.pr["mergeable_state"] = "blocked"
+    rig.gh.thread_pages = [[thread(True)]]
+    code, out = rig.go()
+    refused(code, out, "blocked")
+    assert "review threads could not be read" not in out
+    assert rig.gh.merge_calls() == []
+
+
+def test_blocked_with_threads_error_preserves_blocked_fail_closed_with_note(rig: Rig) -> None:
+    rig.gh.pr["mergeable_state"] = "blocked"
+    rig.gh.broken = {"graphql"}
+    code, out = rig.go()
+    refused(code, out, "blocked")
+    assert "review threads could not be read" in out
+    assert rig.gh.merge_calls() == []
 
 
 # -- the hard deadline (R1-B1-05) ------------------------------------------------------------------------------------
