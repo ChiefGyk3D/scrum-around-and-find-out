@@ -11,6 +11,7 @@ from safo.task_states import (
     LEGAL_TRANSITIONS,
     MAX_SUSPEND_TTL,
     TERMINAL_STATES,
+    AuthGrantAuthority,
     CallerBindingError,
     InvalidTransitionError,
     TaskCoordinator,
@@ -34,7 +35,7 @@ class _ManualClock:
 
 def test_full_auth_suspend_resume_and_complete_lifecycle() -> None:
     clock = _ManualClock(1000.0)
-    coord = TaskCoordinator(clock=clock)
+    coord, authority = TaskCoordinator.create_with_authority(clock=clock)
     binding = coord.create_task("worker-alpha")
 
     snap0 = coord.snapshot_task(binding.task_id, binding.caller_id, binding.binding_mac)
@@ -59,7 +60,7 @@ def test_full_auth_suspend_resume_and_complete_lifecycle() -> None:
     assert meta.expires_at == 1125.0
     assert meta.ttl_seconds == 120
 
-    grant_id = coord.issue_auth_grant(binding.task_id, scope="github:pr:merge")
+    grant_id = authority.issue_grant(binding.task_id, scope="github:pr:merge")
     clock.advance(45.0)
     resumed = coord.resume_task(binding.task_id, binding.caller_id, binding.binding_mac, grant_id=grant_id)
     assert resumed == TaskState.RUNNING
@@ -77,7 +78,7 @@ def test_full_auth_suspend_resume_and_complete_lifecycle() -> None:
 
 def test_input_required_suspend_and_resume_without_grant() -> None:
     clock = _ManualClock(2000.0)
-    coord = TaskCoordinator(clock=clock)
+    coord, _ = TaskCoordinator.create_with_authority(clock=clock)
     binding = coord.create_task("worker-beta")
     coord.start_task(binding.task_id, binding.caller_id, binding.binding_mac)
 
@@ -99,7 +100,7 @@ def test_input_required_suspend_and_resume_without_grant() -> None:
 
 def test_cross_caller_hijack_suspend_inspect_and_resume_rejected_gap38() -> None:
     clock = _ManualClock(3000.0)
-    coord = TaskCoordinator(clock=clock)
+    coord, authority = TaskCoordinator.create_with_authority(clock=clock)
     victim = coord.create_task("worker-victim")
     attacker = coord.create_task("worker-attacker")
     coord.start_task(victim.task_id, victim.caller_id, victim.binding_mac)
@@ -123,7 +124,7 @@ def test_cross_caller_hijack_suspend_inspect_and_resume_rejected_gap38() -> None
         reason="hardware key touch needed",
         ttl_seconds=60,
     )
-    grant_id = coord.issue_auth_grant(victim.task_id, scope="fido2:sign")
+    grant_id = authority.issue_grant(victim.task_id, scope="fido2:sign")
 
     # Revert-proof: attacker cannot inspect victim's snapshot without victim's binding MAC.
     with pytest.raises(CallerBindingError):
@@ -141,7 +142,7 @@ def test_cross_caller_hijack_suspend_inspect_and_resume_rejected_gap38() -> None
             coord.resume_task(victim.task_id, bad_caller, bad_mac, grant_id=grant_id)
 
     # A different coordinator's MAC for the same (task_id, caller_id) fails closed.
-    other_coord = TaskCoordinator(clock=clock)
+    other_coord, _ = TaskCoordinator.create_with_authority(clock=clock)
     other_binding = other_coord.create_task(victim.caller_id, task_id=victim.task_id)
     with pytest.raises(CallerBindingError):
         coord.resume_task(victim.task_id, victim.caller_id, other_binding.binding_mac, grant_id=grant_id)
@@ -149,9 +150,34 @@ def test_cross_caller_hijack_suspend_inspect_and_resume_rejected_gap38() -> None
     assert coord.snapshot_task(victim.task_id, victim.caller_id, victim.binding_mac)["state"] == "auth_required"
 
 
+def test_worker_cannot_self_approve_without_authority() -> None:
+    clock = _ManualClock(3500.0)
+    coord, authority = TaskCoordinator.create_with_authority(clock=clock)
+    binding = coord.create_task("worker-self")
+    coord.start_task(binding.task_id, binding.caller_id, binding.binding_mac)
+    coord.suspend_for_auth(
+        binding.task_id,
+        binding.caller_id,
+        binding.binding_mac,
+        scope="fido2:merge",
+        reason="needs independent approval",
+        ttl_seconds=60,
+    )
+
+    # Revert-proof: TaskCoordinator has no public self-approval method; forged authority fails closed.
+    assert not hasattr(coord, "issue_auth_grant")
+    forged_authority = AuthGrantAuthority(coord, "0" * 64)
+    with pytest.raises(CallerBindingError, match="approver"):
+        forged_authority.issue_grant(binding.task_id, scope="fido2:merge")
+
+    # Legitimate independent authority succeeds.
+    grant_id = authority.issue_grant(binding.task_id, scope="fido2:merge")
+    assert coord.resume_task(binding.task_id, binding.caller_id, binding.binding_mac, grant_id=grant_id) == "running"
+
+
 def test_expired_suspend_reflected_in_snapshot_and_fails_closed() -> None:
     clock = _ManualClock(4000.0)
-    coord = TaskCoordinator(clock=clock)
+    coord, authority = TaskCoordinator.create_with_authority(clock=clock)
     binding = coord.create_task("worker-exp")
     coord.start_task(binding.task_id, binding.caller_id, binding.binding_mac)
     coord.suspend_for_auth(
@@ -162,23 +188,20 @@ def test_expired_suspend_reflected_in_snapshot_and_fails_closed() -> None:
         reason="lease expired check",
         ttl_seconds=30,
     )
-    grant_id = coord.issue_auth_grant(binding.task_id, scope="egress:api")
+    grant_id = authority.issue_grant(binding.task_id, scope="egress:api")
 
-    # Advance to exact expiry boundary (4000 + 30 = 4030.0).
     clock.advance(30.0)
-    # Snapshot immediately reflects EXPIRED and terminal=True without waiting for resume.
     snap = coord.snapshot_task(binding.task_id, binding.caller_id, binding.binding_mac)
     assert snap["state"] == TaskState.EXPIRED.value
     assert snap["terminal"] is True
 
-    # Once EXPIRED, resuming fails closed.
     with pytest.raises(InvalidTransitionError):
         coord.resume_task(binding.task_id, binding.caller_id, binding.binding_mac, grant_id=grant_id)
 
 
 def test_resume_after_expiry_raises_task_expired_error() -> None:
     clock = _ManualClock(4500.0)
-    coord = TaskCoordinator(clock=clock)
+    coord, _ = TaskCoordinator.create_with_authority(clock=clock)
     binding = coord.create_task("worker-exp2")
     coord.start_task(binding.task_id, binding.caller_id, binding.binding_mac)
     coord.suspend_for_input(
@@ -195,7 +218,7 @@ def test_resume_after_expiry_raises_task_expired_error() -> None:
 
 def test_auth_required_refuses_forged_missing_or_replayed_grant_id() -> None:
     clock = _ManualClock(5000.0)
-    coord = TaskCoordinator(clock=clock)
+    coord, authority = TaskCoordinator.create_with_authority(clock=clock)
     binding = coord.create_task("worker-grant")
     coord.start_task(binding.task_id, binding.caller_id, binding.binding_mac)
     coord.suspend_for_auth(
@@ -207,17 +230,14 @@ def test_auth_required_refuses_forged_missing_or_replayed_grant_id() -> None:
         ttl_seconds=60,
     )
 
-    # Revert-proof: caller cannot invent a syntactically valid grant_id without coordinator issuance.
     for bad_grant in (None, "", "   ", "grant-invented-by-caller"):
         with pytest.raises(TaskStateError):
             coord.resume_task(binding.task_id, binding.caller_id, binding.binding_mac, grant_id=bad_grant)
 
-    # Wrong scope on grant issuance fails closed.
     with pytest.raises(TaskStateError, match="scope"):
-        coord.issue_auth_grant(binding.task_id, scope="other:scope")
+        authority.issue_grant(binding.task_id, scope="other:scope")
 
-    # Issued grant works once, then cannot be replayed on a second suspend.
-    grant_id = coord.issue_auth_grant(binding.task_id, scope="fido2:approve")
+    grant_id = authority.issue_grant(binding.task_id, scope="fido2:approve")
     assert coord.resume_task(binding.task_id, binding.caller_id, binding.binding_mac, grant_id=grant_id) == "running"
 
     coord.suspend_for_auth(
@@ -232,14 +252,15 @@ def test_auth_required_refuses_forged_missing_or_replayed_grant_id() -> None:
         coord.resume_task(binding.task_id, binding.caller_id, binding.binding_mac, grant_id=grant_id)
 
 
-def test_terminal_states_are_immutable_and_history_evicts() -> None:
+def test_terminal_states_immutable_eviction_and_nonce_prevents_mac_reuse() -> None:
     for state in TERMINAL_STATES:
         assert LEGAL_TRANSITIONS[state] == frozenset()
 
     clock = _ManualClock(100.0)
-    coord = TaskCoordinator(clock=clock, max_active_tasks=2, max_terminal_history=2, max_tasks_per_caller=2)
+    coord, _ = TaskCoordinator.create_with_authority(
+        clock=clock, max_active_tasks=4, max_terminal_history=2, max_tasks_per_caller=2
+    )
 
-    # Completed tasks do not exhaust active capacity; terminal history evicts oldest.
     bindings = []
     for idx in range(4):
         b = coord.create_task("w-loop", task_id=f"task-{idx}")
@@ -252,6 +273,12 @@ def test_terminal_states_are_immutable_and_history_evicts() -> None:
     with pytest.raises(TaskNotFoundError):
         coord.snapshot_task(bindings[0].task_id, bindings[0].caller_id, bindings[0].binding_mac)
 
+    # Revert-proof: recreating evicted task_id for same caller mints a fresh nonce so old MAC fails.
+    recreated = coord.create_task("w-loop", task_id="task-0")
+    assert recreated.binding_mac != bindings[0].binding_mac
+    with pytest.raises(CallerBindingError):
+        coord.start_task("task-0", "w-loop", bindings[0].binding_mac)
+
     # Per-caller active limit blocks one caller from exhausting the whole coordinator.
     coord.create_task("w-a")
     coord.create_task("w-a")
@@ -261,7 +288,7 @@ def test_terminal_states_are_immutable_and_history_evicts() -> None:
 
 def test_invalid_transitions_ttl_bounds_and_clock_regression() -> None:
     clock = _ManualClock(6000.0)
-    coord = TaskCoordinator(clock=clock)
+    coord, _ = TaskCoordinator.create_with_authority(clock=clock)
     binding = coord.create_task("worker-bounds")
 
     with pytest.raises(InvalidTransitionError):
@@ -282,7 +309,6 @@ def test_invalid_transitions_ttl_bounds_and_clock_regression() -> None:
                 ttl_seconds=bad_ttl,
             )
 
-    # Clock regression fails closed.
     clock.now = 5999.0
     with pytest.raises(TaskStateError, match="regressed"):
         coord.snapshot_task(binding.task_id, binding.caller_id, binding.binding_mac)
@@ -290,7 +316,7 @@ def test_invalid_transitions_ttl_bounds_and_clock_regression() -> None:
 
 def test_snapshot_and_repr_contain_zero_secrets_or_mac_keys() -> None:
     clock = _ManualClock(7000.0)
-    coord = TaskCoordinator(clock=clock)
+    coord, authority = TaskCoordinator.create_with_authority(clock=clock)
     binding = coord.create_task("worker-snap")
     coord.start_task(binding.task_id, binding.caller_id, binding.binding_mac)
     coord.suspend_for_auth(
@@ -301,15 +327,18 @@ def test_snapshot_and_repr_contain_zero_secrets_or_mac_keys() -> None:
         reason="confirm action",
         ttl_seconds=60,
     )
-    grant_id = coord.issue_auth_grant(binding.task_id, scope="fido2:lease")
+    grant_id = authority.issue_grant(binding.task_id, scope="fido2:lease")
     coord.resume_task(binding.task_id, binding.caller_id, binding.binding_mac, grant_id=grant_id)
 
     snap = coord.snapshot_task(binding.task_id, binding.caller_id, binding.binding_mac)
     serialized = json.dumps(snap)
 
-    # Revert-proof: snapshot, binding repr, and coordinator repr never leak secrets or raw MAC keys.
+    # Revert-proof: snapshot, binding repr, authority repr, and coordinator repr never leak secrets.
     assert binding.binding_mac not in serialized
     assert grant_id not in serialized
     assert coord._mac_key.hex() not in serialized
+    assert coord._approver_token not in serialized
     assert binding.binding_mac not in repr(binding)
     assert coord._mac_key.hex() not in repr(coord)
+    assert coord._approver_token not in repr(coord)
+    assert coord._approver_token not in repr(authority)

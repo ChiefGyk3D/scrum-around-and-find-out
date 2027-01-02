@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Caller-bound A2A-style task state machine with bounded suspend/resume.
 
-Every task binds `(task_id, caller_id, binding_mac)` using HMAC-SHA256 over a per-coordinator
-secret key (`secrets.token_bytes(32)`, never logged or serialized into snapshots) so a worker
-cannot hijack, suspend, inspect, or resume another worker's task ID as a bearer token.
+Every task binds `(task_id, caller_id, nonce, binding_mac)` using HMAC-SHA256 over a
+per-coordinator secret key (`secrets.token_bytes(32)`, never logged or serialized into
+snapshots) so a worker cannot hijack, suspend, inspect, or resume another worker's task ID.
+AUTH_REQUIRED grants can only be issued through an independent `AuthGrantAuthority` capability
+holding a separate approver secret, preventing workers from self-approving suspended tasks.
 """
 
 from __future__ import annotations
@@ -32,8 +34,8 @@ CALLER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SCOPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 GRANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _MAC_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_MAC_DOMAIN = "safo-task-binding-v1"
-_GRANT_DOMAIN = "safo-auth-grant-v1"
+_MAC_DOMAIN = "safo-task-binding-v2"
+_GRANT_DOMAIN = "safo-auth-grant-v2"
 
 
 class TaskState(StrEnum):
@@ -123,6 +125,7 @@ class _GrantRecord:
 class _TaskRecord:
     task_id: str
     caller_id: str
+    nonce: str
     state: TaskState
     created_at: float
     updated_at: float
@@ -158,6 +161,23 @@ def _validate_regex(
     return value
 
 
+class AuthGrantAuthority:
+    """Independent capability held only by the approval broker or owner path, never by workers."""
+
+    def __init__(self, coordinator: TaskCoordinator, approver_token: str) -> None:
+        self._coordinator = coordinator
+        self._approver_token = approver_token
+
+    def __repr__(self) -> str:
+        return "AuthGrantAuthority(<redacted>)"
+
+    def issue_grant(self, task_id: str, *, scope: str, ttl_seconds: int | None = None) -> str:
+        """Issue a single-use auth grant for a suspended AUTH_REQUIRED task."""
+        return self._coordinator._issue_auth_grant(
+            task_id, scope=scope, approver_token=self._approver_token, ttl_seconds=ttl_seconds
+        )
+
+
 class TaskCoordinator:
     """In-memory caller-bound task state machine with per-coordinator HMAC key and trusted clock."""
 
@@ -168,8 +188,10 @@ class TaskCoordinator:
         max_active_tasks: int = MAX_ACTIVE_TASKS,
         max_terminal_history: int = MAX_TERMINAL_HISTORY,
         max_tasks_per_caller: int = MAX_TASKS_PER_CALLER,
+        _approver_token: str | None = None,
     ) -> None:
         self._mac_key: bytes = secrets.token_bytes(32)
+        self._approver_token: str = _approver_token if _approver_token is not None else secrets.token_hex(32)
         self._clock = clock
         self._high_water_ts: float = 0.0
         self._max_active_tasks = _validate_positive_int(max_active_tasks, "max_active_tasks", 65_536)
@@ -177,6 +199,26 @@ class TaskCoordinator:
         self._max_tasks_per_caller = _validate_positive_int(max_tasks_per_caller, "max_tasks_per_caller", 65_536)
         self._active: dict[str, _TaskRecord] = {}
         self._terminal: OrderedDict[str, _TaskRecord] = OrderedDict()
+
+    @classmethod
+    def create_with_authority(
+        cls,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        max_active_tasks: int = MAX_ACTIVE_TASKS,
+        max_terminal_history: int = MAX_TERMINAL_HISTORY,
+        max_tasks_per_caller: int = MAX_TASKS_PER_CALLER,
+    ) -> tuple[TaskCoordinator, AuthGrantAuthority]:
+        """Construct a coordinator paired with an independent `AuthGrantAuthority`."""
+        token = secrets.token_hex(32)
+        coord = cls(
+            clock=clock,
+            max_active_tasks=max_active_tasks,
+            max_terminal_history=max_terminal_history,
+            max_tasks_per_caller=max_tasks_per_caller,
+            _approver_token=token,
+        )
+        return coord, AuthGrantAuthority(coord, token)
 
     def __repr__(self) -> str:
         return f"TaskCoordinator(active={len(self._active)}, terminal={len(self._terminal)})"
@@ -206,7 +248,7 @@ class TaskCoordinator:
         _validate_regex(caller_id, CALLER_ID_RE, "caller_id", CallerBindingError)
         if not isinstance(binding_mac, str) or not _MAC_HEX_RE.fullmatch(binding_mac):
             raise CallerBindingError("caller binding verification failed")
-        expected = self._hmac(_MAC_DOMAIN, record.task_id, record.caller_id)
+        expected = self._hmac(_MAC_DOMAIN, record.task_id, record.caller_id, record.nonce)
         if not (hmac.compare_digest(record.caller_id, caller_id) and hmac.compare_digest(expected, binding_mac)):
             raise CallerBindingError("caller binding verification failed")
 
@@ -239,7 +281,7 @@ class TaskCoordinator:
         return sum(1 for rec in list(self._active.values()) if self._expire_if_overdue(rec, now_ts))
 
     def create_task(self, caller_id: str, *, task_id: str | None = None) -> TaskBinding:
-        """Create a new task in PENDING state bound to `caller_id`."""
+        """Create a new task in PENDING state bound to `(task_id, caller_id, nonce)`."""
         _validate_regex(caller_id, CALLER_ID_RE, "caller_id", CallerBindingError)
         now_ts = self._now()
         for rec in list(self._active.values()):
@@ -254,11 +296,19 @@ class TaskCoordinator:
             resolved_id = _validate_regex(task_id, TASK_ID_RE, "task_id")
             if resolved_id in self._active or resolved_id in self._terminal:
                 raise TaskStateError("task_id already exists")
+        nonce = secrets.token_hex(16)
         self._active[resolved_id] = _TaskRecord(
-            task_id=resolved_id, caller_id=caller_id, state=TaskState.PENDING, created_at=now_ts, updated_at=now_ts
+            task_id=resolved_id,
+            caller_id=caller_id,
+            nonce=nonce,
+            state=TaskState.PENDING,
+            created_at=now_ts,
+            updated_at=now_ts,
         )
         return TaskBinding(
-            task_id=resolved_id, caller_id=caller_id, binding_mac=self._hmac(_MAC_DOMAIN, resolved_id, caller_id)
+            task_id=resolved_id,
+            caller_id=caller_id,
+            binding_mac=self._hmac(_MAC_DOMAIN, resolved_id, caller_id, nonce),
         )
 
     def start_task(self, task_id: str, caller_id: str, binding_mac: str) -> TaskState:
@@ -312,8 +362,12 @@ class TaskCoordinator:
             record.has_grant, record.pending_grant = False, None
         return SuspendMetadata(record.task_id, record.state, clean_scope, clean_reason, now_ts, expires_at, ttl)
 
-    def issue_auth_grant(self, task_id: str, *, scope: str, ttl_seconds: int | None = None) -> str:
-        """Register a single-use coordinator grant bound to an AUTH_REQUIRED task and scope."""
+    def _issue_auth_grant(
+        self, task_id: str, *, scope: str, approver_token: str, ttl_seconds: int | None = None
+    ) -> str:
+        """Register a single-use grant bound to `(task_id, caller_id, nonce, scope)`."""
+        if not isinstance(approver_token, str) or not hmac.compare_digest(self._approver_token, approver_token):
+            raise CallerBindingError("approver authorization failed")
         now_ts = self._now()
         clean_scope = _validate_regex(scope, SCOPE_RE, "scope")
         record = self._get_record(task_id)
@@ -331,7 +385,7 @@ class TaskCoordinator:
                 grant_expires, now_ts + float(_validate_positive_int(ttl_seconds, "ttl_seconds", MAX_SUSPEND_TTL))
             )
         grant_id = f"grant-{secrets.token_hex(16)}"
-        digest = self._hmac(_GRANT_DOMAIN, record.task_id, record.caller_id, clean_scope, grant_id)
+        digest = self._hmac(_GRANT_DOMAIN, record.task_id, record.caller_id, record.nonce, clean_scope, grant_id)
         record.pending_grant = _GrantRecord(grant_digest=digest, scope=clean_scope, expires_at=grant_expires)
         return grant_id
 
@@ -350,7 +404,9 @@ class TaskCoordinator:
             grant = record.pending_grant
             if grant is None or record.suspend_scope is None or now_ts >= grant.expires_at:
                 raise TaskStateError("no active authorized grant for this task")
-            candidate = self._hmac(_GRANT_DOMAIN, record.task_id, record.caller_id, record.suspend_scope, grant_id)
+            candidate = self._hmac(
+                _GRANT_DOMAIN, record.task_id, record.caller_id, record.nonce, record.suspend_scope, grant_id
+            )
             if not hmac.compare_digest(grant.grant_digest, candidate):
                 raise TaskStateError("grant_id verification failed")
             record.pending_grant = None
