@@ -323,6 +323,12 @@ def test_depth_and_file_count_and_file_size_caps_raise_bound_error(tmp_path: Pat
     with pytest.raises(AgyBoundError, match="more than 3 entries"):
         AntigravityUsageSource(AgyTranscriptConfig(max_entries_per_dir=3)).scan(brain5, WEEK, Skips(), Clock())
 
+    brain6 = tmp_path / "brain6"
+    write_transcript(brain6, "c1", [user_row(0), planner_row(1), planner_row(2)])
+    write_transcript(brain6, "c2", [user_row(0), planner_row(1), planner_row(2)])
+    with pytest.raises(AgyBoundError, match="retained turns exceed 3"):
+        AntigravityUsageSource(AgyTranscriptConfig(max_total_turns=3)).scan_sessions(brain6, WEEK, Skips(), Clock())
+
 
 # --- integration: safo spend, safo lead-curve, contextrot ---
 
@@ -533,3 +539,13 @@ def test_contextrot_observe_session_antigravity_rows_and_degradation(tmp_path: P
     assert bad_obs.context_tokens == 300
     assert bad_obs.degraded is True
     assert extract_contextrot_usage({"type": "GENERIC", "content": CANARY}) is None
+
+    # Malformed non-string type alone must mark contextrot degraded and incomplete
+    unhashable_log = tmp_path / "unhashable.jsonl"
+    unhashable_log.write_text(
+        json.dumps(user_row(0, MON)) + "\n" + json.dumps({"type": [], "input_tokens": 120_000}) + "\n",
+        encoding="utf-8",
+    )
+    unhashable_obs = rot.observe_session(read_snapshot(str(unhashable_log)))
+    assert unhashable_obs.degraded is True
+    assert unhashable_obs.incomplete is True

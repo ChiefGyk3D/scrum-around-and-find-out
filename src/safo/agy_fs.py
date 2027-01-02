@@ -21,6 +21,7 @@ DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
 DEFAULT_MAX_FILES = 50_000
 DEFAULT_MAX_ENTRIES_PER_DIR = 50_000
 DEFAULT_MAX_TURNS_PER_FILE = 100_000
+DEFAULT_MAX_TOTAL_TURNS = 1_000_000
 DEFAULT_MAX_DEPTH = 8
 DEFAULT_MAX_FILE_BYTES = 512 * 1024 * 1024
 DEFAULT_MAX_LINE_BYTES = MAX_BYTES  # 1 MiB, aligned with safo.bounded.MAX_BYTES
@@ -50,6 +51,7 @@ class AgyTranscriptConfig:
     max_files: int = DEFAULT_MAX_FILES
     max_entries_per_dir: int = DEFAULT_MAX_ENTRIES_PER_DIR
     max_turns_per_file: int = DEFAULT_MAX_TURNS_PER_FILE
+    max_total_turns: int = DEFAULT_MAX_TOTAL_TURNS
     max_depth: int = DEFAULT_MAX_DEPTH
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES
@@ -75,17 +77,26 @@ def _open_dir_nofollow(parent_fd: int, name: str) -> int:
         raise
 
 
-def open_regular_under(root: Path, rel_parts: tuple[str, ...]) -> tuple[BinaryIO, int]:
-    """Traverse every component from root with O_NOFOLLOW and open the target with O_NONBLOCK."""
-    cur_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def open_root_nofollow(root: Path) -> int:
+    """Open the brain root directory once with O_NOFOLLOW to prevent ancestor-swap TOCTOU."""
+    return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def open_regular_from_fd(root_fd: int, rel_parts: tuple[str, ...]) -> tuple[BinaryIO, int]:
+    """Traverse every component from an already-opened root_fd with O_NOFOLLOW and open with O_NONBLOCK."""
+    cur_fd = root_fd
+    owned = False
     try:
         for part in rel_parts[:-1]:
             next_fd = _open_dir_nofollow(cur_fd, part)
-            os.close(cur_fd)
+            if owned:
+                os.close(cur_fd)
             cur_fd = next_fd
+            owned = True
         file_fd = os.open(rel_parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur_fd)
     finally:
-        os.close(cur_fd)
+        if owned:
+            os.close(cur_fd)
     try:
         info = os.fstat(file_fd)
         if not stat.S_ISREG(info.st_mode):
@@ -96,14 +107,13 @@ def open_regular_under(root: Path, rel_parts: tuple[str, ...]) -> tuple[BinaryIO
         raise
 
 
-def walk_antigravity(
-    root: Path,
+def walk_antigravity_fd(
+    root_fd: int,
     config: AgyTranscriptConfig,
     skips: SkipSink,
     clock: ClockCheck,
 ) -> list[FoundTranscript]:
-    """Discover transcript files under root using dir_fd traversal, refusing symlinks and special files."""
-    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    """Discover transcript files under an opened root_fd, refusing symlinks and special files."""
     found: list[FoundTranscript] = []
     priority = {name: idx for idx, name in enumerate(config.filenames)}
 
@@ -166,10 +176,7 @@ def walk_antigravity(
             finally:
                 os.close(child_fd)
 
-    try:
-        _descend(root_fd, (), 0)
-    finally:
-        os.close(root_fd)
+    _descend(root_fd, (), 0)
     return sorted(found, key=lambda item: item.rel_parts)
 
 
@@ -196,6 +203,7 @@ def iter_bounded_lines(
         if len(line) > cap:
             if not line.endswith(b"\n"):
                 while True:
+                    clock.check()
                     rest = handle.readline(cap)
                     total += len(rest)
                     if total > config.max_file_bytes:

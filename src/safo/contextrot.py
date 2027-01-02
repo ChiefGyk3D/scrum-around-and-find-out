@@ -109,6 +109,9 @@ def observe_session(
             degraded = incomplete = True
             continue
         row_type = row.get("type")
+        if row_type is not None and not isinstance(row_type, str):
+            degraded = incomplete = True
+            continue
         if row_type == "USER_INPUT":
             if offset >= since:
                 turns += 1

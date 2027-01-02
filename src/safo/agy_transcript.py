@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
@@ -26,8 +27,9 @@ from safo.agy_fs import (
     ClockCheck,
     SkipSink,
     iter_bounded_lines,
-    open_regular_under,
-    walk_antigravity,
+    open_regular_from_fd,
+    open_root_nofollow,
+    walk_antigravity_fd,
 )
 from safo.bounded import count, loads
 
@@ -192,12 +194,18 @@ def _count_subagent_calls(row: Mapping[str, Any]) -> int:
     )
 
 
+def _merge_turn(prev: AgyTurn, turn: AgyTurn) -> AgyTurn:
+    pv, nv = prev.vals, turn.vals
+    if nv[1] < pv[1] or (nv[1] == pv[1] and nv[0] + nv[2] + nv[3] < pv[0] + pv[2] + pv[3]):
+        return prev
+    fam = turn.model_family if turn.model_family != "other" else prev.model_family
+    return AgyTurn(
+        nv, turn.day or prev.day, turn.when or prev.when, fam, max(turn.subagent_invocations, prev.subagent_invocations)
+    )
+
+
 def _read_agy_handle(
-    handle: BinaryIO,
-    size: int,
-    config: AgyTranscriptConfig,
-    skips: SkipSink,
-    clock: ClockCheck,
+    handle: BinaryIO, size: int, config: AgyTranscriptConfig, skips: SkipSink, clock: ClockCheck
 ) -> AgySessionResult:
     if size > config.max_file_bytes:
         raise AgyBoundError("antigravity: a transcript is larger than the size cap; nothing was reported")
@@ -285,23 +293,7 @@ def _read_agy_handle(
 
         turn = AgyTurn(vals, day, when, _model_family(row.get("model")), _count_subagent_calls(row))
         prev = best.get(key)
-        if prev is None:
-            best[key] = (len(best), turn)
-        else:
-            prev_vals = prev[1].vals
-            prev_ctx = prev_vals[0] + prev_vals[2] + prev_vals[3]
-            new_ctx = vals[0] + vals[2] + vals[3]
-            if vals[1] > prev_vals[1] or (vals[1] == prev_vals[1] and new_ctx >= prev_ctx):
-                best[key] = (
-                    prev[0],
-                    AgyTurn(
-                        vals,
-                        day or prev[1].day,
-                        when or prev[1].when,
-                        turn.model_family if turn.model_family != "other" else prev[1].model_family,
-                        max(turn.subagent_invocations, prev[1].subagent_invocations),
-                    ),
-                )
+        best[key] = (len(best), turn) if prev is None else (prev[0], _merge_turn(prev[1], turn))
 
     result.turns = [t for _, t in sorted(best.values(), key=lambda pair: pair[0])]
     result.is_subagent = explicit_subagent or result.user_turns == 0
@@ -347,37 +339,48 @@ class AntigravityUsageSource:
             return Path(env_root), True
         return home / DEFAULT_BRAIN_REL, False
 
+    def iter_sessions(
+        self, root: Path, week: str, skips: SkipSink, clock: ClockCheck, *, lead_only: bool = False
+    ) -> Iterator[tuple[AgySessionResult, float]]:
+        root_fd = open_root_nofollow(root)
+        try:
+            entries = walk_antigravity_fd(root_fd, self.config, skips, clock)
+            for entry in entries:
+                clock.check()
+                if _before_week(week, entry.mtime):
+                    skips.stale += 1
+                    continue
+                try:
+                    handle, size = open_regular_from_fd(root_fd, entry.rel_parts)
+                except OSError:
+                    skips.refused += 1
+                    continue
+                with handle:
+                    session = _read_agy_handle(handle, size, self.config, skips, clock)
+                if lead_only and session.is_subagent:
+                    continue
+                yield session, entry.mtime
+        finally:
+            os.close(root_fd)
+
     def scan_sessions(
-        self,
-        root: Path,
-        week: str,
-        skips: SkipSink,
-        clock: ClockCheck,
-        *,
-        lead_only: bool = False,
+        self, root: Path, week: str, skips: SkipSink, clock: ClockCheck, *, lead_only: bool = False
     ) -> list[tuple[AgySessionResult, float]]:
         out: list[tuple[AgySessionResult, float]] = []
-        for entry in walk_antigravity(root, self.config, skips, clock):
-            clock.check()
-            if _before_week(week, entry.mtime):
-                skips.stale += 1
-                continue
-            try:
-                handle, size = open_regular_under(root, entry.rel_parts)
-            except OSError:
-                skips.refused += 1
-                continue
-            with handle:
-                session = _read_agy_handle(handle, size, self.config, skips, clock)
-            if lead_only and session.is_subagent:
-                continue
-            out.append((session, entry.mtime))
+        retained = 0
+        for session, mtime in self.iter_sessions(root, week, skips, clock, lead_only=lead_only):
+            retained += len(session.turns)
+            if retained > self.config.max_total_turns:
+                raise AgyBoundError(
+                    f"antigravity: retained turns exceed {self.config.max_total_turns}; nothing was reported"
+                )
+            out.append((session, mtime))
         return out
 
     def scan(self, root: Path, week: str, skips: SkipSink, clock: ClockCheck) -> AgySection:
         section = AgySection()
         parent_hashes: set[str] = set()
-        for session, mtime in self.scan_sessions(root, week, skips, clock):
+        for session, mtime in self.iter_sessions(root, week, skips, clock):
             section.files += 1
             if session.is_subagent:
                 section.subagent_files += 1
