@@ -410,8 +410,9 @@ def probe_runner_detail(env: Mapping[str, str]) -> tuple[str, list[str]]:
         auto_probe = True
     elif not os.path.isabs(argv[0]):
         found = _resolve_on_path(argv[0], env)
-        if found is not None:
-            argv[0] = found
+        if found is None:
+            return RUNNER_DOWN, []  # relative command not found on PATH: fail closed, never let Popen resolve it
+        argv[0] = found
     try:
         code, stdout = _probe_exit(argv, env, capture_out=auto_probe or "--probe" in argv)
     except (OSError, ValueError, subprocess.SubprocessError):

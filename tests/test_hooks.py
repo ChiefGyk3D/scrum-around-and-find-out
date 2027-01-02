@@ -386,6 +386,21 @@ def test_runner_command_that_cannot_start_counts_as_down(_private_home: Path, ag
     assert "Runner: NOT SEEN" in message
 
 
+def test_relative_runner_command_not_resolved_on_path_counts_as_down(
+    _private_home: Path, agents: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A relative SAFO_RUNNER_STATUS name must resolve through an absolute PATH entry; fail closed instead of
+    # leaving argv[0] relative, which Popen would resolve against '.' entries in PATH (#1257).
+    marker = tmp_path / "ran"
+    script = tmp_path / "runner-status-relative"
+    script.write_text(f"#!/bin/sh\n: > {shlex.quote(str(marker))}\nexit 0\n")
+    script.chmod(0o700)
+    monkeypatch.chdir(tmp_path)
+    message = probe_message(_private_home, agents, SAFO_RUNNER_STATUS="runner-status-relative", PATH=".")
+    assert "Runner: NOT SEEN" in message
+    assert not marker.exists()
+
+
 def process_alive(pid: int) -> bool:
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
