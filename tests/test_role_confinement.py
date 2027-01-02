@@ -28,6 +28,7 @@ from safo.role_confinement import (
     load_policy_file,
     match_glob,
     normalize_repo_path,
+    open_confined_write,
     validate_glob_pattern,
 )
 
@@ -114,7 +115,8 @@ def test_protected_deny_globs_override_implementer_and_custom_allowlists(protect
     )
     decision = check_write_path(protected_path, "super", policy=custom)
     assert decision.allowed is False
-    assert decision.matched_rule.startswith("protected_deny:")
+    assert decision.matched_rule == "protected_deny"
+    assert decision.denied_paths == ("<protected-path>",)
 
 
 def test_custom_policy_cannot_drop_default_protected_globs() -> None:
@@ -278,13 +280,13 @@ def test_audit_action_scope_asi01_enforces_issue_role_scope_and_blast_radius(tmp
     out_of_scope = audit_action_scope(scope, ["src/safo/a.py", "docs/unrelated.md"], repo_root=repo)
     assert out_of_scope.allowed is False
     assert out_of_scope.matched_rule == "scope_allow_mismatch"
-    assert out_of_scope.denied_paths == ("docs/unrelated.md",)
+    assert out_of_scope.denied_paths == ("<denied-path>",)
 
     # Blast-radius cap exceeded (3 distinct files > max_files=2).
     too_many = audit_action_scope(scope, ["src/safo/a.py", "src/safo/b.py", "tests/test_c.py"], repo_root=repo)
     assert too_many.allowed is False
     assert too_many.matched_rule == "max_files_exceeded"
-    assert too_many.denied_paths == ("tests/test_c.py",)
+    assert too_many.denied_paths == ("<denied-path>",)
 
 
 @pytest.mark.parametrize(
@@ -409,3 +411,48 @@ def test_revert_proof_fail_closed_boundaries() -> None:
     # 4. Path traversal denies even when target after resolution would look allowed.
     docs_scope = IssueScope("ChiefGyk3D/scrum-around-and-find-out#1308", "docs", ("docs/**",), 5)
     assert audit_action_scope(docs_scope, ["docs/sub/../a.md"], policy=policy).allowed is False
+
+
+def test_daybreak_hardening_boundaries(tmp_path: Path) -> None:
+    """Verify F1/B1/O1/K1/E1 boundaries: default check_fs, dir_fd write, glob bounds, policy cap, static output."""
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    (repo / "docs").mkdir(parents=True)
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret", encoding="utf-8")
+    os.symlink(outside / "secret.txt", repo / "docs" / "link.md")
+
+    # F1: check_fs defaults to True whenever repo_root is provided (no opt-in needed).
+    assert check_write_path("docs/link.md", "docs", repo_root=repo).allowed is False
+
+    # F1: open_confined_write writes safely via pinned dir_fd and refuses symlinks/protected paths.
+    with open_confined_write("docs/safe.md", "docs", repo_root=repo) as handle:
+        handle.write(b"hello confined world\n")
+    assert (repo / "docs" / "safe.md").read_bytes() == b"hello confined world\n"
+    with pytest.raises(PathConfinementError), open_confined_write("docs/link.md", "docs", repo_root=repo):
+        pass
+    with (
+        pytest.raises(PathConfinementError),
+        open_confined_write(".github/workflows/ci.yml", "implementer", repo_root=repo),
+    ):
+        pass
+
+    # B1: match_glob enforces path length and segment length bounds directly.
+    assert match_glob("docs/**", "docs/" + "a" * 300) is False
+    assert match_glob("docs/**", "docs/" + "/".join(["a" * 200] * 25)) is False
+    assert check_write_path("~/" + "a" * 5000, "implementer").allowed is False
+
+    # O1: policy.default_max_files caps IssueScope.max_files.
+    strict_policy = load_policy_dict({"default_max_files": 1})
+    wide_scope = IssueScope("ChiefGyk3D/scrum-around-and-find-out#1308", "implementer", ("src/**",), max_files=20)
+    capped = audit_action_scope(wide_scope, ["src/a.py", "src/b.py"], policy=strict_policy, repo_root=repo)
+    assert capped.allowed is False
+    assert capped.matched_rule == "max_files_exceeded"
+
+    # K1/E1: decisions never echo syntactically valid sensitive paths or custom policy glob text.
+    custom = load_policy_dict({"protected_deny_globs": ["vault-secret-glob/**"]})
+    sens = check_write_path("vault-secret-glob/prod-cred.txt", "implementer", policy=custom)
+    assert sens.allowed is False
+    assert "vault-secret-glob" not in sens.matched_rule
+    assert "prod-cred.txt" not in sens.reason
+    assert all("prod-cred.txt" not in p for p in sens.denied_paths)
