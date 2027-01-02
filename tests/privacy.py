@@ -26,6 +26,10 @@ TEXT_SUFFIXES = {".md", ".yaml", ".yml", ".txt", ".json", ".jsonl"}
 CALLSIGN = r"\b(?:[AKNW][A-Z]?|[A-Z][0-9])[0-9][A-Z]{1,3}\b"
 ALLOWED_CALLSIGNS = {"N0CALL", "N0TST", "W3C"}
 ALLOWED_GRIDS = {"FN31pr"}
+# Ingress protection rating (IEC 60529) that only the hardware-keys document may use. Scoped by file so IP68 in any
+# other file is still flagged as a Maidenhead grid square.
+HARDWARE_KEY_DOCS = ("docs/hardware-keys.md",)
+HARDWARE_KEY_GRIDS = {"IP68"}
 
 PATTERNS: dict[str, str] = {
     "private IPv4 address": r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.254)\.\d{1,3}\.\d{1,3}\b",
@@ -150,6 +154,10 @@ ALLOWED_HOSTS = {
     "openssh.com",  # the domain in OpenSSH key type names such as sk-ssh-ed25519@openssh.com
     "code.claude.com",  # the Claude Code documentation pages read for docs/rmguard.md
     "developers.yubico.com",  # vendor pages read for docs/gemini-keys.md
+    "www.yubico.com",  # YubiKey 5 Series specifications in docs/hardware-keys.md
+    "affiliate-program.amazon.com",  # Associates Operating Agreement in docs/hardware-keys.md
+    "amzn.to",  # YubiKey affiliate link in docs/hardware-keys.md
+    "link.amazon",  # Pico 2 affiliate link in docs/hardware-keys.md
     "immurok.com",
     "localhost",  # the loopback name of the passkey page in docs/gemini-passkeys.md
     "ollama.lan",  # the placeholder endpoint host in agents.yaml; real ones live in a git-ignored local file
@@ -194,7 +202,9 @@ def findings(text: str, name: str = "") -> list[str]:
             token = m.group(0)
             if kind == "callsign-shaped token" and token in ALLOWED_CALLSIGNS:
                 continue
-            if kind == "Maidenhead grid square" and token in ALLOWED_GRIDS:
+            if kind == "Maidenhead grid square" and (
+                token in ALLOWED_GRIDS or (name in HARDWARE_KEY_DOCS and token in HARDWARE_KEY_GRIDS)
+            ):
                 continue
             record(kind, m.start())
     for m in EMAIL.finditer(text):

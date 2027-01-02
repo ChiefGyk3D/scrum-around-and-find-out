@@ -9,6 +9,7 @@ import math
 import os
 import re
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,7 @@ def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def loads(raw: str | bytes, limit: int = MAX_BYTES) -> Any:
+def loads(raw: str | bytes, limit: int = MAX_BYTES, *, parse_float: Callable[[str], Any] | None = None) -> Any:
     if len(raw) > limit:
         raise ValueError("JSON exceeds size limit")
     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
@@ -57,7 +58,12 @@ def loads(raw: str | bytes, limit: int = MAX_BYTES) -> Any:
     def bad_constant(value: str) -> None:
         raise ValueError("nonfinite JSON number")
 
-    return json.loads(text, parse_constant=bad_constant, object_pairs_hook=_no_duplicate_keys)
+    return json.loads(
+        text,
+        parse_float=parse_float,
+        parse_constant=bad_constant,
+        object_pairs_hook=_no_duplicate_keys,
+    )
 
 
 def read_json(path: Path) -> Any:

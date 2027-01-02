@@ -108,7 +108,9 @@ def test_default_data_class_rejects_non_fail_closed_values(bad_default: object) 
         parse_agents(d)
 
 
-@pytest.mark.parametrize("cloud", ["claude", "codex", "antigravity", "gemini-free", "kimi", "subq", "copilot"])
+@pytest.mark.parametrize(
+    "cloud", ["claude", "codex", "antigravity", "gemini-free", "kimi", "subq", "openrouter", "copilot"]
+)
 def test_sensitive_provider_allowlist_rejects_every_cloud_provider(cloud: str) -> None:
     d = _doc()
     d["dlp"] = {"provider_allowlist": {"sensitive": ["local", cloud]}}
@@ -117,7 +119,7 @@ def test_sensitive_provider_allowlist_rejects_every_cloud_provider(cloud: str) -
 
 
 @pytest.mark.parametrize("cls_name", ["internal", "private"])
-@pytest.mark.parametrize("pool", ["gemini-free", "kimi", "subq"])
+@pytest.mark.parametrize("pool", ["gemini-free", "kimi", "subq", "openrouter"])
 def test_public_only_providers_rejected_on_non_public_classes(cls_name: str, pool: str) -> None:
     d = _doc()
     d["dlp"] = {"provider_allowlist": {cls_name: ["local", pool]}}
