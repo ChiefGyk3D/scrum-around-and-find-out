@@ -719,6 +719,7 @@ def test_lease_broker_custody(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         ("kimi-api-overflow", False, "lease-denied"),
         ("subq-api-overflow", False, "lease-denied"),
+        ("openrouter-api-overflow", False, "lease-denied"),
         ("branch-push", False, "lease-denied"),
         ("merge", True, "lease-denied"),
         ("guard-edit", True, "lease-denied"),

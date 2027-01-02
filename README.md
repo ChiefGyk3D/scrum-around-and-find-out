@@ -145,6 +145,8 @@ shipped milestones, active work, and upcoming Wave 1-3 ecosystem tracks live in
 | `route <shape>` | Which agent a task shape should go to, from the rules in `agents.yaml` and the live headroom. Recommends; dispatches nothing |
 | `outcome add` | Appends a finished task to the outcomes log |
 | `handoff check <owner/repo> <pr>` | Whether the latest review report on a pull request names the head the pull request has now. Exit 0 fresh, 1 stale, 2 cannot tell. Read-only; shows, never blocks. See [Handoff](docs/handoff.md) |
+| `overflow openrouter` | Sends one public prompt under a task budget and a signed lease. [OpenRouter overflow](docs/openrouter-overflow.md) covers Auto Code and pinned models. |
+| `overflow openrouter-balance` | Refreshes the OpenRouter balance used by lease estimates. |
 | `overflow kimi` | Sends a public or internal prompt from standard input to the paid Kimi API. Each attempt requires a task budget and a signed lease. See [Brokered Kimi overflow](docs/kimi-overflow.md) |
 | `local run` | Sends one prompt to the local model (Ollama) that routing picks, never one that would evict a protected model |
 | `profiles verify` | Resolves every evidence pointer of the agent profiles in `agents.yaml` and prints each claim beside what it cites; checks CODEOWNERS covers the files the profiles are made from. Read-only |
@@ -200,6 +202,8 @@ a same-user process from an earlier step can mutate the Action's venv or read cr
 
 The approval token that `safo hooks` checks is a speed bump, not proof that the maintainer said yes: a prompt-injected
 model can write it. The other accepted residuals are listed in [docs/limits.md](docs/limits.md).
+
+[Choosing hardware keys](docs/hardware-keys.md) covers FIDO2 compatibility, backup keys and what happens without a key.
 
 ## Threat model
 
@@ -365,6 +369,7 @@ replaced are gone.
 - [Gemini broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-broker)
 - [Gemini broker threat model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-broker-threat-model)
 - [Brokered Kimi overflow](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Kimi-overflow)
+- [Brokered OpenRouter overflow](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Openrouter-overflow)
 - [Brokered safo-ssh](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Ssh-runner)
 - [SubQ overflow](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Overflow-subq): optional public-only SubQ overflow client and microdollar budget ledger
 - [Agent worktrees](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Worktree)
@@ -376,6 +381,7 @@ replaced are gone.
 - [System policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/System-policy) ([repository guide](docs/system-policy.md))
 - [Approval broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker) covers task leases and the proposed root-owned boundary.
 - [Approval broker skeleton](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker-skeleton): refusal-only socket activation
+- [Choosing hardware keys](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Hardware-keys): FIDO2 compatibility, backup keys, trust boundaries, and planned HSM signing ([`docs/hardware-keys.md`](docs/hardware-keys.md))
 - [Key approval](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval): approval for gated model tiers
 - [Key approval rollout](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-apply): applying the policy
 - [Key management](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Wiki-key-management): enrolling, revoking and recovering hardware keys

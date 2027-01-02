@@ -152,6 +152,19 @@ MODEL_PATHS = (
         "no tools, bounded replies and output redaction",
     ),
     ModelPath(
+        "openrouter-overflow",
+        "safo.openrouter_transport",
+        "post",
+        "safo overflow openrouter or safo-openrouter-run",
+        "strictly public-only prompt from standard input",
+        "allow-listed paid OpenRouter model or coding router",
+        "redacted answer printed to standard output",
+        SAFE_PRIVILEGES,
+        "approved HTTPS endpoint without redirects",
+        "public-only repository classification, refusal of mixed private/sensitive path repos, "
+        "outbound DLP, task budget and signed lease debit per attempt, no tools, bounded replies and output redaction",
+    ),
+    ModelPath(
         "subq-overflow",
         "safo.subq_transport",
         "post",
