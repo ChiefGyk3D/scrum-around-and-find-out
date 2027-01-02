@@ -216,7 +216,7 @@ threat model is in [docs/podman-threat-model.md](docs/podman-threat-model.md)
 architecture specification in [docs/podman-stage2-architecture.md](docs/podman-stage2-architecture.md). The paid Gemini path has its own model in
 [docs/gemini-broker-threat-model.md](docs/gemini-broker-threat-model.md). The rule that requires a model is [docs/threat-model.md](docs/threat-model.md).
 
-The [Threat-Hunt Assist design and threat model](docs/design/threat-hunt-assist.md) proposes bounded read-only investigations and copy-only evidence handling.
+The [Threat-Hunt Assist design and threat model](docs/design/threat-hunt-assist.md) covers opt-in read-only investigations (`safo hunt` with `start`, `query`, `preserve`, `status`, and `close`) and copy-only evidence handling.
 
 ## Routing
 

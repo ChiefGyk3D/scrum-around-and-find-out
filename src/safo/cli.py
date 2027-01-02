@@ -98,8 +98,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     sub = parser.add_subparsers(dest="mode", required=True)
     subs: dict[str, argparse.ArgumentParser] = {}
     for name, mode in load_all().items():
-        # gemini: the dispatch guard reads a brief's command with the same definitions and no abbreviations
-        subs[name] = sub.add_parser(name, help=mode.help, allow_abbrev=name != "gemini")
+        # gemini & hunt: disallow flag abbreviations on security-sensitive commands
+        subs[name] = sub.add_parser(name, help=mode.help, allow_abbrev=name not in {"gemini", "hunt"})
         mode.add_arguments(subs[name])
     return parser, subs
 

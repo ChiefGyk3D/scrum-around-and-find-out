@@ -1,0 +1,395 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Threat-Hunt Assist Mode CLI: opt-in read-only hunts, bounded queries, copy-only preservation, and audit handoff."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import secrets
+from pathlib import Path
+
+from safo import hunt_evidence, hunt_ledger, hunt_policy, hunt_session, hunt_siem
+from safo.context import LocalContext
+from safo.errors import EXIT_OK
+from safo.hunt_session import HuntCliError
+from safo.modes import LocalMode, register_local
+
+
+def _add_state_dir(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--state-dir",
+        default="",
+        help="private owner-only hunt state directory (default: $SAFO_HUNT_STATE_DIR or ~/.local/state/safo/hunt)",
+    )
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.description = __doc__
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    start = sub.add_parser("start", help="start an opt-in, time-bounded, read-only threat hunt")
+    _add_state_dir(start)
+    start.add_argument("--opt-in", action="store_true", help="explicitly confirm opt-in read-only hunt authorization")
+    start.add_argument("--hypothesis", required=True, help="testable hypothesis statement")
+    start.add_argument("--expected", required=True, help="expected observation")
+    start.add_argument("--scope", required=True, help="opaque scope alias")
+    start.add_argument("--source", action="append", required=True, help="allowed source alias (repeatable)")
+    start.add_argument("--template", action="append", default=[], help="allowed query template ID (repeatable)")
+    start.add_argument("--evidence-root", action="append", default=[], help="approved evidence root (repeatable)")
+    start.add_argument("--window-start", type=int, required=True, help="UTC epoch start of investigation window")
+    start.add_argument("--window-end", type=int, required=True, help="UTC epoch end of investigation window")
+    start.add_argument("--ttl", type=int, default=hunt_policy.DEFAULT_TTL_SECONDS, help="grant TTL in seconds")
+    start.add_argument("--max-queries", type=int, default=20, help="maximum queries for this hunt session")
+    start.add_argument("--max-hits", type=int, default=500, help="maximum hits per query")
+    start.add_argument("--max-window-seconds", type=int, default=hunt_policy.DEFAULT_MAX_WINDOW_SECONDS)
+    start.add_argument("--retention-until", type=int, default=0, help="UTC epoch retention floor (0 = none)")
+    start.add_argument("--legal-hold", action="store_true", help="place ledger under legal hold")
+    start.add_argument("--actor", default="operator", help="opaque actor alias")
+    start.add_argument("--principal", default="operator", help="opaque caller principal")
+    start.add_argument("--worker-type", default="hunt-cli", help="opaque worker type")
+
+    query = sub.add_parser("query", help="execute a bounded read-only SIEM query under an active hunt grant")
+    _add_state_dir(query)
+    query.add_argument("--hunt-id", required=True, help="active hunt session ID")
+    query.add_argument("--source", required=True, help="allowlisted source alias")
+    query.add_argument("--template", required=True, help="allowlisted query template ID")
+    query.add_argument("--start-utc", type=int, required=True, help="query UTC epoch start")
+    query.add_argument("--end-utc", type=int, required=True, help="query UTC epoch end")
+    query.add_argument("--predicate", required=True, help="selective structured query predicate")
+    query.add_argument("--field", action="append", required=True, help="allowlisted field name (repeatable)")
+    query.add_argument("--adapter", default="http-json-search", help="trusted SIEM adapter ID")
+    query.add_argument("--endpoint-url", default="", help="operator-configured HTTPS read-only search endpoint")
+    query.add_argument("--credential-provider", default="", help="configured read-only credential provider name")
+    query.add_argument("--secret-name", default="", help="configured read-only secret name")
+    query.add_argument("--max-hits", type=int, default=hunt_siem.MAX_QUERY_HITS)
+    query.add_argument("--max-bytes", type=int, default=hunt_siem.MAX_QUERY_BYTES)
+    query.add_argument("--max-elapsed", type=int, default=30)
+    query.add_argument("--cost", type=int, default=1)
+    query.add_argument("--actor", default="operator")
+
+    preserve = sub.add_parser("preserve", help="copy-only TOCTOU-hardened evidence preservation with SHA-256 manifest")
+    _add_state_dir(preserve)
+    preserve.add_argument("--hunt-id", required=True, help="active hunt session ID")
+    preserve.add_argument("--source-root", required=True, help="approved evidence root path")
+    preserve.add_argument("--source-path", required=True, help="source regular file beneath --source-root")
+    preserve.add_argument("--source-alias", required=True, help="opaque source alias")
+    preserve.add_argument("--max-file-bytes", type=int, default=hunt_evidence.DEFAULT_MAX_FILE_BYTES)
+    preserve.add_argument("--max-staging-bytes", type=int, default=hunt_evidence.DEFAULT_MAX_STAGING_BYTES)
+    preserve.add_argument("--max-files", type=int, default=hunt_evidence.DEFAULT_MAX_FILES)
+    preserve.add_argument("--actor", default="operator")
+
+    status = sub.add_parser("status", help="verify ledger integrity and render safe hunt status and NOT COVERED gaps")
+    _add_state_dir(status)
+    status.add_argument("--hunt-id", required=True, help="hunt session ID")
+
+    close = sub.add_parser("close", help="revoke hunt grant, verify ledger chain, and append final shift handoff")
+    _add_state_dir(close)
+    close.add_argument("--hunt-id", required=True, help="hunt session ID")
+    close.add_argument("--reason", default="hunt closed by operator", help="handoff justification")
+    close.add_argument("--actor", default="operator")
+
+
+def _emit(ctx: LocalContext, *lines: str) -> int:
+    for line in lines:
+        ctx.say(line)
+    return EXIT_OK
+
+
+def _cmd_start(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> int:
+    if not args.opt_in:
+        raise HuntCliError("explicit --opt-in is required to start a hunt")
+    now_utc = int(ctx.now.timestamp())
+    clock = hunt_session.now_clock(now_utc)
+    sources, templates, roots = frozenset(args.source), frozenset(args.template), frozenset(args.evidence_root)
+    try:
+        limits = hunt_policy.BudgetLimits(
+            max_queries=args.max_queries, max_query_hits=args.max_hits, max_window_seconds=args.max_window_seconds
+        )
+        digest = hunt_session.compute_profile_digest(
+            scope_alias=args.scope,
+            sources=sources,
+            templates=templates,
+            evidence_roots=roots,
+            max_window_seconds=args.max_window_seconds,
+            limits=limits,
+        )
+        caller = hunt_session.build_caller(args.principal, args.worker_type, digest)
+        scope = hunt_policy.GrantScope(
+            sources, frozenset(hunt_policy.OperationKind), digest, roots, templates, args.max_window_seconds
+        )
+        grant = hunt_policy.HuntGrant.issue(caller, scope, opt_in=True, ttl_seconds=args.ttl, now=clock)
+        stored = hunt_session.StoredGrant(grant, limits, args.scope, args.retention_until, bool(args.legal_hold))
+        opening = {
+            "hypothesis_id": f"hyp-{secrets.token_hex(6)}",
+            "statement": args.hypothesis,
+            "expected_observation": args.expected,
+            "scope_alias": args.scope,
+            "window_start_utc": args.window_start,
+            "window_end_utc": args.window_end,
+        }
+        hunt_ledger.validate_payload("hypothesis", opening)
+        hunt_session.ensure_state_root(state_dir)
+        hunt_policy.BudgetTracker(state_dir / "budget", limits)
+        ledger = hunt_session.open_ledger(state_dir, stored)
+        rec = ledger.append("hypothesis", opening, args.actor, hunt_session.new_operation_id("start"), digest, now_utc)
+    except (ValueError, hunt_ledger.HuntLedgerError, OSError) as exc:
+        raise HuntCliError("hunt start refused: invalid parameters or sensitive content") from exc
+    hunt_session.save_grant(state_dir, stored)
+    return _emit(
+        ctx,
+        f"hunt_id={grant.session_id}",
+        "status=active",
+        f"scope={args.scope}",
+        f"created_utc={grant.created_at}",
+        f"expires_utc={grant.expires_at}",
+        f"ttl_seconds={grant.expires_at - grant.created_at}",
+        f"max_queries={limits.max_queries}",
+        f"ledger_seq={rec['seq']}",
+    )
+
+
+def _cmd_query(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> int:
+    now_utc = int(ctx.now.timestamp())
+    stored = hunt_session.load_grant(state_dir, args.hunt_id)
+    grant = stored.grant
+    ledger, _ = hunt_session.verify_ledger_for_grant(state_dir, stored, now_utc=now_utc)
+    caller = hunt_session.build_caller(grant.caller.principal, grant.caller.worker_type, grant.scope.profile_digest)
+    tracker = hunt_policy.BudgetTracker(state_dir / "budget", stored.limits)
+    qreq = hunt_policy.QueryRequest(
+        args.source,
+        args.template,
+        args.start_utc,
+        args.end_utc,
+        hunt_session.parse_predicates(args.predicate),
+        args.max_hits,
+        args.max_bytes,
+        args.max_elapsed,
+        args.cost,
+    )
+    decision, reservation = tracker.reserve(grant, caller, qreq, now=hunt_session.now_clock(now_utc))
+    if not decision.allowed or reservation is None:
+        raise HuntCliError(f"hunt query denied: {decision.reason_code}")
+
+    settled = False
+    try:
+        try:
+            start_dt = dt.datetime.fromtimestamp(args.start_utc, tz=dt.UTC)
+            end_dt = dt.datetime.fromtimestamp(args.end_utc, tz=dt.UTC)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise HuntCliError("invalid query time bounds") from exc
+        try:
+            siem_query = hunt_siem.SiemQuery(
+                scope=stored.scope_alias,
+                template_id=args.template,
+                start_utc=start_dt,
+                end_utc=end_dt,
+                predicate=args.predicate,
+                fields=tuple(args.field),
+                max_hits=args.max_hits,
+                max_cost_units=args.cost,
+                max_time_seconds=float(args.max_elapsed),
+                max_bytes=args.max_bytes,
+                max_window_seconds=min(grant.scope.max_window_seconds, stored.limits.max_window_seconds),
+            )
+            adapter = hunt_session.resolve_adapter(
+                args.adapter,
+                {
+                    "endpoint_url": args.endpoint_url,
+                    "credential_provider": args.credential_provider,
+                    "secret_name": args.secret_name,
+                    "allowed_scopes": (stored.scope_alias,),
+                },
+            )
+            page = adapter.query(siem_query)
+        except hunt_siem.SiemError as exc:
+            raise HuntCliError(f"hunt query failed: {exc}") from exc
+        except (OSError, ValueError) as exc:
+            raise HuntCliError("hunt query adapter error") from exc
+        actual_cost = max(1, min(args.cost, page.pages_fetched or 1))
+        try:
+            tracker.settle(
+                grant.session_id,
+                reservation.reservation_id,
+                {"hits": len(page.records), "bytes": page.bytes_received, "cost": actual_cost},
+            )
+            settled = True
+        except hunt_policy.BudgetExceededError as exc:
+            raise HuntCliError("hunt query exceeded reserved budget; grant revoked") from exc
+    finally:
+        if not settled:
+            tracker.settle(grant.session_id, reservation.reservation_id, {"hits": 0, "bytes": 0, "cost": 0})
+
+    finished_utc = max(now_utc, int(ctx.now.timestamp()))
+    evidence_ref, comp, stmt, restricted_lines, seq = hunt_session.record_siem_page(
+        ledger=ledger,
+        stored=stored,
+        source_alias=args.source,
+        template_id=args.template,
+        start_utc=args.start_utc,
+        end_utc=args.end_utc,
+        started_utc=now_utc,
+        finished_utc=finished_utc,
+        actor=args.actor,
+        page=page,
+    )
+    lines = [
+        f"hunt_id={grant.session_id}",
+        f"source={args.source}",
+        f"completeness={comp}",
+        f"rows_received={len(page.records)}",
+        f"restricted_findings={len(restricted_lines)}",
+        f"evidence_ref={evidence_ref}",
+        f"outcome={stmt}",
+    ]
+    if restricted_lines:
+        lines.append(f"restricted_ref={evidence_ref}:{','.join(str(i) for i in restricted_lines)}")
+    if comp != "COMPLETE":
+        lines.append(f"not_covered_gap=source:{args.source}:incomplete:{comp}")
+    lines.append(f"ledger_seq={seq}")
+    return _emit(ctx, *lines)
+
+
+def _cmd_preserve(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> int:
+    now_utc = int(ctx.now.timestamp())
+    stored = hunt_session.load_grant(state_dir, args.hunt_id)
+    grant = stored.grant
+    ledger, _ = hunt_session.verify_ledger_for_grant(state_dir, stored, now_utc=now_utc)
+    caller = hunt_session.build_caller(grant.caller.principal, grant.caller.worker_type, grant.scope.profile_digest)
+    tracker = hunt_policy.BudgetTracker(state_dir / "budget", stored.limits)
+    decision = tracker.authorize_operation(
+        grant,
+        caller,
+        hunt_policy.OperationKind.EVIDENCE_PRESERVE,
+        evidence_root=args.source_root,
+        now=hunt_session.now_clock(now_utc),
+    )
+    if not decision.allowed:
+        raise HuntCliError(f"hunt preserve denied: {decision.reason_code}")
+    staging_dir = hunt_session.evidence_staging_dir(state_dir, grant.session_id)
+    try:
+        quota = hunt_evidence.EvidenceQuota(args.max_file_bytes, args.max_staging_bytes, args.max_files)
+        artifact = hunt_evidence.preserve_file(
+            Path(args.source_path),
+            staging_dir,
+            source_alias=args.source_alias,
+            quota=quota,
+            source_root=Path(args.source_root),
+        )
+        manifest = hunt_session.verify_staged_manifest(staging_dir, quota)
+    except hunt_evidence.EvidenceError as exc:
+        raise HuntCliError(f"hunt preserve failed: {exc}") from exc
+    custody = hunt_session.build_custody_payload(stored, artifact, manifest, now_utc)
+    try:
+        rec = ledger.append(
+            "query_outcome",
+            custody,
+            args.actor,
+            hunt_session.new_operation_id("preserve"),
+            grant.scope.profile_digest,
+            now_utc,
+        )
+    except hunt_ledger.HuntLedgerError as exc:
+        raise HuntCliError("failed to record custody entry in ledger") from exc
+    return _emit(
+        ctx,
+        f"hunt_id={grant.session_id}",
+        f"artifact_id={artifact.artifact_id}",
+        f"source_alias={artifact.source_alias}",
+        f"size_bytes={artifact.size_bytes}",
+        f"sha256={artifact.sha256}",
+        f"manifest_sha256={manifest.manifest_sha256}",
+        f"ledger_seq={rec['seq']}",
+    )
+
+
+def _cmd_status(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> int:
+    now_utc = int(ctx.now.timestamp())
+    stored = hunt_session.load_grant(state_dir, args.hunt_id)
+    grant = stored.grant
+    _, verified = hunt_session.verify_ledger_for_grant(state_dir, stored, now_utc=now_utc)
+    snap = hunt_policy.BudgetTracker(state_dir / "budget", stored.limits).snapshot(grant.session_id)
+    revoked = bool(grant.revoked or snap["revoked"])
+    state = "revoked" if revoked else ("expired" if now_utc >= grant.expires_at else "active")
+    remaining = max(0, grant.expires_at - now_utc) if state == "active" else 0
+    filtered = hunt_ledger.filter_ordinary_report(verified["events"])
+    gaps = hunt_session.collect_not_covered_gaps(grant, verified["events"])
+    return _emit(
+        ctx,
+        f"hunt_id={grant.session_id}",
+        f"state={state}",
+        f"remaining_seconds={remaining}",
+        f"queries_used={snap['queries_used']}",
+        f"queries_remaining={max(0, stored.limits.max_queries - snap['queries_used'])}",
+        f"hits_used={snap['hits_used']}",
+        f"bytes_used={snap['bytes_used']}",
+        f"ledger_entries={verified['entry_count']}",
+        f"head_hash={verified['head_hash']}",
+        f"ordinary_events={filtered['ordinary_count']}",
+        f"restricted_findings={filtered['restricted_count']}",
+        f"NOT COVERED: {', '.join(gaps) if gaps else 'none'}",
+    )
+
+
+def _cmd_close(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> int:
+    now_utc = int(ctx.now.timestamp())
+    stored = hunt_session.load_grant(state_dir, args.hunt_id)
+    grant = stored.grant
+    hunt_policy.BudgetTracker(state_dir / "budget", stored.limits).revoke(grant.session_id, now_utc=now_utc)
+    revoked = hunt_session.StoredGrant(
+        grant.revoke(now_utc=now_utc), stored.limits, stored.scope_alias, stored.retention_until_utc, stored.legal_hold
+    )
+    hunt_session.save_grant(state_dir, revoked)
+    ledger, verified = hunt_session.verify_ledger_for_grant(state_dir, revoked, now_utc=now_utc)
+    events = verified["events"]
+    gaps = hunt_session.collect_not_covered_gaps(grant, events)
+    if any(e.get("event_type") == "shift_handoff" for e in events):
+        return _emit(
+            ctx,
+            f"hunt_id={grant.session_id}",
+            "status=closed",
+            "already_closed=true",
+            f"head_hash={verified['head_hash']}",
+            f"NOT COVERED: {', '.join(gaps) if gaps else 'none'}",
+        )
+    handoff = hunt_session.build_handoff_payload(events, gaps, args.reason)
+    try:
+        rec = ledger.append(
+            "shift_handoff",
+            handoff,
+            args.actor,
+            hunt_session.new_operation_id("close"),
+            grant.scope.profile_digest,
+            now_utc,
+        )
+    except hunt_ledger.HuntLedgerError as exc:
+        raise HuntCliError("hunt revoked but final handoff failed ledger validation") from exc
+    return _emit(
+        ctx,
+        f"hunt_id={grant.session_id}",
+        "status=closed",
+        "revoked=true",
+        f"head_hash={rec['event_hash']}",
+        f"ledger_seq={rec['seq']}",
+        f"NOT COVERED: {', '.join(gaps) if gaps else 'none'}",
+    )
+
+
+def run(ctx: LocalContext, args: argparse.Namespace) -> int:
+    state_dir = hunt_session.resolve_state_dir(args.state_dir or None, ctx.env, ctx.home)
+    handler = {
+        "start": _cmd_start,
+        "query": _cmd_query,
+        "preserve": _cmd_preserve,
+        "status": _cmd_status,
+        "close": _cmd_close,
+    }.get(args.action)
+    if handler is None:
+        raise HuntCliError("unknown hunt action")
+    return handler(ctx, args, state_dir)
+
+
+register_local(
+    LocalMode(
+        "hunt", "opt-in read-only threat hunt lifecycle (start, query, preserve, status, close)", add_arguments, run
+    )
+)
