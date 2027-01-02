@@ -187,6 +187,23 @@ class TestCapReport:
         assert "ROLE: implementer" in res.text
         assert "kept: clean-worktree" in res.text
 
+    @pytest.mark.parametrize("sep", ["\r", "\u0085", "\u2028", "\u2029"])
+    def test_unicode_line_separators_preserve_middle_evidence_headers(self, sep: str) -> None:
+        cfg = report_cap.ReportCapConfig(warn_bytes=256, max_bytes=500, mode="cap")
+        text = sep.join(["prose " * 60, "VERDICT: FAIL", "prose " * 60])
+        res = report_cap.cap_report(text, config=cfg)
+        assert res.truncated is True
+        assert "VERDICT: FAIL" in res.text
+
+    def test_giant_single_line_over_max_scan_bytes_fails_closed_without_full_encode(self) -> None:
+        cfg = report_cap.ReportCapConfig(warn_bytes=256, max_bytes=500, mode="cap")
+        giant = ("a" * (report_cap.MAX_SCAN_BYTES + 1024)) + "\nkept: tail-item"
+        res = report_cap.cap_report(giant, config=cfg)
+        assert res.truncated is True
+        assert res.evidence_exceeded_cap is True
+        assert "scan_truncated=true" in res.text
+        assert "kept: tail-item" in res.text
+
 
 class TestMeasureReportFile:
     def test_regular_empty_missing_symlink_and_oversized(self, tmp_path: Path) -> None:

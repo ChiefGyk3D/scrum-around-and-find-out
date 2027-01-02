@@ -42,6 +42,8 @@ _CLEANUP_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:removed|kept|cleanup)\s*:", re.IGN
 _DOIA_HEADER_RE = re.compile(r"^\s*(?:ROLE|HEAD|BASE|VERDICT|TIER|STOP_RULE|FRAMEWORKS_COVERED)\s*:")
 # Strip ASCII C0/DEL, C1 controls (including NEL U+0085), and Unicode LS/PS (U+2028, U+2029).
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+_UTF8_CHUNK_CHARS = 65_536
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +95,14 @@ def _status_for_bytes(byte_count: int, cfg: ReportCapConfig) -> ReportStatus:
     return "ok"
 
 
+def _utf8_byte_len(text: str) -> int:
+    """Compute exact UTF-8 byte length without allocating a single giant bytes buffer."""
+    n = len(text)
+    if n <= _UTF8_CHUNK_CHARS:
+        return len(text.encode("utf-8"))
+    return sum(len(text[i : i + _UTF8_CHUNK_CHARS].encode("utf-8")) for i in range(0, n, _UTF8_CHUNK_CHARS))
+
+
 def _count_lines(text: str) -> int:
     if not text:
         return 0
@@ -104,7 +114,7 @@ def measure_report(text: str, config: ReportCapConfig | None = None) -> ReportMe
     if not isinstance(text, str):
         raise TypeError("text must be a str")
     cfg = ReportCapConfig() if config is None else config
-    byte_count = len(text.encode("utf-8"))
+    byte_count = _utf8_byte_len(text)
     char_count = len(text)
     line_count = _count_lines(text)
     est_tokens = math.ceil(char_count / 4)
@@ -291,8 +301,26 @@ def _fit_prose(head_text: str, tail_text: str, budget_bytes: int) -> str:
     return f"{head}{_OMIT_MARKER}{tail}"
 
 
+def _scan_tail_evidence(text: str, start_limit: int, evidence: list[str]) -> None:
+    """Scan at most the last 64 KiB of characters for trailing evidence lines."""
+    n = len(text)
+    tail_start = max(start_limit, n - min(65_536, n))
+    if tail_start > start_limit:
+        sync = _LINE_BREAK_RE.search(text, tail_start)
+        tail_pos = n if sync is None else sync.end()
+    else:
+        tail_pos = start_limit
+    while tail_pos < n:
+        match = _LINE_BREAK_RE.search(text, tail_pos)
+        tend = n if match is None else match.start()
+        tline = text[tail_pos:tend]
+        tail_pos = n if match is None else match.end()
+        if _is_evidence_line(tline):
+            evidence.append(tline)
+
+
 def _scan_lines_bounded(text: str, prose_limit_bytes: int) -> tuple[list[str], str, str, bool]:
-    """Stream lines without copying the full input; bound scan size and prose memory."""
+    """Stream lines across all Unicode line breaks without copying or encoding past MAX_SCAN_BYTES."""
     evidence: list[str] = []
     head_chunks: list[str] = []
     head_bytes = 0
@@ -305,33 +333,33 @@ def _scan_lines_bounded(text: str, prose_limit_bytes: int) -> tuple[list[str], s
     n = len(text)
     pos = 0
     while pos < n:
-        line_start = pos
-        nl = text.find("\n", pos)
-        end = n if nl == -1 else nl
-        line = text[pos:end].rstrip("\r")
-        pos = n if nl == -1 else nl + 1
+        remaining = MAX_SCAN_BYTES - scanned_bytes
+        if scanned_lines >= MAX_SCAN_LINES or remaining <= 0:
+            scan_truncated = True
+            _scan_tail_evidence(text, pos, evidence)
+            break
+
+        # Bound search window BEFORE slicing or UTF-8 encoding so one giant line cannot exhaust memory.
+        window_end = min(n, pos + remaining + 1)
+        match = _LINE_BREAK_RE.search(text, pos, window_end)
+        if match is None and window_end < n:
+            scan_truncated = True
+            _scan_tail_evidence(text, pos, evidence)
+            break
+
+        end = n if match is None else match.start()
+        line = text[pos:end]
+        next_pos = n if match is None else match.end()
 
         line_bytes = len(line.encode("utf-8")) + 1
         scanned_lines += 1
         scanned_bytes += line_bytes
-        if scanned_lines > MAX_SCAN_LINES or scanned_bytes > MAX_SCAN_BYTES:
+        if scanned_bytes > MAX_SCAN_BYTES:
             scan_truncated = True
-            # Still inspect a bounded tail slice so trailing cleanup/receipt lines are captured.
-            tail_start = max(line_start, n - min(65_536, n))
-            if tail_start > line_start:
-                nl_sync = text.find("\n", tail_start)
-                tail_pos = n if nl_sync == -1 else nl_sync + 1
-            else:
-                tail_pos = line_start
-            while tail_pos < n:
-                tnl = text.find("\n", tail_pos)
-                tend = n if tnl == -1 else tnl
-                tline = text[tail_pos:tend].rstrip("\r")
-                tail_pos = n if tnl == -1 else tnl + 1
-                if _is_evidence_line(tline):
-                    evidence.append(tline)
+            _scan_tail_evidence(text, pos, evidence)
             break
 
+        pos = next_pos
         if _is_evidence_line(line):
             evidence.append(line)
         else:
