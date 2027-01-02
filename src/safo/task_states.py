@@ -188,10 +188,14 @@ class TaskCoordinator:
         max_active_tasks: int = MAX_ACTIVE_TASKS,
         max_terminal_history: int = MAX_TERMINAL_HISTORY,
         max_tasks_per_caller: int = MAX_TASKS_PER_CALLER,
-        _approver_token: str | None = None,
+        _approver_token_hash: str | None = None,
     ) -> None:
         self._mac_key: bytes = secrets.token_bytes(32)
-        self._approver_token: str = _approver_token if _approver_token is not None else secrets.token_hex(32)
+        self._approver_token_hash: str = (
+            _approver_token_hash
+            if _approver_token_hash is not None
+            else hashlib.sha256(secrets.token_bytes(32)).hexdigest()
+        )
         self._clock = clock
         self._high_water_ts: float = 0.0
         self._max_active_tasks = _validate_positive_int(max_active_tasks, "max_active_tasks", 65_536)
@@ -209,14 +213,19 @@ class TaskCoordinator:
         max_terminal_history: int = MAX_TERMINAL_HISTORY,
         max_tasks_per_caller: int = MAX_TASKS_PER_CALLER,
     ) -> tuple[TaskCoordinator, AuthGrantAuthority]:
-        """Construct a coordinator paired with an independent `AuthGrantAuthority`."""
+        """Construct a coordinator paired with an independent `AuthGrantAuthority`.
+
+        Only the SHA-256 digest of the approver token is stored on `TaskCoordinator`; the
+        preimage lives exclusively inside `AuthGrantAuthority`, which is never given to workers.
+        """
         token = secrets.token_hex(32)
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
         coord = cls(
             clock=clock,
             max_active_tasks=max_active_tasks,
             max_terminal_history=max_terminal_history,
             max_tasks_per_caller=max_tasks_per_caller,
-            _approver_token=token,
+            _approver_token_hash=token_hash,
         )
         return coord, AuthGrantAuthority(coord, token)
 
@@ -366,7 +375,10 @@ class TaskCoordinator:
         self, task_id: str, *, scope: str, approver_token: str, ttl_seconds: int | None = None
     ) -> str:
         """Register a single-use grant bound to `(task_id, caller_id, nonce, scope)`."""
-        if not isinstance(approver_token, str) or not hmac.compare_digest(self._approver_token, approver_token):
+        if not isinstance(approver_token, str) or not approver_token:
+            raise CallerBindingError("approver authorization failed")
+        candidate_hash = hashlib.sha256(approver_token.encode()).hexdigest()
+        if not hmac.compare_digest(self._approver_token_hash, candidate_hash):
             raise CallerBindingError("approver authorization failed")
         now_ts = self._now()
         clean_scope = _validate_regex(scope, SCOPE_RE, "scope")

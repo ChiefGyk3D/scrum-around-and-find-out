@@ -164,9 +164,10 @@ def test_worker_cannot_self_approve_without_authority() -> None:
         ttl_seconds=60,
     )
 
-    # Revert-proof: TaskCoordinator has no public self-approval method; forged authority fails closed.
+    # Revert-proof: TaskCoordinator stores only a one-way hash; passing the hash fails closed.
     assert not hasattr(coord, "issue_auth_grant")
-    forged_authority = AuthGrantAuthority(coord, "0" * 64)
+    assert not hasattr(coord, "_approver_token")
+    forged_authority = AuthGrantAuthority(coord, coord._approver_token_hash)
     with pytest.raises(CallerBindingError, match="approver"):
         forged_authority.issue_grant(binding.task_id, scope="fido2:merge")
 
@@ -337,8 +338,9 @@ def test_snapshot_and_repr_contain_zero_secrets_or_mac_keys() -> None:
     assert binding.binding_mac not in serialized
     assert grant_id not in serialized
     assert coord._mac_key.hex() not in serialized
-    assert coord._approver_token not in serialized
+    assert authority._approver_token not in serialized
+    assert authority._approver_token not in str(coord.__dict__)
     assert binding.binding_mac not in repr(binding)
     assert coord._mac_key.hex() not in repr(coord)
-    assert coord._approver_token not in repr(coord)
-    assert coord._approver_token not in repr(authority)
+    assert authority._approver_token not in repr(coord)
+    assert authority._approver_token not in repr(authority)
