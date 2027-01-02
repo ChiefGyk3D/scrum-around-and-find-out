@@ -203,19 +203,26 @@ def _open_pinned_regular(
         raise
 
 
+def _reject_virtual_fs(path: Path) -> None:
+    parts = path.absolute().parts
+    if len(parts) >= 2 and parts[0] == "/" and parts[1] in _VIRTUAL_FS_ROOTS:
+        raise EvidenceError("refusing virtual filesystem source path")
+
+
 def _open_source_confined(source: Path, source_root: Path | None) -> tuple[int, os.stat_result]:
-    """Open source without following symlinks, refusing mount crossings and virtual filesystems."""
     if ".." in source.parts:
         raise EvidenceError("source path must name a file without parent traversal")
     if source_root is not None:
         if ".." in source_root.parts:
             raise EvidenceError("source_root must not contain parent traversal")
+        _reject_virtual_fs(source_root)
         try:
             rel = source.relative_to(source_root.absolute()) if source.is_absolute() else source
         except ValueError as exc:
             raise EvidenceError("source path escapes authorized source_root") from exc
         if not rel.parts:
             raise EvidenceError("source path must name a file beneath source_root")
+        _reject_virtual_fs(source_root.absolute() / rel)
         dir_fd = _open_dir_chain(source_root)
         try:
             root_dev = os.fstat(dir_fd).st_dev
@@ -235,12 +242,10 @@ def _open_source_confined(source: Path, source_root: Path | None) -> tuple[int, 
             return src_fd, info
         finally:
             os.close(dir_fd)
-
     absolute = source.absolute()
     if len(absolute.parts) < 2:
         raise EvidenceError("source path must name a file without parent traversal")
-    if absolute.parts[0] == "/" and absolute.parts[1] in _VIRTUAL_FS_ROOTS:
-        raise EvidenceError("refusing virtual filesystem source path")
+    _reject_virtual_fs(absolute)
     parent_fd = _open_dir_chain(absolute.parent)
     try:
         parent_dev = os.fstat(parent_fd).st_dev
@@ -402,7 +407,11 @@ def preserve_file(
     artifact_id: str | None = None,
     source_root: Path | None = None,
 ) -> PreservedArtifact:
-    """Copy a single regular file into staging_dir with TOCTOU checks, quotas, and manifest verification."""
+    """Copy a single regular file into staging_dir with TOCTOU checks, quotas, and manifest verification.
+
+    Full multi-component st_dev mount-crossing confinement requires passing source_root (as modes/hunt.py
+    enforces from HuntGrant.scope.evidence_roots); when omitted, only leaf.st_dev == parent.st_dev is checked.
+    """
     limits = quota or EvidenceQuota()
     resolved_id = secrets.token_hex(16) if artifact_id is None else artifact_id
     if not _ALIAS_RE.fullmatch(source_alias):
