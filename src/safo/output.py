@@ -48,6 +48,11 @@ def write(stream: TextIO, text: str) -> None:
     print(line(text), file=stream)
 
 
+def write_tabbed(stream: TextIO, text: str) -> None:
+    """Preserve literal tabs while escaping each field as a safe log line."""
+    print("\t".join(line(part) for part in text.split("\t")), file=stream)
+
+
 def annotation(stream: TextIO, message: str) -> None:
     """The error annotation GitHub shows on the run: the one command safo writes, with its text escaped."""
     print(f"::error title=safo::{line(message)}", file=stream)

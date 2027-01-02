@@ -145,6 +145,8 @@ shipped milestones, active work, and upcoming Wave 1-3 ecosystem tracks live in
 | `route <shape>` | Which agent a task shape should go to, from the rules in `agents.yaml` and the live headroom. Recommends; dispatches nothing |
 | `outcome add` | Appends a finished task to the outcomes log |
 | `handoff check <owner/repo> <pr>` | Whether the latest review report on a pull request names the head the pull request has now. Exit 0 fresh, 1 stale, 2 cannot tell. Read-only; shows, never blocks. See [Handoff](docs/handoff.md) |
+| `overflow openrouter` | Sends one public prompt under a task budget and a signed lease. [OpenRouter overflow](docs/openrouter-overflow.md) covers Auto Code and pinned models. |
+| `overflow openrouter-balance` | Refreshes the OpenRouter balance used by lease estimates. |
 | `overflow kimi` | Sends a public or internal prompt from standard input to the paid Kimi API. Each attempt requires a task budget and a signed lease. See [Brokered Kimi overflow](docs/kimi-overflow.md) |
 | `local run` | Sends one prompt to the local model (Ollama) that routing picks, never one that would evict a protected model |
 | `profiles verify` | Resolves every evidence pointer of the agent profiles in `agents.yaml` and prints each claim beside what it cites; checks CODEOWNERS covers the files the profiles are made from. Read-only |
@@ -213,6 +215,8 @@ threat model is in [docs/podman-threat-model.md](docs/podman-threat-model.md)
 ([docs/threat-models/podman-worker-isolation.json](docs/threat-models/podman-worker-isolation.json)) alongside its Stage 2
 architecture specification in [docs/podman-stage2-architecture.md](docs/podman-stage2-architecture.md). The paid Gemini path has its own model in
 [docs/gemini-broker-threat-model.md](docs/gemini-broker-threat-model.md). The rule that requires a model is [docs/threat-model.md](docs/threat-model.md).
+
+The [Threat-Hunt Assist design and threat model](docs/design/threat-hunt-assist.md) proposes bounded read-only investigations and copy-only evidence handling.
 
 ## Routing
 
@@ -365,6 +369,7 @@ replaced are gone.
 - [Gemini broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-broker)
 - [Gemini broker threat model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-broker-threat-model)
 - [Brokered Kimi overflow](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Kimi-overflow)
+- [Brokered OpenRouter overflow](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Openrouter-overflow)
 - [Brokered safo-ssh](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Ssh-runner)
 - [SubQ overflow](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Overflow-subq): optional public-only SubQ overflow client and microdollar budget ledger
 - [Agent worktrees](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Worktree)

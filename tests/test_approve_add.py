@@ -106,7 +106,12 @@ def test_add_and_script_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert roster.read_text() == "# existing\n"
     assert "enrolling an existing key handle: its creation was not observed" in out.getvalue()
     assert "SHA256:" in out.getvalue()
-    assert len(scripts) == 1 and scripts[0] in out.getvalue()
+    assert len(scripts) == 1
+    assert "Action: enroll key" in out.getvalue()
+    assert f"Target: {roster}" in out.getvalue()
+    assert "Pass --print-script to inspect the full sudo update script before applying." in out.getvalue()
+    assert "base64 -d" not in out.getvalue()
+    assert "#!/bin/sh" not in out.getvalue()
     assert base64.b64encode(b"# existing\n# safo: backup require-pin").decode()[:20] in scripts[0]
     assert "passphrase" not in scripts[0] and "PIN" not in scripts[0]
     fail = False

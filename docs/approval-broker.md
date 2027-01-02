@@ -17,7 +17,11 @@ Start with a lowercase letter or digit and use up to 64 lowercase letters,
 digits, dots, underscores or hyphens. Avoid `..` and runs of four or more digits.
 The wizard uses the existing [key enrollment procedure](key-approval.md)
 to create an Ed25519 security key with `verify-required` and register it in
-the allowed-signers file. Follow the OpenSSH and sudo prompts for each key.
+the allowed-signers file. Interactive apply prints a concise summary (target
+file, key label and fingerprint, backup directory, and expected SHA-256
+digest) before confirmation; pass `--print-script` to `safo approve keys`
+commands to inspect the full sudo update script before applying. Follow the
+OpenSSH and sudo prompts for each key.
 The first enrollment initializes a missing roster. Check the result with
 `safo approve keys list`. Existing handles such as `safo-model-approval` and
 `safo-model-approval-key2` can stay in place.
@@ -81,7 +85,7 @@ lease with Enter, or choose a number or `all` from the menu. Scripts can use
 `safo approve revoke ID` or `safo approve revoke --all` for all active leases.
 The menu skips expired and revoked leases.
 
-Replace `ID` with the 32-character hexadecimal lease ID. The grant accepts repeated `--scope` flags and a comma-separated list of exact, case-sensitive `owner/repo#N` references. Every listed scope applies to every listed issue. The only static scopes are `kimi-api-overflow`, `subq-api-overflow` and `branch-push` (plus dynamic `ssh-write:<alias>`). The store rejects unknown scopes, wildcards, `merge`, `guard-edit`, `prd-secrets`, `exemptions` and `admin` on both grant and use. Durations take a positive whole number followed by `s`, `m` or `h`. The default maximum is 12 hours, measured from creation, including signing time. Dollar inputs allow up to six decimal places. A zero budget permits only zero-cost calls. Use only non-sensitive text with `--note` because arguments can appear in process listings and shell history.
+Replace `ID` with the 32-character hexadecimal lease ID. The grant accepts repeated `--scope` flags and a comma-separated list of exact, case-sensitive `owner/repo#N` references. Every listed scope applies to every listed issue. The only static scopes are `kimi-api-overflow`, `subq-api-overflow`, `openrouter-api-overflow` and `branch-push` (plus dynamic `ssh-write:<alias>`). The store rejects unknown scopes, wildcards, `merge`, `guard-edit`, `prd-secrets`, `exemptions` and `admin` on both grant and use. Durations take a positive whole number followed by `s`, `m` or `h`. The default maximum is 12 hours, measured from creation, including signing time. Dollar inputs allow up to six decimal places. A zero budget permits only zero-cost calls. Use only non-sensitive text with `--note` because arguments can appear in process listings and shell history.
 
 ### Pre-lease cost, headroom, and live-balance check
 
@@ -97,6 +101,7 @@ The preflight check reports:
 - **Per-scope call math:** loads strict `0600` `~/.config/safo/kimi.json` or `~/.config/safo/subq.json` when present, or falls back to verified default model floors (`kimi-k3.2-flash` at 300k/1.2M microUSD/1M; `subq-savant-1.5` at 100k/500k microUSD/1M). Prints illustrative typical (10,000 input + 2,000 output tokens) and default-max (65,536 input + 4,096 output tokens at the runner default `--max-tokens 4096`) single-call estimates, estimated typical calls supported by `--budget-usd`, and the illustrative ceiling `min(budget_usd, max_calls * default_max_call_cost)`. Because the runner prices serialized JSON request bytes (which can expand with escaping) and accepts higher `--max-tokens` (up to `200000`) or `--model`/`--tier` overrides, `--budget-usd` remains the enforced hard spend cap.
 - **Stacked active lease commitment:** queries `lease_list` best-effort and sums remaining uncommitted budget (`budget_usd_cap - budget_usd_spent`) across active, unexpired, non-revoked leases on the same scope plus the new lease cap. If the broker is unreachable, preflight emits an explicit `WARNING:` rather than hiding missing active leases.
 - **Live balance headroom (`kimi-api-overflow`):** reads `${XDG_CACHE_HOME:-~/.cache}/safo/api-balance.json` with `O_NOFOLLOW`, regular-file, owner, mode `0600`, 64 KiB cap, and strict JSON checks. Emits explicit `WARNING:` lines when the cache is missing, unreadable, or stale (`> 1800s`), when stacked commitment exceeds available Moonshot balance, or when projected post-commitment balance drops below `$5.00` (low) or `$1.00` (critically low).
+- [OpenRouter](openrouter-overflow.md) uses the default model from the optional mode `0600` file `~/.config/safo/openrouter.json`. Without configuration, Auto Code reserves $5 per million input tokens and $25 per million output tokens. The same balance checks apply to the `openrouter` account. A scoped key can report its own remaining allowance even when the organization has less credit available.
 - **SubQ billing note (`subq-api-overflow`):** prints stacked lease commitment and rate math and notes that SubQ has no public balance API (verify credits in `console.subq.ai` Billing). If `subq-api-overflow` is not yet enabled in the broker's `ALLOWED_LEASE_SCOPES`, preflight emits an explicit `WARNING:` so `--estimate` never implies a grant will succeed before broker support lands.
 
 ### Multi-hour lease verification
@@ -117,6 +122,7 @@ safo approve revoke ID
 | --- | --- |
 | `branch-push` | The approve CLI dispatches `safo approve consume ID --scope branch-push --issue REF` as a standalone debit. A brokered push requires its own approval request. |
 | `kimi-api-overflow` | The Kimi overflow caller requires a lease. [SAFO #1358](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1358) tracks that integration. |
+| `openrouter-api-overflow` | [OpenRouter overflow](openrouter-overflow.md) requires a signed lease for every public-only inference attempt. |
 | `subq-api-overflow` | The public-only SubQ overflow caller requires a lease. [SAFO #1389](https://github.com/ChiefGyk3D/scrum-around-and-find-out/issues/1389) tracks that integration. |
 | `repo-add` | The repository add command requires single-use hardware-key approval for the exact parameters. It cannot use a lease. |
 | Merges, guard edits and production secrets | No caller can authorize these actions with a lease. |

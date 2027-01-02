@@ -94,6 +94,7 @@
 - [Gemini broker threat model](gemini-broker-threat-model.md)
 - [SubQ overflow](overflow-subq.md)
 - [Brokered Kimi overflow](kimi-overflow.md)
+- [Brokered OpenRouter overflow](openrouter-overflow.md)
 - [Brokered safo-ssh](ssh-runner.md)
 
 ## Ship
