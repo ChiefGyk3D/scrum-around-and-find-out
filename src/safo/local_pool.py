@@ -63,8 +63,6 @@ class PoolUnavailableError(SafoError):
 
 @dataclass(frozen=True)
 class PoolJob:
-    """One unit of local LLM work submitted to the pool."""
-
     job_id: str
     model: str
     num_ctx: int
@@ -76,7 +74,7 @@ class PoolJob:
             raise ValueError("job_id must be a non-empty string")
         if not self.model or not self.model.strip():
             raise ValueError("model must be a non-empty string")
-        if isinstance(self.num_ctx, bool) or self.num_ctx < 1:
+        if isinstance(self.num_ctx, bool) or not isinstance(self.num_ctx, int) or self.num_ctx < 1:
             raise ValueError("num_ctx must be a positive integer")
 
 
@@ -138,10 +136,11 @@ class _NodeRuntime:
     drain_state: NodeDrainState
     paused_manually: bool = False
     active_jobs: int = 0
-    active_leases: dict[str, tuple[str, int]] = field(default_factory=dict)
+    active_leases: dict[str, tuple[str, int, int]] = field(default_factory=dict)
     warm_models: set[tuple[str, int]] = field(default_factory=set)
     consecutive_failures: int = 0
     circuit_state: CircuitState = CircuitState.CLOSED
+    circuit_generation: int = 0
     opened_at: float | None = None
     half_open_probe_job_id: str | None = None
     health_unknown: bool = False
@@ -166,12 +165,8 @@ class LocalPoolScheduler:
         clock: Callable[[], float] | None = None,
         unload_callback: Callable[[UnloadAction], None] | None = None,
     ) -> None:
-        self._config = config
-        self._clock = clock if clock is not None else time.monotonic
-        self._unload_callback = unload_callback
-        self._lock = threading.RLock()
-        self._gaming_mode = False
-        self._seq = 0
+        self._config, self._clock, self._unload_callback = config, clock or time.monotonic, unload_callback
+        self._lock, self._gaming_mode, self._seq = threading.RLock(), False, 0
         self._queue: list[tuple[int, int, PoolJob]] = []
         self._queued_ids: set[str] = set()
         self._job_to_node: dict[str, str] = {}
@@ -215,13 +210,20 @@ class LocalPoolScheduler:
             return pending
         node_names = {action.node_name for action in pending}
         completed: list[UnloadAction] = []
+        first_err: Exception | None = None
         try:
             for action in pending:
-                self._unload_callback(action)
+                try:
+                    self._unload_callback(action)
+                except Exception as err:
+                    first_err = first_err or err
+                    continue
                 with self._lock:
                     node = self._nodes[action.node_name]
                     node.warm_models = {(m, ctx) for m, ctx in node.warm_models if m != action.model}
                 completed.append(action)
+            if first_err is not None:
+                raise first_err
             return completed
         finally:
             with self._lock:
@@ -319,7 +321,6 @@ class LocalPoolScheduler:
             self._queued_ids.add(item[2].job_id)
 
     def dispatch_next(self) -> DispatchLease | BusySkipDecision | None:
-        """Dispatch highest-priority runnable FIFO job; fail closed on unavailable, busy-skip saturated drafts."""
         with self._lock:
             if not self._queue:
                 return None
@@ -355,7 +356,7 @@ class LocalPoolScheduler:
                     target = (job.model, job.num_ctx)
                     warm_hit = target in selected.warm_models
                     selected.active_jobs += 1
-                    selected.active_leases[job.job_id] = target
+                    selected.active_leases[job.job_id] = (job.model, job.num_ctx, selected.circuit_generation)
                     if selected.circuit_state == CircuitState.HALF_OPEN:
                         selected.half_open_probe_job_id = job.job_id
                     self._job_to_node[job.job_id] = selected.config.name
@@ -368,35 +369,33 @@ class LocalPoolScheduler:
                 self._restore_deferred(deferred)
 
     def complete_job(self, job_id: str, *, success: bool) -> list[UnloadAction]:
-        """Release a job lease, update circuit breaker/warm state, and finish pending drain unloads."""
         pending: list[UnloadAction] = []
         with self._lock:
             node_name = self._job_to_node.pop(job_id, None)
             if node_name is None:
                 raise KeyError(f"unknown active job_id: {job_id}")
             node = self._nodes[node_name]
-            model_ctx = node.active_leases.pop(job_id)
+            model, num_ctx, lease_gen = node.active_leases.pop(job_id)
             node.active_jobs -= 1
 
             if success:
-                node.warm_models.add(model_ctx)
-                if node.circuit_state == CircuitState.CLOSED:
+                node.warm_models.add((model, num_ctx))
+                if node.circuit_state == CircuitState.CLOSED and lease_gen == node.circuit_generation:
                     node.consecutive_failures = 0
                 elif node.circuit_state == CircuitState.HALF_OPEN and job_id == node.half_open_probe_job_id:
                     node.consecutive_failures = 0
                     node.circuit_state = CircuitState.CLOSED
+                    node.circuit_generation += 1
                     node.opened_at = None
                     node.half_open_probe_job_id = None
             elif node.circuit_state == CircuitState.HALF_OPEN:
                 if job_id == node.half_open_probe_job_id:
                     node.consecutive_failures += 1
                     self._trip_circuit(node)
-            else:
+            elif lease_gen == node.circuit_generation:
                 node.consecutive_failures += 1
-                if (
-                    node.circuit_state == CircuitState.CLOSED
-                    and node.consecutive_failures >= self._config.failure_threshold
-                ):
+                at_limit = node.consecutive_failures >= self._config.failure_threshold
+                if node.circuit_state == CircuitState.CLOSED and at_limit:
                     self._trip_circuit(node)
 
             if node.drain_state == NodeDrainState.DRAINING and node.active_jobs == 0:

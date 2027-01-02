@@ -172,7 +172,7 @@ def validate_node_url(raw: object, *, field: str = "url") -> str:
 def _parse_model(raw: object, *, field: str) -> ModelSpec:
     if not isinstance(raw, dict):
         raise ConfigError(f"{field}: must be a mapping")
-    unknown = sorted(set(raw.keys()) - _ALLOWED_MODEL_KEYS)
+    unknown = sorted(str(k) for k in (set(raw.keys()) - _ALLOWED_MODEL_KEYS))
     if unknown:
         raise ConfigError(f"{field}: unknown key(s): {', '.join(unknown)}")
     if "name" not in raw or "num_ctx" not in raw:
@@ -203,7 +203,7 @@ def _parse_node(raw: object, *, index: int) -> LocalNodeConfig:
     field = f"nodes[{index}]"
     if not isinstance(raw, dict):
         raise ConfigError(f"{field}: must be a mapping")
-    unknown = sorted(set(raw.keys()) - _ALLOWED_NODE_KEYS)
+    unknown = sorted(str(k) for k in (set(raw.keys()) - _ALLOWED_NODE_KEYS))
     if unknown:
         raise ConfigError(f"{field}: unknown key(s): {', '.join(unknown)}")
     for required in ("name", "url", "backend", "models"):
@@ -260,7 +260,7 @@ def parse_pool_config(data: object, *, source: str = "local-llm.yaml") -> LocalP
     """Validate an already-parsed YAML structure into a LocalPoolConfig."""
     if not isinstance(data, dict):
         raise ConfigError(f"{source}: top-level document must be a mapping")
-    unknown = sorted(set(data.keys()) - _ALLOWED_TOP_KEYS)
+    unknown = sorted(str(k) for k in (set(data.keys()) - _ALLOWED_TOP_KEYS))
     if unknown:
         raise ConfigError(f"{source}: unknown top-level key(s): {', '.join(unknown)}")
     if "nodes" not in data:

@@ -638,6 +638,16 @@ def test_node_stays_unavailable_while_unload_callback_runs() -> None:
     assert lease.job_id == "j-mid-unload"
 
 
+def test_pool_job_rejects_float_num_ctx_and_non_string_unknown_keys() -> None:
+    from safo.local_pool_config import parse_pool_config
+
+    with pytest.raises(ValueError, match="positive integer"):
+        PoolJob("j-float", "m1", 8192.0, DataClass.PUBLIC, JobPriority.BULK_DIGEST)  # type: ignore[arg-type]  # testing runtime float rejection
+
+    with pytest.raises(ConfigError, match="unknown top-level key"):
+        parse_pool_config({1: "bad", "nodes": []})
+
+
 def test_public_optional_draft_returns_audited_busy_skip_when_saturated() -> None:
     cfg = LocalPoolConfig(
         nodes=(
