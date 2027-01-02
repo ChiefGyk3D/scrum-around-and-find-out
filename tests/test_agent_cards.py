@@ -390,3 +390,37 @@ def test_direct_dataclass_validation_and_registry_constants() -> None:
         AgentCardRegistry((card, card))
     with pytest.raises(ConfigError, match="unknown agent_id"):
         registry.require("nope")
+
+
+def test_registry_copies_caller_list_to_immutable_tuple_and_rejects_dot_repos() -> None:
+    card = AgentCard(
+        agent_id="lead-1",
+        role="lead",
+        allowed_tools=frozenset({"read_file"}),
+        allowed_repos=frozenset({"ChiefGyk3D/*"}),
+        max_data_class="private",
+        modalities=frozenset({"text"}),
+        auth_schemes=frozenset({"none"}),
+    )
+    caller_list: Any = [card]
+    registry = AgentCardRegistry(caller_list)
+    caller_list.clear()
+    caller_list.append("mutated")
+
+    assert isinstance(registry.cards, tuple)
+    assert registry.cards == (card,)
+
+    for dot_repo in ("ChiefGyk3D/.", "ChiefGyk3D/.."):
+        with pytest.raises(ConfigError, match="allowed_repos"):
+            AgentCard(
+                agent_id="dot-test",
+                role="lead",
+                allowed_tools=frozenset({"read_file"}),
+                allowed_repos=frozenset({dot_repo}),
+                max_data_class="public",
+                modalities=frozenset({"text"}),
+                auth_schemes=frozenset({"none"}),
+            )
+        assert not check_card_capability(
+            card, tool="read_file", repo=dot_repo, data_class="public", modality="text"
+        ).allowed

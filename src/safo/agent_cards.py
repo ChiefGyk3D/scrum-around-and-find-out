@@ -59,21 +59,21 @@ _CARD_REQUIRED = frozenset(
 
 
 def _valid_repo_target(repo: str) -> bool:
-    """Validate an exact `owner/repo` target (never a wildcard)."""
+    """Validate an exact `owner/repo` target (never a wildcard or dot segment)."""
     if not isinstance(repo, str) or "/" not in repo:
         return False
     owner, sep, name = repo.partition("/")
-    if not sep or "/" in name:
+    if not sep or "/" in name or name in (".", ".."):
         return False
     return bool(LOGIN.fullmatch(owner) and REPO_NAME.fullmatch(name))
 
 
 def _valid_repo_pattern(pattern: str) -> bool:
-    """Validate an `owner/repo` or `owner/*` allowlist pattern (never `*/*`)."""
+    """Validate an `owner/repo` or `owner/*` allowlist pattern (never `*/*` or dot segment)."""
     if not isinstance(pattern, str) or "/" not in pattern:
         return False
     owner, sep, name = pattern.partition("/")
-    if not sep or "/" in name or not LOGIN.fullmatch(owner):
+    if not sep or "/" in name or not LOGIN.fullmatch(owner) or name in (".", ".."):
         return False
     if name == "*":
         return True
@@ -144,6 +144,13 @@ class AgentCardRegistry:
     cards: tuple[AgentCard, ...] = ()
 
     def __post_init__(self) -> None:
+        if isinstance(self.cards, (str, bytes)):
+            raise ConfigError("cards: expected a sequence of AgentCard")
+        try:
+            cards_tuple = tuple(self.cards)
+        except TypeError:
+            raise ConfigError("cards: expected a sequence of AgentCard") from None
+        object.__setattr__(self, "cards", cards_tuple)
         seen: set[str] = set()
         for card in self.cards:
             if not isinstance(card, AgentCard):

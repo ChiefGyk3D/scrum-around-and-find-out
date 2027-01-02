@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 
@@ -344,3 +345,93 @@ def test_snapshot_and_repr_contain_zero_secrets_or_mac_keys() -> None:
     assert coord._mac_key.hex() not in repr(coord)
     assert authority._approver_token not in repr(coord)
     assert authority._approver_token not in repr(authority)
+
+
+def test_fail_and_cancel_at_expiry_boundary_raise_task_expired_and_sweep_expired() -> None:
+    clock = _ManualClock(8000.0)
+    coord, _ = TaskCoordinator.create_with_authority(clock=clock)
+
+    b_fail = coord.create_task("worker-t1")
+    coord.start_task(b_fail.task_id, b_fail.caller_id, b_fail.binding_mac)
+    coord.suspend_for_input(b_fail.task_id, b_fail.caller_id, b_fail.binding_mac, reason="wait", ttl_seconds=20)
+
+    b_cancel = coord.create_task("worker-t2")
+    coord.start_task(b_cancel.task_id, b_cancel.caller_id, b_cancel.binding_mac)
+    coord.suspend_for_auth(
+        b_cancel.task_id, b_cancel.caller_id, b_cancel.binding_mac, scope="s:1", reason="wait", ttl_seconds=20
+    )
+
+    b_sweep = coord.create_task("worker-t3")
+    coord.start_task(b_sweep.task_id, b_sweep.caller_id, b_sweep.binding_mac)
+    coord.suspend_for_input(b_sweep.task_id, b_sweep.caller_id, b_sweep.binding_mac, reason="wait", ttl_seconds=20)
+
+    clock.advance(20.0)
+    with pytest.raises(TaskExpiredError, match="expired"):
+        coord.fail_task(b_fail.task_id, b_fail.caller_id, b_fail.binding_mac, reason="late fail")
+    assert coord.snapshot_task(b_fail.task_id, b_fail.caller_id, b_fail.binding_mac)["state"] == "expired"
+
+    with pytest.raises(TaskExpiredError, match="expired"):
+        coord.cancel_task(b_cancel.task_id, b_cancel.caller_id, b_cancel.binding_mac, reason="late cancel")
+    assert coord.snapshot_task(b_cancel.task_id, b_cancel.caller_id, b_cancel.binding_mac)["state"] == "expired"
+
+    assert coord.sweep_expired() == 1
+    assert coord.sweep_expired() == 0
+    assert coord.snapshot_task(b_sweep.task_id, b_sweep.caller_id, b_sweep.binding_mac)["state"] == "expired"
+
+
+def test_concurrent_single_use_grant_and_per_caller_cap_thread_safety() -> None:
+    clock = _ManualClock(9000.0)
+    coord, authority = TaskCoordinator.create_with_authority(clock=clock, max_active_tasks=10, max_tasks_per_caller=3)
+    binding = coord.create_task("worker-race")
+    coord.start_task(binding.task_id, binding.caller_id, binding.binding_mac)
+    coord.suspend_for_auth(
+        binding.task_id, binding.caller_id, binding.binding_mac, scope="fido2:sign", reason="race", ttl_seconds=60
+    )
+    grant_id = authority.issue_grant(binding.task_id, scope="fido2:sign")
+
+    n_threads = 8
+    barrier = threading.Barrier(n_threads)
+    results: list[str] = []
+    results_lock = threading.Lock()
+
+    def _race_resume() -> None:
+        barrier.wait()
+        try:
+            coord.resume_task(binding.task_id, binding.caller_id, binding.binding_mac, grant_id=grant_id)
+            outcome = "ok"
+        except TaskStateError:
+            outcome = "err"
+        with results_lock:
+            results.append(outcome)
+
+    threads = [threading.Thread(target=_race_resume) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert results.count("ok") == 1
+    assert results.count("err") == n_threads - 1
+
+    # Concurrent create_task respects per-caller active cap (3 max for "worker-cap").
+    cap_barrier = threading.Barrier(n_threads)
+    cap_results: list[str] = []
+
+    def _race_create() -> None:
+        cap_barrier.wait()
+        try:
+            coord.create_task("worker-cap")
+            outcome = "ok"
+        except TaskStateError:
+            outcome = "err"
+        with results_lock:
+            cap_results.append(outcome)
+
+    cap_threads = [threading.Thread(target=_race_create) for _ in range(n_threads)]
+    for t in cap_threads:
+        t.start()
+    for t in cap_threads:
+        t.join()
+
+    assert cap_results.count("ok") == 3
+    assert cap_results.count("err") == n_threads - 3
