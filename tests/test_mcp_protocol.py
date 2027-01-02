@@ -165,11 +165,21 @@ def test_tool_pin_store_loads_valid_file_and_refuses_symlinks_fifos_and_dups(tmp
     assert store.expected_hash("search_docs") == digest
     assert store.verify([tool]).ok is True
 
-    # Symlink refusal (O_NOFOLLOW).
+    # Symlink refusal (leaf O_NOFOLLOW).
     link = tmp_path / "pins-link.json"
     link.symlink_to(pin_file)
     with pytest.raises(McpProtocolError, match="cannot safely open"):
         ToolPinStore.from_file(link)
+
+    # Symlinked parent directory refusal (ancestor O_NOFOLLOW walk).
+    real_dir = tmp_path / "real_pins"
+    real_dir.mkdir()
+    real_pin = real_dir / "pins.json"
+    real_pin.write_text(json.dumps({"version": 1, "tools": {"search_docs": digest}}), encoding="utf-8")
+    sym_dir = tmp_path / "sym_pins"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(McpProtocolError, match="cannot safely open"):
+        ToolPinStore.from_file(sym_dir / "pins.json")
 
     # FIFO refusal (O_NONBLOCK + S_ISREG, must not hang).
     fifo = tmp_path / "pins.fifo"
@@ -268,11 +278,16 @@ def test_validate_tool_call_enforces_allowlist_schema_types_and_bounds() -> None
     )
     assert huge.allowed is False
 
-    # 500-digit integer must not raise OverflowError when checking a non-number or number type.
+    # 500-digit integer must not raise OverflowError; >4300-digit int must not raise ValueError.
     huge_int = 10**450
     res_huge_int = validate_tool_call("search_docs", {"query": huge_int}, policy)
     assert res_huge_int.allowed is False
     assert any("wrong type" in r for r in res_huge_int.reasons)
+
+    giant_int = 10**5000
+    res_giant_int = validate_tool_call("search_docs", {"query": "ok", "limit": giant_int}, policy)
+    assert res_giant_int.allowed is False
+    assert any("serialized safely" in r for r in res_giant_int.reasons)
 
     # Lone surrogate in argument key must be denied cleanly, never raise UnicodeEncodeError.
     res_surrogate_key = validate_tool_call("search_docs", {"query": "ok", "filters": {"\ud800": 1}}, policy)
@@ -421,3 +436,20 @@ def test_inspect_mcp_response_quarantines_canary_and_hostile_envelopes() -> None
     assert res_mcp_content.payload is None
     assert res_mcp_content.jsonrpc_id is None
     assert "github-token" in res_mcp_content.secret_classes
+
+    # Mutated JSON-RPC id (e.g. invisible zero-width char stripped) must fail closed.
+    raw_corrupt_id = json.dumps({"jsonrpc": "2.0", "id": "req\u200b1", "result": {"ok": True}}).encode("utf-8")
+    res_corrupt_id = inspect_mcp_response(raw_corrupt_id)
+    assert res_corrupt_id.quarantined is True
+    assert res_corrupt_id.payload is None
+    assert res_corrupt_id.jsonrpc_id is None
+    assert res_corrupt_id.reason == "corrupted_jsonrpc_id"
+    assert res_corrupt_id.unicode_stripped_zero_width == 1
+
+    # Bare str or bytes passed as canary_tokens must raise TypeError (prevent char iteration).
+    clean_raw = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}).encode("utf-8")
+    with pytest.raises(TypeError, match="sequence of strings"):
+        inspect_mcp_response(clean_raw, canary_tokens="SECRET")
+    bad_bytes: Any = b"SECRET"
+    with pytest.raises(TypeError, match="sequence of strings"):
+        inspect_mcp_response(clean_raw, canary_tokens=bad_bytes)

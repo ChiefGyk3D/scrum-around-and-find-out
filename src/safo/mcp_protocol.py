@@ -11,7 +11,9 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -248,18 +250,50 @@ def verify_tool_manifest(
 
 
 def _read_regular_pin_file(path: Path | str, max_bytes: int) -> bytes:
-    """Read a regular pin file via bounded.read_bounded (O_NOFOLLOW, O_NONBLOCK, S_ISREG)."""
+    """Read a regular pin file via component-by-component O_NOFOLLOW walk and fstat."""
     _require_pos_ints((max_bytes, "max_bytes"))
     raw_str = str(path)
-    p = Path(raw_str)
-    if "\x00" in raw_str or ".." in p.parts:
+    raw_path = Path(raw_str)
+    if "\x00" in raw_str or ".." in raw_path.parts:
         raise McpProtocolError("pin file path contains NUL byte or parent traversal")
+    parts = raw_path.absolute().parts
+    if len(parts) < 2 or parts[0] != "/":
+        raise McpProtocolError("pin file must be a regular file")
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | cloexec
+    dir_fd = -1
+    fd = -1
     try:
-        data = bounded.read_bounded(p, max_bytes + 1)
-    except bounded.NotRegularFileError as exc:
-        raise McpProtocolError("pin file must be a regular file") from exc
+        dir_fd = os.open("/", dir_flags)
+        for comp in parts[1:-1]:
+            child = os.open(comp, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = child
+        fd = os.open(parts[-1], file_flags, dir_fd=dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise McpProtocolError("pin file must be a regular file")
+        if st.st_size > max_bytes:
+            raise McpProtocolError("pin file exceeds maximum byte limit")
+        chunks: list[bytes] = []
+        total, cap = 0, max_bytes + 1
+        while total < cap:
+            chunk = os.read(fd, min(65_536, cap - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        data = b"".join(chunks)
+    except McpProtocolError:
+        raise
     except OSError as exc:
         raise McpProtocolError(f"cannot safely open pin file: {exc.strerror or exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
     if len(data) > max_bytes:
         raise McpProtocolError("pin file exceeds maximum byte limit")
     return data
@@ -339,6 +373,8 @@ def validate_tool_call(tool_name: str, arguments: Mapping[str, Any], policy: Too
             reasons.append("arguments payload exceeds max_payload_bytes")
     except McpProtocolError as exc:
         reasons.append(str(exc))
+    except ValueError:
+        reasons.append("arguments payload cannot be serialized safely")
 
     for key in arguments:
         if not isinstance(key, str):
@@ -359,6 +395,8 @@ def validate_tool_call(tool_name: str, arguments: Mapping[str, Any], policy: Too
 
 
 def _scan_secrets_in_tree(value: Any, canary_tokens: Sequence[str]) -> set[str]:
+    if isinstance(canary_tokens, str | bytes):
+        raise TypeError("canary_tokens must be a sequence of strings, not str or bytes")
     hits: set[str] = set()
     active_canaries = tuple(c for c in canary_tokens if isinstance(c, str) and c)
     leaf_vals: list[str] = []
@@ -415,6 +453,8 @@ def inspect_mcp_response(
     canary_tokens: Sequence[str] = (),
 ) -> ResponseInspectionResult:
     """Parse, quarantine, and DLP-screen a raw MCP JSON-RPC 2.0 response fail-closed."""
+    if isinstance(canary_tokens, str | bytes):
+        raise TypeError("canary_tokens must be a sequence of strings, not str or bytes")
     if not isinstance(raw_bytes, bytes) or type(max_bytes) is not int or max_bytes <= 0:
         return _q_response("response must be bytes with positive integer max_bytes")
     if len(raw_bytes) > max_bytes:
@@ -443,6 +483,8 @@ def inspect_mcp_response(
     clean_payload = qres.value
     clean_id = clean_payload.get("id") if isinstance(clean_payload, Mapping) else raw_id
     counts = (qres.stripped_tags, qres.stripped_bidi, qres.stripped_zero_width, qres.stripped_ansi)
+    if clean_id != raw_id:
+        return _q_response("corrupted_jsonrpc_id", None, counts)
     secret_hits = _scan_secrets_in_tree(clean_payload, canary_tokens)
     if secret_hits:
         return _q_response("secret or canary detected in response", None, counts, tuple(sorted(secret_hits)))
