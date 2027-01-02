@@ -5,8 +5,8 @@ Pure-stdlib module with zero external dependencies. Keeps lead context bounded
 by measuring UTF-8 byte length and estimated tokens, and by trimming oversized
 reports while preserving structured evidence lines verbatim (PR/issue URLs,
 40-char commit SHAs, review-gate receipts, cleanup declarations, and DoIA
-headers). When required evidence alone exceeds the cap, the cap fails closed
-by preserving all evidence lines and marking ``evidence_exceeded_cap=True``.
+headers). When required evidence alone exceeds the cap or input exceeds scan
+bounds, the cap fails closed and marks ``evidence_exceeded_cap=True``.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import math
 import os
 import re
 import stat
+from collections import deque
 from dataclasses import dataclass
 from typing import Literal
 
@@ -23,7 +24,7 @@ DEFAULT_MAX_BYTES = 4000
 MIN_WARN_BYTES = 256
 MAX_CAP_BYTES = 1_048_576
 MAX_SCAN_LINES = 20_000
-MAX_EVIDENCE_LINE_CHARS = 4096
+MAX_SCAN_BYTES = 4 * 1024 * 1024
 
 ReportCapMode = Literal["measure", "warn", "cap"]
 ReportStatus = Literal["ok", "warn", "over_cap"]
@@ -39,7 +40,8 @@ _COMMIT_SHA_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])")
 _RECEIPT_RE = re.compile(r'(?:"tree_hash"|"stop_rule"|\btree_hash\s*[=:]|\bstop_rule\s*[=:])')
 _CLEANUP_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:removed|kept|cleanup)\s*:", re.IGNORECASE)
 _DOIA_HEADER_RE = re.compile(r"^\s*(?:ROLE|HEAD|BASE|VERDICT|TIER|STOP_RULE|FRAMEWORKS_COVERED)\s*:")
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+# Strip ASCII C0/DEL, C1 controls (including NEL U+0085), and Unicode LS/PS (U+2028, U+2029).
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +93,12 @@ def _status_for_bytes(byte_count: int, cfg: ReportCapConfig) -> ReportStatus:
     return "ok"
 
 
+def _count_lines(text: str) -> int:
+    if not text:
+        return 0
+    return text.count("\n") + (0 if text.endswith("\n") else 1)
+
+
 def measure_report(text: str, config: ReportCapConfig | None = None) -> ReportMetrics:
     """Measure UTF-8 bytes, characters, lines, estimated tokens, and cap status."""
     if not isinstance(text, str):
@@ -98,7 +106,7 @@ def measure_report(text: str, config: ReportCapConfig | None = None) -> ReportMe
     cfg = ReportCapConfig() if config is None else config
     byte_count = len(text.encode("utf-8"))
     char_count = len(text)
-    line_count = len(text.splitlines()) if text else 0
+    line_count = _count_lines(text)
     est_tokens = math.ceil(char_count / 4)
     return ReportMetrics(
         bytes=byte_count,
@@ -165,7 +173,7 @@ def measure_report_file(
 
 
 def _is_evidence_line(line: str) -> bool:
-    if not line or len(line) > MAX_EVIDENCE_LINE_CHARS:
+    if not line:
         return False
     return bool(
         _DOIA_HEADER_RE.search(line)
@@ -211,35 +219,69 @@ def _slice_utf8_suffix(text: str, max_bytes: int) -> str:
     return ""
 
 
-def _sanitize_path(full_path: str | None) -> str | None:
-    if full_path is None:
+def _sanitize_path(full_path: str | None, max_bytes: int) -> str | None:
+    if full_path is None or max_bytes <= 0:
         return None
     cleaned = _CONTROL_CHARS_RE.sub(" ", full_path).strip()
-    if len(cleaned) > 512:
-        cleaned = cleaned[:512]
-    return cleaned or None
+    if not cleaned:
+        return None
+    if len(cleaned.encode("utf-8")) <= max_bytes:
+        return cleaned
+    if max_bytes <= 4:
+        return None
+    return "..." + _slice_utf8_suffix(cleaned, max_bytes - 3)
 
 
-def _build_footer(original_bytes: int, kept_bytes: int, safe_path: str | None, *, exceeded: bool = False) -> str:
-    suffix = " evidence_exceeded_cap=true" if exceeded else ""
-    path_part = f" full={safe_path}" if safe_path else ""
-    return f"[report capped: original={original_bytes}B kept={kept_bytes}B{path_part}{suffix}]"
+def _build_footer(
+    original_bytes: int,
+    kept_bytes: int,
+    safe_path: str | None,
+    *,
+    exceeded: bool = False,
+    scan_truncated: bool = False,
+) -> str:
+    parts = [f"original={original_bytes}B", f"kept={kept_bytes}B"]
+    if safe_path:
+        parts.append(f"full={safe_path}")
+    if scan_truncated:
+        parts.append("scan_truncated=true")
+    if exceeded:
+        parts.append("evidence_exceeded_cap=true")
+    return f"[report capped: {' '.join(parts)}]"
 
 
-def _fit_prose(prose: str, budget_bytes: int) -> str:
-    if budget_bytes <= 0 or not prose:
+def _finalize_with_footer(
+    body: str,
+    original_bytes: int,
+    safe_path: str | None,
+    *,
+    exceeded: bool = False,
+    scan_truncated: bool = False,
+) -> tuple[str, int]:
+    body_bytes = len(body.encode("utf-8"))
+    seed = _build_footer(original_bytes, body_bytes, safe_path, exceeded=exceeded, scan_truncated=scan_truncated)
+    est_kept = body_bytes + len(seed.encode("utf-8")) + (1 if body else 0)
+    final_text = ""
+    for _ in range(3):
+        footer = _build_footer(original_bytes, est_kept, safe_path, exceeded=exceeded, scan_truncated=scan_truncated)
+        final_text = f"{body}\n{footer}" if body else footer
+        est_kept = len(final_text.encode("utf-8"))
+    return final_text, est_kept
+
+
+def _fit_prose(head_text: str, tail_text: str, budget_bytes: int) -> str:
+    if budget_bytes <= 0 or (not head_text and not tail_text):
         return ""
-    prose_bytes = len(prose.encode("utf-8"))
-    if prose_bytes <= budget_bytes:
-        return prose
+    if head_text == tail_text and len(head_text.encode("utf-8")) <= budget_bytes:
+        return head_text
     marker_bytes = len(_OMIT_MARKER.encode("utf-8"))
     if budget_bytes <= marker_bytes + 16:
-        return _slice_utf8_prefix(prose, budget_bytes)
+        return _slice_utf8_prefix(head_text or tail_text, budget_bytes)
     usable = budget_bytes - marker_bytes
     head_budget = (usable * 3) // 5
     tail_budget = usable - head_budget
-    head = _slice_utf8_prefix(prose, head_budget).rstrip("\n")
-    tail = _slice_utf8_suffix(prose, tail_budget).lstrip("\n")
+    head = _slice_utf8_prefix(head_text, head_budget).rstrip("\n")
+    tail = _slice_utf8_suffix(tail_text, tail_budget).lstrip("\n")
     if not head and not tail:
         return ""
     if not tail:
@@ -249,17 +291,60 @@ def _fit_prose(prose: str, budget_bytes: int) -> str:
     return f"{head}{_OMIT_MARKER}{tail}"
 
 
-def _finalize_with_footer(
-    body: str, original_bytes: int, safe_path: str | None, *, exceeded: bool = False
-) -> tuple[str, int]:
-    seed = _build_footer(original_bytes, len(body.encode("utf-8")), safe_path, exceeded=exceeded)
-    est_kept = len(body.encode("utf-8")) + len(seed.encode("utf-8")) + (1 if body else 0)
-    final_text = ""
-    for _ in range(3):
-        footer = _build_footer(original_bytes, est_kept, safe_path, exceeded=exceeded)
-        final_text = f"{body}\n{footer}" if body else footer
-        est_kept = len(final_text.encode("utf-8"))
-    return final_text, est_kept
+def _scan_lines_bounded(text: str, prose_limit_bytes: int) -> tuple[list[str], str, str, bool]:
+    """Stream lines without copying the full input; bound scan size and prose memory."""
+    evidence: list[str] = []
+    head_chunks: list[str] = []
+    head_bytes = 0
+    tail_chunks: deque[tuple[str, int]] = deque()
+    tail_bytes = 0
+    scanned_lines = 0
+    scanned_bytes = 0
+    scan_truncated = False
+
+    n = len(text)
+    pos = 0
+    while pos < n:
+        line_start = pos
+        nl = text.find("\n", pos)
+        end = n if nl == -1 else nl
+        line = text[pos:end].rstrip("\r")
+        pos = n if nl == -1 else nl + 1
+
+        line_bytes = len(line.encode("utf-8")) + 1
+        scanned_lines += 1
+        scanned_bytes += line_bytes
+        if scanned_lines > MAX_SCAN_LINES or scanned_bytes > MAX_SCAN_BYTES:
+            scan_truncated = True
+            # Still inspect a bounded tail slice so trailing cleanup/receipt lines are captured.
+            tail_start = max(line_start, n - min(65_536, n))
+            if tail_start > line_start:
+                nl_sync = text.find("\n", tail_start)
+                tail_pos = n if nl_sync == -1 else nl_sync + 1
+            else:
+                tail_pos = line_start
+            while tail_pos < n:
+                tnl = text.find("\n", tail_pos)
+                tend = n if tnl == -1 else tnl
+                tline = text[tail_pos:tend].rstrip("\r")
+                tail_pos = n if tnl == -1 else tnl + 1
+                if _is_evidence_line(tline):
+                    evidence.append(tline)
+            break
+
+        if _is_evidence_line(line):
+            evidence.append(line)
+        else:
+            if head_bytes < prose_limit_bytes:
+                head_chunks.append(line)
+                head_bytes += line_bytes
+            tail_chunks.append((line, line_bytes))
+            tail_bytes += line_bytes
+            while tail_bytes > prose_limit_bytes and len(tail_chunks) > 1:
+                _, dropped = tail_chunks.popleft()
+                tail_bytes -= dropped
+
+    return evidence, "\n".join(head_chunks), "\n".join(c for c, _ in tail_chunks), scan_truncated
 
 
 def cap_report(
@@ -282,32 +367,31 @@ def cap_report(
             metrics=metrics,
         )
 
-    all_lines = text.splitlines()
-    if len(all_lines) > MAX_SCAN_LINES:
-        half = MAX_SCAN_LINES // 2
-        scanned_lines = all_lines[:half] + all_lines[-half:]
-    else:
-        scanned_lines = all_lines
+    evidence, prose_head, prose_tail, scan_truncated = _scan_lines_bounded(text, cfg.max_bytes)
 
-    evidence: list[str] = []
-    prose_lines: list[str] = []
-    for line in scanned_lines:
-        if _is_evidence_line(line):
-            evidence.append(line)
-        else:
-            prose_lines.append(line)
+    # Bound full_path so the footer alone can never exceed cfg.max_bytes.
+    base_footer = _build_footer(metrics.bytes, cfg.max_bytes, None, scan_truncated=scan_truncated)
+    max_path_bytes = min(512, max(0, cfg.max_bytes - len(base_footer.encode("utf-8")) - 24))
+    safe_path = _sanitize_path(full_path, max_path_bytes)
 
-    safe_path = _sanitize_path(full_path)
     evidence_block = "\n".join(evidence)
     evidence_bytes = len(evidence_block.encode("utf-8"))
-
-    # Reserve exact worst-case footer size (with max_bytes digit width).
-    sample_footer = _build_footer(metrics.bytes, cfg.max_bytes, safe_path)
+    sample_footer = _build_footer(metrics.bytes, cfg.max_bytes, safe_path, scan_truncated=scan_truncated)
     footer_budget = len(sample_footer.encode("utf-8")) + 1  # leading newline
 
-    # Fail-closed evidence guarantee: never silently drop required evidence lines.
-    if evidence and (evidence_bytes + footer_budget > cfg.max_bytes):
-        final_text, kept_bytes = _finalize_with_footer(evidence_block, metrics.bytes, safe_path, exceeded=True)
+    # Fail-closed guarantee: never silently drop required evidence lines or unscanned middle.
+    if scan_truncated or (evidence and evidence_bytes + footer_budget > cfg.max_bytes):
+        exceeded = True
+        if evidence and evidence_bytes + footer_budget > cfg.max_bytes:
+            body = evidence_block
+        else:
+            sep_bytes = 2 if evidence else 0
+            prose_budget = max(0, cfg.max_bytes - evidence_bytes - footer_budget - sep_bytes - 32)
+            prose_chunk = _fit_prose(prose_head, prose_tail, prose_budget)
+            body = "\n\n".join(p for p in (evidence_block, prose_chunk) if p)
+        final_text, kept_bytes = _finalize_with_footer(
+            body, metrics.bytes, safe_path, exceeded=exceeded, scan_truncated=scan_truncated
+        )
         return CappedReport(
             text=final_text,
             original_bytes=metrics.bytes,
@@ -320,14 +404,13 @@ def cap_report(
 
     sep_bytes = 2 if evidence else 0  # "\n\n" between evidence block and prose
     prose_budget = max(0, cfg.max_bytes - evidence_bytes - footer_budget - sep_bytes)
-    prose_chunk = _fit_prose("\n".join(prose_lines), prose_budget)
+    prose_chunk = _fit_prose(prose_head, prose_tail, prose_budget)
     body = "\n\n".join(p for p in (evidence_block, prose_chunk) if p)
     final_text, kept_bytes = _finalize_with_footer(body, metrics.bytes, safe_path)
 
-    # Guard against any edge case where footer digits grew by 1 byte.
     if kept_bytes > cfg.max_bytes and prose_chunk:
         overflow = kept_bytes - cfg.max_bytes
-        trimmed_prose = _fit_prose(prose_chunk, max(0, len(prose_chunk.encode("utf-8")) - overflow - 4))
+        trimmed_prose = _fit_prose(prose_chunk, prose_chunk, max(0, len(prose_chunk.encode("utf-8")) - overflow - 4))
         body = "\n\n".join(p for p in (evidence_block, trimmed_prose) if p)
         final_text, kept_bytes = _finalize_with_footer(body, metrics.bytes, safe_path)
 
