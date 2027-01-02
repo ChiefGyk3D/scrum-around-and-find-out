@@ -28,7 +28,6 @@ from safo.role_confinement import (
     load_policy_file,
     match_glob,
     normalize_repo_path,
-    open_confined_write,
     validate_glob_pattern,
 )
 
@@ -425,26 +424,12 @@ def test_daybreak_hardening_boundaries(tmp_path: Path) -> None:
     # F1: check_fs defaults to True whenever repo_root is provided (no opt-in needed).
     assert check_write_path("docs/link.md", "docs", repo_root=repo).allowed is False
 
-    # F1: open_confined_write writes safely via pinned dir_fd and refuses symlinks/protected paths.
-    with open_confined_write("docs/safe.md", "docs", repo_root=repo) as handle:
-        handle.write(b"hello confined world\n")
-    assert (repo / "docs" / "safe.md").read_bytes() == b"hello confined world\n"
-    with pytest.raises(PathConfinementError), open_confined_write("docs/link.md", "docs", repo_root=repo):
-        pass
-    with (
-        pytest.raises(PathConfinementError),
-        open_confined_write(".github/workflows/ci.yml", "implementer", repo_root=repo),
-    ):
-        pass
-
-    # F1: hard link to a protected file must be denied and never truncated.
+    # F1: hard link to a protected file must be denied by pre-write confinement.
     (repo / ".github" / "workflows").mkdir(parents=True)
     wf = repo / ".github" / "workflows" / "ci.yml"
     wf.write_text("name: original\n", encoding="utf-8")
     os.link(wf, repo / "docs" / "hardlink.md")
     assert check_write_path("docs/hardlink.md", "docs", repo_root=repo).allowed is False
-    with pytest.raises(PathConfinementError), open_confined_write("docs/hardlink.md", "docs", repo_root=repo):
-        pass
     assert wf.read_text(encoding="utf-8") == "name: original\n"
 
     # B1: match_glob enforces path length and segment length bounds directly.

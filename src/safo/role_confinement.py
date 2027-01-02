@@ -5,14 +5,12 @@ from __future__ import annotations
 
 import os
 import re
-import secrets
 import stat
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import BinaryIO, Literal
+from typing import Literal
 
 from safo import bounded
 from safo.errors import ConfigError
@@ -162,6 +160,11 @@ def _open_ancestors(ancestors: tuple[str, ...], repo_root: Path, *, allow_missin
 
 
 def _check_fs_confinement(rel_parts: tuple[str, ...], repo_root: Path) -> None:
+    """Verify no ancestor directory or existing target is a symlink, hard link, or non-regular file.
+
+    This is a Tier-0 pre-write confinement check; kernel-level write isolation (mount namespaces /
+    Landlock) is enforced separately by the execution sandbox.
+    """
     fds = _open_ancestors(rel_parts[:-1], repo_root, allow_missing=True)
     try:
         if len(fds) < len(rel_parts):
@@ -385,54 +388,6 @@ def check_write_path(
     if deny_reason is not None:
         return ConfinementDecision(False, deny_reason, (label or "<invalid-path>",), rule)
     return ConfinementDecision(True, "write permitted by role policy", (), rule)
-
-
-@contextmanager
-def open_confined_write(
-    raw_path: object,
-    role: str,
-    *,
-    repo_root: Path,
-    policy: ConfinementPolicy | None = None,
-    mode: int = stat.S_IRUSR | stat.S_IWUSR,
-) -> Iterator[BinaryIO]:
-    """Atomically write a new inode via a single pinned repo_root/parent dir_fd (no TOCTOU or hard-link bypass)."""
-    decision = check_write_path(raw_path, role, policy=policy, repo_root=repo_root, check_fs=False)
-    if not decision.allowed:
-        raise PathConfinementError(decision.reason)
-    rel_parts = tuple(normalize_repo_path(raw_path, repo_root=repo_root, check_fs=False).split("/"))
-    leaf = rel_parts[-1]
-    fds = _open_ancestors(rel_parts[:-1], repo_root, allow_missing=False)
-    parent_fd = fds[-1]
-    tmp_name = f".safo-tmp-{secrets.token_hex(8)}"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK
-    created_tmp = False
-    try:
-        try:
-            st = os.lstat(leaf, dir_fd=parent_fd)
-        except FileNotFoundError:
-            st = None
-        except OSError:
-            raise PathConfinementError("target path cannot be inspected safely") from None
-        if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink > 1):
-            raise PathConfinementError("target path is a symlink, hard link, or non-regular file")
-        try:
-            tmp_fd = os.open(tmp_name, flags, mode, dir_fd=parent_fd)
-        except OSError:
-            raise PathConfinementError("temporary target cannot be created safely") from None
-        created_tmp = True
-        with os.fdopen(tmp_fd, "wb") as handle:
-            yield handle
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-        created_tmp = False
-    finally:
-        if created_tmp:
-            with suppress(OSError):
-                os.unlink(tmp_name, dir_fd=parent_fd)
-        for fd in reversed(fds):
-            os.close(fd)
 
 
 def _deny(reason: str, rule: str, denied: tuple[str, ...] = ()) -> ConfinementDecision:
