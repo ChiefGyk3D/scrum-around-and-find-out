@@ -78,8 +78,23 @@ def _open_dir_nofollow(parent_fd: int, name: str) -> int:
 
 
 def open_root_nofollow(root: Path) -> int:
-    """Open the brain root directory once with O_NOFOLLOW to prevent ancestor-swap TOCTOU."""
-    return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    """Open the brain root directory by walking every component with O_NOFOLLOW."""
+    resolved = root if root.is_absolute() else Path.cwd() / root
+    parts = [p for p in resolved.parts if p not in ("", "/")]
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            if part == ".":
+                continue
+            if part == "..":
+                raise NotRegularFileError(errno.EINVAL, "parent traversal not allowed")
+            next_fd = _open_dir_nofollow(cur_fd, part)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
 
 
 def open_regular_from_fd(root_fd: int, rel_parts: tuple[str, ...]) -> tuple[BinaryIO, int]:
@@ -188,18 +203,15 @@ def iter_bounded_lines(
 ) -> Iterator[bytes]:
     """Yield complete non-empty lines up to max_line_bytes, enforcing max_file_bytes."""
     total = 0
-    seen = 0
     cap = config.max_line_bytes
     while True:
+        clock.check()
         line = handle.readline(cap + 1)
         if not line:
             return
         total += len(line)
         if total > config.max_file_bytes:
             raise AgyBoundError("antigravity: a transcript grew past the size cap while read; nothing was reported")
-        seen += 1
-        if seen % 2000 == 0:
-            clock.check()
         if len(line) > cap:
             if not line.endswith(b"\n"):
                 while True:
