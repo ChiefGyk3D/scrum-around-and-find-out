@@ -42,6 +42,7 @@ MAX_SOAK_LOG_LINES = 100_000
 MAX_TOOL_BUCKETS = 200
 MAX_MCP_BUCKETS = 100
 MAX_CALL_MAP_PER_FILE = 10_000
+MAX_EVENTS_PER_FILE = 100_000
 MAX_COUNT = 10**15
 
 TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9._:-]{1,64}$")
@@ -75,6 +76,7 @@ class ProviderReasoning:
 class PayloadBucket:
     calls: int = 0
     payload_bytes: int = 0
+    measured_payloads: int = 0
     errors: int = 0
 
 
@@ -132,17 +134,17 @@ def extract_mcp_server(raw_tool: Any, explicit_server: Any = None) -> str | None
     return None
 
 
-def payload_bytes_of(obj: Any) -> int:
-    """Compute UTF-8 byte length of a payload object without ever returning its text."""
+def payload_bytes_of(obj: Any) -> int | None:
+    """Compute UTF-8 byte length of a payload object, or None when absent/unmeasurable."""
     if obj is None:
-        return 0
+        return None
     if type(obj) is str:
         return len(obj.encode("utf-8", "replace"))
     if type(obj) in (bool, int, float):
         return len(str(obj))
     if isinstance(obj, dict | list):
         return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace"))
-    return 0
+    return None
 
 
 def utc_day(stamp: Any) -> dt.date | None:
@@ -169,16 +171,15 @@ def in_week(week: str, day: dt.date | None) -> bool:
 
 
 def open_regular_nofollow(path: Path) -> tuple[BinaryIO, int]:
-    """Open a regular file read-only without following symlinks or blocking on FIFOs."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    """Open a regular file read-only by traversing every parent component with O_NOFOLLOW."""
+    resolved = path if path.is_absolute() else Path.cwd() / path
+    if not resolved.name or resolved.name in (".", ".."):
+        raise NotRegularFileError(0, "not a regular file")
+    parent_fd = open_root_nofollow(resolved.parent)
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise NotRegularFileError(0, "not a regular file")
-        return os.fdopen(fd, "rb"), info.st_size
-    except BaseException:
-        os.close(fd)
-        raise
+        return open_regular_from_fd(parent_fd, (resolved.name,))
+    finally:
+        os.close(parent_fd)
 
 
 def iter_jsonl_rows(

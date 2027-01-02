@@ -528,3 +528,62 @@ def test_open_regular_nofollow_rejects_symlink_and_fifo(tmp_path: Path) -> None:
         spend_burn.scan_denial_burn(
             False, [], tmp_path / "missing.jsonl", True, {}, WEEK, spend_burn.BurnSummary(), Clock()
         )
+
+
+def test_open_regular_nofollow_rejects_parent_directory_symlink(tmp_path: Path) -> None:
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    target = real_dir / "soak.jsonl"
+    target.write_text("{}\n", encoding="utf-8")
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(OSError):
+        spend_burn_fs.open_regular_nofollow(link_dir / "soak.jsonl")
+
+
+def test_codex_and_antigravity_per_file_event_caps_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(spend_burn_scan, "MAX_EVENTS_PER_FILE", 2)
+    codex_dir = tmp_path / "codex"
+    _put_jsonl(
+        codex_dir / "c1.jsonl",
+        [
+            {"type": "session_meta", "payload": {"timestamp": TUE}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "read_file", "arguments": "{}"}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "read_file", "arguments": "{}"}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "read_file", "arguments": "{}"}},
+        ],
+    )
+    with pytest.raises(spend_burn.BurnBoundError, match="tool events"):
+        spend_burn.scan_codex_burn(codex_dir, WEEK, spend_burn.BurnSummary(), Clock())
+
+    agy_dir = tmp_path / "agy"
+    _put_jsonl(
+        agy_dir / "c1" / "transcript_full.jsonl",
+        [
+            {"step_index": 1, "created_at": MON, "output_tokens": 10, "thinking_tokens": 5},
+            {"step_index": 2, "created_at": MON, "output_tokens": 10, "thinking_tokens": 5},
+            {"step_index": 3, "created_at": MON, "output_tokens": 10, "thinking_tokens": 5},
+        ],
+    )
+    with pytest.raises(spend_burn.BurnBoundError, match="reasoning records"):
+        spend_burn.scan_antigravity_burn(agy_dir, WEEK, spend_burn.BurnSummary(), Clock())
+
+
+def test_missing_tool_payload_fields_report_unavailable_never_zero(world: BurnWorld) -> None:
+    _put_jsonl(
+        world.codex / "2026" / "10" / "06" / "no-args.jsonl",
+        [
+            {"type": "session_meta", "payload": {"timestamp": TUE}},
+            {"type": "response_item", "payload": {"type": "function_call", "call_id": "c1", "name": "read_file"}},
+            {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1"}},
+        ],
+    )
+    report, stdout = world.report("--week", WEEK)
+    tb = report["burn_breakdown"]["tool_payload_buckets"]
+    assert tb["status"] == "available"
+    assert tb["total_calls"] == 1
+    assert tb["total_payload_bytes"] == "unavailable"
+    assert tb["total_estimated_tokens"] == "unavailable"
+    assert tb["by_tool"]["read_file"]["payload_bytes"] == "unavailable"
+    assert tb["by_tool"]["read_file"]["estimated_tokens"] == "unavailable"
+    assert "unavailable bytes" in stdout

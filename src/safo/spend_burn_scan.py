@@ -14,6 +14,7 @@ from safo.errors import ConfigError
 from safo.spend_burn_fs import (
     CHARS_PER_TOKEN,
     MAX_CALL_MAP_PER_FILE,
+    MAX_EVENTS_PER_FILE,
     MAX_FILE_BYTES,
     MAX_LINE_BYTES,
     MAX_MCP_BUCKETS,
@@ -41,12 +42,14 @@ AGY_ERROR_STATUSES: frozenset[str] = frozenset({"ERROR", "FAILED", "DENIED"})
 
 
 def _add_bucket(
-    buckets: dict[str, PayloadBucket], cap: int, name: str, *, calls: int = 0, size: int = 0, err: int = 0
+    buckets: dict[str, PayloadBucket], cap: int, name: str, *, calls: int = 0, size: int | None = None, err: int = 0
 ) -> None:
     key = name if (name in buckets or len(buckets) < cap) else "other"
     cell = buckets.setdefault(key, PayloadBucket())
     cell.calls += calls
-    cell.payload_bytes += size
+    if size is not None:
+        cell.payload_bytes += size
+        cell.measured_payloads += 1
     cell.errors += err
 
 
@@ -75,7 +78,7 @@ def _add_reasoning(summary: BurnSummary, provider: str, mapping: Mapping[str, An
 
 
 def _record_tool_call(
-    summary: BurnSummary, raw_name: Any, explicit_mcp: Any, size: int, last_err: str | None, turn_out: int | None
+    summary: BurnSummary, raw_name: Any, explicit_mcp: Any, size: int | None, last_err: str | None, turn_out: int | None
 ) -> str | None:
     name = sanitize_name(raw_name)
     mcp = extract_mcp_server(raw_name, explicit_mcp)
@@ -88,13 +91,14 @@ def _record_tool_call(
         if turn_out is not None:
             summary.retry_burn_tokens += turn_out
             summary.retry_token_records += 1
-        summary.retry_burn_estimated_tokens += round(size / CHARS_PER_TOKEN)
+        if size is not None:
+            summary.retry_burn_estimated_tokens += round(size / CHARS_PER_TOKEN)
         return None
     return last_err
 
 
 def _record_tool_result(
-    summary: BurnSummary, name: str, mcp: str | None, size: int, is_err: bool, last_err: str | None
+    summary: BurnSummary, name: str, mcp: str | None, size: int | None, is_err: bool, last_err: str | None
 ) -> str | None:
     summary.transcript_tool_rows += 1
     err_inc = 1 if is_err else 0
@@ -112,7 +116,7 @@ def scan_codex_burn(root: Path, week: str, summary: BurnSummary, clock: ClockChe
         day: dt.date | None = None
         latest_usage: dict[str, Any] | None = None
         call_map: dict[str, tuple[str, str | None]] = {}
-        events: list[tuple[str, Any, Any, int, bool]] = []
+        events: list[tuple[str, Any, Any, int | None, bool]] = []
         with handle:
             for row in iter_jsonl_rows(handle, MAX_FILE_BYTES, MAX_LINE_BYTES, summary.skips, clock):
                 payload = row.get("payload")
@@ -127,16 +131,22 @@ def scan_codex_burn(root: Path, week: str, summary: BurnSummary, clock: ClockChe
                     if isinstance(total, dict):
                         latest_usage = total
                 elif ptype == "function_call":
+                    if len(events) >= MAX_EVENTS_PER_FILE:
+                        raise BurnBoundError(f"spend-burn: Codex file exceeds {MAX_EVENTS_PER_FILE} tool events")
                     raw_name = payload.get("name")
                     call_id = payload.get("call_id")
                     if type(call_id) is str and call_id and len(call_map) < MAX_CALL_MAP_PER_FILE:
                         call_map[call_id] = (sanitize_name(raw_name), extract_mcp_server(raw_name))
-                    events.append(("call", raw_name, None, payload_bytes_of(payload.get("arguments")), False))
+                    arg_size = payload_bytes_of(payload["arguments"]) if "arguments" in payload else None
+                    events.append(("call", raw_name, None, arg_size, False))
                 elif ptype == "function_call_output":
+                    if len(events) >= MAX_EVENTS_PER_FILE:
+                        raise BurnBoundError(f"spend-burn: Codex file exceeds {MAX_EVENTS_PER_FILE} tool events")
                     call_id = payload.get("call_id")
                     cname, cmcp = call_map.get(call_id, ("other", None)) if type(call_id) is str else ("other", None)
                     is_err = payload.get("is_error") is True or payload.get("status") == "error"
-                    events.append(("result", cname, cmcp, payload_bytes_of(payload.get("output")), is_err))
+                    out_size = payload_bytes_of(payload["output"]) if "output" in payload else None
+                    events.append(("result", cname, cmcp, out_size, is_err))
         if not in_week(week, day or dt.datetime.fromtimestamp(mtime, dt.UTC).date()):
             continue
         if latest_usage is not None:
@@ -182,7 +192,13 @@ def scan_antigravity_burn(root: Path, week: str, summary: BurnSummary, clock: Cl
                     )
                     anon_idx += 1
                     prev = best_reasoning.get(rkey)
-                    if prev is None or (pair[1], pair[0]) >= (prev[1], prev[0]):
+                    if prev is None:
+                        if len(best_reasoning) >= MAX_EVENTS_PER_FILE:
+                            raise BurnBoundError(
+                                f"spend-burn: Antigravity file exceeds {MAX_EVENTS_PER_FILE} reasoning records"
+                            )
+                        best_reasoning[rkey] = pair
+                    elif (pair[1], pair[0]) >= (prev[1], prev[0]):
                         best_reasoning[rkey] = pair
                 turn_out: int | None = None
                 if "output_tokens" in row and row["output_tokens"] is not None:
@@ -196,15 +212,21 @@ def scan_antigravity_burn(root: Path, week: str, summary: BurnSummary, clock: Cl
                         if not isinstance(tc, dict):
                             continue
                         raw_b = tc.get("payload_bytes")
+                        psize: int | None
                         if raw_b is not None:
                             try:
                                 psize = strict_count(raw_b)
                             except ValueError:
                                 summary.skips.malformed += 1
                                 continue
+                        elif "args" in tc:
+                            psize = payload_bytes_of(tc["args"])
+                        elif "arguments" in tc:
+                            psize = payload_bytes_of(tc["arguments"])
+                        elif "input" in tc:
+                            psize = payload_bytes_of(tc["input"])
                         else:
-                            arg_obj = tc.get("args") if "args" in tc else tc.get("arguments", tc.get("input"))
-                            psize = payload_bytes_of(arg_obj)
+                            psize = None
                         last_err = _record_tool_call(
                             summary, tc.get("name"), tc.get("mcp_server"), psize, last_err, turn_out
                         )
@@ -218,9 +240,14 @@ def scan_antigravity_burn(root: Path, week: str, summary: BurnSummary, clock: Cl
                         except ValueError:
                             summary.skips.malformed += 1
                             continue
+                    elif "output" in row:
+                        psize = payload_bytes_of(row["output"])
+                    elif "result" in row:
+                        psize = payload_bytes_of(row["result"])
+                    elif "content" in row:
+                        psize = payload_bytes_of(row["content"])
                     else:
-                        out_obj = row.get("output") if "output" in row else row.get("result", row.get("content"))
-                        psize = payload_bytes_of(out_obj)
+                        psize = None
                     status = row.get("status")
                     is_err = (
                         (isinstance(status, str) and status.upper() in AGY_ERROR_STATUSES)
@@ -280,17 +307,17 @@ def scan_claude_burn(root: Path, week: str, summary: BurnSummary, clock: ClockCh
                         bid = block.get("id")
                         if type(bid) is str and bid and len(call_map) < MAX_CALL_MAP_PER_FILE:
                             call_map[bid] = (sanitize_name(raw_name), extract_mcp_server(raw_name))
-                        last_err = _record_tool_call(
-                            summary, raw_name, None, payload_bytes_of(block.get("input")), last_err, turn_out
-                        )
+                        in_size = payload_bytes_of(block["input"]) if "input" in block else None
+                        last_err = _record_tool_call(summary, raw_name, None, in_size, last_err, turn_out)
                     elif btype == "tool_result":
                         bid = block.get("tool_use_id")
                         cname, cmcp = call_map.get(bid, ("other", None)) if type(bid) is str else ("other", None)
+                        res_size = payload_bytes_of(block["content"]) if "content" in block else None
                         last_err = _record_tool_result(
                             summary,
                             cname,
                             cmcp,
-                            payload_bytes_of(block.get("content")),
+                            res_size,
                             block.get("is_error") is True,
                             last_err,
                         )
