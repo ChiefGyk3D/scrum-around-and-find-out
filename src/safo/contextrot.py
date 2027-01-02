@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any
 
 from safo import idlecheck
+from safo.agy_transcript import TOKEN_ROW_TYPES, extract_contextrot_usage
 from safo.bounded import loads
 from safo.context import LocalContext
 from safo.guardlog import state_dir
@@ -110,6 +111,20 @@ def observe_session(
         if row.get("type") == "USER_INPUT":
             if offset >= since:
                 turns += 1
+            continue
+        if row.get("type") in TOKEN_ROW_TYPES:
+            try:
+                extracted = extract_contextrot_usage(row)
+            except ValueError:
+                degraded = incomplete = True
+                continue
+            if extracted is not None:
+                agy_ident, agy_out, agy_tokens = extracted
+                if agy_ident not in usage or agy_out > usage[agy_ident][0]:
+                    usage.pop(agy_ident, None)
+                    usage[agy_ident] = agy_out, agy_tokens
+                elif agy_out == usage[agy_ident][0]:
+                    usage[agy_ident] = agy_out, max(usage[agy_ident][1], agy_tokens)
             continue
         msg = row.get("message")
         if (

@@ -23,8 +23,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from safo.agy_transcript import AntigravityUsageSource
 from safo.context import LocalContext
 from safo.errors import EXIT_OK, ConfigError
+from safo.localfiles import refuse_workspace
 from safo.modes import LocalMode, register_local
 from safo.modes.spend import (
     MAX_FILE_BYTES,
@@ -294,19 +296,59 @@ def report(sessions: list[Session], week: str, skips: Skips) -> list[str]:
     return lines
 
 
+def scan_antigravity(root: Path, week: str, skips: Skips, clock: Clock) -> list[Session]:
+    """Scan Antigravity lead sessions using the bounded UsageSource adapter."""
+    source = AntigravityUsageSource()
+    sessions: list[Session] = []
+    for parsed_session, mtime in source.scan_sessions(root, week, skips, clock, lead_only=True):
+        if not parsed_session.turns:
+            continue
+        fallback = dt.datetime.fromtimestamp(mtime, dt.UTC)
+        turns: list[Turn] = []
+        for item in parsed_session.turns:
+            day = item.day or parsed_session.first_day or fallback.date()
+            vals = item.vals
+            turns.append(Turn(vals, weighted(*vals), vals[0] + vals[2] + vals[3], week_key(day)))
+        sessions.append(
+            Session(
+                "antigravity",
+                parsed_session.start or fallback,
+                parsed_session.end or fallback,
+                turns,
+                parsed_session.handoff,
+            )
+        )
+    return sorted(sessions, key=lambda s: (s.start, s.end))
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     week = valid_week(args.week or week_key(ctx.now.astimezone(dt.UTC).date()))
     clock = Clock()
     skips = Skips()
-    path, explicit = chosen(ctx, args.claude, ctx.home / ".claude" / "projects", "the Claude transcripts folder")
+    client = getattr(args, "client", "claude")
     sessions: list[Session] = []
-    try:
-        sessions = scan(path, week, skips, clock)
-    except FileNotFoundError:
-        if explicit:
-            raise ConfigError("the Claude transcripts folder was not found") from None
-    except OSError:
-        raise ConfigError(NOT_SAFE.format(what="the Claude transcripts folder")) from None
+    if client in ("claude", "all"):
+        path, explicit = chosen(ctx, args.claude, ctx.home / ".claude" / "projects", "the Claude transcripts folder")
+        try:
+            sessions.extend(scan(path, week, skips, clock))
+        except FileNotFoundError:
+            if explicit:
+                raise ConfigError("the Claude transcripts folder was not found") from None
+        except OSError:
+            raise ConfigError(NOT_SAFE.format(what="the Claude transcripts folder")) from None
+    if client in ("antigravity", "all"):
+        agy_source = AntigravityUsageSource()
+        agy_path, agy_explicit = agy_source.resolve_root(ctx.home, ctx.env, getattr(args, "antigravity", ""))
+        if agy_explicit:
+            agy_path = refuse_workspace(agy_path, ctx.env, "the Antigravity transcripts folder", explicit=True)
+        try:
+            sessions.extend(scan_antigravity(agy_path, week, skips, clock))
+        except FileNotFoundError:
+            if agy_explicit:
+                raise ConfigError("the Antigravity transcripts folder was not found") from None
+        except OSError:
+            raise ConfigError(NOT_SAFE.format(what="the Antigravity transcripts folder")) from None
+    sessions.sort(key=lambda s: (s.start, s.end))
     for line in report(sessions, week, skips):
         ctx.say(line)
     return EXIT_OK
@@ -314,7 +356,18 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--week", default="", help="an ISO week such as 2026-W48, or all (default: this week)")
+    parser.add_argument(
+        "--client",
+        choices=("claude", "antigravity", "all"),
+        default="claude",
+        help="which client transcripts to read (default: claude)",
+    )
     parser.add_argument("--claude", default="", help="the Claude transcripts folder (default: ~/.claude/projects)")
+    parser.add_argument(
+        "--antigravity",
+        default="",
+        help="the Antigravity transcripts folder (default: ~/.gemini/antigravity-cli/brain or SAFO_ANTIGRAVITY_BRAIN)",
+    )
 
 
 register_local(

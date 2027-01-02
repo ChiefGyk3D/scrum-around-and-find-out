@@ -1,0 +1,445 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Read-only, counts-only Antigravity CLI transcript UsageSource adapter (#1282).
+
+Reads bounded Antigravity CLI JSONL transcripts (`transcript_full.jsonl` preferred over
+`transcript.jsonl`) via `safo.agy_fs` (`O_NOFOLLOW`, `O_NONBLOCK`, `stat.S_ISREG`) and
+`safo.bounded.loads`. Never emits prompt text, file paths, titles, or raw IDs.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, BinaryIO, Protocol
+
+from safo.agy_fs import (
+    AgyBoundError as AgyBoundError,
+)
+from safo.agy_fs import (
+    AgyTranscriptConfig as AgyTranscriptConfig,
+)
+from safo.agy_fs import (
+    ClockCheck,
+    SkipSink,
+    iter_bounded_lines,
+    open_regular_under,
+    walk_antigravity,
+)
+from safo.bounded import count, loads
+
+DEFAULT_BRAIN_REL = Path(".gemini") / "antigravity-cli" / "brain"
+BRAIN_ENV = "SAFO_ANTIGRAVITY_BRAIN"
+
+MODEL_FAMILIES: tuple[str, ...] = ("gemini", "claude", "gpt", "other")
+ROLES: tuple[str, ...] = ("lead", "subagent")
+TOKEN_ROW_TYPES: frozenset[str] = frozenset({"PLANNER_RESPONSE", "CHECKPOINT"})
+SUBAGENT_TOOLS: frozenset[str] = frozenset({"invoke_subagent", "swarm"})
+HANDOFF_WORDS: tuple[bytes, ...] = (b"handoff", b"hand-off", b"handover")
+
+STAMP_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T")
+SENDER_PATTERN = re.compile(r"\bsender=([A-Za-z0-9_-]{4,128})\b")
+
+WEIGHT_INPUT = 1.0
+WEIGHT_OUTPUT = 5.0
+WEIGHT_CACHE_READ = 0.1
+WEIGHT_CACHE_WRITE = 1.25
+DEFAULT_CONFIG = AgyTranscriptConfig()
+
+
+@dataclass
+class AgyTally:
+    """Numeric token and turn sums for one role or model bucket."""
+
+    inp: int = 0
+    out: int = 0
+    cache_read: int = 0
+    cache_write: int = 0
+    turns: int = 0
+
+    def add(self, vals: tuple[int, int, int, int]) -> None:
+        self.inp += vals[0]
+        self.out += vals[1]
+        self.cache_read += vals[2]
+        self.cache_write += vals[3]
+        self.turns += 1
+
+    @property
+    def weight(self) -> float:
+        return (
+            self.inp * WEIGHT_INPUT
+            + self.out * WEIGHT_OUTPUT
+            + self.cache_read * WEIGHT_CACHE_READ
+            + self.cache_write * WEIGHT_CACHE_WRITE
+        )
+
+
+@dataclass(frozen=True)
+class AgyTurn:
+    """One deduplicated model step with numeric metrics only."""
+
+    vals: tuple[int, int, int, int]
+    day: dt.date | None
+    when: dt.datetime | None
+    model_family: str
+    subagent_invocations: int = 0
+
+
+@dataclass
+class AgySessionResult:
+    """Parsed counts-only summary of one Antigravity transcript file."""
+
+    turns: list[AgyTurn] = field(default_factory=list)
+    user_turns: int = 0
+    first_day: dt.date | None = None
+    start: dt.datetime | None = None
+    end: dt.datetime | None = None
+    is_subagent: bool = False
+    parent_hash: str | None = None
+    handoff: bool = False
+
+
+@dataclass
+class AgySection:
+    """Aggregated counts-only metrics across Antigravity transcripts for a week."""
+
+    files: int = 0
+    lead_files: int = 0
+    subagent_files: int = 0
+    sessions: int = 0
+    input_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    output_tokens: int = 0
+    turns: int = 0
+    user_turns: int = 0
+    subagent_invocations: int = 0
+    linked_subagents: int = 0
+    distinct_parents: int = 0
+    by_role: dict[str, AgyTally] = field(default_factory=lambda: {r: AgyTally() for r in ROLES})
+    by_model: dict[str, AgyTally] = field(default_factory=lambda: {m: AgyTally() for m in MODEL_FAMILIES})
+
+    @property
+    def weight(self) -> float:
+        return (
+            self.input_tokens * WEIGHT_INPUT
+            + self.output_tokens * WEIGHT_OUTPUT
+            + self.cache_read_tokens * WEIGHT_CACHE_READ
+            + self.cache_write_tokens * WEIGHT_CACHE_WRITE
+        )
+
+
+class UsageSource(Protocol):
+    """Portable read-only, counts-only transcript usage source interface."""
+
+    name: str
+
+    def resolve_root(self, home: Path, env: Mapping[str, str], explicit: str = "") -> tuple[Path, bool]: ...
+
+    def scan(self, root: Path, week: str, skips: SkipSink, clock: ClockCheck) -> AgySection: ...
+
+
+def _week_key(day: dt.date) -> str:
+    iso = day.isocalendar()
+    return f"{iso.year}-W{iso.week:02d}"
+
+
+def _before_week(week: str, mtime: float) -> bool:
+    if week == "all":
+        return False
+    start = dt.date.fromisocalendar(int(week[:4]), int(week[6:]), 1)
+    return dt.datetime.fromtimestamp(mtime, dt.UTC).date() < start - dt.timedelta(days=1)
+
+
+def _parse_moment(stamp: Any) -> dt.datetime | None:
+    if type(stamp) is not str or len(stamp) > 40 or not STAMP_SHAPE.match(stamp):
+        return None
+    try:
+        moment = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=dt.UTC)
+
+
+def _model_family(model: Any) -> str:
+    if type(model) is not str or not model:
+        return "other"
+    lowered = model.lower()
+    if "gemini" in lowered:
+        return "gemini"
+    if any(tok in lowered for tok in ("claude", "sonnet", "opus", "haiku")):
+        return "claude"
+    if "gpt" in lowered:
+        return "gpt"
+    return "other"
+
+
+def _hash_opaque(raw_id: str) -> str:
+    return hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:16]
+
+
+def _extract_tokens(row: Mapping[str, Any]) -> tuple[int, int, int, int]:
+    inp = count(row.get("input_tokens", 0))
+    out = count(row.get("output_tokens", 0))
+    read = count(row.get("cache_read_tokens", row.get("cache_read_input_tokens", 0)))
+    write = count(row.get("cache_write_tokens", row.get("cache_creation_input_tokens", 0)))
+    return inp, out, read, write
+
+
+def _count_subagent_calls(row: Mapping[str, Any]) -> int:
+    calls = row.get("tool_calls")
+    if not isinstance(calls, list):
+        return 0
+    return sum(1 for tc in calls if isinstance(tc, dict) and tc.get("name") in SUBAGENT_TOOLS)
+
+
+def _read_agy_handle(
+    handle: BinaryIO,
+    size: int,
+    config: AgyTranscriptConfig,
+    skips: SkipSink,
+    clock: ClockCheck,
+) -> AgySessionResult:
+    if size > config.max_file_bytes:
+        raise AgyBoundError("antigravity: a transcript is larger than the size cap; nothing was reported")
+    result = AgySessionResult()
+    best: dict[str, tuple[int, AgyTurn]] = {}
+    resp_to_key: dict[str, str] = {}
+    step_to_key: dict[int, str] = {}
+    stamps: list[dt.datetime] = []
+    seen_user = False
+    explicit_subagent = False
+
+    for line in iter_bounded_lines(handle, config, skips, clock):
+        try:
+            row = loads(line, limit=config.max_line_bytes)
+        except (ValueError, UnicodeError, RecursionError):
+            skips.malformed += 1
+            continue
+        if not isinstance(row, dict):
+            skips.malformed += 1
+            continue
+
+        row_type = row.get("type")
+        if row.get("is_subagent") is True or row.get("role") == "subagent":
+            explicit_subagent = True
+        parent_id = row.get("parent_conversation_id")
+        if isinstance(parent_id, str) and parent_id:
+            result.parent_hash = _hash_opaque(parent_id)
+            explicit_subagent = True
+
+        if row_type == "USER_INPUT":
+            result.user_turns += 1
+            if not seen_user:
+                seen_user = True
+                result.handoff = any(word in line.lower() for word in HANDOFF_WORDS)
+            continue
+
+        if row_type == "SYSTEM_MESSAGE":
+            content = row.get("content")
+            if isinstance(content, str) and "[Message]" in content:
+                matched = SENDER_PATTERN.search(content)
+                if matched:
+                    result.parent_hash = _hash_opaque(matched.group(1))
+                    explicit_subagent = True
+            continue
+
+        has_token_key = any(k in row for k in ("input_tokens", "output_tokens", "cache_read_tokens"))
+        if row_type not in TOKEN_ROW_TYPES and not has_token_key:
+            continue
+
+        try:
+            vals = _extract_tokens(row)
+        except ValueError:
+            skips.malformed += 1
+            continue
+
+        when = _parse_moment(row.get("created_at") or row.get("timestamp"))
+        day = when.astimezone(dt.UTC).date() if when is not None else None
+        if when is not None:
+            stamps.append(when)
+        if result.first_day is None and day is not None:
+            result.first_day = day
+
+        resp_id = row.get("response_id") or row.get("message_id")
+        valid_resp = resp_id if isinstance(resp_id, str) and resp_id else None
+        step_raw = row.get("step_index")
+        valid_step = step_raw if type(step_raw) is int and 0 <= step_raw < 2**64 else None
+
+        if valid_resp is not None and valid_resp in resp_to_key:
+            key = resp_to_key[valid_resp]
+        elif valid_step is not None and valid_step in step_to_key:
+            key = step_to_key[valid_step]
+        else:
+            key = f"k:{len(best)}"
+        if valid_resp is not None:
+            resp_to_key[valid_resp] = key
+        if valid_step is not None:
+            step_to_key[valid_step] = key
+
+        turn = AgyTurn(vals, day, when, _model_family(row.get("model")), _count_subagent_calls(row))
+        prev = best.get(key)
+        if prev is None:
+            best[key] = (len(best), turn)
+        else:
+            prev_vals = prev[1].vals
+            prev_ctx = prev_vals[0] + prev_vals[2] + prev_vals[3]
+            new_ctx = vals[0] + vals[2] + vals[3]
+            if vals[1] > prev_vals[1] or (vals[1] == prev_vals[1] and new_ctx >= prev_ctx):
+                best[key] = (
+                    prev[0],
+                    AgyTurn(
+                        vals,
+                        day or prev[1].day,
+                        when or prev[1].when,
+                        turn.model_family if turn.model_family != "other" else prev[1].model_family,
+                        max(turn.subagent_invocations, prev[1].subagent_invocations),
+                    ),
+                )
+
+    result.turns = [t for _, t in sorted(best.values(), key=lambda pair: pair[0])]
+    result.is_subagent = explicit_subagent or result.user_turns == 0
+    if stamps:
+        result.start = min(stamps)
+        result.end = max(stamps)
+    return result
+
+
+def extract_contextrot_usage(row: Mapping[str, Any]) -> tuple[str, int, int] | None:
+    """Extract (dedup_id, output_tokens, context_tokens) from an Antigravity transcript row for contextrot.
+
+    Returns None when the row is not a token-bearing Antigravity row. Raises ValueError on malformed
+    counters or missing step/response identity so the caller marks the observation degraded.
+    """
+    if row.get("type") not in TOKEN_ROW_TYPES:
+        return None
+    if not any(k in row for k in ("input_tokens", "output_tokens", "cache_read_tokens")):
+        return None
+    resp_id = row.get("response_id") or row.get("message_id")
+    step_raw = row.get("step_index")
+    if isinstance(resp_id, str) and resp_id:
+        ident = f"agy:r:{resp_id}"
+    elif type(step_raw) is int and 0 <= step_raw < 2**64:
+        ident = f"agy:s:{step_raw}"
+    else:
+        raise ValueError("missing antigravity step identity")
+    inp, out, read, write = _extract_tokens(row)
+    return ident, out, inp + read + write
+
+
+class AntigravityUsageSource:
+    """Read-only, counts-only Antigravity CLI UsageSource adapter."""
+
+    name = "antigravity"
+
+    def __init__(self, config: AgyTranscriptConfig = DEFAULT_CONFIG) -> None:
+        self.config = config
+
+    def resolve_root(self, home: Path, env: Mapping[str, str], explicit: str = "") -> tuple[Path, bool]:
+        if explicit:
+            return Path(explicit), True
+        env_root = env.get(BRAIN_ENV, "").strip()
+        if env_root:
+            return Path(env_root), True
+        return home / DEFAULT_BRAIN_REL, False
+
+    def scan_sessions(
+        self,
+        root: Path,
+        week: str,
+        skips: SkipSink,
+        clock: ClockCheck,
+        *,
+        lead_only: bool = False,
+    ) -> list[tuple[AgySessionResult, float]]:
+        out: list[tuple[AgySessionResult, float]] = []
+        for entry in walk_antigravity(root, self.config, skips, clock):
+            clock.check()
+            if _before_week(week, entry.mtime):
+                skips.stale += 1
+                continue
+            try:
+                handle, size = open_regular_under(root, entry.rel_parts)
+            except OSError:
+                skips.refused += 1
+                continue
+            with handle:
+                session = _read_agy_handle(handle, size, self.config, skips, clock)
+            if lead_only and session.is_subagent:
+                continue
+            out.append((session, entry.mtime))
+        return out
+
+    def scan(self, root: Path, week: str, skips: SkipSink, clock: ClockCheck) -> AgySection:
+        section = AgySection()
+        parent_hashes: set[str] = set()
+        for session, mtime in self.scan_sessions(root, week, skips, clock):
+            section.files += 1
+            if session.is_subagent:
+                section.subagent_files += 1
+            else:
+                section.lead_files += 1
+            fallback = session.first_day or dt.datetime.fromtimestamp(mtime, dt.UTC).date()
+            in_week_turns = [t for t in session.turns if week == "all" or _week_key(t.day or fallback) == week]
+            if not in_week_turns:
+                continue
+            section.sessions += 1
+            if week == "all" or _week_key(fallback) == week:
+                section.user_turns += session.user_turns
+            role = "subagent" if session.is_subagent else "lead"
+            if session.is_subagent and session.parent_hash is not None:
+                section.linked_subagents += 1
+                parent_hashes.add(session.parent_hash)
+            for turn in in_week_turns:
+                inp, out, read, write = turn.vals
+                section.input_tokens += inp
+                section.output_tokens += out
+                section.cache_read_tokens += read
+                section.cache_write_tokens += write
+                section.turns += 1
+                section.subagent_invocations += turn.subagent_invocations
+                section.by_role[role].add(turn.vals)
+                section.by_model[turn.model_family].add(turn.vals)
+        section.distinct_parents = len(parent_hashes)
+        return section
+
+
+def antigravity_report(section: AgySection) -> dict[str, Any]:
+    """Serialize an AgySection into a strictly numeric, privacy-safe JSON structure."""
+    return {
+        "note": "counted apart; never added to the Claude or Codex numbers",
+        "files": section.files,
+        "lead_files": section.lead_files,
+        "subagent_files": section.subagent_files,
+        "sessions": section.sessions,
+        "input_tokens": section.input_tokens,
+        "cache_read_tokens": section.cache_read_tokens,
+        "cache_write_tokens": section.cache_write_tokens,
+        "output_tokens": section.output_tokens,
+        "weighted": round(section.weight, 2),
+        "turns": section.turns,
+        "user_turns": section.user_turns,
+        "by_role": {
+            role: {
+                "turns": t.turns,
+                "input_tokens": t.inp,
+                "cache_read_tokens": t.cache_read,
+                "output_tokens": t.out,
+                "weighted": round(t.weight, 2),
+            }
+            for role, t in section.by_role.items()
+        },
+        "by_model": {
+            fam: {"turns": t.turns, "weighted": round(t.weight, 2)}
+            for fam, t in section.by_model.items()
+            if t.turns > 0
+        },
+        "subagent_linkage": {
+            "invocations": section.subagent_invocations,
+            "linked_subagents": section.linked_subagents,
+            "distinct_parents": section.distinct_parents,
+        },
+    }
