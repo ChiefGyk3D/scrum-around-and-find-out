@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from safo import netguard, ollama, outcomes, output
+from safo import local_pool_cli, netguard, ollama, outcomes, output
 from safo.agentsfile import MAX_ENDPOINT_TIMEOUT_SECONDS, AgentsFile, Endpoint
 from safo.bounded import read_bounded
 from safo.context import LocalContext
@@ -103,6 +103,10 @@ def _unload(ctx: LocalContext, args: argparse.Namespace, doc: AgentsFile) -> int
 
 
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
+    if args.action == "pool":
+        return local_pool_cli.run(ctx, args)
+    if getattr(args, "pool_args", None) or getattr(args, "config", "") or getattr(args, "state", ""):
+        raise ConfigError("pool arguments, --config and --state belong to `local pool`")
     if args.action == "report":
         return local_report.run(ctx, args)
     if args.days is not None or args.json:
@@ -210,7 +214,7 @@ class ActionAction(argparse.Action):
 
     def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: Any, *rest: Any) -> None:
         setattr(namespace, self.dest, values)
-        if values in ("report", "unload"):
+        if values in ("report", "unload", "pool"):
             for action in parser._actions:
                 action.required = False
 
@@ -219,10 +223,19 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add_agents_arguments(parser)
     parser.add_argument(
         "action",
-        choices=["run", "report", "unload"],
+        choices=["run", "report", "unload", "pool"],
         action=ActionAction,
-        help="run a prompt, report use or unload a model (all models on llama-swap if --model is omitted)",
+        help=(
+            "run a prompt, report use, unload a model (all models on llama-swap if --model is omitted), or control pool"
+        ),
     )
+    parser.add_argument(
+        "pool_args",
+        nargs="*",
+        help="pool only: status, pause <node>, resume <node>, or gaming <on|off>",
+    )
+    parser.add_argument("--config", default="", help="pool only: local-llm.yaml path")
+    parser.add_argument("--state", default="", help="pool only: local-pool-state.json path")
     parser.add_argument("--shape", required=True, help="run only, a local task shape from agents.yaml")
     parser.add_argument("--prompt-file", required=True, help="run only, prompt text file")
     parser.add_argument("--endpoint", default="", help="select one endpoint id (required for unload)")
