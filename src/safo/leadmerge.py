@@ -292,8 +292,10 @@ def judge_gate(runs: list[CheckRun], gate: str, head: str, app_id: int | None = 
     return None
 
 
-def _sanitize_path(path: str, limit: int = 80) -> str:
+def _sanitize_path(path: str | None, limit: int = 80) -> str:
     """Strip ANSI escapes, control chars, newlines, and untrusted chars from a PR path."""
+    if not path:
+        return "?"
     cleaned = _ANSI_RE.sub("", path)
     cleaned = _UNSAFE_PATH_RE.sub("", cleaned)
     cleaned = " ".join(cleaned.split())

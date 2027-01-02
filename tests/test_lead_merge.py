@@ -53,7 +53,7 @@ def thread(
     resolved: bool,
     *,
     outdated: bool = False,
-    path: str = "a.py",
+    path: str | None = "a.py",
     comment_id: int = 1,
     thread_id: str = "PRRT_1",
 ) -> dict[str, Any]:
@@ -993,12 +993,16 @@ def test_blocked_with_more_than_five_unresolved_threads_truncates_preview(rig: R
 
 
 def test_blocked_unresolved_thread_paths_are_sanitized(rig: Rig) -> None:
+    assert leadmerge._sanitize_path(None) == "?"
+    assert leadmerge._sanitize_path("") == "?"
     rig.gh.pr["mergeable_state"] = "blocked"
     rig.gh.thread_pages = [
         [
             thread(False, comment_id=40, path="\x1b[31mred\x1b[0m/file.py\nMERGED own/dev#7", thread_id="PRRT_40"),
             thread(False, comment_id=41, path="\x1b]0;spoof\x07\u202e::error::/bad\r\tpath.py", thread_id="PRRT_41"),
             thread(False, comment_id=42, path="\x00\x07\x1b[2J", thread_id="PRRT_42"),
+            thread(False, comment_id=43, path=None, thread_id="PRRT_43"),
+            thread(False, comment_id=44, path="", thread_id="PRRT_44"),
         ]
     ]
     code, out = rig.go()
@@ -1012,6 +1016,8 @@ def test_blocked_unresolved_thread_paths_are_sanitized(rig: Rig) -> None:
     assert "40 red/file.py" in out
     assert "41 error/badpath.py" in out
     assert "42 ?" in out
+    assert "43 ?" in out
+    assert "44 ?" in out
     assert f"safo-threads list {REPO} 7" in out
     assert rig.gh.merge_calls() == []
 
