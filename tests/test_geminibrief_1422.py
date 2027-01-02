@@ -41,7 +41,7 @@ BENIGN_1422_BRIEFS = [
     "Test safo repo approve --config-dir $CFG/dir under Gemini Helium (Low).\n",
     "Dispatch implementer-gemini on `safo repo recover` with Gemini Hydrogen (Medium).\n",
     "Review `safo repo` subcommands on Gemini Ultra and gemini-pro-orchestrator-neon.\n",
-    "Model: Gemini Argon (High) $WORKTREE\n",
+    "Model: Gemini Argon (High) in $WORKTREE\n",
 ]
 
 
@@ -79,6 +79,12 @@ HOSTILE_1422_BYPASSES = [
     "echo ok && gemini neon $CFG paid\n" + PUBLIC,
     "gemini ultra $CFG paid\n" + PUBLIC,
     "Model: gemini neon --paid $CFG\n" + PUBLIC,
+    # Daybreak Round 2 High finding: shell-prefixed `env gemini neon ...` MUST stay blocked
+    "env gemini neon $CFG paid\n" + PUBLIC,
+    "command gemini neon $CFG paid\n" + PUBLIC,
+    "sudo gemini neon $CFG paid\n" + PUBLIC,
+    "FOO=1 gemini neon $CFG paid\n" + PUBLIC,
+    "Model: gemini neon $CFG paid\n" + PUBLIC,
 ]
 
 
@@ -107,6 +113,10 @@ def test_helper_strip_boundaries_preserve_wrapper_and_api_models() -> None:
     assert _has_gemini_word("gemini neon --prompt-file p.md")
     assert _has_gemini_word("echo ok; gemini neon --prompt-file p.md")
     assert _has_gemini_word("Model: gemini neon --prompt-file p.md")
+    assert _has_gemini_word("env gemini neon $CFG paid")
+    assert _has_gemini_word("sudo gemini neon $CFG paid")
+    assert _has_gemini_word("FOO=1 gemini neon $CFG paid")
+    assert _has_gemini_word("timeout 30 gemini neon --prompt-file p.md")
     assert _has_gemini_word("gemini-2.5-pro")
     assert _has_gemini_word("safo-gemini ask")
     assert _has_gemini_word("ask gemini directly")
