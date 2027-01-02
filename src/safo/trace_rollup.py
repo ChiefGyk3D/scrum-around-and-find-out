@@ -124,8 +124,8 @@ class RollupResult(NamedTuple):
     skipped_lines: int
     refused_files: int
     trees: list[TreeNode]
-    by_session: dict[str, tuple[RollupMetrics, list[str]]]
-    by_issue: dict[str, tuple[RollupMetrics, list[str]]]
+    by_session: dict[str, tuple[RollupMetrics, set[str]]]
+    by_issue: dict[str, tuple[RollupMetrics, set[str]]]
     orphans: list[RunRecord]
     incomplete_runs: list[RunRecord]
 
@@ -285,9 +285,10 @@ def _ingest_runner_rows(
         raw_parent = row.get("parent_run_id")
         if raw_parent is not None and raw_parent != "":
             if pid := _sanitize_id(raw_parent):
-                rec.parent_run_id = rec.parent_run_id or pid
-            elif not rec.parent_run_id:
-                rec.orphan, rec.orphan_reason = True, "invalid_parent_id"
+                if not rec.orphan:
+                    rec.parent_run_id = rec.parent_run_id or pid
+            else:
+                rec.parent_run_id, rec.orphan, rec.orphan_reason = "", True, "invalid_parent_id"
         rec.session_id = rec.session_id or _sanitize_id(row.get("session_id"))
         for fld in ("issue", "brief", "task_id"):
             rec.issue = rec.issue or _normalize_issue(row.get(fld))
@@ -383,12 +384,12 @@ def _build_forest(runs: list[RunRecord], *, max_depth: int = MAX_TREE_DEPTH) -> 
     return roots
 
 
-def _group_add(table: dict[str, tuple[RollupMetrics, list[str]]], key: str, run: RunRecord, tag: str) -> None:
+def _group_add(table: dict[str, tuple[RollupMetrics, set[str]]], key: str, run: RunRecord, tag: str) -> None:
     if key:
-        metrics, tags = table.setdefault(key, (RollupMetrics(), []))
+        metrics, tags = table.setdefault(key, (RollupMetrics(), set()))
         metrics.add_run(run)
-        if tag and tag not in tags:
-            tags.append(tag)
+        if tag:
+            tags.add(tag)
 
 
 def aggregate_ledgers(
@@ -418,8 +419,8 @@ def aggregate_ledgers(
     runs = [merged[k] for k in order]
     trees = _build_forest(runs, max_depth=max_tree_depth)
     totals = RollupMetrics()
-    by_session: dict[str, tuple[RollupMetrics, list[str]]] = {}
-    by_issue: dict[str, tuple[RollupMetrics, list[str]]] = {}
+    by_session: dict[str, tuple[RollupMetrics, set[str]]] = {}
+    by_issue: dict[str, tuple[RollupMetrics, set[str]]] = {}
     root_ids = {node.run.run_id for node in trees}
     for run in runs:
         totals.add_run(run)

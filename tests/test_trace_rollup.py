@@ -339,6 +339,8 @@ def test_orphan_descendants_invalid_parent_id_and_depth_cap_are_surfaced(tmp_pat
             {"run": "cyc-1", "parent_run_id": "cyc-2", "status": "finished", "seconds": 1.0},
             {"run": "cyc-2", "parent_run_id": "cyc-1", "status": "finished", "seconds": 1.0},
             {"run": "bad-parent-child", "parent_run_id": "../escape/path", "status": "finished", "seconds": 3.0},
+            {"run": "late-bad-parent", "parent_run_id": "d1", "status": "started", "seconds": 0.0},
+            {"run": "late-bad-parent", "parent_run_id": "../later/bad", "status": "finished", "seconds": 1.0},
             {"run": "d1", "status": "finished", "seconds": 1.0},
             {"run": "d2", "parent_run_id": "d1", "status": "finished", "seconds": 1.0},
             {"run": "d3", "parent_run_id": "d2", "status": "finished", "seconds": 1.0},
@@ -349,6 +351,7 @@ def test_orphan_descendants_invalid_parent_id_and_depth_cap_are_surfaced(tmp_pat
     # Serializable by json.dumps without RecursionError
     serialized = json.dumps(exported)
     assert "../escape/path" not in serialized
+    assert "../later/bad" not in serialized
 
     assert len(exported["trees"]) == 1
     assert exported["trees"][0]["run_id"] == "d1"
@@ -362,8 +365,9 @@ def test_orphan_descendants_invalid_parent_id_and_depth_cap_are_surfaced(tmp_pat
         "cyc-1": "cycle",
         "cyc-2": "cycle",
         "bad-parent-child": "invalid_parent_id",
+        "late-bad-parent": "invalid_parent_id",
         "d3": "max_depth_exceeded",
         "d4": "max_depth_exceeded",
     }
-    assert exported["totals"]["run_count"] == 10
-    assert exported["totals"]["orphan_count"] == 8
+    assert exported["totals"]["run_count"] == 11
+    assert exported["totals"]["orphan_count"] == 9
