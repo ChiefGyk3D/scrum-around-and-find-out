@@ -92,7 +92,6 @@ _CLIP_PATH_HIDE_RE = re.compile(r"^inset\(\s*(?:50|100)%")
 _TRANSFORM_HIDE_RE = re.compile(r"(?:scale[xy3d]*\(\s*0(?:\.0+)?(?:[,\s\)]|$)|translate[xy3d]*\([^)]*-\d{3,})")
 _FILTER_HIDE_RE = re.compile(r"opacity\(\s*0(?:\.0+)?%?\s*\)")
 
-_STYLE_BLOCK_RE = re.compile(r"(?is)<style\b[^>]*>(.*?)</style>")
 _STYLE_RULE_RE = re.compile(r"([^{};]{1,256})\{([^{}]{1,512})\}")
 _ATTR_INJECTION_RE = re.compile(
     r"(?i)(?:"
@@ -317,6 +316,27 @@ def _normalize_visible_text(chunks: list[str]) -> str:
     return _MULTI_NEWLINE_RE.sub("\n\n", "\n".join(lines)).strip()
 
 
+class _StyleCollector(HTMLParser):
+    """HTML-aware collector for `<style>` blocks (handles quoted `>` in attributes)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._in_style = False
+        self.css_chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "style":
+            self._in_style = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "style":
+            self._in_style = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_style and data:
+            self.css_chunks.append(data)
+
+
 def quarantine_dom_html(
     html: str,
     *,
@@ -336,8 +356,10 @@ def quarantine_dom_html(
         raise DomQuarantineError("HTML contains invalid Unicode surrogates") from exc
     byte_truncated = len(encoded) > max_bytes
     bounded_html = encoded[:max_bytes].decode("utf-8", errors="ignore") if byte_truncated else html
-    style_css = "\n".join(_STYLE_BLOCK_RE.findall(bounded_html))
-    parser = _DomQuarantineParser(max_nodes=max_nodes, max_depth=max_depth, style_css=style_css)
+    collector = _StyleCollector()
+    collector.feed(bounded_html)
+    collector.close()
+    parser = _DomQuarantineParser(max_nodes=max_nodes, max_depth=max_depth, style_css="\n".join(collector.css_chunks))
     parser.feed(bounded_html)
     parser.close()
 

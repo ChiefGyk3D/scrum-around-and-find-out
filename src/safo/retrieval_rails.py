@@ -130,7 +130,7 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-_URL_RE = re.compile(r"https?://(?:\[[0-9A-Fa-f:.]+\][^\s<>'\"`)]*|[^\s<>'\"`)\]]+)")
+_URL_RE = re.compile(r"(?i)https?://(?:\[[0-9A-Fa-f:.]+\][^\s<>'\"`)]*|[^\s<>'\"`)\]]+)")
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b")
 _IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
 _IPV6_RE = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])")

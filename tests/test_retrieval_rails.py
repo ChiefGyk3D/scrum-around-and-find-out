@@ -218,14 +218,16 @@ def test_entity_vault_depseudonymize_blocks_forged_and_untagged_placeholders() -
 def test_entity_vault_scoped_and_single_use_blocks_token_replay_and_handles_ipv6_url() -> None:
     vault = EntityVault()
     ipv6_url = "https://[fd00::1]/?token=" + "CANARY_IPV6_99"
-    masked, issued = vault.pseudonymize_scoped(f"call {ipv6_url} from 192.0.2.55")
+    upper_url = "HTTPS://service.internal/?token=" + "CANARY_UPPER_88"
+    masked, issued = vault.pseudonymize_scoped(f"call {ipv6_url} and {upper_url} from 192.0.2.55")
     assert "CANARY_IPV6_99" not in masked
+    assert "CANARY_UPPER_88" not in masked
     assert "[fd00::1]" not in masked
-    assert len(issued) == 2
+    assert len(issued) == 3
 
     # Scoped single-use restoration restores only issued tokens once, blocking replay.
     restored = vault.depseudonymize(masked, allowed_placeholders=issued, single_use=True)
-    assert restored == f"call {ipv6_url} from 192.0.2.55"
+    assert restored == f"call {ipv6_url} and {upper_url} from 192.0.2.55"
     # Second replay attempt cannot restore burned tokens.
     replayed = vault.depseudonymize(masked, allowed_placeholders=issued, single_use=True)
     assert replayed == masked
