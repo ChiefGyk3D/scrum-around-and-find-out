@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import multiprocessing
 import os
@@ -20,6 +21,10 @@ EXEC_DIGEST = "b" * 64
 EXEC_PATH = "/usr/local/bin/safo-hunt"
 BASE_UTC = 1_760_000_000
 BASE_MONO = 1000.0
+DIR_MODE = stat.S_IRWXU
+FILE_MODE = stat.S_IRUSR | stat.S_IWUSR
+GROUP_READ_DIR_MODE = stat.S_IRWXU | stat.S_IRGRP
+SETGID_DIR_MODE = stat.S_IRWXU | stat.S_ISGID
 
 
 def _caller(**overrides: Any) -> hp.CallerContext:
@@ -103,17 +108,25 @@ def test_positive_control_admits_scoped_reads_and_atomic_budget(tmp_path: Path) 
     for op in hp.OperationKind:
         src = "siem-prod-ro" if op == hp.OperationKind.SIEM_QUERY else None
         tmpl = "auth-failures-v1" if op == hp.OperationKind.SIEM_QUERY else None
-        dec = hp.authorize_operation(grant, caller, op, source_alias=src, template_id=tmpl, now=now)
+        ev_root = "ev-root-1" if op == hp.OperationKind.EVIDENCE_PRESERVE else None
+        dec = hp.authorize_operation(
+            grant, caller, op, source_alias=src, template_id=tmpl, evidence_root=ev_root, now=now
+        )
         assert dec.allowed, (op, dec)
         assert dec.reason_code == "ok"
+
+    cmd_dec = hp.authorize_operation(
+        grant, caller, hp.OperationKind.STATUS_READ, command_args=["grep", "-n", "error", "/var/log/app.log"], now=now
+    )
+    assert cmd_dec.allowed and cmd_dec.reason_code == "ok"
 
     state_dir = tmp_path / "hunt-state"
     tracker = hp.BudgetTracker(state_dir, hp.BudgetLimits())
     dec, res = tracker.reserve(grant, caller, _request(), now=now)
     assert dec.allowed and res is not None
-    assert stat.S_IMODE(os.lstat(state_dir).st_mode) == 0o700
-    assert stat.S_IMODE(os.lstat(state_dir / f"{grant.session_id}.budget.json").st_mode) == 0o600
-    assert stat.S_IMODE(os.lstat(state_dir / f"{grant.session_id}.budget.lock").st_mode) == 0o600
+    assert stat.S_IMODE(os.lstat(state_dir).st_mode) == DIR_MODE
+    assert stat.S_IMODE(os.lstat(state_dir / f"{grant.session_id}.budget.json").st_mode) == FILE_MODE
+    assert stat.S_IMODE(os.lstat(state_dir / f"{grant.session_id}.budget.lock").st_mode) == FILE_MODE
 
     assert tracker.check_in_flight(grant, res.reservation_id, now=(BASE_UTC + 65, BASE_MONO + 65.0)).allowed
     tracker.settle(grant.session_id, res.reservation_id, actual={"hits": 42, "bytes": 4096, "cost": 2})
@@ -126,10 +139,11 @@ def test_positive_control_admits_scoped_reads_and_atomic_budget(tmp_path: Path) 
     assert not tracker.check_in_flight(grant, res.reservation_id, now=(BASE_UTC + 70, BASE_MONO + 70.0)).allowed
 
 
-# --- Grant issuance fail-closed validation ---
+# --- Grant issuance fail-closed validation (incl. Med #2 60m hard TTL ceiling) ---
 
 
-def test_grant_requires_explicit_opt_in_and_bounded_ttl() -> None:
+def test_grant_requires_explicit_opt_in_and_60m_hard_ttl_ceiling() -> None:
+    assert hp.HARD_MAX_TTL_SECONDS == 3600
     with pytest.raises(ValueError, match="opt_in"):
         _grant(opt_in=False)
     truthy_int: Any = 1
@@ -139,10 +153,9 @@ def test_grant_requires_explicit_opt_in_and_bounded_ttl() -> None:
         with pytest.raises(ValueError):
             _grant(ttl_seconds=bad_ttl)
     with pytest.raises(ValueError):
-        _grant(ttl_seconds=14401, max_ttl_seconds=14401)
-    # 4h hard ceiling allowed when explicitly raised by site config
-    four_hour = _grant(ttl_seconds=hp.HARD_MAX_TTL_SECONDS, max_ttl_seconds=hp.HARD_MAX_TTL_SECONDS)
-    assert four_hour.expires_at - four_hour.created_at == hp.HARD_MAX_TTL_SECONDS
+        _grant(ttl_seconds=3601, max_ttl_seconds=3601)
+    one_hour = _grant(ttl_seconds=hp.HARD_MAX_TTL_SECONDS, max_ttl_seconds=hp.HARD_MAX_TTL_SECONDS)
+    assert one_hour.expires_at - one_hour.created_at == 3600
 
 
 @pytest.mark.parametrize(
@@ -155,10 +168,12 @@ def test_grant_requires_explicit_opt_in_and_bounded_ttl() -> None:
         {"executable_path": "/usr/bin/../bin/safo-hunt"},
         {"executable_path": "/usr/bin/safo;rm"},
         {"executable_digest": "not-a-sha256"},
+        {"profile_digest": ""},
         {"profile_digest": "z" * 64},
+        {"profile_digest": "f" * 64},  # mismatches scope.profile_digest
     ],
 )
-def test_grant_rejects_malformed_caller_identity(bad_caller: dict[str, Any]) -> None:
+def test_grant_rejects_malformed_or_mismatched_caller_identity(bad_caller: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
         _grant(caller=_caller(**bad_caller))
 
@@ -175,12 +190,22 @@ def test_scope_rejects_empty_or_non_enum_operations() -> None:
         _scope(source_aliases=frozenset({"siem*"}))
 
 
-# --- R2 negatives: identity binding, replay, expiration, clock rollback, writes, shell chaining ---
+# --- R2 negatives: H1 persistent revocation, H2 mandatory profile_digest, High #3 scope, H3 allowlist ---
 
 
-def test_r2_denies_substituted_principal_worker_executable_and_profile() -> None:
+def test_r2_denies_substituted_identity_and_missing_or_empty_profile_digest() -> None:
     grant = _grant()
     now = (BASE_UTC + 10, BASE_MONO + 10.0)
+
+    # Mandatory profile_digest field on CallerContext (no None default)
+    missing_kwargs: dict[str, Any] = {
+        "principal": "analyst-1",
+        "executable_path": EXEC_PATH,
+        "executable_digest": EXEC_DIGEST,
+        "worker_type": "hunt-reader",
+    }
+    with pytest.raises(TypeError):
+        hp.CallerContext(**missing_kwargs)
 
     d_principal = hp.authorize_operation(grant, _caller(principal="other-user"), hp.OperationKind.STATUS_READ, now=now)
     assert not d_principal.allowed and d_principal.reason_code == "principal_mismatch"
@@ -198,44 +223,95 @@ def test_r2_denies_substituted_principal_worker_executable_and_profile() -> None
     d_digest = hp.authorize_operation(grant, _caller(executable_digest="c" * 64), hp.OperationKind.STATUS_READ, now=now)
     assert not d_digest.allowed and d_digest.reason_code == "executable_mismatch"
 
-    d_prof = hp.authorize_operation(grant, _caller(profile_digest="d" * 64), hp.OperationKind.STATUS_READ, now=now)
-    assert not d_prof.allowed and d_prof.reason_code == "profile_mismatch"
+    for bad_prof in ("", None, "d" * 64):
+        d_prof = hp.authorize_operation(grant, _caller(profile_digest=bad_prof), hp.OperationKind.STATUS_READ, now=now)
+        assert not d_prof.allowed and d_prof.reason_code == "profile_mismatch"
 
 
-def test_r2_denies_replay_after_revocation_and_expiration(tmp_path: Path) -> None:
+def test_r2_h1_persistent_revocation_blocks_original_grant_across_trackers(tmp_path: Path) -> None:
     grant = _grant(ttl_seconds=60)
     caller = _caller()
-    tracker = hp.BudgetTracker(tmp_path / "state", hp.BudgetLimits())
+    state_dir = tmp_path / "state"
+    tracker_a = hp.BudgetTracker(state_dir, hp.BudgetLimits())
+    tracker_b = hp.BudgetTracker(state_dir, hp.BudgetLimits())
 
-    # Reserve before revocation, then revoke in shared state
-    dec, res = tracker.reserve(grant, caller, _request(), now=(BASE_UTC + 5, BASE_MONO + 5.0))
+    dec, res = tracker_a.reserve(grant, caller, _request(), now=(BASE_UTC + 5, BASE_MONO + 5.0))
     assert dec.allowed and res is not None
+    assert tracker_b.authorize_operation(
+        grant, caller, hp.OperationKind.STATUS_READ, now=(BASE_UTC + 6, BASE_MONO + 6.0)
+    ).allowed
 
-    # Grant-object revocation blocks immediately
+    # Revoke via tracker_a; ORIGINAL grant object fails closed immediately on tracker_b and revocation_checker
+    tracker_a.revoke(grant.session_id, now_utc=BASE_UTC + 8)
+    assert tracker_b.is_revoked(grant.session_id)
+
+    d_auth_b = tracker_b.authorize_operation(
+        grant, caller, hp.OperationKind.STATUS_READ, now=(BASE_UTC + 9, BASE_MONO + 9.0)
+    )
+    assert not d_auth_b.allowed and d_auth_b.reason_code == "grant_revoked"
+
+    d_auth_cb = hp.authorize_operation(
+        grant,
+        caller,
+        hp.OperationKind.STATUS_READ,
+        now=(BASE_UTC + 9, BASE_MONO + 9.0),
+        revocation_checker=tracker_b.is_revoked,
+    )
+    assert not d_auth_cb.allowed and d_auth_cb.reason_code == "grant_revoked"
+
+    d_inflight = tracker_b.check_in_flight(grant, res.reservation_id, now=(BASE_UTC + 9, BASE_MONO + 9.0))
+    assert not d_inflight.allowed and d_inflight.reason_code == "grant_revoked"
+
+    d_new, new_res = tracker_b.reserve(grant, caller, _request(), now=(BASE_UTC + 9, BASE_MONO + 9.0))
+    assert not d_new.allowed and d_new.reason_code == "grant_revoked" and new_res is None
+
+    # Grant-object revocation and UTC / monotonic expiration
     revoked_grant = grant.revoke(now_utc=BASE_UTC + 6)
     d_rev_obj = hp.authorize_operation(
         revoked_grant, caller, hp.OperationKind.STATUS_READ, now=(BASE_UTC + 7, BASE_MONO + 7.0)
     )
     assert not d_rev_obj.allowed and d_rev_obj.reason_code == "grant_revoked"
 
-    # Shared-state revocation blocks even an un-revoked grant copy on both in-flight check and new reserve
-    tracker.revoke(grant.session_id, now_utc=BASE_UTC + 8)
-    d_inflight = tracker.check_in_flight(grant, res.reservation_id, now=(BASE_UTC + 9, BASE_MONO + 9.0))
-    assert not d_inflight.allowed and d_inflight.reason_code == "grant_revoked"
-    d_new, new_res = tracker.reserve(grant, caller, _request(), now=(BASE_UTC + 9, BASE_MONO + 9.0))
-    assert not d_new.allowed and d_new.reason_code == "grant_revoked" and new_res is None
-
-    # Expiration via UTC deadline
     d_utc_exp = hp.authorize_operation(
         grant, caller, hp.OperationKind.STATUS_READ, now=(BASE_UTC + 60, BASE_MONO + 10.0)
     )
     assert not d_utc_exp.allowed and d_utc_exp.reason_code == "grant_expired"
 
-    # Expiration via monotonic clock even when UTC has not reached expires_at
     d_mono_exp = hp.authorize_operation(
         grant, caller, hp.OperationKind.STATUS_READ, now=(BASE_UTC + 10, BASE_MONO + 60.0)
     )
     assert not d_mono_exp.allowed and d_mono_exp.reason_code == "grant_expired"
+
+
+def test_r2_enforces_template_id_and_evidence_root_scope() -> None:
+    grant = _grant()
+    caller = _caller()
+    now = (BASE_UTC + 5, BASE_MONO + 5.0)
+
+    # SIEM_QUERY requires both approved source_alias and approved template_id
+    d_no_src = hp.authorize_operation(
+        grant, caller, hp.OperationKind.SIEM_QUERY, source_alias=None, template_id="auth-failures-v1", now=now
+    )
+    assert not d_no_src.allowed and d_no_src.reason_code == "scope_denied"
+
+    d_no_tmpl = hp.authorize_operation(
+        grant, caller, hp.OperationKind.SIEM_QUERY, source_alias="siem-prod-ro", template_id=None, now=now
+    )
+    assert not d_no_tmpl.allowed and d_no_tmpl.reason_code == "template_denied"
+
+    d_bad_tmpl = hp.authorize_operation(
+        grant, caller, hp.OperationKind.SIEM_QUERY, source_alias="siem-prod-ro", template_id="unapproved-v1", now=now
+    )
+    assert not d_bad_tmpl.allowed and d_bad_tmpl.reason_code == "template_denied"
+
+    # EVIDENCE_PRESERVE requires approved evidence_root
+    d_no_root = hp.authorize_operation(grant, caller, hp.OperationKind.EVIDENCE_PRESERVE, evidence_root=None, now=now)
+    assert not d_no_root.allowed and d_no_root.reason_code == "evidence_root_denied"
+
+    d_bad_root = hp.authorize_operation(
+        grant, caller, hp.OperationKind.EVIDENCE_PRESERVE, evidence_root="other-root", now=now
+    )
+    assert not d_bad_root.allowed and d_bad_root.reason_code == "evidence_root_denied"
 
 
 def test_r2_denies_clock_rollback_and_invalid_clocks() -> None:
@@ -275,30 +351,40 @@ def test_r2_denies_write_and_non_allowlisted_operations(bad_op: object) -> None:
     dec = hp.authorize_operation(grant, caller, bad_op, now=now)
     assert not dec.allowed and dec.reason_code == "operation_denied"
 
-    # Even a valid OperationKind outside this grant's scope is denied
-    dec_extra = hp.authorize_operation(grant, caller, hp.OperationKind.EVIDENCE_PRESERVE, now=now)
+    dec_extra = hp.authorize_operation(
+        grant, caller, hp.OperationKind.EVIDENCE_PRESERVE, evidence_root="ev-root-1", now=now
+    )
     assert not dec_extra.allowed and dec_extra.reason_code == "operation_denied"
 
 
 @pytest.mark.parametrize(
     "args,expected_code",
     [
-        (["query", "; rm -rf /"], "shell_metachar_denied"),
-        (["query", "&& echo pwn"], "shell_metachar_denied"),
-        (["query", "| cat /etc/passwd"], "shell_metachar_denied"),
-        (["query", "$(id)"], "shell_metachar_denied"),
-        (["query", "`id`"], "shell_metachar_denied"),
-        (["query", "> /tmp/out"], "shell_metachar_denied"),
-        (["query", "line1\nline2"], "shell_metachar_denied"),
-        (["query", "arg\x00evil"], "shell_metachar_denied"),
-        (["rm", "-f", "file"], "mutation_command_denied"),
-        (["/usr/bin/systemctl", "restart", "sshd"], "mutation_command_denied"),
-        (["iptables", "-A", "INPUT"], "mutation_command_denied"),
-        (["/bin/bash", "-c", "true"], "mutation_command_denied"),
-        (["python3", "-c", "print(1)"], "mutation_command_denied"),
+        ([], "command_not_allowlisted"),
+        (["touch", "/tmp/file"], "command_not_allowlisted"),
+        (["sudo", "ls"], "command_not_allowlisted"),
+        (["python3.12", "-c", "pass"], "command_not_allowlisted"),
+        (["python3.12", "-c", "print(1)"], "shell_metachar_denied"),
+        (["rm", "-rf", "/"], "command_not_allowlisted"),
+        (["/usr/bin/systemctl", "restart", "sshd"], "command_not_allowlisted"),
+        (["ls", "; rm -rf /"], "shell_metachar_denied"),
+        (["ls", "&& echo pwn"], "shell_metachar_denied"),
+        (["ls", "| cat /etc/passwd"], "shell_metachar_denied"),
+        (["ls", "$(id)"], "shell_metachar_denied"),
+        (["ls", "`id`"], "shell_metachar_denied"),
+        (["ls", "> /tmp/out"], "shell_metachar_denied"),
+        (["ls", "line1\nline2"], "shell_metachar_denied"),
+        (["ls", "arg\x00evil"], "shell_metachar_denied"),
+        (["cat", "../secret.txt"], "path_traversal_denied"),
+        (["ls", "-o", "out.txt"], "mutating_flag_denied"),
+        (["grep", "--output=out.txt", "a", "/var/log/a"], "mutating_flag_denied"),
+        (["grep", "--in-place=.bak", "a", "/var/log/a"], "mutating_flag_denied"),
+        (["grep", "-exec", "sh"], "mutating_flag_denied"),
     ],
 )
-def test_r2_denies_shell_metacharacters_and_mutation_commands(args: list[str], expected_code: str) -> None:
+def test_r2_h3_positive_command_allowlist_denies_unapproved_commands_and_flags(
+    args: list[str], expected_code: str
+) -> None:
     grant = _grant()
     dec = hp.authorize_operation(
         grant, _caller(), hp.OperationKind.STATUS_READ, command_args=args, now=(BASE_UTC + 5, BASE_MONO + 5.0)
@@ -306,7 +392,7 @@ def test_r2_denies_shell_metacharacters_and_mutation_commands(args: list[str], e
     assert not dec.allowed and dec.reason_code == expected_code
 
 
-# --- R3 negatives: time bounds, window, selectivity, limits, exhaustion, concurrency race ---
+# --- R3 negatives: time bounds, window, H4 wildcards, limits, exhaustion, race, H5/H6 ---
 
 
 @pytest.mark.parametrize(
@@ -331,7 +417,6 @@ def test_r3_rejects_oversized_time_window() -> None:
     dec = hp.validate_query_request(req, hp.BudgetLimits(max_window_seconds=900), _scope(max_window_seconds=900))
     assert not dec.allowed and dec.reason_code == "window_exceeded"
 
-    # Tighter scope window still enforced when BudgetLimits is larger
     dec_scope = hp.validate_query_request(
         _request(start_utc=BASE_UTC - 301, end_utc=BASE_UTC),
         hp.BudgetLimits(max_window_seconds=900),
@@ -346,19 +431,23 @@ def test_r3_rejects_oversized_time_window() -> None:
         {},
         {"user_alias": "*"},
         {"user_alias": "user-*"},
+        {"user_alias": "user-?"},
         {"user_alias": "%"},
         {"user_alias": ".*"},
         {"user_alias": ".+"},
         {"user_alias": "?"},
         {"user_alias": "ALL"},
+        {"user_alias": "all"},
         {"user_alias": "ANY"},
+        {"user_alias": "any"},
+        {"user_alias": "AlL"},
         {"user_alias": "   "},
         {"user_alias": "user-a; DROP TABLE"},
         {"*": "user-a"},
         {"1bad_field": "user-a"},
     ],
 )
-def test_r3_rejects_wildcard_and_unselective_queries_before_transport(
+def test_r3_h4_rejects_wildcard_and_unselective_queries_before_transport(
     tmp_path: Path, bad_preds: dict[str, str]
 ) -> None:
     tracker = hp.BudgetTracker(tmp_path / "state", hp.BudgetLimits())
@@ -412,7 +501,6 @@ def test_r3_enforces_shared_budget_exhaustion_and_concurrency(tmp_path: Path) ->
     caller = _caller()
     now = (BASE_UTC + 10, BASE_MONO + 10.0)
 
-    # Concurrency cap (1 in-flight at a time)
     tracker = hp.BudgetTracker(tmp_path / "conc", hp.BudgetLimits(max_queries=5, max_concurrent_reads=1))
     d1, r1 = tracker.reserve(grant, caller, _request(hits=10, bytes_limit=100, cost=1), now=now)
     assert d1.allowed and r1 is not None
@@ -422,7 +510,6 @@ def test_r3_enforces_shared_budget_exhaustion_and_concurrency(tmp_path: Path) ->
     d3, r3 = tracker.reserve(grant, caller, _request(hits=10, bytes_limit=100, cost=1), now=now)
     assert d3.allowed and r3 is not None
 
-    # Exhaustion across queries, hits, bytes, and cost
     cases = (
         (
             "queries",
@@ -465,7 +552,6 @@ def test_r3_concurrent_race_for_last_slot_strictly_one_winner(tmp_path: Path) ->
     caller = _caller()
     req = _request(hits=10, bytes_limit=1024, cost=1)
 
-    # Pre-initialize state dir before racing
     hp.BudgetTracker(state_dir, limits)
     barrier = ctx.Barrier(2)
     out_queue: Any = ctx.Queue()
@@ -488,34 +574,129 @@ def test_r3_concurrent_race_for_last_slot_strictly_one_winner(tmp_path: Path) ->
     assert hp.BudgetTracker(state_dir, limits).snapshot(grant.session_id)["queries_used"] == 1
 
 
-def test_budget_tracker_refuses_unsafe_storage_and_corrupt_state(tmp_path: Path) -> None:
-    # Group-readable directory rejected
-    wide_dir = tmp_path / "wide"
-    wide_dir.mkdir(mode=0o740)
-    os.chmod(wide_dir, 0o740)
-    with pytest.raises(PermissionError):
-        hp.BudgetTracker(wide_dir, hp.BudgetLimits())
+def test_r3_h6_settlement_rejects_negative_unknown_and_over_reserved_actuals(tmp_path: Path) -> None:
+    grant = _grant(session_id="hunt-settle-001")
+    caller = _caller()
+    now = (BASE_UTC + 10, BASE_MONO + 10.0)
+    tracker = hp.BudgetTracker(tmp_path / "settle", hp.BudgetLimits(max_queries=5, max_total_hits=200))
+
+    dec, res = tracker.reserve(grant, caller, _request(hits=50, bytes_limit=1000, cost=5), now=now)
+    assert dec.allowed and res is not None
+
+    # Negative and unknown settlement inputs fail before mutating state
+    with pytest.raises(ValueError):
+        tracker.settle(grant.session_id, res.reservation_id, actual={"hits": -1})
+    with pytest.raises(ValueError):
+        tracker.settle(grant.session_id, res.reservation_id, actual={"bogus": 1})
+    assert tracker.snapshot(grant.session_id)["in_flight"] == 1
+
+    # Over-reserved actual raises BudgetExceededError, records actual usage, and revokes session fail-closed
+    with pytest.raises(hp.BudgetExceededError):
+        tracker.settle(grant.session_id, res.reservation_id, actual={"hits": 75, "bytes": 500, "cost": 5})
+
+    snap = tracker.snapshot(grant.session_id)
+    assert snap["revoked"] is True
+    assert snap["hits_used"] == 75
+    assert snap["in_flight"] == 0
+    assert snap["reservations"] == {}
+
+    d_after, r_after = tracker.reserve(grant, caller, _request(hits=1, bytes_limit=1, cost=1), now=now)
+    assert not d_after.allowed and d_after.reason_code == "grant_revoked" and r_after is None
+
+
+def test_r3_h5_and_f1_refuses_unsafe_storage_hardlinks_and_corrupt_reservations(tmp_path: Path) -> None:
+    # Group-readable and special-bit directories rejected
+    for label, mode in (("group-read", GROUP_READ_DIR_MODE), ("setgid", SETGID_DIR_MODE)):
+        bad_dir = tmp_path / label
+        bad_dir.mkdir(mode=DIR_MODE)
+        os.chmod(bad_dir, mode)
+        with pytest.raises(PermissionError):
+            hp.BudgetTracker(bad_dir, hp.BudgetLimits())
 
     # Symlinked directory rejected
     real_dir = tmp_path / "real"
-    real_dir.mkdir(mode=0o700)
+    real_dir.mkdir(mode=DIR_MODE)
     link_dir = tmp_path / "link"
     link_dir.symlink_to(real_dir)
     with pytest.raises(OSError):
         hp.BudgetTracker(link_dir, hp.BudgetLimits())
 
-    # Corrupt / duplicate-key state JSON rejected fail-closed via bounded.loads
-    state_dir = tmp_path / "corrupt"
-    tracker = hp.BudgetTracker(state_dir, hp.BudgetLimits())
-    state_file = state_dir / "hunt-session-001.budget.json"
-    state_file.write_text('{"session_id":"hunt-session-001","revoked":false,"revoked":true}', encoding="utf-8")
-    os.chmod(state_file, 0o600)
+    # Hard-linked state file (st_nlink > 1) rejected
+    hl_dir = tmp_path / "hardlink"
+    hl_tracker = hp.BudgetTracker(hl_dir, hp.BudgetLimits())
+    hl_tracker.revoke("hunt-session-001", now_utc=BASE_UTC)
+    os.link(hl_dir / "hunt-session-001.budget.json", tmp_path / "extra-link.json")
+    with pytest.raises(PermissionError):
+        hl_tracker.snapshot("hunt-session-001")
+
+    # Duplicate-key JSON rejected via bounded.loads
+    dup_dir = tmp_path / "dup"
+    dup_tracker = hp.BudgetTracker(dup_dir, hp.BudgetLimits())
+    dup_file = dup_dir / "hunt-session-001.budget.json"
+    dup_file.write_text('{"session_id":"hunt-session-001","revoked":false,"revoked":true}', encoding="utf-8")
+    os.chmod(dup_file, FILE_MODE)
     with pytest.raises(bounded.DuplicateKeyError):
-        tracker.snapshot("hunt-session-001")
+        dup_tracker.snapshot("hunt-session-001")
+
+    # Corrupt reservations entries rejected fail-closed on _load (H5)
+    bad_states: list[dict[str, Any]] = [
+        {
+            "session_id": "hunt-session-001",
+            "revoked": False,
+            "revoked_at": None,
+            "queries_used": 1,
+            "hits_used": 10,
+            "bytes_used": 10,
+            "cost_used": 1,
+            "in_flight": 0,  # mismatch with len(reservations)==1
+            "reservations": {"res-1": {"hits": 10, "bytes": 10, "cost": 1}},
+        },
+        {
+            "session_id": "hunt-session-001",
+            "revoked": False,
+            "revoked_at": None,
+            "queries_used": 1,
+            "hits_used": 10,
+            "bytes_used": 10,
+            "cost_used": 1,
+            "in_flight": 1,
+            "reservations": {"res-1": {"hits": True, "bytes": 10, "cost": 1}},  # bool instead of int
+        },
+        {
+            "session_id": "hunt-session-001",
+            "revoked": False,
+            "revoked_at": None,
+            "queries_used": 1,
+            "hits_used": 5,  # less than reserved hits=10
+            "bytes_used": 10,
+            "cost_used": 1,
+            "in_flight": 1,
+            "reservations": {"res-1": {"hits": 10, "bytes": 10, "cost": 1}},
+        },
+        {
+            "session_id": "hunt-session-001",
+            "revoked": False,
+            "revoked_at": None,
+            "queries_used": 1,
+            "hits_used": 10,
+            "bytes_used": 10,
+            "cost_used": 1,
+            "in_flight": 1,
+            "reservations": {"res-1": {"hits": 10, "bytes": 10}},  # missing cost key
+        },
+    ]
+    for idx, payload in enumerate(bad_states):
+        c_dir = tmp_path / f"bad-res-{idx}"
+        c_tracker = hp.BudgetTracker(c_dir, hp.BudgetLimits())
+        c_file = c_dir / "hunt-session-001.budget.json"
+        c_file.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(c_file, FILE_MODE)
+        with pytest.raises(ValueError):
+            c_tracker.check_in_flight(_grant(), "res-1", now=(BASE_UTC + 5, BASE_MONO + 5.0))
 
     # FIFO as state file rejected without blocking
     fifo_dir = tmp_path / "fifo"
     fifo_tracker = hp.BudgetTracker(fifo_dir, hp.BudgetLimits())
-    os.mkfifo(fifo_dir / "hunt-session-001.budget.json", 0o600)
+    os.mkfifo(fifo_dir / "hunt-session-001.budget.json", FILE_MODE)
     with pytest.raises(bounded.NotRegularFileError):
         fifo_tracker.snapshot("hunt-session-001")
