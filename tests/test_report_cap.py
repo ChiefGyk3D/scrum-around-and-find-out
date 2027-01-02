@@ -197,11 +197,13 @@ class TestCapReport:
 
     def test_giant_single_line_over_max_scan_bytes_fails_closed_without_full_encode(self) -> None:
         cfg = report_cap.ReportCapConfig(warn_bytes=256, max_bytes=500, mode="cap")
-        giant = ("a" * (report_cap.MAX_SCAN_BYTES + 1024)) + "\nkept: tail-item"
+        sha = "a" * 40
+        giant = f"HEAD: {sha} " + ("x" * (report_cap.MAX_SCAN_BYTES + 1024)) + "\nkept: tail-item"
         res = report_cap.cap_report(giant, config=cfg)
         assert res.truncated is True
         assert res.evidence_exceeded_cap is True
         assert "scan_truncated=true" in res.text
+        assert f"HEAD: {sha}" in res.text
         assert "kept: tail-item" in res.text
 
 

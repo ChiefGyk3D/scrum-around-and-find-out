@@ -344,6 +344,9 @@ def _scan_lines_bounded(text: str, prose_limit_bytes: int) -> tuple[list[str], s
         match = _LINE_BREAK_RE.search(text, pos, window_end)
         if match is None and window_end < n:
             scan_truncated = True
+            head_probe = text[pos : min(n, pos + 2048)]
+            if _is_evidence_line(head_probe):
+                evidence.append(head_probe)
             _scan_tail_evidence(text, pos, evidence)
             break
 
