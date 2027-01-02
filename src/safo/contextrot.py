@@ -119,7 +119,7 @@ def observe_session(
             continue
         if isinstance(row_type, str) and row_type in TOKEN_ROW_TYPES:
             try:
-                extracted = extract_contextrot_usage(row, aliases=agy_aliases)
+                extracted = extract_contextrot_usage(row, aliases=agy_aliases, usage=usage)
             except ValueError:
                 degraded = incomplete = True
                 continue

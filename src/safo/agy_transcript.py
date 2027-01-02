@@ -179,6 +179,7 @@ def _read_agy_handle(
     resp_to_key: dict[str, str] = {}
     step_to_key: dict[int, str] = {}
     seen_user_steps: dict[int, int] = {}
+    next_key_id = 0
     seen_user = False
     explicit_subagent = False
 
@@ -271,7 +272,12 @@ def _read_agy_handle(
                         best[key] = (min(best[key][0], old_order), _merge_turn(old_turn, best[key][1]))
                     else:
                         best[key] = (old_order, old_turn)
-                step_to_key[valid_step] = key
+                for rk, rv in resp_to_key.items():
+                    if rv == old_key:
+                        resp_to_key[rk] = key
+                for sk, sv in step_to_key.items():
+                    if sv == old_key:
+                        step_to_key[sk] = key
         elif valid_step is not None and valid_step in step_to_key:
             key = step_to_key[valid_step]
         else:
@@ -279,7 +285,8 @@ def _read_agy_handle(
                 raise AgyBoundError(
                     f"antigravity: a transcript exceeds {config.max_turns_per_file} turns; nothing was reported"
                 )
-            key = f"k:{len(best)}"
+            key = f"k:{next_key_id}"
+            next_key_id += 1
         if valid_resp is not None and valid_resp not in resp_to_key:
             if len(resp_to_key) >= config.max_turns_per_file:
                 raise AgyBoundError(
@@ -295,7 +302,7 @@ def _read_agy_handle(
 
         turn = AgyTurn(vals, day, when, model_family(row.get("model")), _count_subagent_calls(row))
         prev = best.get(key)
-        best[key] = (len(best), turn) if prev is None else (prev[0], _merge_turn(prev[1], turn))
+        best[key] = (next_key_id, turn) if prev is None else (prev[0], _merge_turn(prev[1], turn))
 
     result.turns = [t for _, t in sorted(best.values(), key=lambda pair: pair[0])]
     result.user_turns = len(result.user_turn_days)
@@ -307,11 +314,12 @@ def extract_contextrot_usage(
     row: Mapping[str, Any],
     *,
     aliases: tuple[dict[str, str], dict[int, str]] | None = None,
+    usage: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[str, int, int] | None:
     """Extract (dedup_id, output_tokens, context_tokens) from an Antigravity transcript row for contextrot.
 
     When `aliases` (resp_to_key, step_to_key) is supplied, response_id and step_index are aliased to the
-    same canonical key so replays with partial identity fields deduplicate cleanly.
+    same canonical key; if `usage` is also supplied, split alias entries are merged cleanly.
     """
     row_type = row.get("type")
     if not isinstance(row_type, str) or row_type not in TOKEN_ROW_TYPES:
@@ -328,6 +336,20 @@ def extract_contextrot_usage(
         resp_to_key, step_to_key = aliases
         if valid_resp is not None and valid_resp in resp_to_key:
             ident = resp_to_key[valid_resp]
+            if valid_step is not None and valid_step in step_to_key and step_to_key[valid_step] != ident:
+                old_ident = step_to_key[valid_step]
+                if usage is not None and old_ident in usage:
+                    old_out, old_tok = usage.pop(old_ident)
+                    if ident not in usage or old_out > usage[ident][0]:
+                        usage[ident] = old_out, old_tok
+                    elif old_out == usage[ident][0]:
+                        usage[ident] = old_out, max(usage[ident][1], old_tok)
+                for rk, rv in resp_to_key.items():
+                    if rv == old_ident:
+                        resp_to_key[rk] = ident
+                for sk, sv in step_to_key.items():
+                    if sv == old_ident:
+                        step_to_key[sk] = ident
         elif valid_step is not None and valid_step in step_to_key:
             ident = step_to_key[valid_step]
         else:
