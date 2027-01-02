@@ -18,6 +18,7 @@ from safo.hunt_evidence import (
     DIR_MODE,
     FILE_MODE,
     MANIFEST_FILENAME,
+    CustodyRecoveryError,
     EvidenceError,
     EvidenceIntegrityError,
     EvidenceQuota,
@@ -197,7 +198,7 @@ def test_detects_toctou_source_mutation_during_read_and_cleans_partial(
                 handle.flush()
         return data
 
-    monkeypatch.setattr(he.os, "read", mutating_read)
+    monkeypatch.setattr(os, "read", mutating_read)
 
     with pytest.raises(EvidenceIntegrityError, match="changed during preservation"):
         preserve_file(source, staging, source_alias="mutating-src")
@@ -221,7 +222,7 @@ def test_cleans_partial_file_on_interrupted_copy(tmp_path: Path, monkeypatch: py
             raise OSError("simulated I/O interruption")
         return real_read(fd, size)
 
-    monkeypatch.setattr(he.os, "read", failing_read)
+    monkeypatch.setattr(os, "read", failing_read)
 
     with pytest.raises(EvidenceError, match="I/O error"):
         preserve_file(source, staging, source_alias="interrupt-src")
@@ -275,7 +276,7 @@ def test_enforces_per_file_cumulative_and_streaming_quotas(tmp_path: Path, monke
                 handle.write(b"G" * 20)
         return real_read(fd, size)
 
-    monkeypatch.setattr(he.os, "read", growing_read)
+    monkeypatch.setattr(os, "read", growing_read)
     with pytest.raises(EvidenceQuotaError, match="while streaming"):
         preserve_file(growing, grow_staging, source_alias="growing-src", quota=small_quota)
     assert list(grow_staging.iterdir()) == []
@@ -474,3 +475,117 @@ def test_rejects_unsafe_staging_permissions_and_invalid_inputs(tmp_path: Path) -
         EvidenceQuota(max_files=True)
     with pytest.raises(EvidenceError, match="cannot exceed"):
         EvidenceQuota(max_file_bytes=200, max_staging_bytes=100)
+
+
+def test_source_root_confinement_and_mount_crossing_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "allowed-root"
+    sub = root / "nested"
+    sub.mkdir(parents=True)
+    inside = sub / "app.log"
+    inside.write_bytes(b"confined-log")
+    outside = tmp_path / "outside.log"
+    outside.write_bytes(b"outside-log")
+    staging = _private_staging(tmp_path)
+
+    # Relative and absolute paths inside source_root succeed.
+    a1 = preserve_file(Path("nested/app.log"), staging, source_alias="rel-ok", source_root=root)
+    a2 = preserve_file(inside, staging, source_alias="abs-ok", source_root=root)
+    assert len(verify_manifest(staging).artifacts) == 2
+    assert a1.sha256 == a2.sha256
+
+    # Escaping source_root (outside path or parent traversal) is refused.
+    with pytest.raises(EvidenceError, match="escapes authorized source_root"):
+        preserve_file(outside, staging, source_alias="esc-abs", source_root=root)
+    with pytest.raises(EvidenceError, match="parent traversal"):
+        preserve_file(Path("../outside.log"), staging, source_alias="esc-rel", source_root=root)
+
+    # Virtual filesystem paths refused when source_root is omitted.
+    with pytest.raises(EvidenceError, match="virtual filesystem"):
+        preserve_file(Path("/proc/version"), staging, source_alias="proc-refused")
+
+    # Mount crossing (st_dev changes on walked child dir) is refused.
+    real_fstat = os.fstat
+    calls = 0
+
+    def fake_fstat(fd: int) -> os.stat_result:
+        nonlocal calls
+        res = real_fstat(fd)
+        calls += 1
+        if calls == 2:
+            fields = list(res)
+            fields[stat.ST_DEV] = res.st_dev + 999
+            return os.stat_result(fields)
+        return res
+
+    monkeypatch.setattr(os, "fstat", fake_fstat)
+    with pytest.raises(EvidenceError, match="mount boundary"):
+        preserve_file(Path("nested/app.log"), staging, source_alias="mount-cross", source_root=root)
+
+
+def test_rollback_failure_raises_custody_recovery_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first_src = tmp_path / "first.log"
+    first_src.write_bytes(b"first-ok")
+    second_src = tmp_path / "second.log"
+    second_src.write_bytes(b"second-fail")
+    staging = _private_staging(tmp_path)
+    preserve_file(first_src, staging, source_alias="first-ok")
+
+    real_write_manifest = he._write_manifest_atomic
+    writes = 0
+
+    def fail_commit_and_rollback(
+        staging_fd: int, artifacts: tuple[he.PreservedArtifact, ...], committed: list[bool] | None = None
+    ) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 1:
+            real_write_manifest(staging_fd, artifacts, committed)
+            raise OSError("post-commit fsync failure")
+        raise OSError("rollback manifest write failed")
+
+    monkeypatch.setattr(he, "_write_manifest_atomic", fail_commit_and_rollback)
+    with pytest.raises(CustodyRecoveryError, match="rollback failed"):
+        preserve_file(second_src, staging, source_alias="second-rb-fail")
+
+
+def test_verify_manifest_requires_exact_canonical_json_bytes(tmp_path: Path) -> None:
+    source = tmp_path / "canon.log"
+    source.write_bytes(b"canonical-check")
+    staging = _private_staging(tmp_path)
+    preserve_file(source, staging, source_alias="canon-01")
+    manifest_path = staging / MANIFEST_FILENAME
+    original = manifest_path.read_bytes()
+
+    # Trailing newline breaks exact canonical JSON match.
+    manifest_path.write_bytes(original + b"\n")
+    with pytest.raises(EvidenceIntegrityError, match="exact canonical JSON"):
+        verify_manifest(staging)
+
+    # Extra whitespace / reordered keys break exact canonical JSON match.
+    parsed = json.loads(original.decode("ascii"))
+    pretty = json.dumps(parsed, indent=2, sort_keys=False).encode("ascii")
+    manifest_path.write_bytes(pretty)
+    with pytest.raises(EvidenceIntegrityError, match="exact canonical JSON"):
+        verify_manifest(staging)
+
+
+def test_rejects_special_bits_on_staging_dir_and_staged_file(tmp_path: Path) -> None:
+    source = tmp_path / "bits.log"
+    source.write_bytes(b"special-bits-check")
+    staging = _private_staging(tmp_path)
+    artifact = preserve_file(source, staging, source_alias="bits-01")
+
+    # Sticky bit on staged file (01600) must be rejected by verify_manifest.
+    staged_file = staging / artifact.filename
+    os.chmod(staged_file, FILE_MODE | stat.S_ISVTX)
+    with pytest.raises(EvidenceIntegrityError, match="exact 0600"):
+        verify_manifest(staging)
+    os.chmod(staged_file, FILE_MODE)
+
+    # Sticky bit on staging directory (01700) must be rejected by preserve_file and verify_manifest.
+    os.chmod(staging, DIR_MODE | stat.S_ISVTX)
+    with pytest.raises(EvidenceError, match="special bits"):
+        verify_manifest(staging)
+    with pytest.raises(EvidenceError, match="special bits"):
+        preserve_file(source, staging, source_alias="bits-02")
+    os.chmod(staging, DIR_MODE)

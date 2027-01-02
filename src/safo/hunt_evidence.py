@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Copy-only, TOCTOU-hardened evidence preservation and manifest verification (Refs #1388).
 
-Portable contract shared by SAFO and SHIT: walks path components with O_NOFOLLOW, opens leaves
-with O_NONBLOCK, requires single-link regular files, verifies pre/post fstat snapshots and byte
-counts, writes exclusive 0600 opaque copies in 0700 staging directories, and seals/re-hashes a
-canonical JSON manifest before releasing any result.
+Portable contract shared by SAFO and SHIT: walks path components with O_NOFOLLOW, enforces
+source-root confinement and single-mount st_dev invariants, opens leaves with O_NONBLOCK,
+requires single-link regular files, verifies pre/post fstat snapshots and byte counts, writes
+exclusive 0600 opaque copies in 0700 staging directories, and seals/re-hashes an exact canonical
+JSON manifest before releasing any result.
 """
 
 from __future__ import annotations
@@ -35,10 +36,10 @@ CHUNK_SIZE = 65_536
 
 DIR_MODE = stat.S_IRWXU
 FILE_MODE = stat.S_IRUSR | stat.S_IWUSR
-_UNSAFE_PERMS = stat.S_IRWXG | stat.S_IRWXO
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _CREATE_EXCL_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+_VIRTUAL_FS_ROOTS = frozenset({"proc", "sys", "dev"})
 
 _ARTIFACT_ID_RE = re.compile(r"^[a-f0-9]{16,64}$")
 _ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -57,6 +58,10 @@ class EvidenceQuotaError(EvidenceError):
 
 class EvidenceIntegrityError(EvidenceError):
     """Raised when a source mutates mid-read or a preserved copy/manifest fails verification."""
+
+
+class CustodyRecoveryError(EvidenceError):
+    """Raised when post-commit rollback fails and staging custody requires operator recovery."""
 
 
 def _is_int(value: Any) -> bool:
@@ -122,6 +127,8 @@ def _parse_manifest_bytes(raw: bytes) -> dict[str, Any]:
     _reject_floats(parsed)
     if not isinstance(parsed, dict):
         raise EvidenceIntegrityError("manifest root must be a JSON object")
+    if raw != _canonical_json(parsed):
+        raise EvidenceIntegrityError("manifest bytes are not exact canonical JSON")
     return parsed
 
 
@@ -150,8 +157,8 @@ def _open_dir_chain(path: Path) -> int:
 
 def _check_private_dir(dir_fd: int) -> None:
     info = os.fstat(dir_fd)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or (info.st_mode & _UNSAFE_PERMS):
-        raise EvidenceError("staging directory must be an owner-only (0700) directory")
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != DIR_MODE:
+        raise EvidenceError("staging directory must be an owner-only (0700) directory without special bits")
 
 
 def _open_or_create_staging_dir(staging_dir: Path) -> int:
@@ -188,12 +195,62 @@ def _open_pinned_regular(
             raise err_cls("file is not a regular file")
         if info.st_nlink != 1:
             raise err_cls("file must have exactly one link")
-        if require_private and (info.st_uid != os.geteuid() or (info.st_mode & _UNSAFE_PERMS)):
-            raise err_cls("staged file must be owned by the current user with 0600 permissions")
+        if require_private and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != FILE_MODE):
+            raise err_cls("staged file must be owned by the current user with exact 0600 permissions")
         return fd, info
     except BaseException:
         os.close(fd)
         raise
+
+
+def _open_source_confined(source: Path, source_root: Path | None) -> tuple[int, os.stat_result]:
+    """Open source without following symlinks, refusing mount crossings and virtual filesystems."""
+    if ".." in source.parts:
+        raise EvidenceError("source path must name a file without parent traversal")
+    if source_root is not None:
+        if ".." in source_root.parts:
+            raise EvidenceError("source_root must not contain parent traversal")
+        try:
+            rel = source.relative_to(source_root.absolute()) if source.is_absolute() else source
+        except ValueError as exc:
+            raise EvidenceError("source path escapes authorized source_root") from exc
+        if not rel.parts:
+            raise EvidenceError("source path must name a file beneath source_root")
+        dir_fd = _open_dir_chain(source_root)
+        try:
+            root_dev = os.fstat(dir_fd).st_dev
+            for part in rel.parts[:-1]:
+                try:
+                    nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
+                except (OSError, ValueError) as exc:
+                    raise EvidenceError("directory cannot be opened without following a symbolic link") from exc
+                os.close(dir_fd)
+                dir_fd = nxt
+                if os.fstat(dir_fd).st_dev != root_dev:
+                    raise EvidenceError("source path crosses filesystem mount boundary")
+            src_fd, info = _open_pinned_regular(dir_fd, rel.parts[-1], EvidenceError)
+            if info.st_dev != root_dev:
+                os.close(src_fd)
+                raise EvidenceError("source file crosses filesystem mount boundary")
+            return src_fd, info
+        finally:
+            os.close(dir_fd)
+
+    absolute = source.absolute()
+    if len(absolute.parts) < 2:
+        raise EvidenceError("source path must name a file without parent traversal")
+    if absolute.parts[0] == "/" and absolute.parts[1] in _VIRTUAL_FS_ROOTS:
+        raise EvidenceError("refusing virtual filesystem source path")
+    parent_fd = _open_dir_chain(absolute.parent)
+    try:
+        parent_dev = os.fstat(parent_fd).st_dev
+        src_fd, info = _open_pinned_regular(parent_fd, absolute.name, EvidenceError)
+        if info.st_dev != parent_dev:
+            os.close(src_fd)
+            raise EvidenceError("source file crosses filesystem mount boundary")
+        return src_fd, info
+    finally:
+        os.close(parent_fd)
 
 
 def _read_or_hash_staged(
@@ -324,6 +381,18 @@ def _write_manifest_atomic(
         raise
 
 
+def _rollback_committed(staging_fd: int, dest_name: str, existing: tuple[PreservedArtifact, ...]) -> None:
+    try:
+        if existing:
+            _write_manifest_atomic(staging_fd, existing)
+        else:
+            os.unlink(MANIFEST_FILENAME, dir_fd=staging_fd)
+        os.unlink(dest_name, dir_fd=staging_fd)
+        os.fsync(staging_fd)
+    except (OSError, EvidenceError) as rb_exc:
+        raise CustodyRecoveryError("post-commit rollback failed; staging custody requires recovery") from rb_exc
+
+
 def preserve_file(
     source: Path,
     staging_dir: Path,
@@ -331,6 +400,7 @@ def preserve_file(
     source_alias: str,
     quota: EvidenceQuota | None = None,
     artifact_id: str | None = None,
+    source_root: Path | None = None,
 ) -> PreservedArtifact:
     """Copy a single regular file into staging_dir with TOCTOU checks, quotas, and manifest verification."""
     limits = quota or EvidenceQuota()
@@ -339,16 +409,9 @@ def preserve_file(
         raise EvidenceError("source_alias must be an opaque identifier without paths or secrets")
     if not _ARTIFACT_ID_RE.fullmatch(resolved_id):
         raise EvidenceError("artifact_id must be 16 to 64 lowercase hex characters")
-    if ".." in source.parts or len(source.absolute().parts) < 2:
-        raise EvidenceError("source path must name a file without parent traversal")
     dest_name = f"{resolved_id}.bin"
 
-    parent_fd = _open_dir_chain(source.absolute().parent)
-    try:
-        src_fd, before = _open_pinned_regular(parent_fd, source.absolute().name, EvidenceError)
-    finally:
-        os.close(parent_fd)
-
+    src_fd, before = _open_source_confined(source, source_root)
     staging_fd, dst_fd, created_dest = -1, -1, False
     existing: tuple[PreservedArtifact, ...] = ()
     committed: list[bool] = []
@@ -404,15 +467,8 @@ def preserve_file(
             if not committed:
                 with contextlib.suppress(OSError):
                     os.unlink(dest_name, dir_fd=staging_fd)
-            elif existing:
-                with contextlib.suppress(OSError, EvidenceError):
-                    _write_manifest_atomic(staging_fd, existing)
-                    os.unlink(dest_name, dir_fd=staging_fd)
             else:
-                with contextlib.suppress(OSError):
-                    os.unlink(MANIFEST_FILENAME, dir_fd=staging_fd)
-                    os.unlink(dest_name, dir_fd=staging_fd)
-                    os.fsync(staging_fd)
+                _rollback_committed(staging_fd, dest_name, existing)
         if isinstance(exc, OSError):
             raise EvidenceError("I/O error during evidence preservation") from exc
         raise
