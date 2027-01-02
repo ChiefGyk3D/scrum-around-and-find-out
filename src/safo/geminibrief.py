@@ -534,6 +534,7 @@ _SEG_TRAILING_ACTION_RE = re.compile(
     r"(?:^|[ \t])-[A-Za-z0-9-]|(?<![\w-])(?:ask|approve|quota|paid|paid-dryrun)(?![\w-])|[$`]",
     re.IGNORECASE,
 )
+_BRIEF_PAID_WORD_RE = re.compile(r"--paid(?![\w-])|(?<![\w-])(?:paid|paid-dryrun)(?![\w-])", re.IGNORECASE)
 _SAFO_GLOBAL_VAL_OPTS = frozenset({"--board", "--gh-user"})
 _SAFO_GLOBAL_FLAG_OPTS = frozenset({"--dry-run", "--version", "--help", "-h"})
 
@@ -555,7 +556,11 @@ def _strip_non_wrapper_gemini(text: str) -> str:
     prose/metadata lead-in (`Model:`, `with`, `on`, `under`, etc.), never in a shell-prefixed segment (`env`, `sudo`,
     `command`, `exec`, `FOO=1`, `safo`, etc.), and never when followed by a CLI flag, expansion (`$`/backtick), or
     action word, so commands like `gemini neon --prompt-file p.md` and `env gemini neon $CFG paid` remain intact."""
-    cleaned = _AGY_GEMINI_SLUG_LABEL.sub(" ", _strip_dot_gemini_paths(text))
+    cleaned = _strip_dot_gemini_paths(text)
+    # Fail closed across newlines: never suppress any Antigravity Gemini label when the text mentions paid usage.
+    if _BRIEF_PAID_WORD_RE.search(cleaned):
+        return cleaned
+    cleaned = _AGY_GEMINI_SLUG_LABEL.sub(" ", cleaned)
     if not _AGY_GEMINI_DISPLAY_LABEL.search(cleaned):
         return cleaned
     out_lines: list[str] = []
