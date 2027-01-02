@@ -259,6 +259,7 @@ def test_oversized_corrupt_duplicate_key_and_deep_json_lines_are_skipped(tmp_pat
     bad_val = json.dumps({"type": "PLANNER_RESPONSE", "step_index": 5, "input_tokens": -5, "output_tokens": 1})
     bool_val = json.dumps({"type": "PLANNER_RESPONSE", "step_index": 6, "input_tokens": True, "output_tokens": 1})
     unhashable_type = json.dumps({"type": [], "input_tokens": 1, "output_tokens": 1})
+    lone_surrogate = '{"type": "SYSTEM_MESSAGE", "parent_conversation_id": "\\ud800"}'
     unhashable_tool = planner_row(2, inp=5, read=0, out=1, tool_calls=[{"name": {"nested": True}}])
     oversize = '{"type":"GENERIC","content":"' + ("x" * 2048) + '"}'
     rows: list[Any] = [
@@ -270,6 +271,7 @@ def test_oversized_corrupt_duplicate_key_and_deep_json_lines_are_skipped(tmp_pat
         bad_val,
         bool_val,
         unhashable_type,
+        lone_surrogate,
         oversize,
         planner_row(1, inp=25, read=50, out=3),
         unhashable_tool,
@@ -283,7 +285,7 @@ def test_oversized_corrupt_duplicate_key_and_deep_json_lines_are_skipped(tmp_pat
     assert section.input_tokens == 30
     assert section.output_tokens == 4
     assert skips.oversize == 1
-    assert skips.malformed == 7
+    assert skips.malformed == 8
 
 
 def test_depth_and_file_count_and_file_size_caps_raise_bound_error(tmp_path: Path) -> None:

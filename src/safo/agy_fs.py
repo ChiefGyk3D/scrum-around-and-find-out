@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import errno
+import hashlib
 import os
+import re
 import stat
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from typing import Any, BinaryIO, Protocol
 
 from safo.bounded import MAX_BYTES, NotRegularFileError
 from safo.errors import ConfigError
@@ -25,6 +28,49 @@ DEFAULT_MAX_TOTAL_TURNS = 1_000_000
 DEFAULT_MAX_DEPTH = 8
 DEFAULT_MAX_FILE_BYTES = 512 * 1024 * 1024
 DEFAULT_MAX_LINE_BYTES = MAX_BYTES  # 1 MiB, aligned with safo.bounded.MAX_BYTES
+STAMP_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T")
+
+
+def week_key(day: dt.date) -> str:
+    iso = day.isocalendar()
+    return f"{iso.year}-W{iso.week:02d}"
+
+
+def before_week(week: str, mtime: float) -> bool:
+    if week == "all":
+        return False
+    start = dt.date.fromisocalendar(int(week[:4]), int(week[6:]), 1)
+    return dt.datetime.fromtimestamp(mtime, dt.UTC).date() < start - dt.timedelta(days=1)
+
+
+def parse_moment(stamp: Any) -> dt.datetime | None:
+    if type(stamp) is not str or len(stamp) > 40 or not STAMP_SHAPE.match(stamp):
+        return None
+    try:
+        moment = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        return moment.astimezone(dt.UTC) if moment.tzinfo is not None else moment.replace(tzinfo=dt.UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
+def model_family(model: Any) -> str:
+    if type(model) is not str or not model:
+        return "other"
+    lowered = model.lower()
+    if "gemini" in lowered:
+        return "gemini"
+    if any(tok in lowered for tok in ("claude", "sonnet", "opus", "haiku")):
+        return "claude"
+    if "gpt" in lowered:
+        return "gpt"
+    return "other"
+
+
+def hash_opaque(raw_id: str) -> str | None:
+    try:
+        return hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:16]
+    except UnicodeEncodeError:
+        return None
 
 
 class AgyBoundError(ConfigError):

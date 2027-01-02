@@ -9,7 +9,6 @@ Reads bounded Antigravity CLI JSONL transcripts (`transcript_full.jsonl` preferr
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import os
 import re
 from collections.abc import Iterator, Mapping
@@ -26,10 +25,15 @@ from safo.agy_fs import (
 from safo.agy_fs import (
     ClockCheck,
     SkipSink,
+    before_week,
+    hash_opaque,
     iter_bounded_lines,
+    model_family,
     open_regular_from_fd,
     open_root_nofollow,
+    parse_moment,
     walk_antigravity_fd,
+    week_key,
 )
 from safo.bounded import count, loads
 
@@ -42,7 +46,6 @@ TOKEN_ROW_TYPES: frozenset[str] = frozenset({"PLANNER_RESPONSE", "CHECKPOINT"})
 SUBAGENT_TOOLS: frozenset[str] = frozenset({"invoke_subagent", "swarm"})
 HANDOFF_WORDS: tuple[bytes, ...] = (b"handoff", b"hand-off", b"handover")
 
-STAMP_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T")
 SENDER_PATTERN = re.compile(r"\bsender=([A-Za-z0-9_-]{4,128})\b")
 
 WEIGHT_INPUT = 1.0
@@ -139,45 +142,6 @@ class UsageSource(Protocol):
     def scan(self, root: Path, week: str, skips: SkipSink, clock: ClockCheck) -> AgySection: ...
 
 
-def _week_key(day: dt.date) -> str:
-    iso = day.isocalendar()
-    return f"{iso.year}-W{iso.week:02d}"
-
-
-def _before_week(week: str, mtime: float) -> bool:
-    if week == "all":
-        return False
-    start = dt.date.fromisocalendar(int(week[:4]), int(week[6:]), 1)
-    return dt.datetime.fromtimestamp(mtime, dt.UTC).date() < start - dt.timedelta(days=1)
-
-
-def _parse_moment(stamp: Any) -> dt.datetime | None:
-    if type(stamp) is not str or len(stamp) > 40 or not STAMP_SHAPE.match(stamp):
-        return None
-    try:
-        moment = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-        return moment.astimezone(dt.UTC) if moment.tzinfo is not None else moment.replace(tzinfo=dt.UTC)
-    except (ValueError, OverflowError):
-        return None
-
-
-def _model_family(model: Any) -> str:
-    if type(model) is not str or not model:
-        return "other"
-    lowered = model.lower()
-    if "gemini" in lowered:
-        return "gemini"
-    if any(tok in lowered for tok in ("claude", "sonnet", "opus", "haiku")):
-        return "claude"
-    if "gpt" in lowered:
-        return "gpt"
-    return "other"
-
-
-def _hash_opaque(raw_id: str) -> str:
-    return hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:16]
-
-
 def _extract_tokens(row: Mapping[str, Any]) -> tuple[int, int, int, int]:
     inp = count(row.get("input_tokens", 0))
     out = count(row.get("output_tokens", 0))
@@ -236,11 +200,15 @@ def _read_agy_handle(
             explicit_subagent = True
         parent_id = row.get("parent_conversation_id")
         if isinstance(parent_id, str) and parent_id:
-            result.parent_hash = _hash_opaque(parent_id)
+            hashed = hash_opaque(parent_id)
+            if hashed is None:
+                skips.malformed += 1
+                continue
+            result.parent_hash = hashed
             explicit_subagent = True
 
         if row_type == "USER_INPUT":
-            when_u = _parse_moment(row.get("created_at") or row.get("timestamp"))
+            when_u = parse_moment(row.get("created_at") or row.get("timestamp"))
             day_u = when_u.date() if when_u is not None else None
             step_u = row.get("step_index")
             valid_u = step_u if type(step_u) is int and 0 <= step_u < 2**64 else None
@@ -266,7 +234,7 @@ def _read_agy_handle(
             if isinstance(content, str) and "[Message]" in content:
                 matched = SENDER_PATTERN.search(content)
                 if matched:
-                    result.parent_hash = _hash_opaque(matched.group(1))
+                    result.parent_hash = hash_opaque(matched.group(1))
                     explicit_subagent = True
             continue
 
@@ -280,7 +248,7 @@ def _read_agy_handle(
             skips.malformed += 1
             continue
 
-        when = _parse_moment(row.get("created_at") or row.get("timestamp"))
+        when = parse_moment(row.get("created_at") or row.get("timestamp"))
         day = when.date() if when is not None else None
         if when is not None:
             result.start = when if result.start is None or when < result.start else result.start
@@ -295,6 +263,15 @@ def _read_agy_handle(
 
         if valid_resp is not None and valid_resp in resp_to_key:
             key = resp_to_key[valid_resp]
+            if valid_step is not None and valid_step in step_to_key and step_to_key[valid_step] != key:
+                old_key = step_to_key[valid_step]
+                if old_key in best:
+                    old_order, old_turn = best.pop(old_key)
+                    if key in best:
+                        best[key] = (min(best[key][0], old_order), _merge_turn(old_turn, best[key][1]))
+                    else:
+                        best[key] = (old_order, old_turn)
+                step_to_key[valid_step] = key
         elif valid_step is not None and valid_step in step_to_key:
             key = step_to_key[valid_step]
         else:
@@ -316,7 +293,7 @@ def _read_agy_handle(
                 )
             step_to_key[valid_step] = key
 
-        turn = AgyTurn(vals, day, when, _model_family(row.get("model")), _count_subagent_calls(row))
+        turn = AgyTurn(vals, day, when, model_family(row.get("model")), _count_subagent_calls(row))
         prev = best.get(key)
         best[key] = (len(best), turn) if prev is None else (prev[0], _merge_turn(prev[1], turn))
 
@@ -389,7 +366,7 @@ class AntigravityUsageSource:
             entries = walk_antigravity_fd(root_fd, self.config, skips, clock)
             for entry in entries:
                 clock.check()
-                if _before_week(week, entry.mtime):
+                if before_week(week, entry.mtime):
                     skips.stale += 1
                     continue
                 try:
@@ -435,12 +412,12 @@ class AntigravityUsageSource:
             else:
                 section.lead_files += 1
             fallback = session.first_day or dt.datetime.fromtimestamp(mtime, dt.UTC).date()
-            in_week_turns = [t for t in session.turns if week == "all" or _week_key(t.day or fallback) == week]
+            in_week_turns = [t for t in session.turns if week == "all" or week_key(t.day or fallback) == week]
             if not in_week_turns:
                 continue
             section.sessions += 1
             section.user_turns += sum(
-                1 for uday in session.user_turn_days if week == "all" or _week_key(uday or fallback) == week
+                1 for uday in session.user_turn_days if week == "all" or week_key(uday or fallback) == week
             )
             role = "subagent" if session.is_subagent else "lead"
             if session.is_subagent and session.parent_hash is not None:
@@ -462,6 +439,24 @@ class AntigravityUsageSource:
 
 def antigravity_report(section: AgySection) -> dict[str, Any]:
     """Serialize an AgySection into a strictly numeric, privacy-safe JSON structure."""
+    by_role = {
+        role: {
+            "turns": t.turns,
+            "input_tokens": t.inp,
+            "cache_read_tokens": t.cache_read,
+            "output_tokens": t.out,
+            "weighted": round(t.weight, 2),
+        }
+        for role, t in section.by_role.items()
+    }
+    by_model = {
+        fam: {"turns": t.turns, "weighted": round(t.weight, 2)} for fam, t in section.by_model.items() if t.turns
+    }
+    linkage = {
+        "invocations": section.subagent_invocations,
+        "linked_subagents": section.linked_subagents,
+        "distinct_parents": section.distinct_parents,
+    }
     return {
         "note": "counted apart; never added to the Claude or Codex numbers",
         "files": section.files,
@@ -475,24 +470,7 @@ def antigravity_report(section: AgySection) -> dict[str, Any]:
         "weighted": round(section.weight, 2),
         "turns": section.turns,
         "user_turns": section.user_turns,
-        "by_role": {
-            role: {
-                "turns": t.turns,
-                "input_tokens": t.inp,
-                "cache_read_tokens": t.cache_read,
-                "output_tokens": t.out,
-                "weighted": round(t.weight, 2),
-            }
-            for role, t in section.by_role.items()
-        },
-        "by_model": {
-            fam: {"turns": t.turns, "weighted": round(t.weight, 2)}
-            for fam, t in section.by_model.items()
-            if t.turns > 0
-        },
-        "subagent_linkage": {
-            "invocations": section.subagent_invocations,
-            "linked_subagents": section.linked_subagents,
-            "distinct_parents": section.distinct_parents,
-        },
+        "by_role": by_role,
+        "by_model": by_model,
+        "subagent_linkage": linkage,
     }
