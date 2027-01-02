@@ -1919,6 +1919,24 @@ def test_recover_rejects_non_verified_approval_return_value(tmp_path: Path) -> N
     assert txn.exists()
 
 
+def test_default_trust_paths_match_canonical_hooks_and_geminisign_paths() -> None:
+    """Regression test (#1421): repo_add trust paths stay pinned to /etc/safo/model-{allowed,revoked}-signers."""
+    from safo import hooks
+    from safo.modes import repo as repo_mode
+
+    assert Path("/etc/safo/model-allowed-signers") == repo_add.DEFAULT_SIGNERS
+    assert Path("/etc/safo/model-revoked-signers") == repo_add.DEFAULT_REVOKED
+    assert repo_add.DEFAULT_SIGNERS == hooks.MODEL_SIGNERS
+    assert repo_add.DEFAULT_REVOKED == hooks.MODEL_REVOKED
+    assert repo_add.DEFAULT_SIGNERS == geminisign.MODEL_SIGNERS
+    assert repo_add.DEFAULT_REVOKED == geminisign.MODEL_REVOKED
+
+    trust_cfg = repo_mode._trust_cfg()
+    assert trust_cfg.signers == Path("/etc/safo/model-allowed-signers")
+    assert trust_cfg.revoked == Path("/etc/safo/model-revoked-signers")
+    assert trust_cfg.uid == 0
+
+
 def test_repo_add_files_contain_no_em_dashes_or_personal_literals() -> None:
     em_dash = "\N{EM DASH}"
     user_home = re.compile(r"/home/[a-z0-9._-]+", re.IGNORECASE)
