@@ -136,7 +136,7 @@ def test_new_call_in_registered_module_but_unregistered_function_fails(tmp_path:
         _assert_inventory(package, {("safo.sample", "registered")})
 
 
-@pytest.mark.parametrize("path", ["/api/generate", "/v1/chat/completions"])
+@pytest.mark.parametrize("path", ["/api/generate", "/v1/chat/completions", "/api/v1/chat/completions"])
 def test_generation_inventory_excludes_only_native_unload(tmp_path: Path, path: str) -> None:
     package = tmp_path / "safo"
     package.mkdir()

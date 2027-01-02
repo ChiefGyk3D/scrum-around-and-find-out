@@ -12,8 +12,8 @@ from safo import audit_chain, budgets
 from safo.approvalbroker import leases
 from safo.modes.budgets import default_state_dir
 
-_PROVIDER_ACTORS = {"kimi": "safo-kimi-run", "subq": "safo-subq-run"}
-_PROVIDER_LABELS = {"kimi": "Kimi", "subq": "SubQ"}
+_PROVIDER_ACTORS = {"kimi": "safo-kimi-run", "subq": "safo-subq-run", "openrouter": "safo-openrouter-run"}
+_PROVIDER_LABELS = {"kimi": "Kimi", "subq": "SubQ", "openrouter": "OpenRouter"}
 
 
 def _label(prefix: str) -> str:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -10,16 +11,18 @@ import stat
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from safo import bounded, kimi_overflow, trust
+from safo import bounded, kimi_overflow, openrouter_config, trust
 from safo.approvalbroker import leases
 from safo.approvalbroker.leases import LeaseError
 
 MILLION, MAX_TTL_SECONDS = 1_000_000, 43_200
 MAX_CONFIG_BYTES = MAX_CACHE_BYTES = 65_536
 MAX_ACCOUNTS, MAX_BALANCE_MAGNITUDE, MAX_RATE_MICROUSD = 64, 1e12, 10**12
+_MAX_BALANCE_DECIMAL = Decimal(int(MAX_BALANCE_MAGNITUDE))
 STALE_BALANCE_SECONDS, FUTURE_CLOCK_SKEW_SECONDS = 1_800, 300
 LOW_BALANCE_WARNING_USD, CRITICAL_BALANCE_WARNING_USD = 5.00, 1.00
 TYPICAL_TOKENS, WORST_CASE_TOKENS = (10_000, 2_000), (65_536, 4_096)
@@ -47,6 +50,9 @@ class _OverflowSpec:
 
 OVERFLOW_SPECS: Mapping[str, _OverflowSpec] = {
     "kimi-api-overflow": _OverflowSpec("kimi.json", "kimi-k3.2-flash", _KIMI_FLOORS, "moonshot"),
+    "openrouter-api-overflow": _OverflowSpec(
+        "openrouter.json", openrouter_config.DEFAULT_MODEL, openrouter_config.PRICE_FLOORS, "openrouter"
+    ),
     "subq-api-overflow": _OverflowSpec("subq.json", "subq-savant-1.5", _SUBQ_FLOORS, None),
 }
 
@@ -62,6 +68,7 @@ class BalanceSnapshot:
     available: float
     captured_at: int
     age_seconds: int
+    key_limit: bool = False
 
 
 @dataclass(frozen=True)
@@ -166,13 +173,23 @@ def _read_strict_0600_file(path: Path, limit: int) -> bytes | None:
                 os.close(fd)
 
 
-def _load_scope_rates(spec: _OverflowSpec, config_dir: Path | None) -> tuple[str, int, int, str, list[str]]:
+def _load_scope_rates(spec: _OverflowSpec, config_dir: Path | None) -> tuple[str, int, int, str, list[str], str | None]:
+    if spec.balance_provider == "openrouter":
+        try:
+            raw = _read_strict_0600_file(config_dir / spec.config_file, MAX_CONFIG_BYTES) if config_dir else None
+            config = openrouter_config.parse_config(raw)
+        except ValueError:
+            raise LeaseError("invalid or untrusted openrouter.json (requires owner mode 0600)") from None
+        source = spec.config_file if raw is not None else "default rate cap"
+        label = f"{config.model} ({source})"
+        return config.model, config.input_rate, config.output_rate, label, [], config.selector_tag
+
     def_in, def_out = spec.verified_floors[spec.default_model]
     def_src = f"{spec.default_model} (default verified floor)"
 
-    def fb(reason: str | None = None) -> tuple[str, int, int, str, list[str]]:
+    def fb(reason: str | None = None) -> tuple[str, int, int, str, list[str], None]:
         warns = [f"WARNING: {spec.config_file} {reason}; using {def_src}"] if reason else []
-        return spec.default_model, def_in, def_out, def_src, warns
+        return spec.default_model, def_in, def_out, def_src, warns, None
 
     if config_dir is None:
         return fb()
@@ -205,7 +222,7 @@ def _load_scope_rates(spec: _OverflowSpec, config_dir: Path | None) -> tuple[str
         return fb("uses unverified model")
     if inp < floor[0] or out < floor[1]:
         return fb("rates below verified floor")
-    return model, inp, out, f"{model} ({spec.config_file})", []
+    return model, inp, out, f"{model} ({spec.config_file})", [], None
 
 
 def _evaluate_balance(
@@ -213,46 +230,63 @@ def _evaluate_balance(
     cache_path: Path | None,
     total_microusd: int,
     now: int,
+    selector: str | None,
     fallback_cache_path: Path | None = None,
 ) -> tuple[BalanceSnapshot | None, float | None, list[str]]:
+    refresh = "safo-openrouter-balance" if provider == "openrouter" else "safo-kimi-balance"
+
     def fail(reason: str) -> tuple[None, None, list[str]]:
-        return None, None, [f"WARNING: {provider} balance cache {reason}; run safo-kimi-balance to refresh"]
+        return None, None, [f"WARNING: {provider} balance cache {reason}; run {refresh} to refresh"]
 
     if cache_path is None:
         return fail("path not configured")
     try:
         raw = _read_strict_0600_file(cache_path, MAX_CACHE_BYTES)
         if raw is None and fallback_cache_path is not None and fallback_cache_path != cache_path:
-            raw = _read_strict_0600_file(fallback_cache_path, MAX_CACHE_BYTES)
+            return _evaluate_balance(provider, fallback_cache_path, total_microusd, now, selector)
     except _FileReadError as exc:
         return fail(f"unreadable ({exc})")
     if raw is None:
         return fail("missing")
     try:
-        payload = bounded.loads(raw, MAX_CACHE_BYTES)
-    except (ValueError, UnicodeError):
+        bounded.loads(raw, MAX_CACHE_BYTES)
+        payload = json.loads(raw.decode("utf-8"), parse_float=Decimal)
+    except (ValueError, UnicodeError, ArithmeticError):
         return fail("contains invalid JSON")
     accounts = payload.get("accounts") if isinstance(payload, dict) else None
     if not isinstance(accounts, list) or len(accounts) > MAX_ACCOUNTS:
         return fail("has unexpected schema or exceeds account limit")
-    matched = next(
-        (
-            x
-            for x in accounts
-            if isinstance(x, dict) and isinstance(x.get("provider"), str) and x["provider"].casefold() == provider
-        ),
-        None,
-    )
+    matched = None
+    for entry in accounts:
+        if not isinstance(entry, dict) or not isinstance(name := entry.get("provider"), str):
+            continue
+        if provider == "openrouter" and (metadata := openrouter_config.parse_cache_provider(name)):
+            source, tag = metadata
+            matched = {**entry, "source": source, "selector_tag": tag}
+            break
+        if name.casefold() == provider and matched is None:
+            matched = entry
     if matched is None:
+        # The XDG and home caches can contain different providers.
+        if fallback_cache_path is not None and fallback_cache_path != cache_path:
+            return _evaluate_balance(provider, fallback_cache_path, total_microusd, now, selector)
         return fail("missing provider entry")
+    if selector is not None:
+        if "selector_tag" not in matched:
+            return fail("has no OpenRouter config selector")
+        if matched["selector_tag"] != selector:
+            return fail("is from a different OpenRouter config selector")
     avail, cap_at, cur = matched.get("available"), matched.get("captured_at"), matched.get("currency", "USD")
-    if isinstance(avail, bool) or not isinstance(avail, int | float):
+    if isinstance(avail, bool) or not isinstance(avail, int | Decimal):
+        return fail("has invalid fields")
+    available = Decimal(avail) if isinstance(avail, int) else avail
+    if not available.is_finite() or abs(available) > _MAX_BALANCE_DECIMAL:
         return fail("has invalid fields")
     try:
-        avail_f = float(avail)
+        avail_f = float(available)
     except (OverflowError, ValueError):
         return fail("has invalid fields")
-    if not (math.isfinite(avail_f) and abs(avail_f) <= MAX_BALANCE_MAGNITUDE and type(cap_at) is int and cap_at >= 0):
+    if not (math.isfinite(avail_f) and type(cap_at) is int and cap_at >= 0):
         return fail("has invalid fields")
     if not isinstance(cur, str) or not _CURRENCY_RE.fullmatch(cur):
         return fail("has invalid fields")
@@ -260,28 +294,34 @@ def _evaluate_balance(
     if age > STALE_BALANCE_SECONDS:
         warns.append(
             f"WARNING: {provider} balance cache is stale ({age}s old > {STALE_BALANCE_SECONDS}s); "
-            "run safo-kimi-balance to refresh"
+            f"run {refresh} to refresh"
         )
     elif age < -FUTURE_CLOCK_SKEW_SECONDS:
         warns.append(f"WARNING: {provider} balance cache timestamp is in the future; verify clock and refresh")
-    bal = BalanceSnapshot(provider, cur, avail_f, cap_at, age)
+    key_limit = provider == "openrouter" and matched.get("source") == "key"
+    if key_limit:
+        warns.append("WARNING: OpenRouter reports remaining key allowance only. Account credits may be lower.")
+    bal = BalanceSnapshot(provider, cur, avail_f, cap_at, age, key_limit)
     if cur != "USD":
         warns.append(
             f"WARNING: {provider} balance currency is {cur}, not USD; "
             "skipping USD headroom thresholds, verify balance manually"
         )
         return bal, None, warns
-    total_usd, proj = total_microusd / MILLION, bal.available - (total_microusd / MILLION)
-    if total_usd > bal.available:
+    total_usd = Decimal(total_microusd) / MILLION
+    proj = available - total_usd
+    label = "key allowance" if key_limit else "balance"
+    if total_usd > available:
+        exhausted = "key allowance" if key_limit else "credits"
         warns.append(
             f"WARNING: total stacked commitment ({_usd_str(total_microusd)}) exceeds "
-            f"available {provider} balance (${bal.available:.6f}); will exhaust credits!"
+            f"available {provider} {label} (${available:.6f}); will exhaust {exhausted}!"
         )
-    elif proj < CRITICAL_BALANCE_WARNING_USD:
-        warns.append(f"WARNING: projected post-commitment {provider} balance (${proj:.6f}) is critically low (< $1.00)")
-    elif proj < LOW_BALANCE_WARNING_USD:
-        warns.append(f"WARNING: projected post-commitment {provider} balance (${proj:.6f}) is low (< $5.00)")
-    return bal, proj, warns
+    elif proj < Decimal(str(CRITICAL_BALANCE_WARNING_USD)):
+        warns.append(f"WARNING: projected post-commitment {provider} {label} (${proj:.6f}) is critically low (< $1.00)")
+    elif proj < Decimal(str(LOW_BALANCE_WARNING_USD)):
+        warns.append(f"WARNING: projected post-commitment {provider} {label} (${proj:.6f}) is low (< $5.00)")
+    return bal, float(proj), warns
 
 
 def _stacked_commitment(active_leases: list[dict[str, Any]], scope: str, now: int) -> tuple[int, int]:
@@ -342,7 +382,7 @@ def build_preflight_report(
         if spec is None:
             items.append(ScopePreflight(scope, budget_microusd, cnt, existing, total))
             continue
-        model, inp_r, out_r, src, warns = _load_scope_rates(spec, config_dir)
+        model, inp_r, out_r, src, warns, selector = _load_scope_rates(spec, config_dir)
         if not leases.is_allowed_lease_scope(scope):
             warns.append(
                 f"WARNING: scope {scope} is not enabled in broker ALLOWED_LEASE_SCOPES; "
@@ -355,7 +395,7 @@ def build_preflight_report(
         notes: tuple[str, ...] = ()
         if spec.balance_provider is not None:
             bal, proj, bwarns = _evaluate_balance(
-                spec.balance_provider, balance_cache_path, total, ts, fallback_balance_cache_path
+                spec.balance_provider, balance_cache_path, total, ts, selector, fallback_balance_cache_path
             )
             warns.extend(bwarns)
         elif scope == "subq-api-overflow":
@@ -420,14 +460,15 @@ def format_preflight_report(report: PreflightReport) -> list[str]:
             f"{_usd_str(report.budget_microusd)} new = {_usd_str(it.total_committed_microusd)} total"
         )
         if it.balance is not None:
+            label = "key allowance" if it.balance.key_limit else "live balance"
             if it.projected_balance_usd is not None:
                 lines.append(
-                    f"    live balance ({it.balance.provider}, {it.balance.currency}, age={it.balance.age_seconds}s): "
+                    f"    {label} ({it.balance.provider}, {it.balance.currency}, age={it.balance.age_seconds}s): "
                     f"available=${it.balance.available:.6f}, projected post-commitment=${it.projected_balance_usd:.6f}"
                 )
             else:
                 lines.append(
-                    f"    live balance ({it.balance.provider}, {it.balance.currency}, age={it.balance.age_seconds}s): "
+                    f"    {label} ({it.balance.provider}, {it.balance.currency}, age={it.balance.age_seconds}s): "
                     f"available={it.balance.available:.6f} {it.balance.currency} (USD headroom check skipped)"
                 )
         lines.extend(f"    note: {note}" for note in it.notes)

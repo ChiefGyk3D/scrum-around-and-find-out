@@ -145,6 +145,8 @@ shipped milestones, active work, and upcoming Wave 1-3 ecosystem tracks live in
 | `route <shape>` | Which agent a task shape should go to, from the rules in `agents.yaml` and the live headroom. Recommends; dispatches nothing |
 | `outcome add` | Appends a finished task to the outcomes log |
 | `handoff check <owner/repo> <pr>` | Whether the latest review report on a pull request names the head the pull request has now. Exit 0 fresh, 1 stale, 2 cannot tell. Read-only; shows, never blocks. See [Handoff](docs/handoff.md) |
+| `overflow openrouter` | Sends one public prompt under a task budget and a signed lease. [OpenRouter overflow](docs/openrouter-overflow.md) covers Auto Code and pinned models. |
+| `overflow openrouter-balance` | Refreshes the OpenRouter balance used by lease estimates. |
 | `overflow kimi` | Sends a public or internal prompt from standard input to the paid Kimi API. Each attempt requires a task budget and a signed lease. See [Brokered Kimi overflow](docs/kimi-overflow.md) |
 | `local run` | Sends one prompt to the local model (Ollama) that routing picks, never one that would evict a protected model |
 | `profiles verify` | Resolves every evidence pointer of the agent profiles in `agents.yaml` and prints each claim beside what it cites; checks CODEOWNERS covers the files the profiles are made from. Read-only |
