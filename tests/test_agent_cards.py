@@ -112,9 +112,21 @@ def test_data_class_hierarchy_fails_closed(tmp_path: Path) -> None:
         repo="ChiefGyk3D/scrum-around-and-find-out",
         data_class="public",
         modality="code",
+        auth_scheme="short_lived_token",
     )
     assert allow_pub.allowed is True
     assert allow_pub.reason == "allowed"
+
+    # Revert-proof: omitting auth_scheme defaults to "none" and MUST fail closed for token-only cards.
+    no_scheme = check_card_capability(
+        public_card,
+        tool="read_file",
+        repo="ChiefGyk3D/scrum-around-and-find-out",
+        data_class="public",
+        modality="code",
+    )
+    assert no_scheme.allowed is False
+    assert "auth_scheme" in no_scheme.reason
 
     # Revert-proof: a public card MUST deny internal, private, sensitive, and unknown data classes.
     for denied_class in ("internal", "private", "sensitive", "secret", ""):
@@ -124,6 +136,7 @@ def test_data_class_hierarchy_fails_closed(tmp_path: Path) -> None:
             repo="ChiefGyk3D/scrum-around-and-find-out",
             data_class=denied_class,
             modality="code",
+            auth_scheme="short_lived_token",
         )
         assert decision.allowed is False, f"expected deny for data_class={denied_class!r}"
         assert decision.reason.startswith("denied:")

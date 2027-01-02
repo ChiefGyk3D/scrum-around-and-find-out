@@ -3,7 +3,7 @@
 
 Every task binds `(task_id, caller_id, binding_mac)` using HMAC-SHA256 over a per-coordinator
 secret key (`secrets.token_bytes(32)`, never logged or serialized into snapshots) so a worker
-cannot hijack or resume another worker's task ID as a bearer token.
+cannot hijack, suspend, inspect, or resume another worker's task ID as a bearer token.
 """
 
 from __future__ import annotations
@@ -14,14 +14,17 @@ import math
 import re
 import secrets
 import time
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
 from safo.errors import SafoError
 
 MAX_SUSPEND_TTL = 3600  # 1 hour upper bound on suspended tasks
-MAX_TASKS = 4096
+MAX_ACTIVE_TASKS = 1024
+MAX_TERMINAL_HISTORY = 1024
+MAX_TASKS_PER_CALLER = 128
 MAX_REASON_LEN = 256
 
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -30,6 +33,7 @@ SCOPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 GRANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _MAC_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAC_DOMAIN = "safo-task-binding-v1"
+_GRANT_DOMAIN = "safo-auth-grant-v1"
 
 
 class TaskState(StrEnum):
@@ -109,6 +113,13 @@ class SuspendMetadata:
 
 
 @dataclass
+class _GrantRecord:
+    grant_digest: str
+    scope: str
+    expires_at: float
+
+
+@dataclass
 class _TaskRecord:
     task_id: str
     caller_id: str
@@ -120,21 +131,15 @@ class _TaskRecord:
     suspended_at: float | None = None
     expires_at: float | None = None
     terminal_reason: str | None = None
+    pending_grant: _GrantRecord | None = None
     has_grant: bool = False
     transition_count: int = 0
 
 
-def _validate_now(now: float | None) -> float:
-    ts = time.time() if now is None else now
-    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts) or ts < 0:
-        raise TaskStateError("now must be a finite non-negative timestamp")
-    return float(ts)
-
-
-def _validate_ttl(ttl_seconds: int) -> int:
-    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not 1 <= ttl_seconds <= MAX_SUSPEND_TTL:
-        raise TaskStateError(f"ttl_seconds must be an integer between 1 and {MAX_SUSPEND_TTL}")
-    return ttl_seconds
+def _validate_positive_int(value: int, label: str, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+        raise TaskStateError(f"{label} must be an integer between 1 and {maximum}")
+    return value
 
 
 def _validate_reason(reason: str) -> str:
@@ -154,22 +159,45 @@ def _validate_regex(
 
 
 class TaskCoordinator:
-    """In-memory caller-bound task state machine with per-coordinator HMAC key."""
+    """In-memory caller-bound task state machine with per-coordinator HMAC key and trusted clock."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        max_active_tasks: int = MAX_ACTIVE_TASKS,
+        max_terminal_history: int = MAX_TERMINAL_HISTORY,
+        max_tasks_per_caller: int = MAX_TASKS_PER_CALLER,
+    ) -> None:
         self._mac_key: bytes = secrets.token_bytes(32)
-        self._tasks: dict[str, _TaskRecord] = {}
+        self._clock = clock
+        self._high_water_ts: float = 0.0
+        self._max_active_tasks = _validate_positive_int(max_active_tasks, "max_active_tasks", 65_536)
+        self._max_terminal_history = _validate_positive_int(max_terminal_history, "max_terminal_history", 65_536)
+        self._max_tasks_per_caller = _validate_positive_int(max_tasks_per_caller, "max_tasks_per_caller", 65_536)
+        self._active: dict[str, _TaskRecord] = {}
+        self._terminal: OrderedDict[str, _TaskRecord] = OrderedDict()
 
     def __repr__(self) -> str:
-        return f"TaskCoordinator(tasks={len(self._tasks)})"
+        return f"TaskCoordinator(active={len(self._active)}, terminal={len(self._terminal)})"
 
-    def _compute_mac(self, task_id: str, caller_id: str) -> str:
-        payload = f"{_MAC_DOMAIN}\x00{task_id}\x00{caller_id}".encode()
+    def _now(self) -> float:
+        raw = self._clock()
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw < 0:
+            raise TaskStateError("coordinator clock returned an invalid timestamp")
+        ts = float(raw)
+        if ts < self._high_water_ts:
+            raise TaskStateError("coordinator clock regressed")
+        self._high_water_ts = ts
+        return ts
+
+    def _hmac(self, domain: str, *parts: str) -> str:
+        payload = "\x00".join((domain, *parts)).encode()
         return hmac.new(self._mac_key, payload, hashlib.sha256).hexdigest()
 
     def _get_record(self, task_id: str) -> _TaskRecord:
         _validate_regex(task_id, TASK_ID_RE, "task_id")
-        record = self._tasks.get(task_id)
+        record = self._active.get(task_id) or self._terminal.get(task_id)
         if record is None:
             raise TaskNotFoundError("unknown task_id")
         return record
@@ -178,19 +206,9 @@ class TaskCoordinator:
         _validate_regex(caller_id, CALLER_ID_RE, "caller_id", CallerBindingError)
         if not isinstance(binding_mac, str) or not _MAC_HEX_RE.fullmatch(binding_mac):
             raise CallerBindingError("caller binding verification failed")
-        expected = self._compute_mac(record.task_id, record.caller_id)
-        caller_ok = hmac.compare_digest(record.caller_id, caller_id)
-        mac_ok = hmac.compare_digest(expected, binding_mac)
-        if not (caller_ok and mac_ok):
+        expected = self._hmac(_MAC_DOMAIN, record.task_id, record.caller_id)
+        if not (hmac.compare_digest(record.caller_id, caller_id) and hmac.compare_digest(expected, binding_mac)):
             raise CallerBindingError("caller binding verification failed")
-
-    def _verify_caller_identity(self, record: _TaskRecord, caller_id: str, binding_mac: str | None) -> None:
-        if binding_mac is not None:
-            self._verify_caller_binding(record, caller_id, binding_mac)
-            return
-        _validate_regex(caller_id, CALLER_ID_RE, "caller_id", CallerBindingError)
-        if not hmac.compare_digest(record.caller_id, caller_id):
-            raise CallerBindingError("caller identity mismatch")
 
     def _transition(self, record: _TaskRecord, target: TaskState, now_ts: float) -> None:
         if target not in LEGAL_TRANSITIONS.get(record.state, frozenset()):
@@ -198,164 +216,184 @@ class TaskCoordinator:
         record.state = target
         record.updated_at = now_ts
         record.transition_count += 1
+        if target in TERMINAL_STATES:
+            self._active.pop(record.task_id, None)
+            record.pending_grant = None
+            record.expires_at = None
+            self._terminal[record.task_id] = record
+            while len(self._terminal) > self._max_terminal_history:
+                self._terminal.popitem(last=False)
 
-    def create_task(self, caller_id: str, *, task_id: str | None = None, now: float | None = None) -> TaskBinding:
+    def _expire_if_overdue(self, record: _TaskRecord, now_ts: float) -> bool:
+        if record.state in (TaskState.AUTH_REQUIRED, TaskState.INPUT_REQUIRED) and (
+            record.expires_at is None or now_ts >= record.expires_at
+        ):
+            record.terminal_reason = "suspend deadline expired"
+            self._transition(record, TaskState.EXPIRED, now_ts)
+            return True
+        return False
+
+    def sweep_expired(self) -> int:
+        """Transition all overdue suspended tasks to EXPIRED and return the count."""
+        now_ts = self._now()
+        return sum(1 for rec in list(self._active.values()) if self._expire_if_overdue(rec, now_ts))
+
+    def create_task(self, caller_id: str, *, task_id: str | None = None) -> TaskBinding:
         """Create a new task in PENDING state bound to `caller_id`."""
         _validate_regex(caller_id, CALLER_ID_RE, "caller_id", CallerBindingError)
-        now_ts = _validate_now(now)
-        if len(self._tasks) >= MAX_TASKS:
-            raise TaskStateError(f"coordinator task limit reached ({MAX_TASKS})")
+        now_ts = self._now()
+        for rec in list(self._active.values()):
+            self._expire_if_overdue(rec, now_ts)
+        if len(self._active) >= self._max_active_tasks:
+            raise TaskStateError(f"coordinator active task limit reached ({self._max_active_tasks})")
+        if sum(1 for rec in self._active.values() if rec.caller_id == caller_id) >= self._max_tasks_per_caller:
+            raise TaskStateError(f"caller active task limit reached ({self._max_tasks_per_caller})")
         if task_id is None:
             resolved_id = f"task-{secrets.token_hex(16)}"
         else:
             resolved_id = _validate_regex(task_id, TASK_ID_RE, "task_id")
-            if resolved_id in self._tasks:
+            if resolved_id in self._active or resolved_id in self._terminal:
                 raise TaskStateError("task_id already exists")
-        self._tasks[resolved_id] = _TaskRecord(
+        self._active[resolved_id] = _TaskRecord(
             task_id=resolved_id, caller_id=caller_id, state=TaskState.PENDING, created_at=now_ts, updated_at=now_ts
         )
         return TaskBinding(
-            task_id=resolved_id, caller_id=caller_id, binding_mac=self._compute_mac(resolved_id, caller_id)
+            task_id=resolved_id, caller_id=caller_id, binding_mac=self._hmac(_MAC_DOMAIN, resolved_id, caller_id)
         )
 
-    def start_task(self, task_id: str, caller_id: str, binding_mac: str, *, now: float | None = None) -> TaskState:
+    def start_task(self, task_id: str, caller_id: str, binding_mac: str) -> TaskState:
         """Transition a PENDING task to RUNNING after verifying caller binding."""
-        now_ts = _validate_now(now)
+        now_ts = self._now()
         record = self._get_record(task_id)
         self._verify_caller_binding(record, caller_id, binding_mac)
         self._transition(record, TaskState.RUNNING, now_ts)
         return record.state
 
     def suspend_for_auth(
-        self,
-        task_id: str,
-        caller_id: str,
-        *,
-        scope: str,
-        reason: str,
-        ttl_seconds: int,
-        now: float | None = None,
-        binding_mac: str | None = None,
+        self, task_id: str, caller_id: str, binding_mac: str, *, scope: str, reason: str, ttl_seconds: int
     ) -> SuspendMetadata:
         """Suspend a RUNNING task into AUTH_REQUIRED with a bounded TTL deadline."""
-        return self._suspend(task_id, caller_id, TaskState.AUTH_REQUIRED, scope, reason, ttl_seconds, now, binding_mac)
+        return self._suspend(task_id, caller_id, binding_mac, TaskState.AUTH_REQUIRED, scope, reason, ttl_seconds)
 
     def suspend_for_input(
         self,
         task_id: str,
         caller_id: str,
+        binding_mac: str,
         *,
         scope: str = "user_input",
         reason: str,
         ttl_seconds: int,
-        now: float | None = None,
-        binding_mac: str | None = None,
     ) -> SuspendMetadata:
         """Suspend a RUNNING task into INPUT_REQUIRED with a bounded TTL deadline."""
-        return self._suspend(task_id, caller_id, TaskState.INPUT_REQUIRED, scope, reason, ttl_seconds, now, binding_mac)
+        return self._suspend(task_id, caller_id, binding_mac, TaskState.INPUT_REQUIRED, scope, reason, ttl_seconds)
 
     def _suspend(
         self,
         task_id: str,
         caller_id: str,
+        binding_mac: str,
         target: TaskState,
         scope: str,
         reason: str,
         ttl_seconds: int,
-        now: float | None,
-        binding_mac: str | None,
     ) -> SuspendMetadata:
-        now_ts = _validate_now(now)
+        now_ts = self._now()
         clean_scope = _validate_regex(scope, SCOPE_RE, "scope")
         clean_reason = _validate_reason(reason)
-        ttl = _validate_ttl(ttl_seconds)
+        ttl = _validate_positive_int(ttl_seconds, "ttl_seconds", MAX_SUSPEND_TTL)
         record = self._get_record(task_id)
-        self._verify_caller_identity(record, caller_id, binding_mac)
+        self._verify_caller_binding(record, caller_id, binding_mac)
         self._transition(record, target, now_ts)
         expires_at = now_ts + float(ttl)
-        record.suspend_scope = clean_scope
-        record.suspend_reason = clean_reason
-        record.suspended_at = now_ts
-        record.expires_at = expires_at
+        record.suspend_scope, record.suspend_reason = clean_scope, clean_reason
+        record.suspended_at, record.expires_at = now_ts, expires_at
         if target == TaskState.AUTH_REQUIRED:
-            record.has_grant = False
-        return SuspendMetadata(
-            task_id=record.task_id,
-            state=record.state,
-            scope=clean_scope,
-            reason=clean_reason,
-            suspended_at=now_ts,
-            expires_at=expires_at,
-            ttl_seconds=ttl,
-        )
+            record.has_grant, record.pending_grant = False, None
+        return SuspendMetadata(record.task_id, record.state, clean_scope, clean_reason, now_ts, expires_at, ttl)
 
-    def resume_task(
-        self,
-        task_id: str,
-        caller_id: str,
-        binding_mac: str,
-        *,
-        grant_id: str | None = None,
-        now: float | None = None,
-    ) -> TaskState:
-        """Resume a suspended task after verifying caller binding, TTL deadline, and auth grant."""
-        now_ts = _validate_now(now)
+    def issue_auth_grant(self, task_id: str, *, scope: str, ttl_seconds: int | None = None) -> str:
+        """Register a single-use coordinator grant bound to an AUTH_REQUIRED task and scope."""
+        now_ts = self._now()
+        clean_scope = _validate_regex(scope, SCOPE_RE, "scope")
+        record = self._get_record(task_id)
+        if self._expire_if_overdue(record, now_ts):
+            raise TaskExpiredError("task suspend deadline expired")
+        if record.state != TaskState.AUTH_REQUIRED:
+            raise InvalidTransitionError("auth grant can only be issued for an auth_required task")
+        if record.suspend_scope != clean_scope:
+            raise TaskStateError("grant scope does not match suspended task scope")
+        if record.expires_at is None:
+            raise TaskStateError("suspended task has no expiration")
+        grant_expires = record.expires_at
+        if ttl_seconds is not None:
+            grant_expires = min(
+                grant_expires, now_ts + float(_validate_positive_int(ttl_seconds, "ttl_seconds", MAX_SUSPEND_TTL))
+            )
+        grant_id = f"grant-{secrets.token_hex(16)}"
+        digest = self._hmac(_GRANT_DOMAIN, record.task_id, record.caller_id, clean_scope, grant_id)
+        record.pending_grant = _GrantRecord(grant_digest=digest, scope=clean_scope, expires_at=grant_expires)
+        return grant_id
+
+    def resume_task(self, task_id: str, caller_id: str, binding_mac: str, *, grant_id: str | None = None) -> TaskState:
+        """Resume a suspended task after verifying caller binding, TTL deadline, and issued auth grant."""
+        now_ts = self._now()
         record = self._get_record(task_id)
         self._verify_caller_binding(record, caller_id, binding_mac)
         if record.state not in (TaskState.AUTH_REQUIRED, TaskState.INPUT_REQUIRED):
             raise InvalidTransitionError(f"cannot resume task from state {record.state.value}")
-        if record.suspended_at is not None and now_ts < record.suspended_at:
-            raise TaskStateError("now cannot precede suspended_at")
-        if record.expires_at is None or now_ts >= record.expires_at:
-            self._transition(record, TaskState.EXPIRED, now_ts)
-            record.terminal_reason = "suspend deadline expired"
+        if self._expire_if_overdue(record, now_ts):
             raise TaskExpiredError("task suspend deadline expired")
         if record.state == TaskState.AUTH_REQUIRED:
             if not isinstance(grant_id, str) or not GRANT_ID_RE.fullmatch(grant_id):
                 raise TaskStateError("non-empty valid grant_id is required to resume from auth_required")
+            grant = record.pending_grant
+            if grant is None or record.suspend_scope is None or now_ts >= grant.expires_at:
+                raise TaskStateError("no active authorized grant for this task")
+            candidate = self._hmac(_GRANT_DOMAIN, record.task_id, record.caller_id, record.suspend_scope, grant_id)
+            if not hmac.compare_digest(grant.grant_digest, candidate):
+                raise TaskStateError("grant_id verification failed")
+            record.pending_grant = None
             record.has_grant = True
-        elif grant_id is not None and (not isinstance(grant_id, str) or not GRANT_ID_RE.fullmatch(grant_id)):
-            raise TaskStateError("grant_id is invalid")
+        elif grant_id is not None:
+            raise TaskStateError("grant_id is only accepted when resuming from auth_required")
         self._transition(record, TaskState.RUNNING, now_ts)
         record.suspend_scope = record.suspend_reason = None
         record.suspended_at = record.expires_at = None
         return record.state
 
-    def complete_task(self, task_id: str, caller_id: str, binding_mac: str, *, now: float | None = None) -> TaskState:
+    def complete_task(self, task_id: str, caller_id: str, binding_mac: str) -> TaskState:
         """Transition a RUNNING task to COMPLETED."""
-        now_ts = _validate_now(now)
+        now_ts = self._now()
         record = self._get_record(task_id)
         self._verify_caller_binding(record, caller_id, binding_mac)
         self._transition(record, TaskState.COMPLETED, now_ts)
         return record.state
 
-    def fail_task(
-        self, task_id: str, caller_id: str, binding_mac: str, *, reason: str, now: float | None = None
-    ) -> TaskState:
+    def fail_task(self, task_id: str, caller_id: str, binding_mac: str, *, reason: str) -> TaskState:
         """Transition a non-terminal task to FAILED."""
-        return self._terminate(task_id, caller_id, binding_mac, TaskState.FAILED, reason, now)
+        return self._terminate(task_id, caller_id, binding_mac, TaskState.FAILED, reason)
 
-    def cancel_task(
-        self, task_id: str, caller_id: str, binding_mac: str, *, reason: str = "cancelled", now: float | None = None
-    ) -> TaskState:
+    def cancel_task(self, task_id: str, caller_id: str, binding_mac: str, *, reason: str = "cancelled") -> TaskState:
         """Transition a non-terminal task to CANCELLED."""
-        return self._terminate(task_id, caller_id, binding_mac, TaskState.CANCELLED, reason, now)
+        return self._terminate(task_id, caller_id, binding_mac, TaskState.CANCELLED, reason)
 
-    def _terminate(
-        self, task_id: str, caller_id: str, binding_mac: str, target: TaskState, reason: str, now: float | None
-    ) -> TaskState:
-        now_ts = _validate_now(now)
+    def _terminate(self, task_id: str, caller_id: str, binding_mac: str, target: TaskState, reason: str) -> TaskState:
+        now_ts = self._now()
         clean_reason = _validate_reason(reason)
         record = self._get_record(task_id)
         self._verify_caller_binding(record, caller_id, binding_mac)
+        self._expire_if_overdue(record, now_ts)
         self._transition(record, target, now_ts)
         record.terminal_reason = clean_reason
-        record.expires_at = None
         return record.state
 
-    def snapshot_task(self, task_id: str) -> dict[str, object]:
-        """Return a safe JSON-serializable status dict with zero secrets or raw MAC keys."""
+    def snapshot_task(self, task_id: str, caller_id: str, binding_mac: str) -> dict[str, object]:
+        """Return a caller-verified, JSON-serializable status dict with zero secrets or raw MAC keys."""
+        now_ts = self._now()
         record = self._get_record(task_id)
+        self._verify_caller_binding(record, caller_id, binding_mac)
+        self._expire_if_overdue(record, now_ts)
         return {
             "task_id": record.task_id,
             "caller_id": record.caller_id,

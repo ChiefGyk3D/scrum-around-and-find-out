@@ -303,7 +303,7 @@ def check_card_capability(
     repo: str,
     data_class: str,
     modality: str,
-    auth_scheme: str | None = None,
+    auth_scheme: str = "none",
 ) -> CapabilityDecision:
     """Default-deny mechanical capability check against an `AgentCard`."""
     if not isinstance(card, AgentCard):
@@ -332,10 +332,9 @@ def check_card_capability(
     if modality not in card.modalities:
         return CapabilityDecision(False, f"denied: modality {show(modality)} not in card modalities")
 
-    if auth_scheme is not None:
-        if not isinstance(auth_scheme, str) or auth_scheme not in VALID_AUTH_SCHEMES:
-            return CapabilityDecision(False, f"denied: unknown auth_scheme {show(auth_scheme)}")
-        if auth_scheme not in card.auth_schemes:
-            return CapabilityDecision(False, f"denied: auth_scheme {show(auth_scheme)} not in card auth_schemes")
+    if not isinstance(auth_scheme, str) or auth_scheme not in VALID_AUTH_SCHEMES:
+        return CapabilityDecision(False, f"denied: unknown auth_scheme {show(auth_scheme)}")
+    if auth_scheme not in card.auth_schemes:
+        return CapabilityDecision(False, f"denied: auth_scheme {show(auth_scheme)} not in card auth_schemes")
 
     return CapabilityDecision(True, "allowed")
