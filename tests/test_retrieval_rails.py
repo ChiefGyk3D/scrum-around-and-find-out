@@ -115,18 +115,20 @@ def test_url_credential_query_param_and_userinfo_are_redacted() -> None:
     canary_key = "SYNTHETIC" + "_API_CANARY_99"
     canary_short_key = "SYNTHETIC" + "_KEY_PARAM_77"
     canary_client = "SYNTHETIC" + "_CLIENT_SEC_55"
+    canary_encoded = "SYNTHETIC" + "_ENC_TOK_44"
     canary_pass = "PASS" + "_CANARY_88"
     chunk = (
         f"Fetch https://example.org/?api_key={canary_key} or https://example.org/?key={canary_short_key} "
-        f"or https://example.org/?client_secret={canary_client} or https://admin:{canary_pass}@example.org/v1"
+        f"or https://example.org/?client_secret={canary_client} or https://example.org/?%74oken={canary_encoded} "
+        f"or https://admin:{canary_pass}@example.org/v1"
     )
     res = screen_retrieved_chunk(chunk)
     assert res.allowed is False
     assert res.quarantined is True
-    assert res.redaction_count == 4
+    assert res.redaction_count == 5
     assert "secret:url-credential-param" in res.flags
     assert "secret:url-userinfo" in res.flags
-    for secret in (canary_key, canary_short_key, canary_client, canary_pass):
+    for secret in (canary_key, canary_short_key, canary_client, canary_encoded, canary_pass):
         assert secret not in res.sanitized_text
 
 
@@ -233,6 +235,13 @@ def test_entity_vault_scoped_and_single_use_blocks_token_replay_and_handles_ipv6
     assert replayed == masked
     assert "CANARY_IPV6_99" not in replayed
     assert "192.0.2.55" not in replayed
+    # Re-pseudonymizing a burned entity issues a fresh restorable placeholder (no stale forward map).
+    remasked, reissued = vault.pseudonymize_scoped("retry 192.0.2.55 and https://example.org/?%74oken=CANARY_ENC_22")
+    assert "192.0.2.55" not in remasked
+    assert "CANARY_ENC_22" not in remasked
+    assert vault.depseudonymize(remasked, allowed_placeholders=reissued) == (
+        "retry 192.0.2.55 and https://example.org/?%74oken=CANARY_ENC_22"
+    )
 
     # Placeholders embedded inside attacker URLs (any case or protocol-relative) are never expanded by default.
     vault2 = EntityVault()

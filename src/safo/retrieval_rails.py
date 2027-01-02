@@ -15,7 +15,7 @@ import secrets
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from safo.errors import SafoError
 from safo.unicode_quarantine import QuarantineError, quarantine_text, wrap_untrusted_payload
@@ -136,6 +136,7 @@ _IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
 _IPV6_RE = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])")
 _PLACEHOLDER_RE = re.compile(r"<(?:IPV4|IPV6|EMAIL|URL|ENTITY)_[0-9]{3,}(?::[0-9a-f]{8})?>")
 
+_SENSITIVE_URL_KEY_RE = re.compile(r"(?i)^[a-z0-9_-]{0,24}(?:secret|token|key|password|passwd|auth|sig)$")
 _SENSITIVE_URL_QUERY_RE = re.compile(r"(?i)(?:^|[?&;#])[a-z0-9_-]{0,24}(?:secret|token|key|password|passwd|auth|sig)=")
 _INTERNAL_HOST_SUFFIXES = (".local", ".internal", ".lan", ".home", ".corp", ".intranet", ".private")
 
@@ -154,6 +155,28 @@ def _validate_text(text: str, *, max_bytes: int | None = None) -> None:
         raise RetrievalRailError("text contains invalid Unicode surrogates") from exc
     if max_bytes is not None and len(encoded) > max_bytes:
         raise RetrievalRailError("retrieved chunk exceeds byte limit")
+
+
+def _redact_encoded_url_params(text: str) -> tuple[str, int]:
+    """Redact URL query/fragment params whose percent-decoded key is credential-like."""
+    total = 0
+
+    def _scrub_url(match: re.Match[str]) -> str:
+        nonlocal total
+        raw = match.group(0)
+        parts = re.split(r"([?&;#])", raw)
+        changed = False
+        for i in range(2, len(parts), 2):
+            if "=" not in parts[i]:
+                continue
+            k, v = parts[i].split("=", 1)
+            if len(v) >= 4 and _SENSITIVE_URL_KEY_RE.match(unquote(k)):
+                parts[i] = "[REDACTED:url-credential-param]"
+                total += 1
+                changed = True
+        return "".join(parts) if changed else raw
+
+    return _URL_RE.sub(_scrub_url, text), total
 
 
 def screen_retrieved_chunk(
@@ -192,6 +215,13 @@ def screen_retrieved_chunk(
             redaction_count += count
             flags.append(f"secret:{name}")
 
+    working, enc_count = _redact_encoded_url_params(working)
+    if enc_count > 0:
+        secret_hit = True
+        redaction_count += enc_count
+        if "secret:url-credential-param" not in flags:
+            flags.append("secret:url-credential-param")
+
     injection_hit = False
     for name, pattern in _INJECTION_PATTERNS:
         if pattern.search(working):
@@ -226,7 +256,9 @@ def _is_sensitive_url(raw_url: str) -> bool:
         return True
     if parsed.username or parsed.password:
         return True
-    if _SENSITIVE_URL_QUERY_RE.search(parsed.query) or _SENSITIVE_URL_QUERY_RE.search(parsed.fragment):
+    if _SENSITIVE_URL_QUERY_RE.search(unquote(parsed.query)) or _SENSITIVE_URL_QUERY_RE.search(
+        unquote(parsed.fragment)
+    ):
         return True
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
@@ -392,6 +424,8 @@ class EntityVault:
         out = _PLACEHOLDER_RE.sub(_restore, text)
         for tok in used:
             self._placeholder_to_raw.pop(tok, None)
+        if used:
+            self._raw_to_placeholder = {k: v for k, v in self._raw_to_placeholder.items() if v not in used}
         return out
 
     def clear(self) -> None:

@@ -197,10 +197,9 @@ class _DomQuarantineParser(HTMLParser):
                 continue
             for sel in sel_group.split(","):
                 s = sel.strip().lower()
-                if s.startswith(".") and len(s) > 1 and " " not in s:
-                    self._hidden_classes.add(s[1:])
-                elif s.startswith("#") and len(s) > 1 and " " not in s:
-                    self._hidden_ids.add(s[1:])
+                m = re.fullmatch(r"(?:[a-z0-9*-]+)?([.#])([a-z0-9_-]+)", s)
+                if m is not None:
+                    (self._hidden_classes if m.group(1) == "." else self._hidden_ids).add(m.group(2))
 
     def _is_suppressed(self) -> bool:
         return self.truncated or self._skip_depth > 0 or self._hidden_depth > 0
