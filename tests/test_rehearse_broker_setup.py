@@ -449,3 +449,36 @@ def test_it_refuses_with_exit_2_when_the_checkout_has_no_safo_package(
 
 def test_the_checkout_check_passes_for_this_checkout() -> None:
     assert load().checkout_problem() is None
+
+
+def test_contained_argv_default_limits_matches_explicit_default_and_custom_limits(
+    prefix: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = load()
+    monkeypatch.setattr(mod, "user_tasks", lambda: 100)
+    etc = prefix / "etc"
+    common = {"etc_dir": etc, "bwrap": "/usr/bin/bwrap", "prlimit": "/usr/bin/prlimit"}
+
+    omitted = mod.contained_argv(prefix, ["/usr/bin/true"], **common)
+    none_arg = mod.contained_argv(prefix, ["/usr/bin/true"], limits=None, **common)
+    explicit_default = mod.contained_argv(prefix, ["/usr/bin/true"], limits=mod.Limits(), **common)
+    assert omitted == none_arg == explicit_default
+
+    custom = mod.Limits(
+        address_space=1024**3,
+        task_headroom=64,
+        file_size=16 * 1024**2,
+        cpu_seconds=300,
+        open_files=256,
+        prefix_size=64 * 1024**2,
+        tmp_size=16 * 1024**2,
+    )
+    custom_argv = mod.contained_argv(prefix, ["/usr/bin/true"], limits=custom, **common)
+    assert custom_argv != explicit_default
+    assert f"--as={custom.address_space}" in custom_argv
+    assert f"--nproc={100 + custom.task_headroom}" in custom_argv
+    assert f"--fsize={custom.file_size}" in custom_argv
+    assert f"--cpu={custom.cpu_seconds}" in custom_argv
+    assert f"--nofile={custom.open_files}" in custom_argv
+    assert str(custom.tmp_size) in custom_argv
+    assert str(custom.prefix_size) in custom_argv
