@@ -408,6 +408,11 @@ def preserve_file(
                 with contextlib.suppress(OSError, EvidenceError):
                     _write_manifest_atomic(staging_fd, existing)
                     os.unlink(dest_name, dir_fd=staging_fd)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(MANIFEST_FILENAME, dir_fd=staging_fd)
+                    os.unlink(dest_name, dir_fd=staging_fd)
+                    os.fsync(staging_fd)
         if isinstance(exc, OSError):
             raise EvidenceError("I/O error during evidence preservation") from exc
         raise

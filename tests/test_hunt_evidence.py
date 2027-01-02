@@ -353,6 +353,8 @@ def test_post_write_verification_blocks_release_on_corruption(tmp_path: Path, mo
 
     with pytest.raises(EvidenceIntegrityError, match="SHA-256 mismatch"):
         preserve_file(source, staging, source_alias="release-gate")
+    # Failed initial preservation with no prior manifest removes both manifest.json and dest_name cleanly.
+    assert list(staging.iterdir()) == []
 
 
 def test_post_commit_failure_preserves_prior_artifacts_intact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
