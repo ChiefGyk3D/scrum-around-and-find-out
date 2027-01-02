@@ -437,6 +437,16 @@ def test_daybreak_hardening_boundaries(tmp_path: Path) -> None:
     ):
         pass
 
+    # F1: hard link to a protected file must be denied and never truncated.
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    wf = repo / ".github" / "workflows" / "ci.yml"
+    wf.write_text("name: original\n", encoding="utf-8")
+    os.link(wf, repo / "docs" / "hardlink.md")
+    assert check_write_path("docs/hardlink.md", "docs", repo_root=repo).allowed is False
+    with pytest.raises(PathConfinementError), open_confined_write("docs/hardlink.md", "docs", repo_root=repo):
+        pass
+    assert wf.read_text(encoding="utf-8") == "name: original\n"
+
     # B1: match_glob enforces path length and segment length bounds directly.
     assert match_glob("docs/**", "docs/" + "a" * 300) is False
     assert match_glob("docs/**", "docs/" + "/".join(["a" * 200] * 25)) is False
