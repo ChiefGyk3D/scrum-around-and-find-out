@@ -322,7 +322,7 @@ def test_uses_pin_required_hardware_enrollment(ctx: LocalContext, monkeypatch: p
     preflight.assert_called_once()
     generate.assert_called_once()
     argv = generate.call_args.args[0]
-    assert argv[:-1] == ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-C", "", "-f"]
+    assert argv[:-1] == ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-N", "", "-C", "", "-f"]
     assert Path(argv[-1]).name.startswith("safo-model-approval-main-")
 
 
