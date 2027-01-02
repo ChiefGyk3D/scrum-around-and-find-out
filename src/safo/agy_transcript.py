@@ -156,9 +156,9 @@ def _parse_moment(stamp: Any) -> dt.datetime | None:
         return None
     try:
         moment = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    except ValueError:
+        return moment.astimezone(dt.UTC) if moment.tzinfo is not None else moment.replace(tzinfo=dt.UTC)
+    except (ValueError, OverflowError):
         return None
-    return moment if moment.tzinfo is not None else moment.replace(tzinfo=dt.UTC)
 
 
 def _model_family(model: Any) -> str:
@@ -241,7 +241,7 @@ def _read_agy_handle(
 
         if row_type == "USER_INPUT":
             when_u = _parse_moment(row.get("created_at") or row.get("timestamp"))
-            day_u = when_u.astimezone(dt.UTC).date() if when_u is not None else None
+            day_u = when_u.date() if when_u is not None else None
             step_u = row.get("step_index")
             valid_u = step_u if type(step_u) is int and 0 <= step_u < 2**64 else None
             if valid_u is not None and valid_u in seen_user_steps:
@@ -281,7 +281,7 @@ def _read_agy_handle(
             continue
 
         when = _parse_moment(row.get("created_at") or row.get("timestamp"))
-        day = when.astimezone(dt.UTC).date() if when is not None else None
+        day = when.date() if when is not None else None
         if when is not None:
             result.start = when if result.start is None or when < result.start else result.start
             result.end = when if result.end is None or when > result.end else result.end
@@ -303,9 +303,17 @@ def _read_agy_handle(
                     f"antigravity: a transcript exceeds {config.max_turns_per_file} turns; nothing was reported"
                 )
             key = f"k:{len(best)}"
-        if valid_resp is not None:
+        if valid_resp is not None and valid_resp not in resp_to_key:
+            if len(resp_to_key) >= config.max_turns_per_file:
+                raise AgyBoundError(
+                    f"antigravity: a transcript exceeds {config.max_turns_per_file} aliases; nothing was reported"
+                )
             resp_to_key[valid_resp] = key
-        if valid_step is not None:
+        if valid_step is not None and valid_step not in step_to_key:
+            if len(step_to_key) >= config.max_turns_per_file:
+                raise AgyBoundError(
+                    f"antigravity: a transcript exceeds {config.max_turns_per_file} aliases; nothing was reported"
+                )
             step_to_key[valid_step] = key
 
         turn = AgyTurn(vals, day, when, _model_family(row.get("model")), _count_subagent_calls(row))

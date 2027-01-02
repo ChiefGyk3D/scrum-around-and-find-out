@@ -316,6 +316,16 @@ def test_depth_and_file_count_and_file_size_caps_raise_bound_error(tmp_path: Pat
     with pytest.raises(AgyBoundError, match="exceeds 2 turns"):
         AntigravityUsageSource(AgyTranscriptConfig(max_turns_per_file=2)).scan(brain4, WEEK, Skips(), Clock())
 
+    # Many distinct response_ids aliasing one step_index must still hit the alias cap
+    brain4b = tmp_path / "brain4b"
+    write_transcript(
+        brain4b,
+        "c1",
+        [planner_row(1, resp_id="r1"), planner_row(1, resp_id="r2"), planner_row(1, resp_id="r3")],
+    )
+    with pytest.raises(AgyBoundError, match="exceeds 2 aliases"):
+        AntigravityUsageSource(AgyTranscriptConfig(max_turns_per_file=2)).scan(brain4b, WEEK, Skips(), Clock())
+
     brain5 = tmp_path / "brain5"
     brain5.mkdir()
     for i in range(4):
@@ -338,6 +348,8 @@ def test_user_input_deduplication_and_cross_week_filtering(tmp_path: Path) -> No
     rows = [
         # Out-of-week USER_INPUT (2026-W40) must NOT be counted in 2026-W41
         user_row(0, PREV_SUN),
+        # Overflow timestamp must not abort scanning (falls back gracefully)
+        user_row(9, "0001-01-01T00:00:00+01:00"),
         # Duplicate step_index=1 USER_INPUT in 2026-W41 must count only once
         user_row(1, MON),
         user_row(1, MON),
@@ -349,9 +361,9 @@ def test_user_input_deduplication_and_cross_week_filtering(tmp_path: Path) -> No
     section = AntigravityUsageSource().scan(brain, WEEK, Skips(), Clock())
     assert section.sessions == 1
     assert section.turns == 1
-    assert section.user_turns == 2  # step 1 (deduped) + no_step_user; PREV_SUN excluded
+    assert section.user_turns == 3  # step 9 (fallback MON) + step 1 (deduped) + no_step_user; PREV_SUN excluded
     section_all = AntigravityUsageSource().scan(brain, "all", Skips(), Clock())
-    assert section_all.user_turns == 3
+    assert section_all.user_turns == 4
 
 
 # --- integration: safo spend, safo lead-curve, contextrot ---
