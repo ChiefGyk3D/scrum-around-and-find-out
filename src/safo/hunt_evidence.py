@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from safo import bounded
 from safo.errors import SafoError
 
 SCHEMA_VERSION = 1
@@ -103,33 +104,30 @@ def _canonical_json(payload: Any) -> bytes:
     return json.dumps(payload, **opts).encode("ascii")
 
 
-def _parse_manifest_bytes(raw: bytes) -> dict[str, Any]:
-    def no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in out:
-                raise EvidenceIntegrityError("manifest contains duplicate JSON keys")
-            out[k] = v
-        return out
-
-    def no_float(_token: str) -> Any:
+def _reject_floats(value: Any) -> None:
+    if isinstance(value, float):
         raise EvidenceIntegrityError("manifest must not contain floating-point numbers")
+    if isinstance(value, dict | list):
+        for item in value.values() if isinstance(value, dict) else value:
+            _reject_floats(item)
 
+
+def _parse_manifest_bytes(raw: bytes) -> dict[str, Any]:
     try:
-        parsed = json.loads(
-            raw.decode("utf-8"), object_pairs_hook=no_dups, parse_float=no_float, parse_constant=no_float
-        )
-    except EvidenceIntegrityError:
-        raise
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
+        parsed = bounded.loads(raw, limit=DEFAULT_MAX_MANIFEST_BYTES)
+    except bounded.DuplicateKeyError as exc:
+        raise EvidenceIntegrityError("manifest contains duplicate JSON keys") from exc
+    except (UnicodeDecodeError, ValueError, SafoError) as exc:
         raise EvidenceIntegrityError("manifest is not valid canonical JSON") from exc
+    _reject_floats(parsed)
     if not isinstance(parsed, dict):
         raise EvidenceIntegrityError("manifest root must be a JSON object")
     return parsed
 
 
 def _stat_snapshot(info: os.stat_result) -> tuple[int, ...]:
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_uid, info.st_mtime_ns, info.st_ctime_ns)
+    s = info
+    return (s.st_dev, s.st_ino, s.st_nlink, s.st_size, s.st_mode, s.st_uid, s.st_mtime_ns, s.st_ctime_ns)
 
 
 def _open_dir_chain(path: Path) -> int:
@@ -144,7 +142,7 @@ def _open_dir_chain(path: Path) -> int:
             os.close(dir_fd)
             dir_fd = nxt
         return dir_fd
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         if dir_fd is not None:
             os.close(dir_fd)
         raise EvidenceError("directory cannot be opened without following a symbolic link") from exc
@@ -165,7 +163,7 @@ def _open_or_create_staging_dir(staging_dir: Path) -> int:
         with contextlib.suppress(FileExistsError):
             os.mkdir(absolute.name, DIR_MODE, dir_fd=parent_fd)
         staging_fd = os.open(absolute.name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise EvidenceError("cannot create or open staging directory safely") from exc
     finally:
         os.close(parent_fd)
@@ -177,10 +175,12 @@ def _open_or_create_staging_dir(staging_dir: Path) -> int:
         raise
 
 
-def _open_pinned_regular(dir_fd: int, filename: str, err_cls: type[EvidenceError]) -> tuple[int, os.stat_result]:
+def _open_pinned_regular(
+    dir_fd: int, filename: str, err_cls: type[EvidenceError], *, require_private: bool = False
+) -> tuple[int, os.stat_result]:
     try:
         fd = os.open(filename, _FILE_OPEN_FLAGS, dir_fd=dir_fd)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise err_cls("file cannot be opened without following a symbolic link") from exc
     try:
         info = os.fstat(fd)
@@ -188,6 +188,8 @@ def _open_pinned_regular(dir_fd: int, filename: str, err_cls: type[EvidenceError
             raise err_cls("file is not a regular file")
         if info.st_nlink != 1:
             raise err_cls("file must have exactly one link")
+        if require_private and (info.st_uid != os.geteuid() or (info.st_mode & _UNSAFE_PERMS)):
+            raise err_cls("staged file must be owned by the current user with 0600 permissions")
         return fd, info
     except BaseException:
         os.close(fd)
@@ -197,7 +199,7 @@ def _open_pinned_regular(dir_fd: int, filename: str, err_cls: type[EvidenceError
 def _read_or_hash_staged(
     dir_fd: int, filename: str, limit: int, *, exact_size: bool, collect: bool
 ) -> tuple[bytes, str]:
-    fd, before = _open_pinned_regular(dir_fd, filename, EvidenceIntegrityError)
+    fd, before = _open_pinned_regular(dir_fd, filename, EvidenceIntegrityError, require_private=True)
     try:
         if (exact_size and before.st_size != limit) or (not exact_size and before.st_size > limit):
             raise EvidenceIntegrityError("staged file size does not satisfy limit")
@@ -236,16 +238,27 @@ def _manifest_digest(artifacts: tuple[PreservedArtifact, ...]) -> str:
     return hashlib.sha256(_canonical_json(body)).hexdigest()
 
 
-def _verify_staging_fd(staging_fd: int) -> EvidenceManifest:
-    raw = _read_or_hash_staged(
+def _verify_staging_fd(
+    staging_fd: int, *, max_files: int = DEFAULT_MAX_FILES, max_total_bytes: int = DEFAULT_MAX_STAGING_BYTES
+) -> EvidenceManifest:
+    if not (_is_int(max_files) and max_files > 0 and _is_int(max_total_bytes) and max_total_bytes > 0):
+        raise EvidenceError("verification quota limits must be positive integers")
+    raw, _ = _read_or_hash_staged(
         staging_fd, MANIFEST_FILENAME, DEFAULT_MAX_MANIFEST_BYTES, exact_size=False, collect=True
-    )[0]
+    )
     data = _parse_manifest_bytes(raw)
-    if set(data.keys()) != _MANIFEST_KEYS or not _is_int(data["schema_version"]):
+    if (
+        set(data.keys()) != _MANIFEST_KEYS
+        or not _is_int(data["schema_version"])
+        or data["schema_version"] != SCHEMA_VERSION
+        or not isinstance(data["artifacts"], list)
+    ):
         raise EvidenceIntegrityError("manifest header is invalid")
-    if data["schema_version"] != SCHEMA_VERSION or not isinstance(data["artifacts"], list):
-        raise EvidenceIntegrityError("manifest version or artifacts list is invalid")
     artifacts = tuple(_parse_artifact_entry(item) for item in data["artifacts"])
+    if len(artifacts) > max_files:
+        raise EvidenceQuotaError("manifest exceeds maximum file count")
+    if sum(a.size_bytes for a in artifacts) > max_total_bytes:
+        raise EvidenceQuotaError("manifest exceeds maximum total bytes")
     expected_digest = _manifest_digest(artifacts)
     if len({a.artifact_id for a in artifacts}) != len(artifacts) or data["manifest_sha256"] != expected_digest:
         raise EvidenceIntegrityError("manifest_sha256 digest mismatch or duplicate artifact_id")
@@ -261,12 +274,19 @@ def _verify_staging_fd(staging_fd: int) -> EvidenceManifest:
     return EvidenceManifest(SCHEMA_VERSION, artifacts, expected_digest)
 
 
-def verify_manifest(staging_dir: Path) -> EvidenceManifest:
+def verify_manifest(
+    staging_dir: Path, *, max_files: int = DEFAULT_MAX_FILES, max_total_bytes: int = DEFAULT_MAX_STAGING_BYTES
+) -> EvidenceManifest:
     """Independently verify manifest.json and re-hash every preserved copy in staging_dir."""
     staging_fd = _open_dir_chain(staging_dir)
     try:
         _check_private_dir(staging_fd)
-        return _verify_staging_fd(staging_fd)
+        fcntl.flock(staging_fd, fcntl.LOCK_SH)
+        try:
+            return _verify_staging_fd(staging_fd, max_files=max_files, max_total_bytes=max_total_bytes)
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(staging_fd, fcntl.LOCK_UN)
     finally:
         os.close(staging_fd)
 
@@ -280,7 +300,9 @@ def _write_all(fd: int, data: bytes) -> None:
         written += n
 
 
-def _write_manifest_atomic(staging_fd: int, artifacts: tuple[PreservedArtifact, ...]) -> None:
+def _write_manifest_atomic(
+    staging_fd: int, artifacts: tuple[PreservedArtifact, ...], committed: list[bool] | None = None
+) -> None:
     body = {"artifacts": [dataclasses.asdict(a) for a in artifacts], "schema_version": SCHEMA_VERSION}
     encoded = _canonical_json({**body, "manifest_sha256": hashlib.sha256(_canonical_json(body)).hexdigest()})
     tmp_name = f".manifest.{secrets.token_hex(8)}.tmp"
@@ -291,6 +313,8 @@ def _write_manifest_atomic(staging_fd: int, artifacts: tuple[PreservedArtifact, 
         os.close(tmp_fd)
         tmp_fd = -1
         os.replace(tmp_name, MANIFEST_FILENAME, src_dir_fd=staging_fd, dst_dir_fd=staging_fd)
+        if committed is not None:
+            committed.append(True)
         os.fsync(staging_fd)
     except BaseException:
         if tmp_fd >= 0:
@@ -326,6 +350,8 @@ def preserve_file(
         os.close(parent_fd)
 
     staging_fd, dst_fd, created_dest = -1, -1, False
+    existing: tuple[PreservedArtifact, ...] = ()
+    committed: list[bool] = []
     try:
         if before.st_size > limits.max_file_bytes:
             raise EvidenceQuotaError("source file exceeds per-file byte quota")
@@ -333,7 +359,9 @@ def preserve_file(
         fcntl.flock(staging_fd, fcntl.LOCK_EX)
         try:
             os.stat(MANIFEST_FILENAME, dir_fd=staging_fd, follow_symlinks=False)
-            existing = _verify_staging_fd(staging_fd).artifacts
+            existing = _verify_staging_fd(
+                staging_fd, max_files=limits.max_files, max_total_bytes=limits.max_staging_bytes
+            ).artifacts
         except FileNotFoundError:
             existing = ()
         if len(existing) >= limits.max_files:
@@ -359,21 +387,33 @@ def preserve_file(
         os.fsync(dst_fd)
         os.close(dst_fd)
         dst_fd = -1
-        artifact = PreservedArtifact(resolved_id, source_alias, dest_name, total, hasher.hexdigest(), int(time.time()))
-        _write_manifest_atomic(staging_fd, (*existing, artifact))
-        if artifact not in _verify_staging_fd(staging_fd).artifacts:
+
+        digest = hasher.hexdigest()
+        if _read_or_hash_staged(staging_fd, dest_name, total, exact_size=True, collect=False)[1] != digest:
+            raise EvidenceIntegrityError("preserved artifact failed pre-manifest verification")
+        artifact = PreservedArtifact(resolved_id, source_alias, dest_name, total, digest, int(time.time()))
+        _write_manifest_atomic(staging_fd, (*existing, artifact), committed)
+        verified = _verify_staging_fd(staging_fd, max_files=limits.max_files, max_total_bytes=limits.max_staging_bytes)
+        if artifact not in verified.artifacts:
             raise EvidenceIntegrityError("preserved artifact failed post-write verification")
         return artifact
     except BaseException as exc:
         if dst_fd >= 0:
             os.close(dst_fd)
         if created_dest and staging_fd >= 0:
-            with contextlib.suppress(OSError):
-                os.unlink(dest_name, dir_fd=staging_fd)
+            if not committed:
+                with contextlib.suppress(OSError):
+                    os.unlink(dest_name, dir_fd=staging_fd)
+            elif existing:
+                with contextlib.suppress(OSError, EvidenceError):
+                    _write_manifest_atomic(staging_fd, existing)
+                    os.unlink(dest_name, dir_fd=staging_fd)
         if isinstance(exc, OSError):
             raise EvidenceError("I/O error during evidence preservation") from exc
         raise
     finally:
         os.close(src_fd)
         if staging_fd >= 0:
+            with contextlib.suppress(OSError):
+                fcntl.flock(staging_fd, fcntl.LOCK_UN)
             os.close(staging_fd)

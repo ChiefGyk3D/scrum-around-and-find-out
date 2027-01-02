@@ -343,14 +343,110 @@ def test_post_write_verification_blocks_release_on_corruption(tmp_path: Path, mo
 
     real_write_manifest = he._write_manifest_atomic
 
-    def corrupt_after_manifest(staging_fd: int, artifacts: tuple[he.PreservedArtifact, ...]) -> None:
-        real_write_manifest(staging_fd, artifacts)
+    def corrupt_after_manifest(
+        staging_fd: int, artifacts: tuple[he.PreservedArtifact, ...], committed: list[bool] | None = None
+    ) -> None:
+        real_write_manifest(staging_fd, artifacts, committed)
         (staging / artifacts[-1].filename).write_bytes(b"CORRUPTED-AFTER-WRITE")
 
     monkeypatch.setattr(he, "_write_manifest_atomic", corrupt_after_manifest)
 
     with pytest.raises(EvidenceIntegrityError, match="SHA-256 mismatch"):
         preserve_file(source, staging, source_alias="release-gate")
+
+
+def test_post_commit_failure_preserves_prior_artifacts_intact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first_src = tmp_path / "first.log"
+    first_src.write_bytes(b"prior-artifact-bytes")
+    second_src = tmp_path / "second.log"
+    second_src.write_bytes(b"second-artifact-bytes")
+    staging = _private_staging(tmp_path)
+
+    first = preserve_file(first_src, staging, source_alias="first-ok")
+    real_write_manifest = he._write_manifest_atomic
+    triggered = False
+
+    def fail_after_commit(
+        staging_fd: int, artifacts: tuple[he.PreservedArtifact, ...], committed: list[bool] | None = None
+    ) -> None:
+        nonlocal triggered
+        real_write_manifest(staging_fd, artifacts, committed)
+        if not triggered:
+            triggered = True
+            raise OSError("simulated post-commit fsync failure")
+
+    monkeypatch.setattr(he, "_write_manifest_atomic", fail_after_commit)
+
+    with pytest.raises(EvidenceError, match="I/O error"):
+        preserve_file(second_src, staging, source_alias="second-fail")
+
+    assert triggered
+    verified = verify_manifest(staging)
+    assert verified.artifacts == (first,)
+    assert (staging / first.filename).read_bytes() == b"prior-artifact-bytes"
+
+
+def test_verify_manifest_enforces_quota_before_hashing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first_src = tmp_path / "a.log"
+    first_src.write_bytes(b"A" * 40)
+    second_src = tmp_path / "b.log"
+    second_src.write_bytes(b"B" * 40)
+    staging = _private_staging(tmp_path)
+
+    preserve_file(first_src, staging, source_alias="a-01")
+    preserve_file(second_src, staging, source_alias="b-02")
+
+    real_read_or_hash = he._read_or_hash_staged
+    hashed_files: list[str] = []
+
+    def tracking_read_or_hash(
+        dir_fd: int, filename: str, limit: int, *, exact_size: bool, collect: bool
+    ) -> tuple[bytes, str]:
+        if filename != MANIFEST_FILENAME:
+            hashed_files.append(filename)
+        return real_read_or_hash(dir_fd, filename, limit, exact_size=exact_size, collect=collect)
+
+    monkeypatch.setattr(he, "_read_or_hash_staged", tracking_read_or_hash)
+
+    with pytest.raises(EvidenceQuotaError, match="maximum file count"):
+        verify_manifest(staging, max_files=1)
+    with pytest.raises(EvidenceQuotaError, match="maximum total bytes"):
+        verify_manifest(staging, max_total_bytes=50)
+    assert hashed_files == []
+
+
+def test_refuses_symlinked_staging_dir_and_parent_and_nul_and_unsafe_staged_file(tmp_path: Path) -> None:
+    source = tmp_path / "ok.log"
+    source.write_bytes(b"data")
+
+    real_stage = _private_staging(tmp_path, "real-stage")
+    link_stage = tmp_path / "link-stage"
+    link_stage.symlink_to(real_stage)
+    with pytest.raises(EvidenceError, match="staging directory safely"):
+        preserve_file(source, link_stage, source_alias="link-stage")
+    with pytest.raises(EvidenceError, match="symbolic link"):
+        verify_manifest(link_stage)
+
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(real_parent)
+    with pytest.raises(EvidenceError, match="symbolic link"):
+        preserve_file(source, link_parent / "child-stage", source_alias="link-parent")
+    with pytest.raises(EvidenceError, match="symbolic link"):
+        verify_manifest(link_parent / "child-stage")
+
+    # Embedded NUL byte in path raises EvidenceError, not raw ValueError.
+    with pytest.raises(EvidenceError):
+        preserve_file(Path(f"{source}\x00evil"), real_stage, source_alias="nul-src")
+    with pytest.raises(EvidenceError):
+        verify_manifest(Path(f"{real_stage}\x00evil"))
+
+    # Staged artifact with unsafe permissions (0644) is rejected by verify_manifest.
+    artifact = preserve_file(source, real_stage, source_alias="perm-check")
+    os.chmod(real_stage / artifact.filename, FILE_MODE | stat.S_IRGRP | stat.S_IROTH)
+    with pytest.raises(EvidenceIntegrityError, match="0600"):
+        verify_manifest(real_stage)
 
 
 def test_rejects_unsafe_staging_permissions_and_invalid_inputs(tmp_path: Path) -> None:
