@@ -27,7 +27,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 
-from safo import askgate, askpass, gemini, geminisign, hooks, keyapproval
+from safo import askgate, askpass, gemini, geminisign, hooks, key_enroll_ux, keyapproval
 from safo.agentsfile import approval_method_source, load_with_base
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
@@ -613,8 +613,15 @@ def _apply_script(
         require_controlling_tty=True,
         terminal_check=_terminal_available,
     )
-    ctx.say(f"Change {label} {fingerprint} in {target}; backup: {backup}")
-    ctx.out.write(content)
+    ctx.out.write(
+        key_enroll_ux.format_apply_summary(
+            target=target,
+            expected_sha256=expected,
+            backup=backup,
+            label=label,
+            fingerprint=fingerprint,
+        )
+    )
     ctx.out.flush()
     ctx.say("Type yes to apply:")
     ctx.out.flush()
@@ -2143,8 +2150,17 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             except OSError as exc:
                 raise ConfigError(f"cannot read trust roster: {exc}") from None
             content = _floor_script(target, before, models, *trust_before)
+        expected_policy_sha256 = hashlib.sha256(
+            (json.dumps({"version": 1, "method_floor": "key", "gated_models": sorted(models)}) + "\n").encode()
+        ).hexdigest()
         ctx.say(f"Create key policy floor in {target}")
-        ctx.out.write(content)
+        ctx.out.write(
+            key_enroll_ux.format_apply_summary(
+                target=target,
+                expected_sha256=expected_policy_sha256,
+                backup=str(target.parent),
+            )
+        )
         ctx.out.flush()
         ctx.say("Type yes to apply:")
         ctx.out.flush()
