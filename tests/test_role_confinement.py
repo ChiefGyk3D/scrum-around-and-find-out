@@ -34,15 +34,16 @@ from safo.role_confinement import (
 
 def test_tier0_capability_marker_is_library_only_and_hardware_agnostic() -> None:
     assert TIER0_CONFINEMENT_CAPABILITY.tier == 0
-    assert TIER0_CONFINEMENT_CAPABILITY.status == "library_only"
+    assert TIER0_CONFINEMENT_CAPABILITY.status == "ready"
+    assert TIER0_CONFINEMENT_CAPABILITY.wiring == "library_only"
     assert TIER0_CONFINEMENT_CAPABILITY.hardware_agnostic is True
     assert set(get_args(CapabilityStatus)) == {
-        "ready",
-        "library_only",
-        "degraded",
-        "unavailable",
         "disabled",
-        "unsupported",
+        "unconfigured",
+        "ready",
+        "busy",
+        "unavailable",
+        "unknown",
     }
 
 

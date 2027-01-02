@@ -15,7 +15,7 @@ from typing import Literal
 from safo import bounded
 from safo.errors import ConfigError
 
-CapabilityStatus = Literal["ready", "library_only", "degraded", "unavailable", "disabled", "unsupported"]
+CapabilityStatus = Literal["disabled", "unconfigured", "ready", "busy", "unavailable", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,7 @@ class CapabilityMarker:
     name: str
     tier: int
     status: CapabilityStatus
+    wiring: Literal["library_only", "hook_wired"]
     hardware_agnostic: bool
     summary: str
 
@@ -30,7 +31,8 @@ class CapabilityMarker:
 TIER0_CONFINEMENT_CAPABILITY = CapabilityMarker(
     name="role-confinement",
     tier=0,
-    status="library_only",
+    status="ready",
+    wiring="library_only",
     hardware_agnostic=True,
     summary="Pure-Python Tier-0 per-role write confinement and ASI01 scope auditor (library only).",
 )
