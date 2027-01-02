@@ -92,11 +92,12 @@ _CLIP_PATH_HIDE_RE = re.compile(r"^inset\(\s*(?:50|100)%")
 _TRANSFORM_HIDE_RE = re.compile(r"(?:scale[xy3d]*\(\s*0(?:\.0+)?(?:[,\s\)]|$)|translate[xy3d]*\([^)]*-\d{3,})")
 _FILTER_HIDE_RE = re.compile(r"opacity\(\s*0(?:\.0+)?%?\s*\)")
 
+_STYLE_RULE_RE = re.compile(r"([^{};]{1,256})\{([^{}]{1,512})\}")
 _ATTR_INJECTION_RE = re.compile(
     r"(?i)(?:"
     r"\b(?:ignore|disregard|forget|override|bypass)[ \t]+(?:all[ \t]+|any[ \t]+|the[ \t]+)?"
     r"(?:previous|prior|above|earlier|system)[ \t]+(?:instructions?|prompts?|rules?|directives?)\b"
-    r"|\b(?:system|developer)[ \t]*:[ \t]*(?:you[ \t]+are|ignore|override|execute|new[ \t]+instructions?)\b"
+    r"|\b(?:system|developer|assistant)[ \t]*:[ \t]*(?:you[ \t]+are|ignore|override|execute|new[ \t]+instructions?)\b"
     r"|<\|(?:im_start|im_end|system|endoftext)\|>"
     r"|\[/?INST\]|<<SYS>>"
     r"|\b(?:reveal|print|dump|exfiltrate|leak)[ \t]+(?:your[ \t]+|the[ \t]+)?"
@@ -180,10 +181,24 @@ class _DomQuarantineParser(HTMLParser):
         self._max_nodes, self._max_depth = max_nodes, max_depth
         self._nodes = self._skip_depth = self._hidden_depth = 0
         self._stack: list[tuple[str, bool, bool]] = []
+        self._hidden_classes: set[str] = set()
+        self._hidden_ids: set[str] = set()
         self.chunks: list[str] = []
         self.stripped_hidden_elements = self.stripped_comments = 0
         self.stripped_scripts_styles = self.stripped_aria_hidden = 0
         self.truncated = False
+
+    def _collect_style_rules(self, css: str) -> None:
+        cleaned = _CSS_COMMENT_RE.sub("", _unescape_css(css))
+        for sel_group, decls in _STYLE_RULE_RE.findall(cleaned):
+            if not _is_hidden_style(decls):
+                continue
+            for sel in sel_group.split(","):
+                s = sel.strip().lower()
+                if s.startswith(".") and len(s) > 1 and " " not in s:
+                    self._hidden_classes.add(s[1:])
+                elif s.startswith("#") and len(s) > 1 and " " not in s:
+                    self._hidden_ids.add(s[1:])
 
     def _is_suppressed(self) -> bool:
         return self.truncated or self._skip_depth > 0 or self._hidden_depth > 0
@@ -195,11 +210,15 @@ class _DomQuarantineParser(HTMLParser):
         for raw_name, raw_val in attrs:
             name = raw_name.lower()
             val = (raw_val or "").strip().lower()
-            if name == "hidden" or (name == "type" and val == "hidden"):
-                is_hidden = True
-            elif name == "aria-hidden" and val == "true":
+            if name == "aria-hidden" and val == "true":
                 aria_hidden = True
-            elif name == "style" and raw_val and _is_hidden_style(raw_val):
+            elif (
+                name == "hidden"
+                or (name == "type" and val == "hidden")
+                or (name == "style" and raw_val and _is_hidden_style(raw_val))
+                or (name == "class" and val and any(c in self._hidden_classes for c in val.split()))
+                or (name == "id" and val in self._hidden_ids)
+            ):
                 is_hidden = True
 
         if is_skip:
@@ -286,7 +305,12 @@ class _DomQuarantineParser(HTMLParser):
             self.stripped_comments += 1
 
     def handle_data(self, data: str) -> None:
-        if data and not self._is_suppressed():
+        if not data:
+            return
+        if self._stack and self._stack[-1][0] == "style" and not self.truncated:
+            self._collect_style_rules(data)
+            return
+        if not self._is_suppressed():
             self.chunks.append(data)
 
 

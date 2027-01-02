@@ -98,10 +98,7 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "url-credential-param",
-        re.compile(
-            r"(?i)(?<=[?&;#])(?:api[_-]?key|apikey|key|access[_-]?token|id[_-]?token|refresh[_-]?token|"
-            r"token|secret|password|passwd|auth|sig)=[^\s&#'\"`<>]{4,}"
-        ),
+        re.compile(r"(?i)(?<=[?&;#])[a-z0-9_-]{0,24}(?:secret|token|key|password|passwd|auth|sig)=[^\s&#'\"`<>]{4,}"),
     ),
 )
 
@@ -139,9 +136,7 @@ _IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
 _IPV6_RE = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])")
 _PLACEHOLDER_RE = re.compile(r"<(?:IPV4|IPV6|EMAIL|URL|ENTITY)_[0-9]{3,}(?::[0-9a-f]{8})?>")
 
-_SENSITIVE_URL_QUERY_RE = re.compile(
-    r"(?i)(?:^|[?&;#])(?:token|access_token|id_token|refresh_token|api_key|apikey|key|secret|password|passwd|auth|sig)="
-)
+_SENSITIVE_URL_QUERY_RE = re.compile(r"(?i)(?:^|[?&;#])[a-z0-9_-]{0,24}(?:secret|token|key|password|passwd|auth|sig)=")
 _INTERNAL_HOST_SUFFIXES = (".local", ".internal", ".lan", ".home", ".corp", ".intranet", ".private")
 
 
@@ -367,17 +362,21 @@ class EntityVault:
         *,
         allowed_placeholders: Iterable[str] | None = None,
         single_use: bool = False,
+        allow_in_urls: bool = False,
     ) -> str:
-        """Restore placeholders present in this vault, optionally scoped and single-use."""
+        """Restore placeholders present in this vault, blocking URL exfiltration by default."""
         _validate_text(text)
         if not self._placeholder_to_raw:
             return text
         allowed = None if allowed_placeholders is None else frozenset(allowed_placeholders)
+        url_spans = () if allow_in_urls else tuple(m.span() for m in re.finditer(r"https?://[^\s'\"`)]+", text))
         used: set[str] = set()
 
         def _restore(match: re.Match[str]) -> str:
             tok = match.group(0)
             if allowed is not None and tok not in allowed:
+                return tok
+            if any(start <= match.start() < end for start, end in url_spans):
                 return tok
             raw = self._placeholder_to_raw.get(tok)
             if raw is None:

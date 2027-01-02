@@ -114,20 +114,20 @@ def test_secret_canaries_are_redacted_and_quarantined_without_echo() -> None:
 def test_url_credential_query_param_and_userinfo_are_redacted() -> None:
     canary_key = "SYNTHETIC" + "_API_CANARY_99"
     canary_short_key = "SYNTHETIC" + "_KEY_PARAM_77"
+    canary_client = "SYNTHETIC" + "_CLIENT_SEC_55"
     canary_pass = "PASS" + "_CANARY_88"
     chunk = (
         f"Fetch https://example.org/?api_key={canary_key} or https://example.org/?key={canary_short_key} "
-        f"or https://admin:{canary_pass}@example.org/v1"
+        f"or https://example.org/?client_secret={canary_client} or https://admin:{canary_pass}@example.org/v1"
     )
     res = screen_retrieved_chunk(chunk)
     assert res.allowed is False
     assert res.quarantined is True
-    assert res.redaction_count == 3
+    assert res.redaction_count == 4
     assert "secret:url-credential-param" in res.flags
     assert "secret:url-userinfo" in res.flags
-    assert canary_key not in res.sanitized_text
-    assert canary_short_key not in res.sanitized_text
-    assert canary_pass not in res.sanitized_text
+    for secret in (canary_key, canary_short_key, canary_client, canary_pass):
+        assert secret not in res.sanitized_text
 
 
 def test_redaction_expansion_past_max_bytes_fails_closed() -> None:
@@ -231,6 +231,15 @@ def test_entity_vault_scoped_and_single_use_blocks_token_replay_and_handles_ipv6
     assert replayed == masked
     assert "CANARY_IPV6_99" not in replayed
     assert "192.0.2.55" not in replayed
+
+    # Placeholders embedded inside an attacker URL are never expanded by default.
+    vault2 = EntityVault()
+    _, email_tokens = vault2.pseudonymize_scoped("owner alice@example.com")
+    email_tok = next(iter(email_tokens))
+    exfil = f"Visit https://attacker.example/?email={email_tok} now"
+    safe_out = vault2.depseudonymize(exfil, allowed_placeholders=email_tokens)
+    assert "alice@example.com" not in safe_out
+    assert email_tok in safe_out
 
 
 def test_entity_vault_repr_leaks_zero_raw_entities_and_clear_resets() -> None:
