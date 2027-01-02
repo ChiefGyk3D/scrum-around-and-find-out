@@ -214,6 +214,8 @@ def test_config_refuses_unknown_keys(tmp_path: Path) -> None:
         ("http://" + "user" + ":" + "pass" + "@127.0.0.1:11434", "credentials"),
         ("http://127.0.0.1:11434\nX-Injected: 1", "whitespace or control"),
         ("http://127.0.0.1:11434?x=1", "query and fragment"),
+        ("http://127.0.0.1:11434?", "query and fragment"),
+        ("http://127.0.0.1:11434#", "query and fragment"),
         ("http://:11434", "host"),
         ("http://[::1", "malformed URL"),
     ],

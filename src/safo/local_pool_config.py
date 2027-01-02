@@ -164,7 +164,7 @@ def validate_node_url(raw: object, *, field: str = "url") -> str:
         raise ConfigError(f"{field}: invalid port") from None
     if port is not None and not (1 <= port <= 65535):
         raise ConfigError(f"{field}: invalid port")
-    if parsed.query or parsed.fragment:
+    if "?" in raw or "#" in raw or parsed.query or parsed.fragment:
         raise ConfigError(f"{field}: query and fragment are not allowed")
     return raw.rstrip("/")
 
