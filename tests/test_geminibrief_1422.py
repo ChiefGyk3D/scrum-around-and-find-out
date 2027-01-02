@@ -121,6 +121,8 @@ def test_helper_strip_boundaries_preserve_wrapper_and_api_models() -> None:
     assert _has_gemini_word("timeout 30 gemini neon --prompt-file p.md")
     assert _has_gemini_word("ask gemini neon (high) to approve paid requests")
     assert _has_gemini_word("model: gemini neon (high) with --prompt-file p.md")
+    assert _has_gemini_word("model: gemini neon (high) `$cmd paid`")
+    assert _has_gemini_word("x=1 with gemini neon (high)")
     assert _has_gemini_word("gemini-2.5-pro")
     assert _has_gemini_word("safo-gemini ask")
     assert _has_gemini_word("ask gemini directly")

@@ -522,9 +522,8 @@ _AGY_LABEL_LEADIN_RE = re.compile(
     re.IGNORECASE,
 )
 _SHELL_PREFIX_SEG_RE = re.compile(
-    r"(?:^|[;&|(`]|&&|\|\|)[ \t]*(?:[A-Za-z_]\w*=\S*[ \t]+)*(?:"
-    r"env|command|exec|sudo|nice|nohup|time|timeout|stdbuf|xargs|eval|sh|bash|zsh|dash|ksh|safo"
-    r")\b",
+    r"(?:^|[;&|(`]|&&|\|\|)[ \t]*(?:[A-Za-z_]\w*=\S*|"
+    r"(?:env|command|exec|sudo|nice|nohup|time|timeout|stdbuf|xargs|eval|sh|bash|zsh|dash|ksh|safo)\b)",
     re.IGNORECASE,
 )
 _CLI_OPT_OR_ACTION_FOLLOW_RE = re.compile(
@@ -546,7 +545,7 @@ def _strip_dot_gemini_paths(text: str) -> str:
     return _DOT_GEMINI_PATH.sub(" ", text)
 
 
-_AGY_SEG_SPLIT_RE = re.compile(r"([;&|`])")
+_AGY_SEG_SPLIT_RE = re.compile(r"([;&|])")
 
 
 def _strip_non_wrapper_gemini(text: str) -> str:
