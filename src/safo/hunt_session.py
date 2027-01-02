@@ -28,6 +28,8 @@ _GRANT_KEYS = frozenset(
         "schema_version",
         "session_id",
         "scope_alias",
+        "window_start_utc",
+        "window_end_utc",
         "caller",
         "scope",
         "limits",
@@ -74,6 +76,8 @@ class StoredGrant:
     grant: hunt_policy.HuntGrant
     limits: hunt_policy.BudgetLimits
     scope_alias: str
+    window_start_utc: int
+    window_end_utc: int
     adapter_binding: AdapterBinding
     evidence_quota: hunt_evidence.EvidenceQuota
     retention_until_utc: int
@@ -90,16 +94,18 @@ def current_os_principal() -> str:
 
 
 def current_executable_digest() -> tuple[str, str]:
-    """Return normalized executable path and its SHA-256 hex digest."""
+    """Return normalized executable path and combined SHA-256 of interpreter plus hunt client modules."""
     exe_path = str(Path(sys.executable).resolve())
-    st = os.stat(exe_path)
-    key = (exe_path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    mod_paths = (Path(exe_path), Path(__file__).resolve(), Path(__file__).resolve().parent / "modes" / "hunt.py")
+    stats = tuple(os.stat(p) for p in mod_paths)
+    key = (exe_path, stats[0].st_dev, stats[0].st_ino, sum(s.st_size for s in stats), sum(s.st_mtime_ns for s in stats))
     if (cached := _EXE_HASH_CACHE.get(key)) is not None:
         return exe_path, cached
     hasher = hashlib.sha256()
-    with open(exe_path, "rb") as fh:
-        while chunk := fh.read(65_536):
-            hasher.update(chunk)
+    for path in mod_paths:
+        with open(path, "rb") as fh:
+            while chunk := fh.read(65_536):
+                hasher.update(chunk)
     digest = hasher.hexdigest()
     _EXE_HASH_CACHE[key] = digest
     return exe_path, digest
@@ -115,6 +121,8 @@ def build_caller(principal: str, worker_type: str, profile_digest: str) -> hunt_
 def compute_profile_digest(
     *,
     scope_alias: str,
+    window_start_utc: int,
+    window_end_utc: int,
     sources: frozenset[str],
     templates: frozenset[str],
     evidence_roots: frozenset[str],
@@ -141,6 +149,8 @@ def compute_profile_digest(
         "scope_alias": scope_alias,
         "sources": sorted(sources),
         "templates": sorted(templates),
+        "window_end_utc": window_end_utc,
+        "window_start_utc": window_start_utc,
     }
     return hashlib.sha256(hunt_ledger.canonical_json(payload)).hexdigest()
 
@@ -179,6 +189,8 @@ def save_grant(state_dir: Path, stored: StoredGrant) -> None:
         "schema_version": _GRANT_SCHEMA_VERSION,
         "session_id": g.session_id,
         "scope_alias": stored.scope_alias,
+        "window_start_utc": stored.window_start_utc,
+        "window_end_utc": stored.window_end_utc,
         "caller": {
             "principal": g.caller.principal,
             "executable_path": g.caller.executable_path,
@@ -266,8 +278,13 @@ def load_grant(state_dir: Path, session_id: str) -> StoredGrant:
             allowed_templates=frozenset(s_raw["allowed_templates"]),
             max_window_seconds=s_raw["max_window_seconds"],
         )
+        w_start, w_end = raw["window_start_utc"], raw["window_end_utc"]
+        if not (_is_uint(w_start) and _is_uint(w_end) and w_end > w_start):
+            raise ValueError("invalid investigation window")
         expected = compute_profile_digest(
             scope_alias=raw["scope_alias"],
+            window_start_utc=w_start,
+            window_end_utc=w_end,
             sources=scope.source_aliases,
             templates=scope.allowed_templates,
             evidence_roots=scope.evidence_roots,
@@ -300,6 +317,8 @@ def load_grant(state_dir: Path, session_id: str) -> StoredGrant:
         grant,
         limits,
         raw["scope_alias"],
+        w_start,
+        w_end,
         adapter_binding,
         evidence_quota,
         raw["retention_until_utc"],

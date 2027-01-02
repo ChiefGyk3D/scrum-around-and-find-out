@@ -53,8 +53,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     start.add_argument("--retention-until", type=int, default=0)
     start.add_argument("--legal-hold", action="store_true")
     start.add_argument("--actor", default="operator")
-    start.add_argument("--principal", default="")
-    start.add_argument("--worker-type", default="hunt-cli")
 
     query = sub.add_parser("query", help="execute a bounded read-only SIEM query under an active hunt grant")
     _add_state_dir(query)
@@ -71,8 +69,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     query.add_argument("--max-elapsed", type=int, default=30)
     query.add_argument("--cost", type=int, default=1)
     query.add_argument("--actor", default="operator")
-    query.add_argument("--principal", default="")
-    query.add_argument("--worker-type", default="hunt-cli")
 
     preserve = sub.add_parser("preserve", help="copy-only TOCTOU-hardened evidence preservation with SHA-256 manifest")
     _add_state_dir(preserve)
@@ -84,8 +80,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     preserve.add_argument("--max-staging-bytes", type=int, default=None)
     preserve.add_argument("--max-files", type=int, default=None)
     preserve.add_argument("--actor", default="operator")
-    preserve.add_argument("--principal", default="")
-    preserve.add_argument("--worker-type", default="hunt-cli")
 
     status = sub.add_parser("status", help="verify ledger integrity and render safe hunt status and NOT COVERED gaps")
     _add_state_dir(status)
@@ -104,10 +98,10 @@ def _emit(ctx: LocalContext, *lines: str) -> int:
     return EXIT_OK
 
 
-def _resolve_caller(args: argparse.Namespace, profile_digest: str) -> hunt_policy.CallerContext:
-    principal = (args.principal or "").strip() or hunt_session.current_os_principal()
+def _authenticated_caller(profile_digest: str) -> hunt_policy.CallerContext:
+    """Derive caller identity strictly from the OS process boundary and hunt client digest."""
     try:
-        return hunt_session.build_caller(principal, args.worker_type, profile_digest)
+        return hunt_session.build_caller(hunt_session.current_os_principal(), "safo-hunt-cli", profile_digest)
     except ValueError as exc:
         raise HuntCliError("invalid caller identity") from exc
 
@@ -127,6 +121,8 @@ def _cmd_start(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
         quota = hunt_evidence.EvidenceQuota(args.max_file_bytes, args.max_staging_bytes, args.max_files)
         digest = hunt_session.compute_profile_digest(
             scope_alias=args.scope,
+            window_start_utc=args.window_start,
+            window_end_utc=args.window_end,
             sources=sources,
             templates=templates,
             evidence_roots=roots,
@@ -135,7 +131,7 @@ def _cmd_start(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
             adapter_binding=binding,
             evidence_quota=quota,
         )
-        caller = _resolve_caller(args, digest)
+        caller = _authenticated_caller(digest)
         scope = hunt_policy.GrantScope(
             sources, frozenset(hunt_policy.OperationKind), digest, roots, templates, args.max_window_seconds
         )
@@ -143,7 +139,15 @@ def _cmd_start(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
             caller, scope, opt_in=True, ttl_seconds=args.ttl, now=hunt_session.now_clock(now_utc)
         )
         stored = hunt_session.StoredGrant(
-            grant, limits, args.scope, binding, quota, args.retention_until, bool(args.legal_hold)
+            grant,
+            limits,
+            args.scope,
+            args.window_start,
+            args.window_end,
+            binding,
+            quota,
+            args.retention_until,
+            bool(args.legal_hold),
         )
         opening = {
             "hypothesis_id": f"hyp-{secrets.token_hex(6)}",
@@ -179,9 +183,11 @@ def _cmd_query(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
     stored = hunt_session.load_grant(state_dir, args.hunt_id)
     grant, binding = stored.grant, stored.adapter_binding
     ledger, _ = hunt_session.verify_ledger_for_grant(state_dir, stored, now_utc=now_utc)
-    caller = _resolve_caller(args, grant.scope.profile_digest)
+    caller = _authenticated_caller(grant.scope.profile_digest)
     if args.adapter and args.adapter != binding.adapter_id:
         raise HuntCliError("hunt query denied: adapter does not match bound grant profile")
+    if args.start_utc < stored.window_start_utc or args.end_utc > stored.window_end_utc:
+        raise HuntCliError("hunt query denied: outside approved investigation window")
     tracker = hunt_policy.BudgetTracker(state_dir / "budget", stored.limits)
     qreq = hunt_policy.QueryRequest(
         args.source,
@@ -207,7 +213,7 @@ def _cmd_query(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
             raise HuntCliError("invalid query time bounds") from exc
         try:
             siem_query = hunt_siem.SiemQuery(
-                scope=stored.scope_alias,
+                scope=args.source,
                 template_id=args.template,
                 start_utc=start_dt,
                 end_utc=end_dt,
@@ -225,7 +231,7 @@ def _cmd_query(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
                     "endpoint_url": binding.endpoint_url,
                     "credential_provider": binding.credential_provider,
                     "secret_name": binding.secret_name,
-                    "allowed_scopes": (stored.scope_alias,),
+                    "allowed_scopes": tuple(sorted(grant.scope.source_aliases)),
                 },
             )
             rem_ttl = max(0.0, float(grant.expires_at - now_utc))
@@ -239,7 +245,7 @@ def _cmd_query(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
         post = tracker.check_in_flight(grant, reservation.reservation_id, now=hunt_session.now_clock(finished_utc))
         if not post.allowed:
             raise HuntCliError(f"hunt query aborted before release: {post.reason_code}")
-        actual_cost = max(1, min(args.cost, page.pages_fetched or 1))
+        actual_cost = max(1, int(page.pages_fetched))
         try:
             tracker.settle(
                 grant.session_id,
@@ -279,6 +285,16 @@ def _cmd_query(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
     if comp != "COMPLETE":
         lines.append(f"not_covered_gap=source:{args.source}:incomplete:{comp}")
     lines.append(f"ledger_seq={seq}")
+    release = tracker.authorize_operation(
+        grant,
+        caller,
+        hunt_policy.OperationKind.SIEM_QUERY,
+        source_alias=args.source,
+        template_id=args.template,
+        now=hunt_session.now_clock(max(finished_utc, int(ctx.now.timestamp()))),
+    )
+    if not release.allowed:
+        raise HuntCliError(f"hunt query aborted before release: {release.reason_code}")
     return _emit(ctx, *lines)
 
 
@@ -287,7 +303,7 @@ def _cmd_preserve(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) 
     stored = hunt_session.load_grant(state_dir, args.hunt_id)
     grant, bound_q = stored.grant, stored.evidence_quota
     ledger, _ = hunt_session.verify_ledger_for_grant(state_dir, stored, now_utc=now_utc)
-    caller = _resolve_caller(args, grant.scope.profile_digest)
+    caller = _authenticated_caller(grant.scope.profile_digest)
     tracker = hunt_policy.BudgetTracker(state_dir / "budget", stored.limits)
     decision = tracker.authorize_operation(
         grant,
@@ -339,6 +355,16 @@ def _cmd_preserve(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) 
         )
     except hunt_ledger.HuntLedgerError as exc:
         raise HuntCliError("failed to record custody entry in ledger") from exc
+    release = tracker.authorize_operation(
+        grant,
+        caller,
+        hunt_policy.OperationKind.EVIDENCE_PRESERVE,
+        source_alias=args.source_alias,
+        evidence_root=args.source_root,
+        now=hunt_session.now_clock(max(now_utc, int(ctx.now.timestamp()))),
+    )
+    if not release.allowed:
+        raise HuntCliError(f"hunt preserve aborted before release: {release.reason_code}")
     return _emit(
         ctx,
         f"hunt_id={grant.session_id}",
@@ -388,6 +414,8 @@ def _cmd_close(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
         grant.revoke(now_utc=now_utc),
         stored.limits,
         stored.scope_alias,
+        stored.window_start_utc,
+        stored.window_end_utc,
         stored.adapter_binding,
         stored.evidence_quota,
         stored.retention_until_utc,

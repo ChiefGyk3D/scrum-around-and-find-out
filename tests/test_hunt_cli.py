@@ -272,6 +272,7 @@ def test_full_synthetic_lifecycle_end_to_end(tmp_path: Path, monkeypatch: pytest
     assert "clean" not in out.lower()
     assert "incomplete result (PARTIAL)" in q3["outcome"]
     assert q3["not_covered_gap"] == "source:siem-net:incomplete:PARTIAL"
+    assert [c.scope for c in fake_adapter.calls] == ["siem-auth", "siem-auth", "siem-net"]
 
     # 3. Preserve: copy-only TOCTOU-hardened evidence + SHA-256 manifest
     code, out, err = _run_hunt(
@@ -545,7 +546,54 @@ def test_revert_proof_unapproved_root_expired_wildcard_and_tamper(
     tracker = hunt_policy.BudgetTracker(state_dir / "budget", hunt_policy.BudgetLimits())
     assert tracker.snapshot(hunt_id)["in_flight"] == 0
 
-    # Substituted principal or worker-type fails closed (S2-3)
+    # Substituted OS principal or client digest fails closed (S2-3)
+    with monkeypatch.context() as mp:
+        mp.setattr(hunt_session, "current_os_principal", lambda: "uid-999999")
+        code, _, err = _run_hunt(
+            [
+                "hunt",
+                "query",
+                "--state-dir",
+                str(state_dir),
+                "--hunt-id",
+                hunt_id,
+                "--source",
+                "siem-auth",
+                "--template",
+                "auth-failures",
+                "--start-utc",
+                str(BASE_TS - 300),
+                "--end-utc",
+                str(BASE_TS),
+                "--predicate",
+                "event_type=auth_fail",
+                "--field",
+                "event_type",
+            ]
+        )
+        assert code != 0 and "principal_mismatch" in err
+
+    with monkeypatch.context() as mp:
+        mp.setattr(hunt_session, "current_executable_digest", lambda: ("/usr/bin/fake", "f" * 64))
+        code, _, err = _run_hunt(
+            [
+                "hunt",
+                "preserve",
+                "--state-dir",
+                str(state_dir),
+                "--hunt-id",
+                hunt_id,
+                "--source-root",
+                str(approved_root),
+                "--source-path",
+                str(approved_root / "missing.log"),
+                "--source-alias",
+                "siem-auth",
+            ]
+        )
+        assert code != 0 and "executable_mismatch" in err
+
+    # Query outside approved investigation window fails closed (High-1)
     code, _, err = _run_hunt(
         [
             "hunt",
@@ -559,38 +607,16 @@ def test_revert_proof_unapproved_root_expired_wildcard_and_tamper(
             "--template",
             "auth-failures",
             "--start-utc",
-            str(BASE_TS - 300),
+            str(BASE_TS - 1200),
             "--end-utc",
-            str(BASE_TS),
+            str(BASE_TS - 700),
             "--predicate",
             "event_type=auth_fail",
             "--field",
             "event_type",
-            "--principal",
-            "other-principal",
         ]
     )
-    assert code != 0 and "principal_mismatch" in err
-
-    code, _, err = _run_hunt(
-        [
-            "hunt",
-            "preserve",
-            "--state-dir",
-            str(state_dir),
-            "--hunt-id",
-            hunt_id,
-            "--source-root",
-            str(approved_root),
-            "--source-path",
-            str(approved_root / "missing.log"),
-            "--source-alias",
-            "siem-auth",
-            "--worker-type",
-            "spoofed-worker",
-        ]
-    )
-    assert code != 0 and "worker_mismatch" in err
+    assert code != 0 and "outside approved investigation window" in err
 
     # Unapproved source_alias on preserve fails closed (S3-2)
     code, _, err = _run_hunt(
