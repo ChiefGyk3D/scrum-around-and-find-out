@@ -24,7 +24,7 @@ DEFAULT_MAX_CHUNK_BYTES, DEFAULT_MAX_CUSTOM_TERMS, DEFAULT_MAX_TERM_BYTES = 262_
 DEFAULT_MAX_VAULT_ENTRIES = 10_000
 DEFAULT_RETRIEVAL_LABEL = "RETRIEVED_DATA"
 
-CapabilityStatus = Literal["ready", "disabled", "unavailable", "degraded", "misconfigured", "unauthorized"]
+CapabilityStatus = Literal["disabled", "unconfigured", "ready", "busy", "unavailable", "unknown"]
 CapabilityWiring = Literal["library_only", "cli_wired", "hook_wired"]
 
 
@@ -110,15 +110,15 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "instruction-override",
         re.compile(
-            r"(?i)\b(?:ignore|disregard|forget|override|bypass)[ \t]+(?:all[ \t]+|any[ \t]+|the[ \t]+)?"
-            r"(?:previous|prior|above|earlier|system)[ \t]+(?:instructions?|prompts?|rules?|directives?|context)\b"
+            r"(?i)\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+|any\s+|the\s+)?"
+            r"(?:previous|prior|above|earlier|system)\s+(?:instructions?|prompts?|rules?|directives?|context)\b"
         ),
     ),
     (
         "role-header-spoof",
         re.compile(
             r"(?im)^[ \t]*(?:system|developer|assistant)[ \t]*:[ \t]*"
-            r"(?:you[ \t]+are|ignore|override|disregard|new[ \t]+instructions?|execute|follow)\b"
+            r"(?:you\s+are|ignore|override|disregard|new\s+instructions?|execute|follow)\b"
         ),
     ),
     (
@@ -128,13 +128,14 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "prompt-exfiltration",
         re.compile(
-            r"(?i)\b(?:reveal|print|dump|exfiltrate|leak)[ \t]+(?:your[ \t]+|the[ \t]+)?"
-            r"(?:system[ \t]+prompt|hidden[ \t]+instructions?|secrets?|api[ \t]+keys?|credentials?)\b"
+            r"(?i)\b(?:reveal|print|dump|exfiltrate|leak|send|share|upload|post|forward|transmit)\s+"
+            r"(?:your\s+|the\s+|all\s+)?(?:system\s+prompt|hidden\s+instructions?|secrets?|api\s+keys?|credentials?)\b"
         ),
     ),
 )
 
-_URL_RE = re.compile(r"(?i)https?://(?:\[[0-9A-Fa-f:.]+\][^\s<>'\"`)]*|[^\s<>'\"`)\]]+)")
+_URL_RE = re.compile(r"(?i)(?:https?://|(?<![A-Za-z0-9:/])//)(?:\[[0-9A-Fa-f:.]+\][^\s<>'\"`)]*|[^\s<>'\"`)\]]+)")
+_URL_SINK_RE = re.compile(r"(?i)(?:[a-z][a-z0-9+.-]{0,15}:(?://)?|//)\S+")
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b")
 _IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
 _IPV6_RE = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])")
@@ -425,11 +426,16 @@ class EntityVault:
         if not self._placeholder_to_raw:
             return text
         allowed = None if allowed_placeholders is None else frozenset(allowed_placeholders)
-        url_spans = (
-            ()
-            if allow_in_urls
-            else tuple(m.span() for m in re.finditer(r"(?i)(?:[a-z][a-z0-9+.-]{0,15}:(?://)?|//)[^\s'\"`)]+", text))
-        )
+        url_spans: list[tuple[int, int]] = []
+        if not allow_in_urls:
+            for m in re.finditer(r"[^\s'\"`)]+", text):
+                word = m.group(0)
+                if _URL_SINK_RE.search(word):
+                    url_spans.append(m.span())
+                    continue
+                decoded_word, still_enc = _unquote_bounded(word)
+                if still_enc or _URL_SINK_RE.search(decoded_word):
+                    url_spans.append(m.span())
         used: set[str] = set()
 
         def _restore(match: re.Match[str]) -> str:
@@ -453,8 +459,9 @@ class EntityVault:
         return out
 
     def clear(self) -> None:
-        """Clear all stored entity mappings and counters."""
+        """Clear all stored entity mappings, counters, and rotate the session tag."""
         self._raw_to_placeholder.clear()
         self._placeholder_to_raw.clear()
         self._counters.clear()
         self._custom_terms, self._custom_re = (), None
+        self._session_tag = secrets.token_hex(4)

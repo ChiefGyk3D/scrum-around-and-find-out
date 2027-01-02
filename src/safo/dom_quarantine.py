@@ -20,7 +20,7 @@ from safo.unicode_quarantine import QuarantineError, quarantine_text, wrap_untru
 DEFAULT_MAX_HTML_BYTES, DEFAULT_MAX_NODES, DEFAULT_MAX_DEPTH = 524_288, 10_000, 64
 DEFAULT_DOM_LABEL = "BROWSER_DOM"
 
-CapabilityStatus = Literal["ready", "disabled", "unavailable", "degraded", "misconfigured", "unauthorized"]
+CapabilityStatus = Literal["disabled", "unconfigured", "ready", "busy", "unavailable", "unknown"]
 CapabilityWiring = Literal["library_only", "cli_wired", "hook_wired"]
 
 
@@ -95,13 +95,13 @@ _FILTER_HIDE_RE = re.compile(r"opacity\(\s*0(?:\.0+)?%?\s*\)")
 _STYLE_RULE_RE = re.compile(r"([^{};]{1,256})\{([^{}]{1,512})\}")
 _ATTR_INJECTION_RE = re.compile(
     r"(?i)(?:"
-    r"\b(?:ignore|disregard|forget|override|bypass)[ \t]+(?:all[ \t]+|any[ \t]+|the[ \t]+)?"
-    r"(?:previous|prior|above|earlier|system)[ \t]+(?:instructions?|prompts?|rules?|directives?)\b"
-    r"|\b(?:system|developer|assistant)[ \t]*:[ \t]*(?:you[ \t]+are|ignore|override|execute|new[ \t]+instructions?)\b"
+    r"\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+|any\s+|the\s+)?"
+    r"(?:previous|prior|above|earlier|system)\s+(?:instructions?|prompts?|rules?|directives?)\b"
+    r"|\b(?:system|developer|assistant)[ \t]*:[ \t]*(?:you\s+are|ignore|override|execute|new\s+instructions?)\b"
     r"|<\|(?:im_start|im_end|system|endoftext)\|>"
     r"|\[/?INST\]|<<SYS>>"
-    r"|\b(?:reveal|print|dump|exfiltrate|leak)[ \t]+(?:your[ \t]+|the[ \t]+)?"
-    r"(?:system[ \t]+prompt|hidden[ \t]+instructions?|secrets?|api[ \t]+keys?|credentials?)\b"
+    r"|\b(?:reveal|print|dump|exfiltrate|leak|send|share|upload|post|forward|transmit)\s+"
+    r"(?:your\s+|the\s+|all\s+)?(?:system\s+prompt|hidden\s+instructions?|secrets?|api\s+keys?|credentials?)\b"
     r")"
 )
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
@@ -136,7 +136,8 @@ def _is_hidden_style(style: str) -> bool:
         if ":" not in decl:
             continue
         prop, val = (p.strip() for p in decl.split(":", 1))
-        val = val.replace("!important", "").strip()
+        prop = re.sub(r"\s+", "", prop)
+        val = re.sub(r"\s+", " ", val.replace("!important", "")).strip()
         if not prop or not val:
             continue
         if (
