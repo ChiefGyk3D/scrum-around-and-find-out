@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as dt
 import errno
+import io
 import math
 import os
 import re
@@ -239,14 +240,15 @@ def _read_jsonl_safe(
 
     rows: list[tuple[int, dict[str, Any]]] = []
     skipped, truncated = 0, False
-    for line_no, raw_line in enumerate(raw.splitlines(), 1):
-        if not raw_line.strip():
-            continue
-        if len(rows) >= max_lines:
+    for line_no, raw_line in enumerate(io.BytesIO(raw), 1):
+        if line_no > max_lines:
             truncated, skipped = True, skipped + 1
+            break
+        line = raw_line.rstrip(b"\r\n")
+        if not line.strip():
             continue
         try:
-            parsed = bounded.loads(raw_line, limit=max_line_bytes)
+            parsed = bounded.loads(line, limit=max_line_bytes)
         except (ValueError, UnicodeError):
             parsed = None
         if isinstance(parsed, dict):

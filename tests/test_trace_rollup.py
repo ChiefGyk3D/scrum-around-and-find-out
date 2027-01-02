@@ -278,6 +278,14 @@ def test_refuses_symlinks_fifos_oversized_and_counts_corrupt_and_duplicate_key_l
     assert res["totals"]["skipped_lines"] == 5
     assert res["totals"]["input_tokens"] == 25
 
+    # Physical line cap stops on malformed/blank floods and marks truncated
+    flood_log = tmp_path / "flood.jsonl"
+    flood_log.write_text("\n" * 20 + '{"run": "after-cap", "status": "finished"}\n', encoding="utf-8")
+    flood_res = export_fafo_rollup_json(aggregate_ledgers(agy_path=flood_log, max_lines=5))
+    assert flood_res["sources"]["antigravity"]["truncated"] is True
+    assert flood_res["totals"]["run_count"] == 0
+    assert flood_res["totals"]["skipped_lines"] == 1
+
 
 def test_privacy_canary_never_leaks_prompts_paths_hostnames_or_titles(tmp_path: Path) -> None:
     # Build synthetic canaries via runtime concatenation so hygiene/secret scans stay clean.
