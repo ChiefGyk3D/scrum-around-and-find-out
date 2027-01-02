@@ -328,6 +328,30 @@ def test_depth_and_file_count_and_file_size_caps_raise_bound_error(tmp_path: Pat
     write_transcript(brain6, "c2", [user_row(0), planner_row(1), planner_row(2)])
     with pytest.raises(AgyBoundError, match="retained turns exceed 3"):
         AntigravityUsageSource(AgyTranscriptConfig(max_total_turns=3)).scan_sessions(brain6, WEEK, Skips(), Clock())
+    with pytest.raises(AgyBoundError, match="retained turns exceed 3"):
+        AntigravityUsageSource(AgyTranscriptConfig(max_total_turns=3)).scan(brain6, WEEK, Skips(), Clock())
+
+
+def test_user_input_deduplication_and_cross_week_filtering(tmp_path: Path) -> None:
+    brain = tmp_path / "brain"
+    no_step_user = {"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": MON, "content": CANARY}
+    rows = [
+        # Out-of-week USER_INPUT (2026-W40) must NOT be counted in 2026-W41
+        user_row(0, PREV_SUN),
+        # Duplicate step_index=1 USER_INPUT in 2026-W41 must count only once
+        user_row(1, MON),
+        user_row(1, MON),
+        # USER_INPUT lacking step_index still counts via safe fallback
+        no_step_user,
+        planner_row(2, ts=MON, inp=50, read=100, out=5),
+    ]
+    write_transcript(brain, "conv-cross-week", rows)
+    section = AntigravityUsageSource().scan(brain, WEEK, Skips(), Clock())
+    assert section.sessions == 1
+    assert section.turns == 1
+    assert section.user_turns == 2  # step 1 (deduped) + no_step_user; PREV_SUN excluded
+    section_all = AntigravityUsageSource().scan(brain, "all", Skips(), Clock())
+    assert section_all.user_turns == 3
 
 
 # --- integration: safo spend, safo lead-curve, contextrot ---
@@ -539,6 +563,19 @@ def test_contextrot_observe_session_antigravity_rows_and_degradation(tmp_path: P
     assert bad_obs.context_tokens == 300
     assert bad_obs.degraded is True
     assert extract_contextrot_usage({"type": "GENERIC", "content": CANARY}) is None
+
+    # Mixed response_id and step_index-only replay must alias to the same turn in contextrot
+    alias_log = tmp_path / "alias.jsonl"
+    alias_rows = [
+        user_row(0, MON),
+        planner_row(1, inp=20_000, read=100_000, out=50, resp_id="r1"),
+        # Replay of step 1 omitting response_id with smaller output must NOT replace 120_000
+        planner_row(1, inp=1_000, read=1_000, out=10),
+    ]
+    alias_log.write_text("".join(json.dumps(r) + "\n" for r in alias_rows), encoding="utf-8")
+    alias_obs = rot.observe_session(read_snapshot(str(alias_log)))
+    assert alias_obs.context_tokens == 120_000
+    assert alias_obs.degraded is False
 
     # Malformed non-string type alone must mark contextrot degraded and incomplete
     unhashable_log = tmp_path / "unhashable.jsonl"

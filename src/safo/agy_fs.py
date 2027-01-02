@@ -153,6 +153,7 @@ def walk_antigravity_fd(
         candidates: list[tuple[int, str, float]] = []
         subdirs: list[str] = []
         for entry in entries:
+            clock.check()
             try:
                 if entry.is_symlink():
                     skips.refused += 1

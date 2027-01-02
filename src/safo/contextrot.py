@@ -81,6 +81,7 @@ def observe_session(
     deadline = time.monotonic() + BUDGET
     turns = 0
     usage: dict[str, tuple[int, int]] = {}
+    agy_aliases: tuple[dict[str, str], dict[int, str]] = ({}, {})
     position = snapshot.start
     # Any lost prefix (start beyond the cursor, including a first snapshot at 0) is incomplete evidence.
     incomplete = since < position
@@ -118,7 +119,7 @@ def observe_session(
             continue
         if isinstance(row_type, str) and row_type in TOKEN_ROW_TYPES:
             try:
-                extracted = extract_contextrot_usage(row)
+                extracted = extract_contextrot_usage(row, aliases=agy_aliases)
             except ValueError:
                 degraded = incomplete = True
                 continue

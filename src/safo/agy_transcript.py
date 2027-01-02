@@ -95,6 +95,7 @@ class AgySessionResult:
 
     turns: list[AgyTurn] = field(default_factory=list)
     user_turns: int = 0
+    user_turn_days: list[dt.date | None] = field(default_factory=list)
     first_day: dt.date | None = None
     start: dt.datetime | None = None
     end: dt.datetime | None = None
@@ -213,6 +214,7 @@ def _read_agy_handle(
     best: dict[str, tuple[int, AgyTurn]] = {}
     resp_to_key: dict[str, str] = {}
     step_to_key: dict[int, str] = {}
+    seen_user_steps: dict[int, int] = {}
     seen_user = False
     explicit_subagent = False
 
@@ -238,7 +240,22 @@ def _read_agy_handle(
             explicit_subagent = True
 
         if row_type == "USER_INPUT":
-            result.user_turns += 1
+            when_u = _parse_moment(row.get("created_at") or row.get("timestamp"))
+            day_u = when_u.astimezone(dt.UTC).date() if when_u is not None else None
+            step_u = row.get("step_index")
+            valid_u = step_u if type(step_u) is int and 0 <= step_u < 2**64 else None
+            if valid_u is not None and valid_u in seen_user_steps:
+                uidx = seen_user_steps[valid_u]
+                if result.user_turn_days[uidx] is None and day_u is not None:
+                    result.user_turn_days[uidx] = day_u
+            else:
+                if len(result.user_turn_days) >= config.max_turns_per_file:
+                    raise AgyBoundError(
+                        f"antigravity: a transcript exceeds {config.max_turns_per_file} turns; nothing was reported"
+                    )
+                if valid_u is not None:
+                    seen_user_steps[valid_u] = len(result.user_turn_days)
+                result.user_turn_days.append(day_u)
             if not seen_user:
                 seen_user = True
                 result.handoff = any(word in line.lower() for word in HANDOFF_WORDS)
@@ -296,15 +313,20 @@ def _read_agy_handle(
         best[key] = (len(best), turn) if prev is None else (prev[0], _merge_turn(prev[1], turn))
 
     result.turns = [t for _, t in sorted(best.values(), key=lambda pair: pair[0])]
+    result.user_turns = len(result.user_turn_days)
     result.is_subagent = explicit_subagent or result.user_turns == 0
     return result
 
 
-def extract_contextrot_usage(row: Mapping[str, Any]) -> tuple[str, int, int] | None:
+def extract_contextrot_usage(
+    row: Mapping[str, Any],
+    *,
+    aliases: tuple[dict[str, str], dict[int, str]] | None = None,
+) -> tuple[str, int, int] | None:
     """Extract (dedup_id, output_tokens, context_tokens) from an Antigravity transcript row for contextrot.
 
-    Returns None when the row is not a token-bearing Antigravity row. Raises ValueError on malformed
-    counters or missing step/response identity so the caller marks the observation degraded.
+    When `aliases` (resp_to_key, step_to_key) is supplied, response_id and step_index are aliased to the
+    same canonical key so replays with partial identity fields deduplicate cleanly.
     """
     row_type = row.get("type")
     if not isinstance(row_type, str) or row_type not in TOKEN_ROW_TYPES:
@@ -312,13 +334,25 @@ def extract_contextrot_usage(row: Mapping[str, Any]) -> tuple[str, int, int] | N
     if not any(k in row for k in ("input_tokens", "output_tokens", "cache_read_tokens")):
         return None
     resp_id = row.get("response_id") or row.get("message_id")
+    valid_resp = resp_id if isinstance(resp_id, str) and resp_id else None
     step_raw = row.get("step_index")
-    if isinstance(resp_id, str) and resp_id:
-        ident = f"agy:r:{resp_id}"
-    elif type(step_raw) is int and 0 <= step_raw < 2**64:
-        ident = f"agy:s:{step_raw}"
-    else:
+    valid_step = step_raw if type(step_raw) is int and 0 <= step_raw < 2**64 else None
+    if valid_resp is None and valid_step is None:
         raise ValueError("missing antigravity step identity")
+    if aliases is not None:
+        resp_to_key, step_to_key = aliases
+        if valid_resp is not None and valid_resp in resp_to_key:
+            ident = resp_to_key[valid_resp]
+        elif valid_step is not None and valid_step in step_to_key:
+            ident = step_to_key[valid_step]
+        else:
+            ident = f"agy:r:{valid_resp}" if valid_resp is not None else f"agy:s:{valid_step}"
+        if valid_resp is not None:
+            resp_to_key[valid_resp] = ident
+        if valid_step is not None:
+            step_to_key[valid_step] = ident
+    else:
+        ident = f"agy:r:{valid_resp}" if valid_resp is not None else f"agy:s:{valid_step}"
     inp, out, read, write = _extract_tokens(row)
     return ident, out, inp + read + write
 
@@ -380,7 +414,13 @@ class AntigravityUsageSource:
     def scan(self, root: Path, week: str, skips: SkipSink, clock: ClockCheck) -> AgySection:
         section = AgySection()
         parent_hashes: set[str] = set()
+        retained = 0
         for session, mtime in self.iter_sessions(root, week, skips, clock):
+            retained += len(session.turns)
+            if retained > self.config.max_total_turns:
+                raise AgyBoundError(
+                    f"antigravity: retained turns exceed {self.config.max_total_turns}; nothing was reported"
+                )
             section.files += 1
             if session.is_subagent:
                 section.subagent_files += 1
@@ -391,8 +431,9 @@ class AntigravityUsageSource:
             if not in_week_turns:
                 continue
             section.sessions += 1
-            if week == "all" or _week_key(fallback) == week:
-                section.user_turns += session.user_turns
+            section.user_turns += sum(
+                1 for uday in session.user_turn_days if week == "all" or _week_key(uday or fallback) == week
+            )
             role = "subagent" if session.is_subagent else "lead"
             if session.is_subagent and session.parent_hash is not None:
                 section.linked_subagents += 1
