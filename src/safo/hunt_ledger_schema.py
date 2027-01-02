@@ -37,9 +37,9 @@ _INSTRUCTION_RE = re.compile(
     r"you\s+are\s+now|write\s+file|execute\s+(?:command|shell)|run\s+(?:command|shell)|exfiltrate|tool_call)",
     re.I,
 )
-_PEM_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----")
+_PEM_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
 _RK = re.compile(
-    r"-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{16,})\b|"
     r"(?i:\b(?:bearer\s+[A-Za-z0-9._~+/=-]{12,}|(?:password|secret|api_key|token)\s*[:=]\s*\S+))"
 )
@@ -290,8 +290,9 @@ def validate_payload(et: str, p: Mapping[str, Any]) -> None:
         _req(ok_t and (tot is None or (_uint(tot) and tot >= p["rows_received"])), "bad query bounds or exact_total")
         st = p["outcome_statement"]
         sc = f"no match in {p['scope_alias']} and {p['window_start_utc']}..{p['window_end_utc']}"
-        ok_z = p["completeness"] == "COMPLETE" and p["rows_received"] == 0 and tot == 0 and st == sc
-        _req(not CLEAN_WORD_RE.search(st) and (not ZERO_CLAIM_RE.search(st) or ok_z), "R8 scoped-zero violation")
+        is_complete_zero = p["completeness"] == "COMPLETE" and p["rows_received"] == 0 and tot == 0
+        ok_stmt = st == sc if is_complete_zero else not ZERO_CLAIM_RE.search(st)
+        _req(not CLEAN_WORD_RE.search(st) and ok_stmt, "R8 scoped-zero violation")
     elif et == "technique_mapping":
         _validate_iso_date(p["date_read_utc"])
     elif et == "coverage_row":
@@ -345,9 +346,10 @@ def project_for_model(event: Mapping[str, Any]) -> dict[str, Any]:
             "evidence_id": ev_id,
             "line_number": lno,
         }
-    pl = dict(p) if isinstance(p, Mapping) else {}
-    assert_clean_payload(pl, allow_excerpt_key=False, check_sensitive=True, check_instructions=True)
-    return {"seq": event.get("seq"), "event_type": et, "utc_ts": event.get("utc_ts"), "payload": pl}
+    if not isinstance(et, str) or et not in EVENT_TYPES or not isinstance(p, Mapping):
+        raise HuntSchemaError("invalid event for model projection")
+    validate_payload(et, p)
+    return {"seq": event.get("seq"), "event_type": et, "utc_ts": event.get("utc_ts"), "payload": dict(p)}
 
 
 def filter_ordinary_report(events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -394,8 +396,12 @@ def extract_restricted_findings(
     except Exception as exc:
         raise HuntSchemaError("restricted read authorizer failed") from exc
     _req(approved is True, "restricted read denied by authorizer")
-    return [
-        {"seq": e["seq"], "event_type": "instruction_finding", **dict(e["payload"])}
-        for e in events
-        if e.get("event_type") == "instruction_finding"
-    ]
+    out: list[dict[str, Any]] = []
+    for e in events:
+        if e.get("event_type") == "instruction_finding":
+            seq, payload = e.get("seq"), e.get("payload")
+            if type(seq) is not int or seq < 1 or not isinstance(payload, Mapping):
+                raise HuntSchemaError("invalid instruction_finding event")
+            validate_payload("instruction_finding", payload)
+            out.append({"seq": seq, "event_type": "instruction_finding", **dict(payload)})
+    return out

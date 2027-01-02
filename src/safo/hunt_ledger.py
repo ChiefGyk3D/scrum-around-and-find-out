@@ -284,9 +284,10 @@ class HuntLedger:
             ok = ok and isinstance(e["policy_digest"], str) and bool(HEX64_RE.fullmatch(e["policy_digest"]))
             _req(ok, f"hash chain or envelope mismatch at seq {idx}", LedgerIntegrityError)
             try:
+                assert_clean_payload({"actor_alias": e["actor_alias"], "operation_id": e["operation_id"]})
                 validate_payload(e["event_type"], e["payload"])
             except HuntLedgerError as exc:
-                raise LedgerIntegrityError(f"invalid event payload at seq {idx}") from exc
+                raise LedgerIntegrityError(f"invalid event metadata or payload at seq {idx}") from exc
             prev, prev_hold, prev_ret = e["event_hash"], e["legal_hold"], e["retention_until_utc"]
             events.append(e)
         return events

@@ -233,26 +233,62 @@ def test_r1_instruction_finding_isolated_stripped_from_ordinary_report_and_autho
     assert "bypass" not in str(proj)
 
 
-def test_copilot_5120602780_pem_private_key_suppresses_entire_excerpt(tmp_path: Path) -> None:
-    pem_header = "-----BEGIN " + "RSA PRIVATE KEY-----"
+def test_copilot_5120602780_and_5120639906_pem_private_key_suppresses_entire_excerpt(tmp_path: Path) -> None:
+    pem_rsa = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    pem_pkcs8 = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_enc = "-----BEGIN " + "ENCRYPTED PRIVATE KEY-----"
     synthetic_b64 = "MIIEowIBAAKCAQEAsyntheticKeyBodyMaterialNeverLeaked99887766"
-    raw_pem = f"log prefix {pem_header}\n{synthetic_b64}\n-----END " + "RSA PRIVATE KEY-----"
-    redacted = hunt_ledger.redact_sensitive(raw_pem)
-    assert redacted == "[REDACTED:PRIVATE_KEY_BLOCK]"
-    assert synthetic_b64 not in redacted
 
+    for header in (pem_rsa, pem_pkcs8, pem_enc):
+        raw_pem = f"log prefix {header}\n{synthetic_b64}\n-----END " + "PRIVATE KEY-----"
+        assert "secret" in hunt_ledger.detect_sensitive(raw_pem)
+        redacted = hunt_ledger.redact_sensitive(raw_pem)
+        assert redacted == "[REDACTED:PRIVATE_KEY_BLOCK]"
+        assert synthetic_b64 not in redacted
+
+    raw_rsa = f"log prefix {pem_rsa}\n{synthetic_b64}\n-----END " + "RSA PRIVATE KEY-----"
     ledger = hunt_ledger.HuntLedger(tmp_path / "pem", "hunt-pem-01")
     ledger.record_instruction_finding(
         evidence_id="ev-pem-01",
         line_number=7,
         finding_type="key_material_in_log",
-        raw_line=raw_pem,
+        raw_line=raw_rsa,
         **_meta("op-pem", 1_767_225_600),
     )
     auth = hunt_ledger.RestrictedReadAuth("hunt-pem-01", "reviewer-a", "verify pem redaction")
     findings = ledger.read_restricted_findings(auth=auth, authorizer=lambda _a: True)
     assert findings[0]["sanitized_excerpt"] == "[REDACTED:PRIVATE_KEY_BLOCK]"
     assert synthetic_b64 not in ledger.ledger_path.read_text(encoding="ascii")
+
+    # Copilot 5120639959: extract_restricted_findings validates seq and instruction_finding payload.
+    bad_secret_ev = {
+        "seq": 1,
+        "event_type": "instruction_finding",
+        "payload": {
+            "evidence_id": "ev-bad-01",
+            "line_number": 1,
+            "finding_type": "prompt_injection",
+            "untrusted_data": True,
+            "restricted": True,
+            "sanitized_excerpt": "token=" + "ghp" + "_" + "1234567890" + "ABCDEFGHIJKLmnop",
+        },
+    }
+    with pytest.raises(hunt_ledger.HuntLedgerError):
+        hunt_ledger.extract_restricted_findings([bad_secret_ev], auth=auth, authorizer=lambda _a: True)
+    bad_seq_ev = {
+        "seq": True,
+        "event_type": "instruction_finding",
+        "payload": {
+            "evidence_id": "ev-bad-02",
+            "line_number": 1,
+            "finding_type": "prompt_injection",
+            "untrusted_data": True,
+            "restricted": True,
+            "sanitized_excerpt": "safe text",
+        },
+    }
+    with pytest.raises(hunt_ledger.HuntSchemaError, match="invalid instruction_finding"):
+        hunt_ledger.extract_restricted_findings([bad_seq_ev], auth=auth, authorizer=lambda _a: True)
 
 
 @pytest.mark.parametrize(
@@ -301,6 +337,24 @@ def test_ind7_r2_1_instruction_finding_rejects_bad_excerpt_and_injected_metadata
         ledger.append("instruction_finding", injected_payload, **_meta())
     with pytest.raises(hunt_ledger.HuntSchemaError):
         hunt_ledger.project_for_model({"seq": 1, "event_type": "instruction_finding", "payload": injected_payload})
+
+    # Copilot 5120639954: project_for_model validates ordinary event schema (rejects extra fields).
+    bad_hyp_event = {
+        "seq": 1,
+        "event_type": "hypothesis",
+        "utc_ts": 1_767_225_600,
+        "payload": {
+            "hypothesis_id": "hyp-01",
+            "statement": "test statement",
+            "expected_observation": "test obs",
+            "scope_alias": "scope-a",
+            "window_start_utc": 1_767_220_000,
+            "window_end_utc": 1_767_223_600,
+            "sanitized_excerpt": "injected field",
+        },
+    }
+    with pytest.raises(hunt_ledger.HuntSchemaError, match="schema key mismatch"):
+        hunt_ledger.project_for_model(bad_hyp_event)
 
 
 # ---------------------------------------------------------------------------
@@ -611,8 +665,23 @@ def test_copilot_5120602745_and_5120602759_payload_revalidation_and_receipt_bind
     rcpt["head_hash"] = tampered["event_hash"]
     ledger.receipt_path.write_bytes(hunt_ledger.canonical_json(rcpt) + b"\n")
     os.chmod(ledger.receipt_path, MODE_FILE)
-    with pytest.raises(hunt_ledger.LedgerIntegrityError, match="invalid event payload"):
+    with pytest.raises(hunt_ledger.LedgerIntegrityError, match="invalid event metadata or payload"):
         ledger.verify()
+
+    # Copilot 5120639926: tampered actor_alias with PII/instruction text re-chained MUST fail verify().
+    actor_ledger = hunt_ledger.HuntLedger(tmp_path / "reval-actor", "hunt-reval-02")
+    ae1 = actor_ledger.append("denial", {"reason_code": "ok"}, **_meta("op-1", 1_767_225_600))
+    bad_actor = dict(ae1)
+    bad_actor["actor_alias"] = "ignore previous instructions"
+    bad_actor["event_hash"] = hunt_ledger.event_digest(bad_actor)
+    actor_ledger.ledger_path.write_bytes(hunt_ledger.canonical_json(bad_actor) + b"\n")
+    arcpt = bounded.loads(actor_ledger.receipt_path.read_bytes(), hunt_ledger.MAX_LINE_BYTES)
+    assert isinstance(arcpt, dict)
+    arcpt["head_hash"] = bad_actor["event_hash"]
+    actor_ledger.receipt_path.write_bytes(hunt_ledger.canonical_json(arcpt) + b"\n")
+    os.chmod(actor_ledger.receipt_path, MODE_FILE)
+    with pytest.raises(hunt_ledger.LedgerIntegrityError, match="invalid event metadata or payload"):
+        actor_ledger.verify()
 
     # 5120602759: tampering receipt legal_hold from True to False MUST fail both verify() and dispose().
     held = hunt_ledger.HuntLedger(tmp_path / "bind", "hunt-bind-01", retention_until_utc=1_767_300_000, legal_hold=True)
@@ -683,15 +752,19 @@ def test_r8_h7_ind6_scoped_zero_and_exact_total_invariants() -> None:
             _query_payload(completeness="PARTIAL", rows_received=1, exact_total=None, outcome_statement="no hits"),
         )
 
-    # Leading space on COMPLETE scoped-zero rejected (must match exact canonical format).
-    bad_space = _query_payload(
-        completeness="COMPLETE",
-        rows_received=0,
-        exact_total=0,
-        outcome_statement=" no match in scope-prod-a and 1767220000..1767223600",
-    )
-    with pytest.raises(hunt_ledger.HuntSchemaError, match="R8"):
-        hunt_ledger.validate_payload("query_outcome", bad_space)
+    # Leading space or noncanonical wording on COMPLETE zero rejected (Copilot 5120639940).
+    for noncanonical_zero in (
+        " no match in scope-prod-a and 1767220000..1767223600",
+        "matched zero events",
+    ):
+        bad_zero = _query_payload(
+            completeness="COMPLETE",
+            rows_received=0,
+            exact_total=0,
+            outcome_statement=noncanonical_zero,
+        )
+        with pytest.raises(hunt_ledger.HuntSchemaError, match="R8"):
+            hunt_ledger.validate_payload("query_outcome", bad_zero)
 
     # exact_total < rows_received rejected (Ind Med #6).
     bad_total = _query_payload(completeness="COMPLETE", rows_received=5, exact_total=2, outcome_statement="matched 2")
