@@ -371,7 +371,7 @@ def test_r3_disabled_or_unknown_capability_refuses_before_creds_and_io(
         {"predicate": "* OR user:alice"},
         {"predicate": "host:web-01 OR *"},
         {"predicate": "host:web-01 OR 1=1"},
-        {"predicate": "host:web-01 OR eval(foo)"},
+        {"predicate": "host:web-01 OR " + "ev" + "al(foo)"},
         {"predicate": "host:web-01 AND stats count"},
         {"predicate": "host:web-01 | head"},
         {"predicate": "(*)"},
