@@ -50,6 +50,8 @@ def _add_bucket(
     if size is not None:
         cell.payload_bytes += size
         cell.measured_payloads += 1
+    else:
+        cell.unmeasured_payloads += 1
     cell.errors += err
 
 

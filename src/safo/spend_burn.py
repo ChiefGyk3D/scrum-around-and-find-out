@@ -78,20 +78,27 @@ def _serialize_buckets(buckets: Mapping[str, PayloadBucket]) -> dict[str, dict[s
     top = dict(ranked[:TOP_BUCKETS])
     if len(ranked) > TOP_BUCKETS:
         other = top.get("other", PayloadBucket())
-        merged = PayloadBucket(other.calls, other.payload_bytes, other.measured_payloads, other.errors)
+        merged = PayloadBucket(
+            other.calls, other.payload_bytes, other.measured_payloads, other.unmeasured_payloads, other.errors
+        )
         for _, cell in ranked[TOP_BUCKETS:]:
             merged.calls += cell.calls
             merged.payload_bytes += cell.payload_bytes
             merged.measured_payloads += cell.measured_payloads
+            merged.unmeasured_payloads += cell.unmeasured_payloads
             merged.errors += cell.errors
         top["other"] = merged
     return {
         name: {
             "calls": cell.calls,
-            "payload_bytes": cell.payload_bytes if cell.measured_payloads > 0 else UNAVAILABLE,
-            "estimated_tokens": round(cell.payload_bytes / CHARS_PER_TOKEN)
-            if cell.measured_payloads > 0
-            else UNAVAILABLE,
+            "payload_bytes": (
+                cell.payload_bytes if cell.measured_payloads > 0 and cell.unmeasured_payloads == 0 else UNAVAILABLE
+            ),
+            "estimated_tokens": (
+                round(cell.payload_bytes / CHARS_PER_TOKEN)
+                if cell.measured_payloads > 0 and cell.unmeasured_payloads == 0
+                else UNAVAILABLE
+            ),
             "errors": cell.errors,
         }
         for name, cell in top.items()
@@ -126,13 +133,15 @@ def build_burn_report(summary: BurnSummary) -> dict[str, Any]:
     if summary.tool_buckets:
         total_calls = sum(b.calls for b in summary.tool_buckets.values())
         total_measured = sum(b.measured_payloads for b in summary.tool_buckets.values())
+        total_unmeasured = sum(b.unmeasured_payloads for b in summary.tool_buckets.values())
         total_bytes = sum(b.payload_bytes for b in summary.tool_buckets.values())
+        complete = total_measured > 0 and total_unmeasured == 0
         tool_section: dict[str, Any] = {
             "status": "available",
             "bytes_per_token": CHARS_PER_TOKEN,
             "total_calls": total_calls,
-            "total_payload_bytes": total_bytes if total_measured > 0 else UNAVAILABLE,
-            "total_estimated_tokens": round(total_bytes / CHARS_PER_TOKEN) if total_measured > 0 else UNAVAILABLE,
+            "total_payload_bytes": total_bytes if complete else UNAVAILABLE,
+            "total_estimated_tokens": round(total_bytes / CHARS_PER_TOKEN) if complete else UNAVAILABLE,
             "by_tool": _serialize_buckets(summary.tool_buckets),
             "by_mcp_server": _serialize_buckets(summary.mcp_buckets) if summary.mcp_buckets else UNAVAILABLE,
         }

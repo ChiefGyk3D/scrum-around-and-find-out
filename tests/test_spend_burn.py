@@ -576,12 +576,16 @@ def test_missing_tool_payload_fields_report_unavailable_never_zero(world: BurnWo
             {"type": "session_meta", "payload": {"timestamp": TUE}},
             {"type": "response_item", "payload": {"type": "function_call", "call_id": "c1", "name": "read_file"}},
             {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1"}},
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call", "call_id": "c2", "name": "read_file", "arguments": '{"a":1}'},
+            },
         ],
     )
     report, stdout = world.report("--week", WEEK)
     tb = report["burn_breakdown"]["tool_payload_buckets"]
     assert tb["status"] == "available"
-    assert tb["total_calls"] == 1
+    assert tb["total_calls"] == 2
     assert tb["total_payload_bytes"] == "unavailable"
     assert tb["total_estimated_tokens"] == "unavailable"
     assert tb["by_tool"]["read_file"]["payload_bytes"] == "unavailable"

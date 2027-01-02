@@ -77,6 +77,7 @@ class PayloadBucket:
     calls: int = 0
     payload_bytes: int = 0
     measured_payloads: int = 0
+    unmeasured_payloads: int = 0
     errors: int = 0
 
 
