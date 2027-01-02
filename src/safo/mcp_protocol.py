@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pure-Python Tier-0 MCP JSON-RPC protocol security core (#1308).
 
-Offline, zero-dependency protocol-layer defenses composing with `safo.mcp_confine`:
-1. Canonical tool-schema SHA-256 hash pinning (rug-pull and unpinned-tool defense).
-2. Fail-closed per-tool allowlist and argument schema validation.
-3. Bounded JSON-RPC 2.0 response quarantine and deterministic secret/canary screening.
+Offline, zero-dependency defenses composing with `safo.mcp_confine`: tool-schema
+SHA-256 pinning, fail-closed allowlist/argument validation, and response DLP quarantine.
 """
 
 from __future__ import annotations
@@ -194,14 +192,14 @@ def canonical_tool_hash(
 def _validate_pins_map(pins: Mapping[str, str]) -> dict[str, str]:
     if not isinstance(pins, Mapping):
         raise McpProtocolError("pinned_hashes must be a mapping")
-    validated: dict[str, str] = {}
+    out: dict[str, str] = {}
     for name, digest in pins.items():
         if not isinstance(name, str) or not _TOOL_NAME_RE.fullmatch(name):
             raise McpProtocolError("invalid tool name in pin store")
         if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
             raise McpProtocolError(f"invalid SHA-256 digest pin for tool {name!r}")
-        validated[name] = digest
-    return validated
+        out[name] = digest
+    return out
 
 
 def verify_tool_manifest(
@@ -363,6 +361,8 @@ def validate_tool_call(tool_name: str, arguments: Mapping[str, Any], policy: Too
 def _scan_secrets_in_tree(value: Any, canary_tokens: Sequence[str]) -> set[str]:
     hits: set[str] = set()
     active_canaries = tuple(c for c in canary_tokens if isinstance(c, str) and c)
+    leaf_vals: list[str] = []
+    by_key: dict[str, list[str]] = {}
 
     def _check(text: str) -> None:
         hits.update(name for name, pat in _SECRET_PATTERNS if pat.search(text))
@@ -374,20 +374,26 @@ def _scan_secrets_in_tree(value: Any, canary_tokens: Sequence[str]) -> set[str]:
             _check("".join(items))
             _check("\n".join(items))
 
-    def _walk(node: Any) -> None:
+    def _walk(node: Any, parent_key: str | None = None) -> None:
         if isinstance(node, str):
             _check(node)
+            leaf_vals.append(node)
+            if parent_key is not None:
+                by_key.setdefault(parent_key, []).append(node)
         elif isinstance(node, list | tuple):
             _check_seq([x for x in node if isinstance(x, str)])
             for item in node:
-                _walk(item)
+                _walk(item, parent_key)
         elif isinstance(node, Mapping):
             _check_seq([v for v in node.values() if isinstance(v, str)])
             for k, v in node.items():
-                _walk(k)
-                _walk(v)
+                if isinstance(k, str):
+                    _check(k)
+                _walk(v, k if isinstance(k, str) else None)
 
     _walk(value)
+    for seq in (leaf_vals, *by_key.values()):
+        _check_seq(seq)
     return hits
 
 
@@ -415,10 +421,7 @@ def inspect_mcp_response(
         return _q_response("response exceeds byte limit")
     try:
         parsed = bounded.loads(raw_bytes.decode("utf-8"), limit=max_bytes)
-    except UnicodeDecodeError:
-        return _q_response("response is not valid UTF-8")
-    except ValueError:
-        # Fixed reason only: never echo duplicate keys or parser excerpts that could hold secrets.
+    except (UnicodeDecodeError, ValueError):
         return _q_response("unsafe or malformed JSON-RPC payload")
     if not isinstance(parsed, Mapping) or parsed.get("jsonrpc") != "2.0" or "id" not in parsed:
         return _q_response("missing or invalid JSON-RPC 2.0 envelope")
@@ -437,7 +440,6 @@ def inspect_mcp_response(
         )
     except unicode_quarantine.QuarantineError:
         return _q_response("quarantine rejected response")
-
     clean_payload = qres.value
     clean_id = clean_payload.get("id") if isinstance(clean_payload, Mapping) else raw_id
     counts = (qres.stripped_tags, qres.stripped_bidi, qres.stripped_zero_width, qres.stripped_ansi)

@@ -395,7 +395,7 @@ def test_inspect_mcp_response_quarantines_canary_and_hostile_envelopes() -> None
     assert res_good_err.quarantined is False
     assert res_good_err.jsonrpc_id == 1
 
-    # Secret split across adjacent strings in an array must still be quarantined.
+    # Secret split across adjacent strings in an array or MCP content blocks must be quarantined.
     split_tok = _synth_github_token()
     raw_split = json.dumps({"jsonrpc": "2.0", "id": 9, "result": [split_tok[:4], split_tok[4:]]}).encode("utf-8")
     res_split = inspect_mcp_response(raw_split)
@@ -403,3 +403,21 @@ def test_inspect_mcp_response_quarantines_canary_and_hostile_envelopes() -> None
     assert res_split.payload is None
     assert res_split.jsonrpc_id is None
     assert "github-token" in res_split.secret_classes
+
+    raw_mcp_content = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "result": {
+                "content": [
+                    {"type": "text", "text": split_tok[:4]},
+                    {"type": "text", "text": split_tok[4:]},
+                ]
+            },
+        }
+    ).encode("utf-8")
+    res_mcp_content = inspect_mcp_response(raw_mcp_content)
+    assert res_mcp_content.quarantined is True
+    assert res_mcp_content.payload is None
+    assert res_mcp_content.jsonrpc_id is None
+    assert "github-token" in res_mcp_content.secret_classes
