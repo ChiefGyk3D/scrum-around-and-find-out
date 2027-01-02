@@ -206,6 +206,8 @@ def test_cli_gaming_roundtrip_and_zero_urls_in_output(_private_home: Path) -> No
     assert data["active"] == 0
     assert data["queued"] == 0
     assert data["gaming_mode"] is False
+    assert data["live_health_probed"] is False
+    assert data["unload_dispatched"] is False
     assert data["warnings"] == []
     assert [n["name"] for n in data["nodes"]] == ["workstation-gpu", "always-on-box"]
     assert data["nodes"][0]["unload_capable"] is True
@@ -276,6 +278,8 @@ def test_cli_pause_resume_roundtrip_and_unknown_node_refusal(_private_home: Path
     assert paused["node"] == "workstation-gpu"
     assert paused["drain_state"] == "paused"
     assert paused["paused_nodes"] == ["workstation-gpu"]
+    assert paused["live_health_probed"] is False
+    assert paused["unload_dispatched"] is False
     assert len(paused["unload_actions"]) == 1
     assert stat.S_IMODE(state.stat().st_mode) == OWNER_FILE_MODE
 
@@ -314,6 +318,9 @@ def test_cli_pause_resume_roundtrip_and_unknown_node_refusal(_private_home: Path
     assert resumed["action"] == "resume"
     assert resumed["drain_state"] == "active"
     assert resumed["paused_nodes"] == []
+    assert resumed["live_health_probed"] is False
+    assert resumed["unload_dispatched"] is False
+    assert "unload_actions" not in resumed
 
 
 def test_cli_gaming_on_warns_fail_closed_when_zero_always_on_nodes_remain(_private_home: Path) -> None:

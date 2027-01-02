@@ -125,6 +125,7 @@ def _cmd_status(ctx: LocalContext, config: LocalPoolConfig, state_path: Path, *,
         "paused_nodes": [_safe_label(n) for n in state.paused_nodes],
         "updated_at": state.updated_at,
         "live_health_probed": False,
+        "unload_dispatched": False,
         "warnings": warnings,
         "nodes": [_node_dict(node) for node in snapshot.nodes],
     }
@@ -187,12 +188,13 @@ def _cmd_node_toggle(
         "gaming_mode": new_state.gaming_mode,
         "paused_nodes": [_safe_label(n) for n in new_state.paused_nodes],
         "updated_at": new_state.updated_at,
+        "live_health_probed": False,
+        "unload_dispatched": False,
         "dry_run": ctx.dry_run,
         "warnings": warnings,
     }
     if pause:
         payload["unload_actions"] = unload_actions
-        payload["unload_dispatched"] = False
     if as_json:
         _emit_json(ctx, payload)
         return EXIT_OK
