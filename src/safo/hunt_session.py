@@ -31,6 +31,8 @@ _GRANT_KEYS = frozenset(
         "caller",
         "scope",
         "limits",
+        "adapter_binding",
+        "evidence_quota",
         "created_at",
         "expires_at",
         "monotonic_anchor_ms",
@@ -40,6 +42,8 @@ _GRANT_KEYS = frozenset(
         "legal_hold",
     }
 )
+_ADAPTER_BINDING_KEYS = frozenset({"adapter_id", "endpoint_url", "credential_provider", "secret_name"})
+_QUOTA_KEYS = frozenset({"max_file_bytes", "max_staging_bytes", "max_files"})
 _CLAUSE_SPLIT_RE = re.compile(r"\s+(?:AND|OR)\s+", re.IGNORECASE)
 _CLAUSE_KV_RE = re.compile(
     r'^\s*\(*\s*([A-Za-z_][A-Za-z0-9_.-]{0,63})\s*(?:!=|:|=)\s*("[^"\\*?%]{1,256}"|[A-Za-z0-9_./:@+-]{1,128})\s*\)*\s*$'
@@ -58,16 +62,31 @@ class HuntCliError(SafoError):
 
 
 @dataclass(frozen=True)
+class AdapterBinding:
+    adapter_id: str = "http-json-search"
+    endpoint_url: str = ""
+    credential_provider: str = ""
+    secret_name: str = ""
+
+
+@dataclass(frozen=True)
 class StoredGrant:
     grant: hunt_policy.HuntGrant
     limits: hunt_policy.BudgetLimits
     scope_alias: str
+    adapter_binding: AdapterBinding
+    evidence_quota: hunt_evidence.EvidenceQuota
     retention_until_utc: int
     legal_hold: bool
 
 
 def _is_uint(val: Any) -> bool:
     return type(val) is int and val >= 0
+
+
+def current_os_principal() -> str:
+    """Return an opaque OS UID-bound principal token for the current process."""
+    return f"uid-{os.geteuid()}"
 
 
 def current_executable_digest() -> tuple[str, str]:
@@ -101,8 +120,21 @@ def compute_profile_digest(
     evidence_roots: frozenset[str],
     max_window_seconds: int,
     limits: hunt_policy.BudgetLimits,
+    adapter_binding: AdapterBinding,
+    evidence_quota: hunt_evidence.EvidenceQuota,
 ) -> str:
     payload = {
+        "adapter_binding": {
+            "adapter_id": adapter_binding.adapter_id,
+            "credential_provider": adapter_binding.credential_provider,
+            "endpoint_url": adapter_binding.endpoint_url,
+            "secret_name": adapter_binding.secret_name,
+        },
+        "evidence_quota": {
+            "max_file_bytes": evidence_quota.max_file_bytes,
+            "max_files": evidence_quota.max_files,
+            "max_staging_bytes": evidence_quota.max_staging_bytes,
+        },
         "evidence_roots": sorted(evidence_roots),
         "limits": {k: getattr(limits, k) for k in sorted(limits.__dict__)},
         "max_window_seconds": max_window_seconds,
@@ -142,7 +174,7 @@ def validate_session_id(session_id: str) -> str:
 
 def save_grant(state_dir: Path, stored: StoredGrant) -> None:
     """Persist a hunt grant atomically as an owner-only 0600 JSON file."""
-    g = stored.grant
+    g, ab, eq = stored.grant, stored.adapter_binding, stored.evidence_quota
     record: dict[str, Any] = {
         "schema_version": _GRANT_SCHEMA_VERSION,
         "session_id": g.session_id,
@@ -163,6 +195,17 @@ def save_grant(state_dir: Path, stored: StoredGrant) -> None:
             "max_window_seconds": g.scope.max_window_seconds,
         },
         "limits": {k: getattr(stored.limits, k) for k in sorted(stored.limits.__dict__)},
+        "adapter_binding": {
+            "adapter_id": ab.adapter_id,
+            "endpoint_url": ab.endpoint_url,
+            "credential_provider": ab.credential_provider,
+            "secret_name": ab.secret_name,
+        },
+        "evidence_quota": {
+            "max_file_bytes": eq.max_file_bytes,
+            "max_staging_bytes": eq.max_staging_bytes,
+            "max_files": eq.max_files,
+        },
         "created_at": g.created_at,
         "expires_at": g.expires_at,
         "monotonic_anchor_ms": math.floor(g.monotonic_anchor * 1000.0),
@@ -205,8 +248,15 @@ def load_grant(state_dir: Path, session_id: str) -> StoredGrant:
         raise HuntCliError("hunt grant metadata mismatch")
     try:
         c_raw, s_raw, l_raw = raw["caller"], raw["scope"], raw["limits"]
-        if not (isinstance(c_raw, dict) and isinstance(s_raw, dict) and isinstance(l_raw, dict)):
+        ab_raw, eq_raw = raw["adapter_binding"], raw["evidence_quota"]
+        if not all(isinstance(x, dict) for x in (c_raw, s_raw, l_raw, ab_raw, eq_raw)):
             raise ValueError("bad nested grant mapping")
+        if set(ab_raw) != _ADAPTER_BINDING_KEYS or not all(isinstance(v, str) for v in ab_raw.values()):
+            raise ValueError("bad adapter_binding")
+        if set(eq_raw) != _QUOTA_KEYS:
+            raise ValueError("bad evidence_quota")
+        adapter_binding = AdapterBinding(**ab_raw)
+        evidence_quota = hunt_evidence.EvidenceQuota(**eq_raw)
         limits = hunt_policy.BudgetLimits(**l_raw)
         scope = hunt_policy.GrantScope(
             source_aliases=frozenset(s_raw["source_aliases"]),
@@ -223,6 +273,8 @@ def load_grant(state_dir: Path, session_id: str) -> StoredGrant:
             evidence_roots=scope.evidence_roots,
             max_window_seconds=scope.max_window_seconds,
             limits=limits,
+            adapter_binding=adapter_binding,
+            evidence_quota=evidence_quota,
         )
         if not hmac.compare_digest(expected, scope.profile_digest):
             raise ValueError("profile digest mismatch")
@@ -242,9 +294,17 @@ def load_grant(state_dir: Path, session_id: str) -> StoredGrant:
             raw["revoked"],
             raw["revoked_at"],
         )
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, hunt_evidence.EvidenceError) as exc:
         raise HuntCliError("hunt grant validation failed") from exc
-    return StoredGrant(grant, limits, raw["scope_alias"], raw["retention_until_utc"], raw["legal_hold"])
+    return StoredGrant(
+        grant,
+        limits,
+        raw["scope_alias"],
+        adapter_binding,
+        evidence_quota,
+        raw["retention_until_utc"],
+        raw["legal_hold"],
+    )
 
 
 def parse_predicates(predicate: str) -> dict[str, str]:

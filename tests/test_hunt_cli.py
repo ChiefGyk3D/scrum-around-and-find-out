@@ -516,7 +516,7 @@ def test_revert_proof_unapproved_root_expired_wildcard_and_tamper(
     assert code != 0 and "unselective_query" in err
     assert len(fake_adapter.calls) == 0
 
-    # Unknown adapter fails closed and settles reservation cleanly
+    # Unknown/mismatched adapter fails closed before reservation
     code, _, err = _run_hunt(
         [
             "hunt",
@@ -541,9 +541,141 @@ def test_revert_proof_unapproved_root_expired_wildcard_and_tamper(
             "untrusted-adapter",
         ]
     )
-    assert code != 0 and "unknown or unapproved SIEM adapter" in err
+    assert code != 0 and "adapter does not match bound grant profile" in err
     tracker = hunt_policy.BudgetTracker(state_dir / "budget", hunt_policy.BudgetLimits())
     assert tracker.snapshot(hunt_id)["in_flight"] == 0
+
+    # Substituted principal or worker-type fails closed (S2-3)
+    code, _, err = _run_hunt(
+        [
+            "hunt",
+            "query",
+            "--state-dir",
+            str(state_dir),
+            "--hunt-id",
+            hunt_id,
+            "--source",
+            "siem-auth",
+            "--template",
+            "auth-failures",
+            "--start-utc",
+            str(BASE_TS - 300),
+            "--end-utc",
+            str(BASE_TS),
+            "--predicate",
+            "event_type=auth_fail",
+            "--field",
+            "event_type",
+            "--principal",
+            "other-principal",
+        ]
+    )
+    assert code != 0 and "principal_mismatch" in err
+
+    code, _, err = _run_hunt(
+        [
+            "hunt",
+            "preserve",
+            "--state-dir",
+            str(state_dir),
+            "--hunt-id",
+            hunt_id,
+            "--source-root",
+            str(approved_root),
+            "--source-path",
+            str(approved_root / "missing.log"),
+            "--source-alias",
+            "siem-auth",
+            "--worker-type",
+            "spoofed-worker",
+        ]
+    )
+    assert code != 0 and "worker_mismatch" in err
+
+    # Unapproved source_alias on preserve fails closed (S3-2)
+    code, _, err = _run_hunt(
+        [
+            "hunt",
+            "preserve",
+            "--state-dir",
+            str(state_dir),
+            "--hunt-id",
+            hunt_id,
+            "--source-root",
+            str(approved_root),
+            "--source-path",
+            str(approved_root / "missing.log"),
+            "--source-alias",
+            "unapproved-source",
+        ]
+    )
+    assert code != 0 and "scope_denied" in err
+
+    # Preserve quota above grant ceiling fails closed (S3-1)
+    code, _, err = _run_hunt(
+        [
+            "hunt",
+            "preserve",
+            "--state-dir",
+            str(state_dir),
+            "--hunt-id",
+            hunt_id,
+            "--source-root",
+            str(approved_root),
+            "--source-path",
+            str(approved_root / "missing.log"),
+            "--source-alias",
+            "siem-auth",
+            "--max-file-bytes",
+            str(hunt_evidence.DEFAULT_MAX_FILE_BYTES + 1),
+        ]
+    )
+    assert code != 0 and "exceeds grant ceiling" in err
+
+    # Mid-flight revocation aborts query before recording or emitting output (S2-2)
+    rev_state = tmp_path / "rev-midflight"
+    code, out, err = _start_hunt(rev_state, approved_root)
+    assert code == 0, err
+    rev_id = _parse_kv(out)["hunt_id"]
+    rev_tracker = hunt_policy.BudgetTracker(rev_state / "budget", hunt_policy.BudgetLimits())
+
+    class _RevokingAdapter(_FakeSiemAdapter):
+        def query(self, request: hunt_siem.SiemQuery, *, deadline: float | None = None) -> hunt_siem.SiemPage:
+            rev_tracker.revoke(rev_id, now_utc=BASE_TS)
+            return super().query(request, deadline=deadline)
+
+    monkeypatch.setitem(
+        hunt_session.ADAPTER_REGISTRY,
+        "http-json-search",
+        lambda _p: _RevokingAdapter([hunt_siem.SiemPage((), Completeness.COMPLETE, 0, None, 1, 64)]),
+    )
+    code, out, err = _run_hunt(
+        [
+            "hunt",
+            "query",
+            "--state-dir",
+            str(rev_state),
+            "--hunt-id",
+            rev_id,
+            "--source",
+            "siem-auth",
+            "--template",
+            "auth-failures",
+            "--start-utc",
+            str(BASE_TS - 300),
+            "--end-utc",
+            str(BASE_TS),
+            "--predicate",
+            "event_type=auth_fail",
+            "--field",
+            "event_type",
+        ]
+    )
+    assert code != 0 and "aborted before release: grant_revoked" in err
+    assert out == ""
+    rev_ledger = hunt_ledger.HuntLedger(rev_state / "ledger", rev_id, receipt_dir=rev_state / "receipts")
+    assert rev_ledger.verify(now_utc=BASE_TS)["entry_count"] == 1  # only opening hypothesis, no query_outcome
+    monkeypatch.setitem(hunt_session.ADAPTER_REGISTRY, "http-json-search", lambda _params: fake_adapter)
 
     # Expired grant fails closed
     future = BASE_NOW + dt.timedelta(seconds=901)
