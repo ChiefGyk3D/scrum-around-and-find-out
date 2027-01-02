@@ -451,17 +451,28 @@ def _is_safo_gemini(token: str) -> bool:
 
 
 _AGY_GEMINI_FAMILY = frozenset({"neon", "carbon", "helium", "hydrogen", "argon", "ultra"})
-_AGY_GEMINI_MODEL_LABEL = re.compile(
+_AGY_GEMINI_EFFORT = frozenset({"low", "medium", "high", "xhigh"})
+_AGY_GEMINI_DISPLAY_LABEL = re.compile(
     r"(?<![\w/-])(?:"
     r"gemini[ \t]+(?:neon|carbon|helium|hydrogen|argon)(?:[ \t]+\(?(?:low|medium|high|xhigh)\)?)?"
     r"|gemini[ \t]+ultra"
-    r"|gemini-(?:4-)?(?:neon|carbon|helium|hydrogen|argon)-(?:low|medium|high|xhigh)"
+    r")(?![\w/-])",
+    re.IGNORECASE,
+)
+_AGY_GEMINI_SLUG_LABEL = re.compile(
+    r"(?<![\w/-])(?:"
+    r"gemini-(?:4-)?(?:neon|carbon|helium|hydrogen|argon)-(?:low|medium|high|xhigh)"
     r"|gemini-pro-orchestrator-(?:neon|carbon|helium|hydrogen|argon)"
     r"|(?:agy|implementer|review|fast)-gemini"
     r")(?![\w/-])",
     re.IGNORECASE,
 )
 _SAFO_PREFIX_RE = re.compile(r"\bsafo[ \t]+$", re.IGNORECASE)
+_CMD_POS_PREFIX_RE = re.compile(r"(?:^|[;&|(`]|&&|\|\|)[ \t]*$")
+_CLI_OPT_OR_ACTION_FOLLOW_RE = re.compile(
+    r"^[ \t]+(?:-[A-Za-z0-9-]|(?:ask|approve|quota|paid|paid-dryrun)(?![\w-]))",
+    re.IGNORECASE,
+)
 _SAFO_GLOBAL_VAL_OPTS = frozenset({"--board", "--gh-user"})
 _SAFO_GLOBAL_FLAG_OPTS = frozenset({"--dry-run", "--version", "--help", "-h"})
 
@@ -475,18 +486,24 @@ def _strip_dot_gemini_paths(text: str) -> str:
 
 def _strip_non_wrapper_gemini(text: str) -> str:
     """Remove `.gemini/` hidden dot-directory paths and Antigravity Gemini model-tier labels (`Gemini Neon (High)`,
-    `gemini-4-neon-high`, `agy-gemini`, `implementer-gemini`) when not preceded by `safo ` on the same line, so
-    Antigravity dispatch metadata does not arm brief-wide `gemini` CLI detectors (#1422). Leaves bare `gemini`,
-    `safo gemini`, `safo-gemini`, `gemini-2.5-*` API model IDs, and executable paths intact."""
-    cleaned = _strip_dot_gemini_paths(text)
+    `gemini-4-neon-high`, `agy-gemini`, `implementer-gemini`) so Antigravity dispatch metadata does not arm brief-wide
+    `gemini` CLI detectors (#1422). Multi-word display labels (`Gemini Neon ...`) are stripped only outside command
+    position (never at line start, after shell command separators, or after `safo `) and never when followed by a CLI
+    flag or action word, so commands like `gemini neon --prompt-file p.md` remain intact."""
+    cleaned = _AGY_GEMINI_SLUG_LABEL.sub(" ", _strip_dot_gemini_paths(text))
 
-    def _replace(match: re.Match[str]) -> str:
+    def _replace_display(match: re.Match[str]) -> str:
         line_start = cleaned.rfind("\n", 0, match.start()) + 1
-        if _SAFO_PREFIX_RE.search(cleaned[line_start : match.start()]):
+        before = cleaned[line_start : match.start()]
+        if _CMD_POS_PREFIX_RE.search(before) or _SAFO_PREFIX_RE.search(before):
+            return match.group(0)
+        line_end = cleaned.find("\n", match.end())
+        after = cleaned[match.end() :] if line_end == -1 else cleaned[match.end() : line_end]
+        if _CLI_OPT_OR_ACTION_FOLLOW_RE.search(after):
             return match.group(0)
         return " "
 
-    return _AGY_GEMINI_MODEL_LABEL.sub(_replace, cleaned)
+    return _AGY_GEMINI_DISPLAY_LABEL.sub(_replace_display, cleaned)
 
 
 def _has_gemini_word(text: str) -> bool:
@@ -1059,9 +1076,20 @@ def _scan_line(
         ):
             return False
         seg = segments[idx]
-        return not any(
-            _is_safo(values[j]) and not _is_non_wrapper_safo_repo(j) for j in range(idx) if segments[j] == seg
-        )
+        # Never suppress a `gemini` token at command position (first token of its segment) or after `safo`.
+        prev_in_seg = [j for j in range(idx) if segments[j] == seg]
+        if not prev_in_seg:
+            return False
+        if any(_is_safo(values[j]) and not _is_non_wrapper_safo_repo(j) for j in prev_in_seg):
+            return False
+        nxt = idx + 2
+        if nxt < len(values) and segments[nxt] == seg and _core(values[nxt]) in _AGY_GEMINI_EFFORT:
+            nxt += 1
+        if nxt < len(values) and segments[nxt] == seg:
+            follow = values[nxt].lower()
+            if follow.startswith("-") or _core(follow) in ACTIONS:
+                return False
+        return True
 
     anchored = {
         segments[i]
@@ -3425,21 +3453,25 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
         segments.setdefault(segment, []).append(t)
     for words in segments.values():
         cmd_base = _core(words[0].value).rsplit("/", 1)[-1] if words else ""
+
+        def _is_agy_label_in_words(idx: int, ws: list[Tok]) -> bool:
+            t = ws[idx]
+            if idx == 0 or t.quoted or t.mixed or _core(t.value) != "gemini":
+                return False
+            if idx + 1 >= len(ws) or ws[idx + 1].quoted or ws[idx + 1].mixed:
+                return False
+            if _core(ws[idx + 1].value) not in _AGY_GEMINI_FAMILY:
+                return False
+            if any(_is_safo(prev.value) for prev in ws[:idx]):
+                return False
+            nxt = idx + 2
+            if nxt < len(ws) and _core(ws[nxt].value) in _AGY_GEMINI_EFFORT:
+                nxt += 1
+            return not (nxt < len(ws) and (ws[nxt].value.startswith("-") or _core(ws[nxt].value) in ACTIONS))
+
         has_gemini_word = cmd_base == ".gemini" or any(
             _is_safo_gemini(t.value)
-            or (
-                _core(t.value).rsplit("/", 1)[-1] == "gemini"
-                and not (
-                    not t.quoted
-                    and not t.mixed
-                    and _core(t.value) == "gemini"
-                    and idx + 1 < len(words)
-                    and not words[idx + 1].quoted
-                    and not words[idx + 1].mixed
-                    and _core(words[idx + 1].value) in _AGY_GEMINI_FAMILY
-                    and not any(_is_safo(prev.value) for prev in words[:idx])
-                )
-            )
+            or (_core(t.value).rsplit("/", 1)[-1] == "gemini" and not _is_agy_label_in_words(idx, words))
             for idx, t in enumerate(words)
         )
         if not (marker or has_gemini_word):

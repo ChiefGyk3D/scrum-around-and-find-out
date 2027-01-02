@@ -74,6 +74,11 @@ HOSTILE_1422_BYPASSES = [
     'safo "repo" approve --config-dir $CFG/dir\n' + PUBLIC,
     "safo gemini neon $CFG paid\n" + PUBLIC,
     "safo repo add owner/repo && safo gemini neon $CFG paid\n" + PUBLIC,
+    # Daybreak Round 1 High finding: command-position `gemini neon ...` MUST stay blocked
+    "gemini neon --prompt-file $FILE paid\n" + PUBLIC,
+    "echo ok && gemini neon $CFG paid\n" + PUBLIC,
+    "gemini ultra $CFG paid\n" + PUBLIC,
+    "Model: gemini neon --paid $CFG\n" + PUBLIC,
 ]
 
 
@@ -99,6 +104,9 @@ def test_helper_strip_boundaries_preserve_wrapper_and_api_models() -> None:
     assert not _has_gemini_word("gemini-4-hydrogen-medium")
     assert not _has_gemini_word("agy-gemini implementer-gemini review-gemini fast-gemini")
     assert _has_gemini_word("safo gemini neon ask")
+    assert _has_gemini_word("gemini neon --prompt-file p.md")
+    assert _has_gemini_word("echo ok; gemini neon --prompt-file p.md")
+    assert _has_gemini_word("Model: gemini neon --prompt-file p.md")
     assert _has_gemini_word("gemini-2.5-pro")
     assert _has_gemini_word("safo-gemini ask")
     assert _has_gemini_word("ask gemini directly")
