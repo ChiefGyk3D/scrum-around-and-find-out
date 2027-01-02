@@ -301,6 +301,7 @@ replaced are gone.
 - [Routing](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Routing)
 - [Usage](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Usage)
 - [Observability](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Observability): `safo trace`, read-only SQLite `safo query`, windowed `safo hooks status`, `safo digest --anomalies`, `safo-eval diff`, and uniform `--json` ([`docs/observability.md`](docs/observability.md))
+- [Trace rollup](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Trace-rollup): offline, counts-only parent-to-child trace and cost rollup aggregator ([`docs/trace-rollup.md`](docs/trace-rollup.md))
 - [Spend report](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Spend-report)
 - [Digest](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Digest)
 - [Impacted tests](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Impacted-tests)

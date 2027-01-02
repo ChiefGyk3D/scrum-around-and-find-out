@@ -25,6 +25,7 @@ fully configurable, zero-dependency enterprise edition. Its P0 Beta gate is 100%
 - [Agent profiles](profiles.md): how to brief each agent, with every claim tied to a pointer at a measurement (the loader, the evidence check and the rendering into `examples/harness/` are built).
 - [Usage, routing and outcomes](usage.md): measure what each agent has left, get a recommendation, and keep a log of how it went.
 - [Observability](observability.md): local-first `safo trace`, read-only SQLite `safo query`, windowed `safo hooks status`, deterministic `safo digest --anomalies`, evaluation snapshot diffs, and the uniform `--json` contract.
+- [Trace rollup](trace-rollup.md): offline, counts-only parent-to-child multi-runner trace and cost rollup aggregator (`schema_version: 1`) for FAFO and SHIT consumers.
 - [Spend report](spend-report.md): `safo spend`, the weekly weighted token-spend report and stored baseline every token-savings change is measured by.
 - [Audit chain](audit-chain.md) shows how to record events, verify a checkpoint and export verified records.
 - [Port ledger](port-ledger.md): one row per SAFO item with its port decision for the portable edition: ported, port as configurable, deferred (with its blocking issue), proposed, or not ported and why.
