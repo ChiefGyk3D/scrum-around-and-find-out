@@ -239,13 +239,19 @@ def test_entity_vault_scoped_and_single_use_blocks_token_replay_and_handles_ipv6
     # Re-pseudonymizing a burned entity issues a fresh restorable placeholder (no stale forward map),
     # and multi-encoded URL separators are masked consistently.
     triple_enc = "https://example.org/?a=1%252526token=" + "CANARY_TRIPLE_11"
-    remasked, reissued = vault.pseudonymize_scoped(f"retry 192.0.2.55 and {triple_enc}")
+    enc_path = "https://example.org/path%3Ftoken=" + "CANARY_PATH_12"
+    remasked, reissued = vault.pseudonymize_scoped(f"retry 192.0.2.55 and {triple_enc} and {enc_path}")
     assert "192.0.2.55" not in remasked
     assert "CANARY_TRIPLE_11" not in remasked
-    assert vault.depseudonymize(remasked, allowed_placeholders=reissued) == f"retry 192.0.2.55 and {triple_enc}"
-    screen_triple = screen_retrieved_chunk(f"See {triple_enc}")
+    assert "CANARY_PATH_12" not in remasked
+    assert (
+        vault.depseudonymize(remasked, allowed_placeholders=reissued)
+        == f"retry 192.0.2.55 and {triple_enc} and {enc_path}"
+    )
+    screen_triple = screen_retrieved_chunk(f"See {triple_enc} and {enc_path}")
     assert screen_triple.allowed is False
     assert "CANARY_TRIPLE_11" not in screen_triple.sanitized_text
+    assert "CANARY_PATH_12" not in screen_triple.sanitized_text
 
     # Placeholders embedded inside attacker URLs (any case or protocol-relative) are never expanded by default.
     vault2 = EntityVault()

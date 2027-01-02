@@ -192,9 +192,8 @@ def _redact_encoded_url_params(text: str) -> tuple[str, int]:
         scrubbed = "".join(parts) if changed else raw
         decoded, still_enc = _unquote_bounded(scrubbed)
         if still_enc or _SENSITIVE_URL_QUERY_RE.search(decoded):
-            base = re.split(r"[?#]", scrubbed, maxsplit=1)[0]
             total += 1
-            return f"{base}?[REDACTED:url-credential-param]"
+            return "[REDACTED:url-credential-param]"
         return scrubbed
 
     return _URL_RE.sub(_scrub_url, text), total
@@ -277,9 +276,8 @@ def _is_sensitive_url(raw_url: str) -> bool:
         return True
     if parsed.username or parsed.password:
         return True
-    q_dec, q_still = _unquote_bounded(parsed.query)
-    f_dec, f_still = _unquote_bounded(parsed.fragment)
-    if q_still or f_still or _SENSITIVE_URL_QUERY_RE.search(q_dec) or _SENSITIVE_URL_QUERY_RE.search(f_dec):
+    full_dec, full_still = _unquote_bounded(raw_url)
+    if full_still or _SENSITIVE_URL_QUERY_RE.search(full_dec):
         return True
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
