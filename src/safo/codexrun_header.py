@@ -10,7 +10,7 @@ import secrets
 import stat
 from pathlib import Path
 
-from safo import review_gate, trust
+from safo import gitconfig, review_gate, trust
 from safo.gitconfig import base_git_env
 from safo.idea_gate_io import run_bounded
 
@@ -49,6 +49,30 @@ def validate_review_base(base_ref: str) -> str:
     return base_ref
 
 
+_SEALED_GIT_CONFIG: tuple[tuple[str, str], ...] = (
+    ("core.fsmonitor", "false"),
+    ("core.hookspath", "/dev/null"),
+    ("core.attributesfile", "/dev/null"),
+    ("diff.external", ""),
+    ("core.autocrlf", "false"),
+    ("protocol.allow", "never"),
+)
+_SEALED_GIT_CONFIG_ARGS: tuple[str, ...] = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.autocrlf=false",
+    "-c",
+    "protocol.allow=never",
+)
+
+
 def _run_sealed_git(worktree: str, *args: str, out_cap: int) -> bytes:
     result = run_bounded(
         [
@@ -56,16 +80,11 @@ def _run_sealed_git(worktree: str, *args: str, out_cap: int) -> bytes:
             "-C",
             worktree,
             "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "protocol.allow=never",
+            *_SEALED_GIT_CONFIG_ARGS,
             "--no-replace-objects",
             *args,
         ],
-        env={**base_git_env(os.devnull), "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        env={**base_git_env(os.devnull), "GIT_ATTR_NOSYSTEM": "1", "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
         out_cap=out_cap,
         err_cap=0,
         timeout=GIT_TIMEOUT_SECONDS,
@@ -79,11 +98,31 @@ def _run_sealed_git(worktree: str, *args: str, out_cap: int) -> bytes:
     return result.out
 
 
+def _check_inert_repo_config(worktree: str) -> None:
+    def runner(folder: str, *args: str, errors: str = "strict") -> str:
+        raw = _run_sealed_git(folder, *args, out_cap=262144)
+        return raw.decode("utf-8", errors)
+
+    try:
+        gitconfig.check_repo_config(runner, worktree, _SEALED_GIT_CONFIG)
+    except gitconfig.GitConfigRefused as err:
+        raise ReviewedCommitConflictError(str(err)) from err
+
+
 def _verify_clean_head(worktree: str, sha: str) -> None:
     head = _run_sealed_git(worktree, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}", out_cap=128)
     head_sha = head.decode("ascii", "strict").strip()
     if head_sha != sha:
         raise ReviewedCommitConflictError("--review-worktree HEAD does not match --reviewed-commit")
+    tracked = _run_sealed_git(worktree, "ls-files", "-v", "-z", out_cap=MAX_REPORT_BYTES)
+    entries = tracked.split(b"\0")
+    if entries and entries[-1] == b"":
+        entries.pop()
+    for entry in entries:
+        if not entry.startswith(b"H "):
+            raise ReviewedCommitConflictError(
+                "--review-worktree has assume-unchanged or skip-worktree index entries; restore normal tracking"
+            )
     status = _run_sealed_git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all", out_cap=65536)
     if status:
         raise ReviewedCommitConflictError("--review-worktree is dirty; commit or clean changes before review")
@@ -118,6 +157,7 @@ def build_verified_commit_diff(
     finally:
         os.close(dir_fd)
 
+    _check_inert_repo_config(worktree_str)
     _verify_clean_head(worktree_str, sha)
     base_raw = _run_sealed_git(
         worktree_str, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}", out_cap=128
@@ -143,6 +183,7 @@ def build_verified_commit_diff(
     except UnicodeDecodeError as err:
         raise ReviewedCommitConflictError("trusted git diff is not valid UTF-8") from err
 
+    _check_inert_repo_config(worktree_str)
     _verify_clean_head(worktree_str, sha)
     block = (
         "\n\n--- HOST-EXTRACTED GIT DIFF "

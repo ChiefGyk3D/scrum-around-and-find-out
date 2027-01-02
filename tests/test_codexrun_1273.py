@@ -283,6 +283,23 @@ def test_build_verified_commit_diff_refuses_oversized_diff(world: World) -> None
         codexrun_header.build_verified_commit_diff(wt, head_sha, "main", max_bytes=32)
 
 
+@pytest.mark.parametrize("key", ["filter.evil.clean", "filter.evil.process"])
+def test_build_verified_commit_diff_refuses_repo_filter_config(world: World, key: str) -> None:
+    wt, head_sha, _ = _make_review_worktree(world, f"flt-{key.rsplit('.', 1)[-1]}")
+    git(wt, "config", "--local", key, "/bin/false")
+    with pytest.raises(codexrun_header.ReviewedCommitConflictError, match="inert settings"):
+        codexrun_header.build_verified_commit_diff(wt, head_sha, "main", max_bytes=65536)
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_build_verified_commit_diff_refuses_hidden_tracked_changes(world: World, flag: str) -> None:
+    wt, head_sha, _ = _make_review_worktree(world, f"idx-{flag.lstrip('-')}")
+    git(wt, "update-index", flag, "app.py")
+    (wt / "app.py").write_text("x = 999\n")
+    with pytest.raises(codexrun_header.ReviewedCommitConflictError, match="assume-unchanged or skip-worktree"):
+        codexrun_header.build_verified_commit_diff(wt, head_sha, "main", max_bytes=65536)
+
+
 # -- End-to-end tests with codexrun.main and review_gate.record_receipt -----------------------------------------------
 
 
