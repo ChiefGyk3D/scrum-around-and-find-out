@@ -137,6 +137,15 @@ def test_url_credential_query_param_and_userinfo_are_redacted() -> None:
     assert canary_pass not in res_combined.sanitized_text
     assert canary_sep not in res_combined.sanitized_text
 
+    # URL password containing '@' and full PEM private-key body are both redacted.
+    at_pass_url = "https://alice:p@" + "ss_canary@example.org/v1"
+    pem_body = "SYNTHETIC_PEM_BODY_LINE_999"
+    pem_block = "-----" + "BEGIN PRIVATE KEY-----\n" + pem_body + "\n-----END PRIVATE KEY-----"
+    res_extra = screen_retrieved_chunk(f"{at_pass_url}\n{pem_block}")
+    assert res_extra.allowed is False
+    assert "ss_canary" not in res_extra.sanitized_text
+    assert pem_body not in res_extra.sanitized_text
+
 
 def test_redaction_expansion_past_max_bytes_fails_closed() -> None:
     aws = _fake_aws_key()

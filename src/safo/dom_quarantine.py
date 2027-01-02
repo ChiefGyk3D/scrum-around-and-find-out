@@ -139,7 +139,11 @@ def _is_hidden_style(style: str) -> bool:
         val = val.replace("!important", "").strip()
         if not prop or not val:
             continue
-        if (prop == "display" and val == "none") or (prop == "visibility" and val in {"hidden", "collapse"}):
+        if (
+            (prop == "display" and val == "none")
+            or (prop == "visibility" and val in {"hidden", "collapse"})
+            or (prop == "content-visibility" and val == "hidden")
+        ):
             return True
         if prop in {"opacity", "font-size"} and (n := _parse_leading_number(val)) is not None and n <= 0.0:
             return True

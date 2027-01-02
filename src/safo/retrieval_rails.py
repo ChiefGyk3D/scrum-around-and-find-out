@@ -78,7 +78,11 @@ _AWS_PREFIX = "AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA"
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "pem-private-key",
-        re.compile(r"-{3,10}[ \t]{0,5}BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?[ \t]{0,5}-{3,10}", re.I),
+        re.compile(
+            r"-{3,10}[ \t]{0,5}BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?[ \t]{0,5}-{3,10}"
+            r"(?:[\s\S]{0,16384}?-{3,10}[ \t]{0,5}END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?[ \t]{0,5}-{3,10})?",
+            re.I,
+        ),
     ),
     ("github-token", re.compile(rf"{_B}(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{{20,}}")),
     ("github-pat", re.compile(rf"{_B}github_pat_[A-Za-z0-9_]{{20,}}")),
@@ -94,7 +98,7 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "url-userinfo",
-        re.compile(r"(?i)https?://[^/\s@:]{1,64}:[^/\s@]{4,}@"),
+        re.compile(r"(?i)https?://[^/\s:]{1,64}:[^/\s]{1,128}@"),
     ),
     (
         "url-credential-param",

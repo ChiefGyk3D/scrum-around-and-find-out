@@ -66,10 +66,11 @@ def test_strips_css_escape_alpha_slash_and_transform_hiding_bypasses() -> None:
       <div style="transform: translateX(-9999px)">CSS_TRANSFORM_OFFSCREEN</div>
       <div style="transform: scale(0)">CSS_TRANSFORM_SCALE_ZERO</div>
       <div style="filter: opacity(0)">CSS_FILTER_OPACITY_ZERO</div>
+      <div style="content-visibility: hidden">CSS_CONTENT_VISIBILITY_HIDDEN</div>
     </div>
     """
     res = quarantine_dom_html(html)
-    assert res.stripped_hidden_elements == 6
+    assert res.stripped_hidden_elements == 7
     assert res.visible_text == "Visible safe text."
     for hidden in (
         "CSS_ESCAPE_HIDDEN",
@@ -78,6 +79,7 @@ def test_strips_css_escape_alpha_slash_and_transform_hiding_bypasses() -> None:
         "CSS_TRANSFORM_OFFSCREEN",
         "CSS_TRANSFORM_SCALE_ZERO",
         "CSS_FILTER_OPACITY_ZERO",
+        "CSS_CONTENT_VISIBILITY_HIDDEN",
     ):
         assert hidden not in res.visible_text
         assert hidden not in res.wrapped_text
