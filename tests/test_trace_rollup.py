@@ -454,3 +454,40 @@ def test_cross_runner_run_id_collision_does_not_promote_child_to_session_root(tm
     exported = export_fafo_rollup_json(aggregate_ledgers(agy_path=agy_log, codex_path=codex_log))
     assert exported["by_session"]["sess-a"]["root_run_ids"] == ["shared-run-01"]
     assert exported["by_session"]["sess-b"]["root_run_ids"] == ["agy-root-01"]
+
+
+def test_lead_session_rollup_invalid_tokens_and_ambiguous_parent(tmp_path: Path) -> None:
+    agy_log = _write_jsonl(
+        tmp_path / "agy-runs.jsonl",
+        [
+            {"run": "lead-root", "session_id": "sess-lead", "status": "finished", "seconds": 5.0, "input_tokens": 100},
+            {"run": "ambig-01", "session_id": "sess-x", "status": "finished", "seconds": 1.0},
+            {"run": "bad-neg", "status": "finished", "input_tokens": -50},
+        ],
+    )
+    codex_log = _write_jsonl(
+        tmp_path / "codex-runs.jsonl",
+        [
+            {
+                "run": "sub-worker",
+                "parent_run_id": "lead-root",
+                "session_id": "sess-child-separate",
+                "status": "finished",
+                "seconds": 4.0,
+                "input_tokens": 200,
+            },
+            {"run": "ambig-01", "session_id": "sess-y", "status": "finished", "seconds": 1.0},
+            {"run": "child-of-ambig", "parent_run_id": "ambig-01", "status": "finished", "seconds": 2.0},
+        ],
+    )
+    exported = export_fafo_rollup_json(aggregate_ledgers(agy_path=agy_log, codex_path=codex_log))
+    # TR-01: sub-worker rolls up under lead-root's session
+    assert exported["by_session"]["sess-lead"]["run_count"] == 2
+    assert exported["by_session"]["sess-lead"]["input_tokens"] == 300
+    assert "sess-child-separate" not in exported["by_session"]
+    # TR-02: negative token row is skipped and counted
+    assert exported["totals"]["skipped_lines"] == 1
+    assert exported["totals"]["run_count"] == 5
+    # TR-03: child of ambiguous cross-runner parent ID is flagged as orphan
+    orphan_reasons = {item["run_id"]: item["orphan_reason"] for item in exported["orphans"]}
+    assert orphan_reasons == {"child-of-ambig": "ambiguous_parent"}

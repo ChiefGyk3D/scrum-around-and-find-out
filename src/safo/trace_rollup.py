@@ -177,30 +177,44 @@ def _parse_ts(value: Any) -> dt.datetime | None:
     return parsed.replace(tzinfo=dt.UTC) if parsed.tzinfo is None else parsed.astimezone(dt.UTC)
 
 
-def _first_int(srcs: tuple[dict[str, Any], ...], keys: tuple[str, ...]) -> int | None:
+def _first_int(srcs: tuple[dict[str, Any], ...], keys: tuple[str, ...]) -> tuple[int | None, bool]:
     for src in srcs:
         for k in keys:
-            if k in src and (n := bounded.number(src[k])) is not None and n.is_integer():
-                return int(n)
-    return None
+            if k in src and src[k] is not None:
+                n = bounded.number(src[k])
+                if n is None or not n.is_integer():
+                    return None, True
+                return int(n), False
+    return None, False
 
 
-def _extract_tokens(row: dict[str, Any]) -> tuple[tuple[int, int, int, int], bool]:
+_TOK_GROUPS = (
+    ("input_tokens", "prompt_tokens", "prompt_eval_count"),
+    ("cache_read_tokens", "cache_read_input_tokens", "cached_input_tokens"),
+    ("cache_write_tokens", "cache_creation_input_tokens"),
+    ("output_tokens", "completion_tokens", "eval_tokens", "eval_count"),
+)
+
+
+def _extract_tokens(row: dict[str, Any]) -> tuple[tuple[int, int, int, int], bool, bool]:
     usage = row.get("usage")
+    if usage is not None and not isinstance(usage, dict):
+        return (0, 0, 0, 0), False, True
     srcs = (row, usage) if isinstance(usage, dict) else (row,)
-    vals = [
-        _first_int(srcs, keys)
-        for keys in (
-            ("input_tokens", "prompt_tokens", "prompt_eval_count"),
-            ("cache_read_tokens", "cache_read_input_tokens", "cached_input_tokens"),
-            ("cache_write_tokens", "cache_creation_input_tokens"),
-            ("output_tokens", "completion_tokens", "eval_tokens", "eval_count"),
-        )
-    ]
+    vals: list[int | None] = []
+    for keys in _TOK_GROUPS:
+        val, bad = _first_int(srcs, keys)
+        if bad:
+            return (0, 0, 0, 0), False, True
+        vals.append(val)
     if all(v is None for v in vals):
-        tot = _first_int(srcs, ("tokens",))
-        return ((tot, 0, 0, 0), True) if tot is not None else ((0, 0, 0, 0), False)
-    return (vals[0] or 0, vals[1] or 0, vals[2] or 0, vals[3] or 0), True
+        tot, bad = _first_int(srcs, ("tokens",))
+        return (
+            ((0, 0, 0, 0), False, True)
+            if bad
+            else (((tot, 0, 0, 0), True, False) if tot is not None else ((0, 0, 0, 0), False, False))
+        )
+    return (vals[0] or 0, vals[1] or 0, vals[2] or 0, vals[3] or 0), True, False
 
 
 def _extract_seconds(row: dict[str, Any]) -> float | None:
@@ -279,6 +293,10 @@ def _ingest_runner_rows(
         if not run_id:
             skipped += 1
             continue
+        ts, secs, (toks, has_tok, bad_tok) = _parse_ts(row.get("ts")), _extract_seconds(row), _extract_tokens(row)
+        if bad_tok:
+            skipped += 1
+            continue
         key: tuple[RunnerName, str] = (runner, run_id)
         if key not in merged:
             merged[key] = RunRecord(runner=runner, run_id=run_id)
@@ -294,7 +312,6 @@ def _ingest_runner_rows(
         rec.session_id = rec.session_id or _sanitize_id(row.get("session_id"))
         for fld in ("issue", "brief", "task_id"):
             rec.issue = rec.issue or _normalize_issue(row.get(fld))
-        ts, secs, (toks, has_tok) = _parse_ts(row.get("ts")), _extract_seconds(row), _extract_tokens(row)
         if isinstance(row.get("status"), str) and row["status"].strip().lower() == "started":
             rec.saw_started = True
             if ts is not None and (rec.ts_start is None or ts < rec.ts_start):
@@ -313,7 +330,13 @@ def _ingest_runner_rows(
 
 
 def _build_forest(runs: list[RunRecord], *, max_depth: int = MAX_TREE_DEPTH) -> list[TreeNode]:
-    by_run_id = {r.run_id: r for r in reversed(runs)}
+    by_run_id: dict[str, RunRecord] = {}
+    ambiguous_ids: set[str] = set()
+    for r in runs:
+        if r.run_id in by_run_id:
+            ambiguous_ids.add(r.run_id)
+        else:
+            by_run_id[r.run_id] = r
     nodes = {(r.runner, r.run_id): TreeNode(run=r) for r in runs}
     parent_of: dict[tuple[RunnerName, str], tuple[RunnerName, str]] = {}
     for run in runs:
@@ -321,6 +344,8 @@ def _build_forest(runs: list[RunRecord], *, max_depth: int = MAX_TREE_DEPTH) -> 
             continue
         if run.parent_run_id == run.run_id:
             run.orphan, run.orphan_reason = True, "cycle"
+        elif run.parent_run_id in ambiguous_ids:
+            run.orphan, run.orphan_reason = True, "ambiguous_parent"
         elif (parent := by_run_id.get(run.parent_run_id)) is None:
             run.orphan, run.orphan_reason = True, "missing_parent"
         else:
@@ -368,15 +393,15 @@ def _build_forest(runs: list[RunRecord], *, max_depth: int = MAX_TREE_DEPTH) -> 
                 trim, node.children = list(node.children), []
                 while trim:
                     sub = trim.pop()
-                    sub.run.session_id = sub.run.session_id or node.run.session_id
-                    sub.run.issue = sub.run.issue or node.run.issue
+                    sub.run.session_id = node.run.session_id or sub.run.session_id
+                    sub.run.issue = node.run.issue or sub.run.issue
                     sub.run.orphan, sub.run.orphan_reason = True, "max_depth_exceeded"
                     trim.extend(sub.children)
                     sub.children.clear()
             else:
                 for c in node.children:
-                    c.run.session_id = c.run.session_id or node.run.session_id
-                    c.run.issue = c.run.issue or node.run.issue
+                    c.run.session_id = node.run.session_id or c.run.session_id
+                    c.run.issue = node.run.issue or c.run.issue
             post.append((node, True, depth))
             post.extend((c, False, depth + 1) for c in reversed(node.children))
         else:
@@ -411,10 +436,13 @@ def aggregate_ledgers(
     max_tree_depth: int = MAX_TREE_DEPTH,
 ) -> RollupResult:
     """Safely read and correlate SAFO ledgers into counts-only trace trees and rollups."""
-    max_file_bytes = _validate_cap("max_file_bytes", max_file_bytes, MAX_FILE_BYTES)
-    max_line_bytes = _validate_cap("max_line_bytes", max_line_bytes, MAX_LINE_BYTES)
-    max_lines = _validate_cap("max_lines", max_lines, MAX_LINES)
-    max_tree_depth = _validate_cap("max_tree_depth", max_tree_depth, MAX_TREE_DEPTH)
+    for name, val, lim in (
+        ("max_file_bytes", max_file_bytes, MAX_FILE_BYTES),
+        ("max_line_bytes", max_line_bytes, MAX_LINE_BYTES),
+        ("max_lines", max_lines, MAX_LINES),
+        ("max_tree_depth", max_tree_depth, MAX_TREE_DEPTH),
+    ):
+        _validate_cap(name, val, lim)
     sources: dict[RunnerName, SourceStatus] = {}
     merged: dict[tuple[RunnerName, str], RunRecord] = {}
     order: list[tuple[RunnerName, str]] = []
