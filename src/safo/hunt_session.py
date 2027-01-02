@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import hmac
 import math
@@ -548,10 +547,12 @@ def record_failed_query(
         "rows_received": 0,
         "exact_total": None,
     }
-    with contextlib.suppress(hunt_ledger.HuntLedgerError):
+    try:
         ledger.append(
             "query_outcome", outcome, actor, new_operation_id("qfail"), stored.grant.scope.profile_digest, now_utc
         )
+    except hunt_ledger.HuntLedgerError as exc:
+        raise HuntCliError("failed to record incomplete query outcome in ledger") from exc
 
 
 def build_custody_payload(

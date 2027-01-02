@@ -700,7 +700,10 @@ def test_revert_proof_unapproved_root_expired_wildcard_and_tamper(
     assert code != 0 and "aborted before release: grant_revoked" in err
     assert out == ""
     rev_ledger = hunt_ledger.HuntLedger(rev_state / "ledger", rev_id, receipt_dir=rev_state / "receipts")
-    assert rev_ledger.verify(now_utc=BASE_TS)["entry_count"] == 1  # only opening hypothesis, no query_outcome
+    rev_verified = rev_ledger.verify(now_utc=BASE_TS)
+    assert rev_verified["entry_count"] == 2  # opening hypothesis + durable INCOMPLETE audit outcome
+    assert rev_verified["events"][-1]["event_type"] == "query_outcome"
+    assert rev_verified["events"][-1]["payload"]["completeness"] == "INCOMPLETE"
     monkeypatch.setitem(hunt_session.ADAPTER_REGISTRY, "http-json-search", lambda _params: fake_adapter)
 
     # Expired grant fails closed

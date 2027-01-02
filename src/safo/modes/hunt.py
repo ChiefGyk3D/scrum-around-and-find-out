@@ -250,6 +250,9 @@ def _cmd_query(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
         finished_utc = max(now_utc, int(ctx.now.timestamp()))
         post = tracker.check_in_flight(grant, reservation.reservation_id, now=hunt_session.now_clock(finished_utc))
         if not post.allowed:
+            hunt_session.record_failed_query(
+                ledger, stored, args.source, args.template, args.start_utc, args.end_utc, finished_utc, args.actor
+            )
             raise HuntCliError(f"hunt query aborted before release: {post.reason_code}")
         actual_cost = max(1, int(page.cost_used), int(page.pages_fetched))
         try:
@@ -260,6 +263,9 @@ def _cmd_query(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
             )
             settled = True
         except hunt_policy.BudgetExceededError as exc:
+            hunt_session.record_failed_query(
+                ledger, stored, args.source, args.template, args.start_utc, args.end_utc, finished_utc, args.actor
+            )
             raise HuntCliError("hunt query exceeded reserved budget; grant revoked") from exc
     finally:
         if not settled:
