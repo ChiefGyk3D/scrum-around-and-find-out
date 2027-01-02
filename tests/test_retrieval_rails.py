@@ -146,6 +146,14 @@ def test_url_credential_query_param_and_userinfo_are_redacted() -> None:
     assert "ss_canary" not in res_extra.sanitized_text
     assert pem_body not in res_extra.sanitized_text
 
+    # Long URL password (>128 chars) and truncated PEM private key without END marker fail closed.
+    long_pass = "P" * 140
+    trunc_pem = "-----" + "BEGIN PRIVATE KEY-----\nTRUNCATED_KEY_MATERIAL_777"
+    res_trunc = screen_retrieved_chunk(f"https://u:{long_pass}@example.org/x\n{trunc_pem}")
+    assert res_trunc.allowed is False
+    assert long_pass not in res_trunc.sanitized_text
+    assert "TRUNCATED_KEY_MATERIAL_777" not in res_trunc.sanitized_text
+
 
 def test_redaction_expansion_past_max_bytes_fails_closed() -> None:
     aws = _fake_aws_key()

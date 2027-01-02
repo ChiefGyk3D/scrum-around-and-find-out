@@ -80,7 +80,7 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "pem-private-key",
         re.compile(
             r"-{3,10}[ \t]{0,5}BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?[ \t]{0,5}-{3,10}"
-            r"(?:[\s\S]{0,16384}?-{3,10}[ \t]{0,5}END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?[ \t]{0,5}-{3,10})?",
+            r"(?:[\s\S]*?-{3,10}[ \t]{0,5}END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?[ \t]{0,5}-{3,10}|[\s\S]*)",
             re.I,
         ),
     ),
@@ -98,7 +98,7 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "url-userinfo",
-        re.compile(r"(?i)https?://[^/\s:]{1,64}:[^/\s]{1,128}@"),
+        re.compile(r"(?i)https?://[^/\s:]+:[^/\s]+@"),
     ),
     (
         "url-credential-param",
