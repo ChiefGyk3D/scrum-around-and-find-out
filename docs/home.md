@@ -76,6 +76,7 @@ fully configurable, zero-dependency enterprise edition. Its P0 Beta gate is 100%
 - [Idle policy](idle-policy.md): the `safo ready` source, idle rule, debounce and owner-controlled block rollout.
 - [Approval broker](approval-broker.md) covers YubiKey-signed task leases and the proposed root-owned boundary.
 - [Approval broker skeleton](approval-broker-skeleton.md): refusal-only socket activation.
+- [Choosing hardware keys](hardware-keys.md): FIDO2 compatibility, daily and backup keys, trust boundaries, and planned HSM signing.
 - [Key approval](key-approval.md): approval for gated model tiers.
 - [Key approval rollout](key-approval-apply.md): applying the policy.
 - [Key management](wiki-key-management.md): enrolling, revoking and recovering hardware keys.
