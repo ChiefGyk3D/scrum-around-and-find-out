@@ -171,11 +171,13 @@ def test_key_changes_do_not_write_script_files(
         assert "#!/bin/sh" in rendered
         assert "base64 -d" in rendered
     else:
+        expected_action = {"add": "enroll key", "revoke": "revoke key", "remove": "remove key"}[command]
         expected_target = revoked if command == "revoke" else signers
         expected_label = "new" if command == "add" else "one"
         expected_fp = geminisign.fingerprint_of(blob) if command == "add" else key.fingerprint
         assert "#!/bin/sh" not in rendered
         assert "base64 -d" not in rendered
+        assert f"Action: {expected_action}" in rendered
         assert f"Target: {expected_target}" in rendered
         assert f"Key: {expected_label} {expected_fp}" in rendered
         assert f"Backup dir: {expected_target.parent / 'backups'}" in rendered
@@ -441,12 +443,14 @@ def test_format_apply_summary_and_interactive_vs_print_script(tmp_path: Path, mo
     script = "#!/bin/sh\nprintf %s Ym9keQ== | base64 -d > out\n"
 
     summary = key_enroll_ux.format_apply_summary(
+        action="enroll key",
         target=target,
         expected_sha256=digest,
         backup=backup,
         label="desk-key",
         fingerprint="SHA256:abc123",
     )
+    assert summary.startswith("Action: enroll key\n")
     assert f"Target: {target}\n" in summary
     assert "Key: desk-key SHA256:abc123\n" in summary
     assert f"Backup dir: {backup}\n" in summary
@@ -454,10 +458,12 @@ def test_format_apply_summary_and_interactive_vs_print_script(tmp_path: Path, mo
     assert "Pass --print-script to inspect the full sudo update script before applying.\n" in summary
 
     policy_summary = key_enroll_ux.format_apply_summary(
+        action="set approval policy floor",
         target=tmp_path / "approval-policy.json",
         expected_sha256=digest,
         backup=str(tmp_path),
     )
+    assert policy_summary.startswith("Action: set approval policy floor\n")
     assert "Key:" not in policy_summary
 
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
@@ -473,6 +479,7 @@ def test_format_apply_summary_and_interactive_vs_print_script(tmp_path: Path, mo
             "desk-key",
             "SHA256:abc123",
             digest,
+            action="enroll key",
         )
     interactive_out = out.getvalue()
     assert summary in interactive_out

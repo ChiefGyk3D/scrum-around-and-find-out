@@ -97,6 +97,7 @@ def test_remove_script_restores_and_preserves_other_lines(
             ["approve", "keys", "remove", "one"], env={"HOME": str(tmp_path)}, stdin=Terminal("yes\n"), out=out, err=err
         )
         assert (code != 0) == fail, err.getvalue()
+        assert "Action: remove key" in out.getvalue()
         assert f"Target: {roster}" in out.getvalue()
         assert "Pass --print-script to inspect the full sudo update script before applying." in out.getvalue()
         assert "base64 -d" not in out.getvalue()

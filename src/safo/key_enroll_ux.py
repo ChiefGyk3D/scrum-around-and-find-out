@@ -26,6 +26,7 @@ PRINT_SCRIPT_HINT = "Pass --print-script to inspect the full sudo update script 
 
 def format_apply_summary(
     *,
+    action: str,
     target: Path,
     expected_sha256: str,
     backup: str,
@@ -33,7 +34,7 @@ def format_apply_summary(
     fingerprint: str | None = None,
 ) -> str:
     """Format a concise human-readable summary for interactive trust updates."""
-    lines = [f"Target: {target}"]
+    lines = [f"Action: {action}", f"Target: {target}"]
     key_parts = [part for part in (label, fingerprint) if part]
     if key_parts:
         lines.append(f"Key: {' '.join(key_parts)}")

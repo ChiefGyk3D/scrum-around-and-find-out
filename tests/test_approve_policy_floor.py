@@ -639,6 +639,7 @@ def test_policy_interactive_summary_hides_raw_script(tmp_path: Path, monkeypatch
     assert code != 0
     assert "declined" in err.getvalue()
     rendered = out.getvalue()
+    assert "Action: set approval policy floor" in rendered
     assert f"Target: {target}" in rendered
     assert f"Backup dir: {tmp_path}" in rendered
     assert f"Expected SHA-256: {expected_digest}" in rendered

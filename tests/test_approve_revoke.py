@@ -111,6 +111,7 @@ def test_revoke_script_and_rollback(
             ["approve", "keys", "revoke", "one"], env={"HOME": str(tmp_path)}, stdin=Terminal("yes\n"), out=out, err=err
         )
         assert (code != 0) == fail, err.getvalue()
+        assert "Action: revoke key" in out.getvalue()
         assert f"Target: {revoked}" in out.getvalue()
         assert "Pass --print-script to inspect the full sudo update script before applying." in out.getvalue()
         assert "base64 -d" not in out.getvalue()
@@ -317,6 +318,7 @@ def test_revoke_pipe_confirmation_and_readback(
     assert (code == 0) == success
     assert bool(calls) == success
     if calls:
+        assert "Action: revoke key" in out.getvalue()
         assert f"Target: {revoked}" in out.getvalue()
         assert "Pass --print-script to inspect the full sudo update script before applying." in out.getvalue()
         assert "base64 -d" not in out.getvalue()
