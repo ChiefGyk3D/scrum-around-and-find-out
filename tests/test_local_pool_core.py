@@ -526,6 +526,115 @@ def test_concurrent_dispatch_respects_max_concurrency() -> None:
     assert sched.queue_status().queued == 8
 
 
+def test_stale_inflight_success_does_not_close_half_open_circuit() -> None:
+    clock = _FakeClock(start=100.0)
+    model = ModelSpec("m1", 8192)
+    cfg = LocalPoolConfig(
+        nodes=(
+            LocalNodeConfig("node-a", "http://127.0.0.1:11434", "ollama", (model,), priority=10, max_concurrency=3),
+        ),
+        failure_threshold=2,
+        cooldown_seconds=20.0,
+    )
+    sched = LocalPoolScheduler(cfg, clock=clock)
+    for jid in ("stale-ok", "fail-1", "fail-2"):
+        sched.enqueue(PoolJob(jid, "m1", 8192, DataClass.PUBLIC, JobPriority.BULK_DIGEST))
+        assert isinstance(sched.dispatch_next(), DispatchLease)
+
+    sched.complete_job("fail-1", success=False)
+    sched.complete_job("fail-2", success=False)
+    clock.advance(25.0)
+    # Trigger transition to HALF_OPEN via status check / probe dispatch
+    sched.enqueue(PoolJob("probe-1", "m1", 8192, DataClass.PUBLIC, JobPriority.BULK_DIGEST))
+    probe = sched.dispatch_next()
+    assert isinstance(probe, DispatchLease)
+    assert probe.job_id == "probe-1"
+
+    # Stale job completing must NOT close HALF_OPEN; only probe-1 can close it
+    sched.complete_job("stale-ok", success=True)
+    assert sched.queue_status().nodes[0].circuit_state == CircuitState.HALF_OPEN
+
+    sched.complete_job("probe-1", success=True)
+    assert sched.queue_status().nodes[0].circuit_state == CircuitState.CLOSED
+
+
+def test_unavailable_head_job_does_not_block_healthy_node_job() -> None:
+    cfg = LocalPoolConfig(
+        nodes=(
+            LocalNodeConfig(
+                "node-a", "http://127.0.0.1:11434", "ollama", (ModelSpec("model-a", 8192),), max_concurrency=1
+            ),
+            LocalNodeConfig(
+                "node-b", "http://127.0.0.1:11435", "ollama", (ModelSpec("model-b", 8192),), max_concurrency=1
+            ),
+        )
+    )
+    sched = LocalPoolScheduler(cfg)
+    sched.pause_node("node-a")
+    sched.enqueue(PoolJob("a-unavail", "model-a", 8192, DataClass.PRIVATE, JobPriority.PRIVACY_REQUIRED))
+    sched.enqueue(PoolJob("b-ready", "model-b", 8192, DataClass.PUBLIC, JobPriority.BULK_DIGEST))
+
+    lease = sched.dispatch_next()
+    assert isinstance(lease, DispatchLease)
+    assert lease.job_id == "b-ready"
+    assert sched.queue_status().queued == 1
+    with pytest.raises(PoolUnavailableError, match="no cloud fallback"):
+        sched.dispatch_next()
+
+
+def test_no_unload_callback_does_not_falsely_clear_warm_models() -> None:
+    cfg = _two_node_config()
+    sched = LocalPoolScheduler(cfg, unload_callback=None)
+    sched.report_warm_models("workstation-gpu", [("model-alpha:12b", 32768)])
+    planned = sched.set_gaming_mode(True)
+    assert len(planned) == 1
+    assert planned[0].payload == {"model": "model-alpha:12b", "keep_alive": 0}
+    ws = next(n for n in sched.queue_status().nodes if n.name == "workstation-gpu")
+    assert ws.warm_models == (("model-alpha:12b", 32768),)
+
+
+def test_node_stays_unavailable_while_unload_callback_runs() -> None:
+    import threading
+
+    cfg = LocalPoolConfig(
+        nodes=(
+            LocalNodeConfig(
+                "ws",
+                "http://127.0.0.1:11434",
+                "ollama",
+                (ModelSpec("m1", 8192),),
+                max_concurrency=1,
+                tags=frozenset({"gaming-yield"}),
+            ),
+        )
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_unload(_action: UnloadAction) -> None:
+        entered.set()
+        release.wait(timeout=5.0)
+
+    sched = LocalPoolScheduler(cfg, unload_callback=slow_unload)
+    sched.report_warm_models("ws", [("m1", 8192)])
+
+    t = threading.Thread(target=sched.set_gaming_mode, args=(True,))
+    t.start()
+    assert entered.wait(timeout=5.0)
+
+    # Even if gaming mode is turned off mid-unload, ws must NOT admit until unload finishes
+    sched.set_gaming_mode(False)
+    sched.enqueue(PoolJob("j-mid-unload", "m1", 8192, DataClass.PRIVATE, JobPriority.PRIVACY_REQUIRED))
+    with pytest.raises(PoolUnavailableError):
+        sched.dispatch_next()
+
+    release.set()
+    t.join(timeout=5.0)
+    lease = sched.dispatch_next()
+    assert isinstance(lease, DispatchLease)
+    assert lease.job_id == "j-mid-unload"
+
+
 def test_public_optional_draft_returns_audited_busy_skip_when_saturated() -> None:
     cfg = LocalPoolConfig(
         nodes=(

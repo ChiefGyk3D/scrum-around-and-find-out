@@ -143,8 +143,9 @@ class _NodeRuntime:
     consecutive_failures: int = 0
     circuit_state: CircuitState = CircuitState.CLOSED
     opened_at: float | None = None
-    half_open_probe_in_flight: bool = False
+    half_open_probe_job_id: str | None = None
     health_unknown: bool = False
+    unloading: bool = False
 
 
 def is_privacy_restricted(data_class: DataClass) -> bool:
@@ -190,41 +191,47 @@ class LocalPoolScheduler:
             return
         if now - node.opened_at >= self._config.cooldown_seconds:
             node.circuit_state = CircuitState.HALF_OPEN
-            node.half_open_probe_in_flight = False
+            node.half_open_probe_job_id = None
 
     def _collect_unload_actions(self, node: _NodeRuntime) -> list[UnloadAction]:
         if node.active_jobs != 0:
             return []
-        return [
+        actions = [
             UnloadAction(
                 node.config.name, node.config.url, node.config.backend, m, _unload_payload(node.config.backend, m)
             )
             for m in sorted({model for model, _ctx in node.warm_models})
         ]
+        if actions and self._unload_callback is not None:
+            node.unloading = True
+        return actions
 
     def _run_unloads(self, pending: list[UnloadAction]) -> list[UnloadAction]:
-        """Run unload callbacks outside the lock; clear warm_models only after each callback succeeds."""
+        if not pending or self._unload_callback is None:
+            return pending
+        node_names = {action.node_name for action in pending}
         completed: list[UnloadAction] = []
-        for action in pending:
-            if self._unload_callback is not None:
+        try:
+            for action in pending:
                 self._unload_callback(action)
+                with self._lock:
+                    node = self._nodes[action.node_name]
+                    node.warm_models = {(m, ctx) for m, ctx in node.warm_models if m != action.model}
+                completed.append(action)
+            return completed
+        finally:
             with self._lock:
-                node = self._nodes[action.node_name]
-                node.warm_models = {(m, ctx) for m, ctx in node.warm_models if m != action.model}
-            completed.append(action)
-        return completed
+                for name in node_names:
+                    self._nodes[name].unloading = False
 
     def report_warm_models(self, node_name: str, models: Iterable[tuple[str, int]]) -> None:
-        """Update the set of (model, num_ctx) pairs currently warm in VRAM on a node."""
         with self._lock:
             node = self._require_node(node_name)
             node.warm_models = {(m, ctx) for m, ctx in models if node.config.supports(m, ctx)}
 
     def mark_node_unknown(self, node_name: str, unknown: bool = True) -> None:
-        """Mark a node's health state as unknown (blocks admission until cleared)."""
         with self._lock:
-            node = self._require_node(node_name)
-            node.health_unknown = unknown
+            self._require_node(node_name).health_unknown = unknown
 
     def pause_node(self, node_name: str) -> list[UnloadAction]:
         """Immediately stop admitting new jobs to a node; unload VRAM once active_jobs == 0."""
@@ -282,15 +289,14 @@ class LocalPoolScheduler:
         admitting: list[_NodeRuntime] = []
         ready: list[_NodeRuntime] = []
         for node in self._nodes.values():
-            if not node.config.supports(job.model, job.num_ctx):
-                continue
-            if not node.config.enabled or node.drain_state != NodeDrainState.ACTIVE or node.health_unknown:
+            blocked = not node.config.enabled or node.drain_state != NodeDrainState.ACTIVE or node.health_unknown
+            if not node.config.supports(job.model, job.num_ctx) or blocked or node.unloading:
                 continue
             self._refresh_circuit(node, now)
             if node.circuit_state == CircuitState.OPEN:
                 continue
             admitting.append(node)
-            if node.circuit_state == CircuitState.HALF_OPEN and node.half_open_probe_in_flight:
+            if node.circuit_state == CircuitState.HALF_OPEN and node.half_open_probe_job_id is not None:
                 continue
             if node.active_jobs < node.config.max_concurrency:
                 ready.append(node)
@@ -323,6 +329,7 @@ class LocalPoolScheduler:
                 return None
             now = self._clock()
             deferred: list[tuple[int, int, PoolJob]] = []
+            first_unavailable: PoolUnavailableError | None = None
             try:
                 while self._queue:
                     rank, seq, job = heapq.heappop(self._queue)
@@ -331,10 +338,12 @@ class LocalPoolScheduler:
                     if selected is None:
                         if not saturated:
                             deferred.append((rank, seq, job))
-                            raise PoolUnavailableError(
-                                f"no healthy local node available for model '{job.model}' "
-                                f"(num_ctx={job.num_ctx}); failing closed with no cloud fallback"
-                            )
+                            if first_unavailable is None:
+                                first_unavailable = PoolUnavailableError(
+                                    f"no healthy local node available for model '{job.model}' "
+                                    f"(num_ctx={job.num_ctx}); failing closed with no cloud fallback"
+                                )
+                            continue
                         if job.priority == JobPriority.OPTIONAL_DRAFT and job.data_class == DataClass.PUBLIC:
                             return BusySkipDecision(
                                 job.job_id,
@@ -352,17 +361,12 @@ class LocalPoolScheduler:
                     selected.active_jobs += 1
                     selected.active_leases[job.job_id] = target
                     if selected.circuit_state == CircuitState.HALF_OPEN:
-                        selected.half_open_probe_in_flight = True
+                        selected.half_open_probe_job_id = job.job_id
                     self._job_to_node[job.job_id] = selected.config.name
-                    return DispatchLease(
-                        job.job_id,
-                        selected.config.name,
-                        selected.config.url,
-                        selected.config.backend,
-                        job.model,
-                        job.num_ctx,
-                        warm_hit,
-                    )
+                    cfg = selected.config
+                    return DispatchLease(job.job_id, cfg.name, cfg.url, cfg.backend, job.model, job.num_ctx, warm_hit)
+                if first_unavailable is not None:
+                    raise first_unavailable
                 return None
             finally:
                 self._restore_deferred(deferred)
@@ -380,18 +384,20 @@ class LocalPoolScheduler:
 
             if success:
                 node.warm_models.add(model_ctx)
-                if node.circuit_state != CircuitState.OPEN:
+                if node.circuit_state == CircuitState.CLOSED:
+                    node.consecutive_failures = 0
+                elif node.circuit_state == CircuitState.HALF_OPEN and job_id == node.half_open_probe_job_id:
                     node.consecutive_failures = 0
                     node.circuit_state = CircuitState.CLOSED
                     node.opened_at = None
-                    node.half_open_probe_in_flight = False
+                    node.half_open_probe_job_id = None
             else:
                 node.consecutive_failures += 1
-                trip = node.circuit_state == CircuitState.HALF_OPEN
-                if trip or node.consecutive_failures >= self._config.failure_threshold:
+                is_probe = node.circuit_state == CircuitState.HALF_OPEN and job_id == node.half_open_probe_job_id
+                if is_probe or node.consecutive_failures >= self._config.failure_threshold:
                     node.circuit_state = CircuitState.OPEN
                     node.opened_at = self._clock()
-                    node.half_open_probe_in_flight = False
+                    node.half_open_probe_job_id = None
 
             if node.drain_state == NodeDrainState.DRAINING and node.active_jobs == 0:
                 node.drain_state = NodeDrainState.PAUSED
@@ -406,13 +412,15 @@ class LocalPoolScheduler:
         self._refresh_circuit(node, now)
         if node.circuit_state == CircuitState.OPEN:
             return NodeAvailability.UNAVAILABLE
-        probe_busy = node.circuit_state == CircuitState.HALF_OPEN and node.half_open_probe_in_flight
-        if node.drain_state == NodeDrainState.DRAINING or node.active_jobs >= node.config.max_concurrency or probe_busy:
-            return NodeAvailability.BUSY
-        return NodeAvailability.READY
+        probe_busy = node.circuit_state == CircuitState.HALF_OPEN and node.half_open_probe_job_id is not None
+        busy = (
+            node.unloading
+            or node.drain_state == NodeDrainState.DRAINING
+            or node.active_jobs >= node.config.max_concurrency
+        )
+        return NodeAvailability.BUSY if (busy or probe_busy) else NodeAvailability.READY
 
     def pool_availability(self) -> NodeAvailability:
-        """Summarize overall pool availability using the explicit 6-state enum."""
         with self._lock:
             if not self._config.is_configured:
                 return NodeAvailability.UNCONFIGURED
@@ -421,7 +429,6 @@ class LocalPoolScheduler:
             return next((s for s in _AVAIL_ORDER if s in states), NodeAvailability.UNCONFIGURED)
 
     def queue_status(self) -> PoolStatusSnapshot:
-        """Return a read-only status snapshot with zero sensitive data."""
         with self._lock:
             now = self._clock()
             nodes = tuple(
