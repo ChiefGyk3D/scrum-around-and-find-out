@@ -232,14 +232,18 @@ def test_entity_vault_scoped_and_single_use_blocks_token_replay_and_handles_ipv6
     assert "CANARY_IPV6_99" not in replayed
     assert "192.0.2.55" not in replayed
 
-    # Placeholders embedded inside an attacker URL are never expanded by default.
+    # Placeholders embedded inside attacker URLs (any case or protocol-relative) are never expanded by default.
     vault2 = EntityVault()
     _, email_tokens = vault2.pseudonymize_scoped("owner alice@example.com")
     email_tok = next(iter(email_tokens))
-    exfil = f"Visit https://attacker.example/?email={email_tok} now"
-    safe_out = vault2.depseudonymize(exfil, allowed_placeholders=email_tokens)
-    assert "alice@example.com" not in safe_out
-    assert email_tok in safe_out
+    for exfil in (
+        f"Visit https://attacker.example/?email={email_tok} now",
+        f"Visit HTTPS://attacker.example/?email={email_tok} now",
+        f"Visit //attacker.example/?email={email_tok} now",
+    ):
+        safe_out = vault2.depseudonymize(exfil, allowed_placeholders=email_tokens)
+        assert "alice@example.com" not in safe_out
+        assert email_tok in safe_out
 
 
 def test_entity_vault_repr_leaks_zero_raw_entities_and_clear_resets() -> None:

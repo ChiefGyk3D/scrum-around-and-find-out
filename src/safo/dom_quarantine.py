@@ -92,6 +92,7 @@ _CLIP_PATH_HIDE_RE = re.compile(r"^inset\(\s*(?:50|100)%")
 _TRANSFORM_HIDE_RE = re.compile(r"(?:scale[xy3d]*\(\s*0(?:\.0+)?(?:[,\s\)]|$)|translate[xy3d]*\([^)]*-\d{3,})")
 _FILTER_HIDE_RE = re.compile(r"opacity\(\s*0(?:\.0+)?%?\s*\)")
 
+_STYLE_BLOCK_RE = re.compile(r"(?is)<style\b[^>]*>(.*?)</style>")
 _STYLE_RULE_RE = re.compile(r"([^{};]{1,256})\{([^{}]{1,512})\}")
 _ATTR_INJECTION_RE = re.compile(
     r"(?i)(?:"
@@ -176,7 +177,7 @@ def _has_suspicious_attr_injection(attrs: list[tuple[str, str | None]]) -> bool:
 class _DomQuarantineParser(HTMLParser):
     """Iterative, bounded HTMLParser extracting only visible text."""
 
-    def __init__(self, *, max_nodes: int, max_depth: int) -> None:
+    def __init__(self, *, max_nodes: int, max_depth: int, style_css: str = "") -> None:
         super().__init__(convert_charrefs=True)
         self._max_nodes, self._max_depth = max_nodes, max_depth
         self._nodes = self._skip_depth = self._hidden_depth = 0
@@ -187,6 +188,8 @@ class _DomQuarantineParser(HTMLParser):
         self.stripped_hidden_elements = self.stripped_comments = 0
         self.stripped_scripts_styles = self.stripped_aria_hidden = 0
         self.truncated = False
+        if style_css:
+            self._collect_style_rules(style_css)
 
     def _collect_style_rules(self, css: str) -> None:
         cleaned = _CSS_COMMENT_RE.sub("", _unescape_css(css))
@@ -305,12 +308,7 @@ class _DomQuarantineParser(HTMLParser):
             self.stripped_comments += 1
 
     def handle_data(self, data: str) -> None:
-        if not data:
-            return
-        if self._stack and self._stack[-1][0] == "style" and not self.truncated:
-            self._collect_style_rules(data)
-            return
-        if not self._is_suppressed():
+        if data and not self._is_suppressed():
             self.chunks.append(data)
 
 
@@ -338,7 +336,8 @@ def quarantine_dom_html(
         raise DomQuarantineError("HTML contains invalid Unicode surrogates") from exc
     byte_truncated = len(encoded) > max_bytes
     bounded_html = encoded[:max_bytes].decode("utf-8", errors="ignore") if byte_truncated else html
-    parser = _DomQuarantineParser(max_nodes=max_nodes, max_depth=max_depth)
+    style_css = "\n".join(_STYLE_BLOCK_RE.findall(bounded_html))
+    parser = _DomQuarantineParser(max_nodes=max_nodes, max_depth=max_depth, style_css=style_css)
     parser.feed(bounded_html)
     parser.close()
 

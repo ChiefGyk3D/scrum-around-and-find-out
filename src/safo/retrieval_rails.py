@@ -369,7 +369,11 @@ class EntityVault:
         if not self._placeholder_to_raw:
             return text
         allowed = None if allowed_placeholders is None else frozenset(allowed_placeholders)
-        url_spans = () if allow_in_urls else tuple(m.span() for m in re.finditer(r"https?://[^\s'\"`)]+", text))
+        url_spans = (
+            ()
+            if allow_in_urls
+            else tuple(m.span() for m in re.finditer(r"(?i)(?:[a-z][a-z0-9+.-]{0,15}:(?://)?|//)[^\s'\"`)]+", text))
+        )
         used: set[str] = set()
 
         def _restore(match: re.Match[str]) -> str:
