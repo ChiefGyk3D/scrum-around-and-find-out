@@ -79,6 +79,8 @@ _BINDING_FULL_RE = re.compile(
     r"^(?:(?:Reviewed-)?(Commit|Tree):|\*\*(?:Reviewed-)?(Commit|Tree):\*\*|\*\*(?:Reviewed-)?(Commit|Tree)\*\*:)"
     r"[ \t]+(?:([0-9a-f]{40})|`([0-9a-f]{40})`|\*\*([0-9a-f]{40})\*\*)$"
 )
+BINDING_PREFIX_RE = _BINDING_PREFIX_RE
+BINDING_FULL_RE = _BINDING_FULL_RE
 _FRAMEWORKS_NEAR_RE = re.compile(r"(?i)^[ \t]*[*`_]*frameworks_covered[*`_]*[ \t]*:")
 _PRE_TABLE_HEADING_RE = re.compile(
     r"^#{1,3}[ \t]+(?:Findings|Findings Table|Review Results|Security Review)[ \t]*$", re.I

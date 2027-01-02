@@ -120,7 +120,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-from safo import agentpolicy, dispatchcheck, gitconfig, output, poolguard, trust
+from safo import agentpolicy, codexrun_header, dispatchcheck, gitconfig, output, poolguard, trust
 from safo.agentsfile import DATA_CLASSES
 from safo.bounded import loads
 from safo.context import LocalContext
@@ -2920,6 +2920,15 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
                     reason = f"{reason}; {warning_reason}" if reason else warning_reason
                 else:
                     output.write(sys.stderr, f"safo-codex-run: {warning_reason}")
+        if cls == "security" and final == EXIT_OK and args.reviewed_commit is not None:
+            try:
+                codexrun_header.prepend_reviewed_commit(result, args.reviewed_commit)
+            except codexrun_header.ReviewedCommitConflictError as err:
+                final = EXIT_INCOMPLETE
+                reason = str(err)
+            except OSError:
+                final = EXIT_INCOMPLETE
+                reason = "the Reviewed-Commit header could not be written"
         if empty and os.listdir(empty):
             output.write(sys.stderr, "safo-codex-run: warning: the empty working folder was written to during the run")
         row = ledger_row(
