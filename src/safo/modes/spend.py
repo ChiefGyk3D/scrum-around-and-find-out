@@ -32,6 +32,7 @@ from safo.context import LocalContext
 from safo.errors import EXIT_OK, ConfigError
 from safo.localfiles import refuse_workspace
 from safo.modes import LocalMode, register_local
+from safo.spend_burn import burn_text_lines, collect_burn, default_soak_path
 
 # The price ratios, in input-token equivalents (INFERRED from the published ratios; the same for every model, so the
 # weighted numbers rank patterns inside one meter and do not compare models in dollars).
@@ -730,6 +731,7 @@ def build(
     merges: list[dt.date] | None,
     skips: Skips,
     antigravity: AgySection | None = None,
+    burn: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     report: dict[str, Any] = {
         "week": week,
@@ -779,6 +781,8 @@ def build(
         local["safo_draft"] = share_section(logs["share"], week)
     if local:
         report["local"] = local
+    if burn is not None:
+        report["burn_breakdown"] = burn
     return report
 
 
@@ -944,6 +948,8 @@ def text(report: Mapping[str, Any]) -> list[str]:
         )
     if report.get("local"):
         out += local_lines(report["local"])
+    if report.get("burn_breakdown"):
+        out += burn_text_lines(report["burn_breakdown"])
     k = report["skipped"]
     out += [
         "",
@@ -1062,17 +1068,17 @@ def gather(ctx: LocalContext, args: argparse.Namespace) -> Gathered:
     if args.merges:
         merges = read_merges(refuse_workspace(Path(args.merges), ctx.env, "the merge list"), skips)
     claude = codex = antigravity = None
-    path, explicit = chosen(ctx, args.claude, home / ".claude" / "projects", "the Claude transcripts folder")
+    claude_path, explicit = chosen(ctx, args.claude, home / ".claude" / "projects", "the Claude transcripts folder")
     try:
-        claude = scan_claude(path, week, skips, clock)
+        claude = scan_claude(claude_path, week, skips, clock)
     except FileNotFoundError:
         if explicit:
             raise ConfigError("the Claude transcripts folder was not found") from None
     except OSError:
         raise ConfigError(NOT_SAFE.format(what="the Claude transcripts folder")) from None
-    path, explicit = chosen(ctx, args.codex, home / ".codex" / "sessions", "the Codex sessions folder")
+    codex_path, explicit = chosen(ctx, args.codex, home / ".codex" / "sessions", "the Codex sessions folder")
     try:
-        codex = scan_codex(path, week, skips, clock)
+        codex = scan_codex(codex_path, week, skips, clock)
     except FileNotFoundError:
         if explicit:
             raise ConfigError("the Codex sessions folder was not found") from None
@@ -1100,7 +1106,23 @@ def gather(ctx: LocalContext, args: argparse.Namespace) -> Gathered:
         if explicit and not log.found:
             raise ConfigError(f"{what} was not found")
         logs[key] = log
-    report = build(week, claude, codex, logs, merges, skips, antigravity=antigravity)
+    soak_path, soak_explicit = chosen(
+        ctx, getattr(args, "denial_soak", ""), default_soak_path(home, ctx.env), "the denial-breaker soak log"
+    )
+    hook_log = logs["hook"]
+    burn = collect_burn(
+        week=week,
+        claude_path=claude_path if claude is not None else None,
+        codex_path=codex_path if codex is not None else None,
+        agy_path=agy_path if antigravity is not None else None,
+        hook_found=hook_log.found,
+        hook_rows=hook_log.rows,
+        soak_path=soak_path,
+        soak_explicit=soak_explicit,
+        env=ctx.env,
+        clock=clock,
+    )
+    report = build(week, claude, codex, logs, merges, skips, antigravity=antigravity, burn=burn)
     return Gathered(report, metrics_of(report), base, json_path, baseline_path)
 
 
@@ -1141,6 +1163,11 @@ def add_input_arguments(parser: argparse.ArgumentParser) -> None:
         "--llm-local", default="", help="the llm-local calls log (default: ~/.local/share/llm-local/calls.jsonl)"
     )
     parser.add_argument("--hook-log", default="", help="the hook log (default: ~/.local/state/safo/hooks/log.jsonl)")
+    parser.add_argument(
+        "--denial-soak",
+        default="",
+        help="the denial-breaker soak log (default: ~/.local/state/safo/denial-breaker/soak.jsonl)",
+    )
     parser.add_argument(
         "--share-log",
         default="",
