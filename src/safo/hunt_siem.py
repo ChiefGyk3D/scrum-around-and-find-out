@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import contextlib
 import http.client
 import json
@@ -18,7 +17,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
-from threading import Timer
+from threading import Event, Thread, Timer
 from types import MappingProxyType
 from typing import Any, Protocol
 
@@ -281,18 +280,25 @@ def _read_and_parse(
 def _fetch_cred(cred_fn: Callable[[str], str], secret_name: str, timeout_s: float) -> str:
     if timeout_s <= 0:
         raise _BudgetStop(Completeness.INCOMPLETE, "deadline_exceeded", 0)
-    ex, timed_out = concurrent.futures.ThreadPoolExecutor(max_workers=1), False
-    try:
-        tok = ex.submit(cred_fn, secret_name).result(timeout=timeout_s)
-    except concurrent.futures.TimeoutError:
-        timed_out = True
-        raise _BudgetStop(Completeness.INCOMPLETE, "deadline_exceeded", 0) from None
-    except Exception:
+    done, box = Event(), list[tuple[bool, Any]]()
+
+    def _run() -> None:
+        try:
+            box.append((True, cred_fn(secret_name)))
+        except Exception as exc:
+            box.append((False, exc))
+        finally:
+            done.set()
+
+    Thread(target=_run, daemon=True).start()
+    if not done.wait(timeout=timeout_s):
+        raise _BudgetStop(Completeness.INCOMPLETE, "deadline_exceeded", 0)
+    ok, val = box[0]
+    if not ok:
         raise SiemError("credential provider failed") from None
-    finally:
-        ex.shutdown(wait=not timed_out, cancel_futures=True)
-    _req(isinstance(tok, str) and bool(tok) and all(0x20 <= ord(c) < 0x7F for c in tok), "invalid token")
-    return tok
+    if not isinstance(val, str) or not val or not all(0x20 <= ord(c) < 0x7F for c in val):
+        raise SiemError("invalid token")
+    return val
 
 
 class HttpJsonSearchAdapter:

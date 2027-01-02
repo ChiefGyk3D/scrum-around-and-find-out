@@ -490,10 +490,12 @@ def test_r3_deadline_stall_and_blocking_credential_provider_timeout(
     assert res.reason == "deadline_exceeded"
     assert elapsed < 2.0
 
-    # Blocking credential provider is bounded by query deadline
+    # Blocking credential provider runs on a daemon thread and is bounded by query deadline
     cred_release = threading.Event()
+    cred_daemon: list[bool] = []
 
     def _slow_cred(_s: str) -> str:
+        cred_daemon.append(threading.current_thread().daemon)
         cred_release.wait(timeout=5.0)
         return _CANARY_TOKEN
 
@@ -507,6 +509,7 @@ def test_r3_deadline_stall_and_blocking_credential_provider_timeout(
         )
         cred_elapsed = time.monotonic() - t0
         cred_release.set()
+    assert cred_daemon == [True]
     assert res_cred.completeness is Completeness.INCOMPLETE
     assert res_cred.reason == "deadline_exceeded"
     assert cred_elapsed < 1.5
