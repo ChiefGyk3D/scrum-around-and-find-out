@@ -532,7 +532,7 @@ _CLI_OPT_OR_ACTION_FOLLOW_RE = re.compile(
     re.IGNORECASE,
 )
 _SEG_TRAILING_ACTION_RE = re.compile(
-    r"--(?:paid|approval|cap|max-usd|job)(?![\w-])|(?<![\w-])(?:ask|approve|quota|paid|paid-dryrun)(?![\w-])|[$`]",
+    r"(?:^|[ \t])-[A-Za-z0-9-]|(?<![\w-])(?:ask|approve|quota|paid|paid-dryrun)(?![\w-])|[$`]",
     re.IGNORECASE,
 )
 _SAFO_GLOBAL_VAL_OPTS = frozenset({"--board", "--gh-user"})
@@ -1173,7 +1173,7 @@ def _scan_line(
             seen_action = False
         has_trailing_action[idx] = seen_action
         val = values[idx]
-        if _core(val) in ACTIONS or val.startswith(("$", "`")) or _GEMINI_OPTION.search(val.lower()):
+        if _core(val) in ACTIONS or val.startswith(("-", "$", "`")) or _GEMINI_OPTION.search(val.lower()):
             seen_action = True
 
     def _is_agy_gemini_label(idx: int) -> bool:
@@ -3564,7 +3564,7 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
         for idx in range(len(words) - 1, -1, -1):
             has_trailing[idx] = seen_act
             wval = words[idx].value
-            if _core(wval) in ACTIONS or wval.startswith(("$", "`")) or _GEMINI_OPTION.search(wval.lower()):
+            if _core(wval) in ACTIONS or wval.startswith(("-", "$", "`")) or _GEMINI_OPTION.search(wval.lower()):
                 seen_act = True
         has_gemini_word = cmd_base == ".gemini"
         seen_bad = False
