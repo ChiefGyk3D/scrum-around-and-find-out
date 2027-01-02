@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import secrets
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
@@ -28,6 +29,7 @@ from safo.unicode_quarantine import (
 
 DEFAULT_MAX_CHUNK_BYTES = 262_144
 DEFAULT_MAX_CUSTOM_TERMS = 256
+DEFAULT_MAX_TERM_BYTES = 256
 DEFAULT_MAX_VAULT_ENTRIES = 10_000
 DEFAULT_RETRIEVAL_LABEL = "RETRIEVED_DATA"
 
@@ -106,6 +108,17 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "auth-header",
         re.compile(r"(?i)\bauthorization[ \t]{0,3}[:=][ \t]{0,3}(?:bearer|basic|token|digest)[ \t]{1,3}[^\s'\"`]{8,}"),
     ),
+    (
+        "url-userinfo",
+        re.compile(r"(?i)https?://[^/\s@:]{1,64}:[^/\s@]{4,}@"),
+    ),
+    (
+        "url-credential-param",
+        re.compile(
+            r"(?i)(?<=[?&;#])(?:api[_-]?key|access[_-]?token|id[_-]?token|refresh[_-]?token|"
+            r"token|secret|password|passwd|auth|sig)=[^\s&#'\"`<>]{4,}"
+        ),
+    ),
 )
 
 _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -140,7 +153,7 @@ _URL_RE = re.compile(r"https?://[^\s<>'\"`)\]]+")
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b")
 _IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
 _IPV6_RE = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])")
-_PLACEHOLDER_RE = re.compile(r"<(?:IPV4|IPV6|EMAIL|URL|ENTITY)_[0-9]{3,}>")
+_PLACEHOLDER_RE = re.compile(r"<(?:IPV4|IPV6|EMAIL|URL|ENTITY)_[0-9]{3,}(?::[0-9a-f]{8})?>")
 
 _SENSITIVE_URL_QUERY_RE = re.compile(
     r"(?i)(?:^|[?&;#])(?:token|access_token|id_token|refresh_token|api_key|apikey|key|secret|password|passwd|auth|sig)="
@@ -209,11 +222,11 @@ def screen_retrieved_chunk(
     quarantined = secret_hit or (injection_hit and quarantine_on_injection)
     allowed = not quarantined
 
-    # Wrap output with fresh random delimiters (after redaction so raw secrets never appear).
-    # Allow slight headroom for redaction tags if the original chunk was near max_bytes.
-    wrap_limit = max(max_bytes, len(working.encode("utf-8")) + 1)
+    # Enforce strict post-redaction byte cap (fail closed if redaction tags exceed max_bytes).
+    if len(working.encode("utf-8")) > max_bytes:
+        raise RetrievalRailError("redacted chunk exceeds byte limit")
     try:
-        wrapped = wrap_untrusted_payload(working, label=label, quarantine=False, max_bytes=wrap_limit)
+        wrapped = wrap_untrusted_payload(working, label=label, quarantine=False, max_bytes=max_bytes)
     except QuarantineError as exc:
         raise RetrievalRailError(str(exc)) from exc
 
@@ -266,6 +279,7 @@ class EntityVault:
         _require_positive_int(max_entries, "max_entries")
         self._max_entries = max_entries
         self._case_sensitive_terms = bool(case_sensitive_terms)
+        self._session_tag = secrets.token_hex(4)
         self._raw_to_placeholder: dict[tuple[str, str], str] = {}
         self._placeholder_to_raw: dict[str, str] = {}
         self._counters: dict[str, int] = {}
@@ -279,12 +293,18 @@ class EntityVault:
         for term in custom_terms:
             if not isinstance(term, str) or not term.strip():
                 raise RetrievalRailError("custom terms must be non-empty strings")
+            try:
+                term_bytes = len(term.encode("utf-8"))
+            except UnicodeEncodeError as exc:
+                raise RetrievalRailError("custom term contains invalid Unicode surrogates") from exc
+            if term_bytes > DEFAULT_MAX_TERM_BYTES:
+                raise RetrievalRailError("custom term exceeds maximum byte length")
             key = term if self._case_sensitive_terms else term.lower()
             if key not in seen:
+                if len(cleaned) >= DEFAULT_MAX_CUSTOM_TERMS:
+                    raise RetrievalRailError("custom terms exceed maximum allowed count")
                 seen.add(key)
                 cleaned.append(term)
-        if len(cleaned) > DEFAULT_MAX_CUSTOM_TERMS:
-            raise RetrievalRailError("custom terms exceed maximum allowed count")
         cleaned.sort(key=len, reverse=True)
         self._custom_terms = tuple(cleaned)
         if cleaned:
@@ -297,6 +317,10 @@ class EntityVault:
     @property
     def entry_count(self) -> int:
         return len(self._placeholder_to_raw)
+
+    @property
+    def session_tag(self) -> str:
+        return self._session_tag
 
     def __repr__(self) -> str:
         return f"EntityVault(entries={len(self._placeholder_to_raw)}, custom_terms={len(self._custom_terms)})"
@@ -312,14 +336,16 @@ class EntityVault:
             raise RetrievalRailError("entity vault exceeded maximum entry limit")
         next_num = self._counters.get(kind, 0) + 1
         self._counters[kind] = next_num
-        placeholder = f"<{kind}_{next_num:03d}>"
+        placeholder = f"<{kind}_{next_num:03d}:{self._session_tag}>"
         self._raw_to_placeholder[key] = placeholder
         self._placeholder_to_raw[placeholder] = raw
         return placeholder
 
     def pseudonymize(self, text: str) -> str:
-        """Replace sensitive entities consistently with opaque session placeholders."""
+        """Replace sensitive entities consistently with session-bound opaque placeholders."""
         _validate_text(text)
+        # Escape any pre-existing placeholder-like tokens so untrusted input cannot forge vault tokens.
+        safe_text = _PLACEHOLDER_RE.sub(lambda m: f"<ESCAPED_{m.group(0)[1:]}", text)
 
         def _replace_url(match: re.Match[str]) -> str:
             raw = match.group(0).rstrip(".,;:")
@@ -349,7 +375,7 @@ class EntityVault:
                 return candidate
             return self._intern("IPV6", candidate)
 
-        out = _URL_RE.sub(_replace_url, text)
+        out = _URL_RE.sub(_replace_url, safe_text)
         out = _EMAIL_RE.sub(_replace_email, out)
         out = _IPV4_RE.sub(_replace_ipv4, out)
         out = _IPV6_RE.sub(_replace_ipv6, out)

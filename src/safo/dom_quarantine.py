@@ -1,13 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pure-Python Tier-0 Browser/DOM prompt-injection quarantine (Gap 48 of #1308).
 
-Uses stdlib `html.parser.HTMLParser` with zero external dependencies to strip
-non-visible DOM channels (`<script>`, `<style>`, `<noscript>`, `<template>`,
-HTML comments, `hidden` attributes, `type="hidden"`, `aria-hidden="true"`,
-hidden/off-screen inline CSS, and suspicious prompt-injection text stuffed into
-`aria-label` / `title` / `alt` / `data-*` attributes), applies Tier-0 Unicode
-quarantine to extracted visible text, enforces strict byte/node/depth bounds,
-and wraps the result in cryptographic nonce delimiters.
+Stdlib `html.parser.HTMLParser` sanitizer (zero external deps): strips scripts,
+styles, noscript, template, comments, hidden attributes/CSS, aria-hidden, and
+attribute-stuffed injections; applies Tier-0 Unicode quarantine, strict bounds,
+visible-text injection screening, and cryptographic nonce delimiter wrapping.
 """
 
 from __future__ import annotations
@@ -20,9 +17,7 @@ from typing import Literal
 from safo.errors import SafoError
 from safo.unicode_quarantine import QuarantineError, quarantine_text, wrap_untrusted_payload
 
-DEFAULT_MAX_HTML_BYTES = 524_288
-DEFAULT_MAX_NODES = 10_000
-DEFAULT_MAX_DEPTH = 64
+DEFAULT_MAX_HTML_BYTES, DEFAULT_MAX_NODES, DEFAULT_MAX_DEPTH = 524_288, 10_000, 64
 DEFAULT_DOM_LABEL = "BROWSER_DOM"
 
 CapabilityStatus = Literal["ready", "disabled", "unavailable", "degraded", "misconfigured", "unauthorized"]
@@ -73,6 +68,7 @@ class DomQuarantineResult:
     stripped_aria_hidden: int
     unicode_counts: DomUnicodeCounts
     truncated: bool
+    injection_detected: bool = False
 
 
 _SKIP_TAGS = frozenset({"script", "style", "noscript", "template"})
@@ -87,10 +83,13 @@ _BLOCK_TAGS = (
 _SENSITIVE_ATTRS = frozenset({"aria-label", "title", "alt"})
 
 _CSS_COMMENT_RE = re.compile(r"/\*[^*]*\*+(?:[^/*][^*]*\*+)*/")
+_CSS_HEX_ESC_RE = re.compile(r"\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?")
+_CSS_CHAR_ESC_RE = re.compile(r"\\([^\n\r\f0-9a-fA-F])")
 _NUMERIC_PREFIX_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)")
-_RGBA_ZERO_ALPHA_RE = re.compile(r"^(?:rgba|hsla)\([^)]*,\s*0(?:\.0+)?\s*\)$")
+_ALPHA_ZERO_RE = re.compile(r"^(?:rgba?|hsla?)\([^)]*(?:,|/)\s*0(?:\.0+)?%?\s*\)$")
 _CLIP_ZERO_RE = re.compile(r"^rect\(\s*0(?:px|em|rem|%)?(?:[,\s]+0(?:px|em|rem|%)?){3}\s*\)$")
 _CLIP_PATH_HIDE_RE = re.compile(r"^inset\(\s*(?:50|100)%")
+_TRANSFORM_HIDE_RE = re.compile(r"(?:scale[xy3d]*\(\s*0(?:\.0+)?(?:[,\s\)]|$)|translate[xy3d]*\([^)]*-\d{3,})")
 
 _ATTR_INJECTION_RE = re.compile(
     r"(?i)(?:"
@@ -117,10 +116,19 @@ def _parse_leading_number(raw: str) -> float | None:
     return float(match.group(0)) if match else None
 
 
+def _unescape_css(style: str) -> str:
+    def _hex_sub(match: re.Match[str]) -> str:
+        cp = int(match.group(1), 16)
+        return chr(cp) if 0 < cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF) else "\ufffd"
+
+    unhexed = _CSS_HEX_ESC_RE.sub(_hex_sub, style)
+    return _CSS_CHAR_ESC_RE.sub(r"\1", unhexed)
+
+
 def _is_hidden_style(style: str) -> bool:
     if not style:
         return False
-    cleaned = _CSS_COMMENT_RE.sub("", style).lower()
+    cleaned = _CSS_COMMENT_RE.sub("", _unescape_css(style)).lower()
     zero_w = zero_h = overflow_hidden = False
 
     for decl in cleaned.split(";"):
@@ -132,24 +140,20 @@ def _is_hidden_style(style: str) -> bool:
             continue
         if (prop == "display" and val == "none") or (prop == "visibility" and val in {"hidden", "collapse"}):
             return True
-        if prop in {"opacity", "font-size"}:
-            num = _parse_leading_number(val)
-            if num is not None and num <= 0.0:
-                return True
-        elif prop == "color" and (val == "transparent" or _RGBA_ZERO_ALPHA_RE.match(val)):
+        if prop in {"opacity", "font-size"} and (n := _parse_leading_number(val)) is not None and n <= 0.0:
             return True
-        elif prop in {"left", "top", "text-indent"}:
-            num = _parse_leading_number(val)
-            if num is not None and num <= -999.0:
-                return True
-        elif (prop == "clip" and _CLIP_ZERO_RE.match(val)) or (prop == "clip-path" and _CLIP_PATH_HIDE_RE.match(val)):
+        if prop == "color" and (val == "transparent" or _ALPHA_ZERO_RE.match(val)):
             return True
-        elif prop in {"width", "max-width"}:
-            num = _parse_leading_number(val)
-            zero_w = zero_w or (num is not None and num <= 0.0)
+        if prop in {"left", "top", "text-indent"} and (n := _parse_leading_number(val)) is not None and n <= -999.0:
+            return True
+        if prop == "transform" and _TRANSFORM_HIDE_RE.search(val):
+            return True
+        if (prop == "clip" and _CLIP_ZERO_RE.match(val)) or (prop == "clip-path" and _CLIP_PATH_HIDE_RE.match(val)):
+            return True
+        if prop in {"width", "max-width"}:
+            zero_w = zero_w or ((n := _parse_leading_number(val)) is not None and n <= 0.0)
         elif prop in {"height", "max-height"}:
-            num = _parse_leading_number(val)
-            zero_h = zero_h or (num is not None and num <= 0.0)
+            zero_h = zero_h or ((n := _parse_leading_number(val)) is not None and n <= 0.0)
         elif prop == "overflow" and val == "hidden":
             overflow_hidden = True
 
@@ -170,17 +174,12 @@ class _DomQuarantineParser(HTMLParser):
 
     def __init__(self, *, max_nodes: int, max_depth: int) -> None:
         super().__init__(convert_charrefs=True)
-        self._max_nodes = max_nodes
-        self._max_depth = max_depth
-        self._nodes = 0
+        self._max_nodes, self._max_depth = max_nodes, max_depth
+        self._nodes = self._skip_depth = self._hidden_depth = 0
         self._stack: list[tuple[str, bool, bool]] = []
-        self._skip_depth = 0
-        self._hidden_depth = 0
         self.chunks: list[str] = []
-        self.stripped_hidden_elements = 0
-        self.stripped_comments = 0
-        self.stripped_scripts_styles = 0
-        self.stripped_aria_hidden = 0
+        self.stripped_hidden_elements = self.stripped_comments = 0
+        self.stripped_scripts_styles = self.stripped_aria_hidden = 0
         self.truncated = False
 
     def _is_suppressed(self) -> bool:
@@ -242,6 +241,10 @@ class _DomQuarantineParser(HTMLParser):
             self._hidden_depth += 1
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() not in _VOID_TAGS:
+            # HTML5 non-void elements cannot self-close; treat as opening tag so hidden/script text stays suppressed.
+            self.handle_starttag(tag, attrs)
+            return
         if self.truncated:
             return
         self._nodes += 1
@@ -277,14 +280,11 @@ class _DomQuarantineParser(HTMLParser):
                 self.chunks.append("\n")
 
     def handle_comment(self, data: str) -> None:
-        if self.truncated:
-            return
-        self.stripped_comments += 1
+        if not self.truncated:
+            self.stripped_comments += 1
 
     def handle_data(self, data: str) -> None:
-        if self._is_suppressed():
-            return
-        if data:
+        if data and not self._is_suppressed():
             self.chunks.append(data)
 
 
@@ -307,15 +307,12 @@ def quarantine_dom_html(
     _require_positive_int(max_bytes, "max_bytes")
     _require_positive_int(max_nodes, "max_nodes")
     _require_positive_int(max_depth, "max_depth")
-
     try:
         encoded = html.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise DomQuarantineError("HTML contains invalid Unicode surrogates") from exc
-
     byte_truncated = len(encoded) > max_bytes
     bounded_html = encoded[:max_bytes].decode("utf-8", errors="ignore") if byte_truncated else html
-
     parser = _DomQuarantineParser(max_nodes=max_nodes, max_depth=max_depth)
     parser.feed(bounded_html)
     parser.close()
@@ -323,18 +320,19 @@ def quarantine_dom_html(
     visible_raw = _normalize_visible_text(parser.chunks)
     try:
         qres = quarantine_text(visible_raw, max_bytes=max(max_bytes, len(visible_raw.encode("utf-8")) + 1))
+        screened_visible, inj_count = _ATTR_INJECTION_RE.subn("[QUARANTINED_INJECTION]", qres.cleaned_text)
         wrapped = wrap_untrusted_payload(
-            qres.cleaned_text,
+            screened_visible,
             label=label,
             quarantine=False,
-            max_bytes=max(max_bytes, len(qres.cleaned_text.encode("utf-8")) + 1),
+            max_bytes=max(max_bytes, len(screened_visible.encode("utf-8")) + 1),
         )
     except QuarantineError as exc:
         raise DomQuarantineError(str(exc)) from exc
 
     return DomQuarantineResult(
         wrapped_text=wrapped.wrapped_text,
-        visible_text=qres.cleaned_text,
+        visible_text=screened_visible,
         stripped_hidden_elements=parser.stripped_hidden_elements,
         stripped_comments=parser.stripped_comments,
         stripped_scripts_styles=parser.stripped_scripts_styles,
@@ -346,4 +344,5 @@ def quarantine_dom_html(
             ansi=qres.stripped_ansi,
         ),
         truncated=byte_truncated or parser.truncated,
+        injection_detected=inj_count > 0,
     )
