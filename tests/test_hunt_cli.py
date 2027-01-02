@@ -39,10 +39,33 @@ def _run_hunt(
     *,
     env: Mapping[str, str] | None = None,
     now: dt.datetime = BASE_NOW,
+    stdin: io.StringIO | None = None,
 ) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
-    code = main(argv, env=dict(env or {"HOME": "/nonexistent"}), out=out, err=err, now=now)
+    stream = io.StringIO("") if stdin is None else stdin
+    code = main(argv, env=dict(env or {"HOME": "/nonexistent"}), out=out, err=err, now=now, stdin=stream)
     return code, out.getvalue(), err.getvalue()
+
+
+def _write_profile(parent: Path, approved_root: Path, *, name: str = "hunt-profile.json") -> Path:
+    prof_dir = parent / "profiles"
+    prof_dir.mkdir(mode=stat.S_IRWXU, exist_ok=True)
+    os.chmod(prof_dir, stat.S_IRWXU)
+    path = prof_dir / name
+    data = {
+        "schema_version": 1,
+        "allowed_sources": ["siem-auth", "siem-net"],
+        "allowed_templates": ["auth-failures"],
+        "allowed_evidence_roots": [str(approved_root)],
+        "max_ttl_seconds": 900,
+        "max_queries": 20,
+        "max_hits": 500,
+        "max_window_seconds": 900,
+        "allowed_adapters": ["http-json-search"],
+    }
+    path.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+    os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    return path
 
 
 def _parse_kv(stdout: str) -> dict[str, str]:
@@ -76,6 +99,7 @@ class _FakeSiemAdapter:
 
 
 def _start_hunt(state_dir: Path, approved_root: Path, *, now: dt.datetime = BASE_NOW) -> tuple[int, str, str]:
+    profile_path = _write_profile(state_dir.parent, approved_root)
     return _run_hunt(
         [
             "hunt",
@@ -83,6 +107,8 @@ def _start_hunt(state_dir: Path, approved_root: Path, *, now: dt.datetime = BASE
             "--state-dir",
             str(state_dir),
             "--opt-in",
+            "--profile",
+            str(profile_path),
             "--hypothesis",
             "Verify repeated failed logins on service account",
             "--expected",
@@ -405,6 +431,88 @@ def test_default_off_and_ordinary_cli_unchanged(tmp_path: Path, capsys: pytest.C
     assert code != 0 and "--opt-in" in err
     assert not state_dir.exists()
 
+    # Non-interactive start with --opt-in but WITHOUT a trusted --profile fails closed
+    code, _, err = _run_hunt(
+        [
+            "hunt",
+            "start",
+            "--state-dir",
+            str(state_dir),
+            "--opt-in",
+            "--hypothesis",
+            "Attempt non-interactive self-mint",
+            "--expected",
+            "Refusal",
+            "--scope",
+            "prod-auth-ro",
+            "--source",
+            "siem-auth",
+            "--window-start",
+            str(BASE_TS - 300),
+            "--window-end",
+            str(BASE_TS),
+        ]
+    )
+    assert code != 0 and "non-interactive start requires a trusted --profile" in err
+    assert not state_dir.exists()
+
+    # World-writable profile fails closed via safo.trust
+    bad_prof = _write_profile(tmp_path, tmp_path, name="world-writable.json")
+    os.chmod(bad_prof, stat.S_IRUSR | stat.S_IWUSR | stat.S_IWOTH)  # noqa: S103
+    code, _, err = _run_hunt(
+        [
+            "hunt",
+            "start",
+            "--state-dir",
+            str(state_dir),
+            "--opt-in",
+            "--profile",
+            str(bad_prof),
+            "--hypothesis",
+            "Attempt untrusted profile",
+            "--expected",
+            "Refusal",
+            "--scope",
+            "prod-auth-ro",
+            "--source",
+            "siem-auth",
+            "--window-start",
+            str(BASE_TS - 300),
+            "--window-end",
+            str(BASE_TS),
+        ]
+    )
+    assert code != 0 and "invalid or untrusted operator profile" in err
+    assert not state_dir.exists()
+
+    # Requesting a source outside operator profile fails closed
+    good_prof = _write_profile(tmp_path, tmp_path, name="good.json")
+    code, _, err = _run_hunt(
+        [
+            "hunt",
+            "start",
+            "--state-dir",
+            str(state_dir),
+            "--opt-in",
+            "--profile",
+            str(good_prof),
+            "--hypothesis",
+            "Attempt source outside profile",
+            "--expected",
+            "Refusal",
+            "--scope",
+            "prod-auth-ro",
+            "--source",
+            "unapproved-siem",
+            "--window-start",
+            str(BASE_TS - 300),
+            "--window-end",
+            str(BASE_TS),
+        ]
+    )
+    assert code != 0 and "exceed operator profile" in err
+    assert not state_dir.exists()
+
     # Status on nonexistent hunt fails closed and creates nothing
     code, _, _ = _run_hunt(["hunt", "status", "--state-dir", str(state_dir), "--hunt-id", "hunt-0000000000000000"])
     assert code != 0
@@ -424,6 +532,7 @@ def test_default_off_and_ordinary_cli_unchanged(tmp_path: Path, capsys: pytest.C
 
 def test_canary_in_start_hypothesis_refused_without_leaking(tmp_path: Path) -> None:
     state_dir = tmp_path / "canary-state"
+    profile_path = _write_profile(tmp_path, tmp_path)
     can = _canaries()
     code, out, err = _run_hunt(
         [
@@ -432,6 +541,8 @@ def test_canary_in_start_hypothesis_refused_without_leaking(tmp_path: Path) -> N
             "--state-dir",
             str(state_dir),
             "--opt-in",
+            "--profile",
+            str(profile_path),
             "--hypothesis",
             f"Check {can['gh_tok']} on {can['host']} at {can['priv_ip']}",
             "--expected",
@@ -701,9 +812,50 @@ def test_revert_proof_unapproved_root_expired_wildcard_and_tamper(
     assert out == ""
     rev_ledger = hunt_ledger.HuntLedger(rev_state / "ledger", rev_id, receipt_dir=rev_state / "receipts")
     rev_verified = rev_ledger.verify(now_utc=BASE_TS)
-    assert rev_verified["entry_count"] == 2  # opening hypothesis + durable INCOMPLETE audit outcome
+    assert rev_verified["entry_count"] == 3  # opening hypothesis + pre-dispatch intent + post-abort INCOMPLETE
+    assert rev_verified["events"][1]["payload"]["evidence_ref"].startswith("intent-")
     assert rev_verified["events"][-1]["event_type"] == "query_outcome"
     assert rev_verified["events"][-1]["payload"]["completeness"] == "INCOMPLETE"
+
+    # Simulated hard crash mid-query still leaves durable pre-dispatch query-intent on disk
+    crash_state = tmp_path / "crash-midquery"
+    code, out, err = _start_hunt(crash_state, approved_root)
+    assert code == 0, err
+    crash_id = _parse_kv(out)["hunt_id"]
+
+    class _CrashingAdapter(_FakeSiemAdapter):
+        def query(self, request: hunt_siem.SiemQuery, *, deadline: float | None = None) -> hunt_siem.SiemPage:
+            raise RuntimeError("simulated hard crash mid-query")
+
+    monkeypatch.setitem(hunt_session.ADAPTER_REGISTRY, "http-json-search", lambda _p: _CrashingAdapter([]))
+    with pytest.raises(RuntimeError, match="simulated hard crash"):
+        _run_hunt(
+            [
+                "hunt",
+                "query",
+                "--state-dir",
+                str(crash_state),
+                "--hunt-id",
+                crash_id,
+                "--source",
+                "siem-auth",
+                "--template",
+                "auth-failures",
+                "--start-utc",
+                str(BASE_TS - 300),
+                "--end-utc",
+                str(BASE_TS),
+                "--predicate",
+                "event_type=auth_fail",
+                "--field",
+                "event_type",
+            ]
+        )
+    crash_ledger = hunt_ledger.HuntLedger(crash_state / "ledger", crash_id, receipt_dir=crash_state / "receipts")
+    crash_verified = crash_ledger.verify(now_utc=BASE_TS)
+    assert crash_verified["entry_count"] == 2
+    assert crash_verified["events"][-1]["payload"]["evidence_ref"].startswith("intent-")
+    assert crash_verified["events"][-1]["payload"]["completeness"] == "INCOMPLETE"
     monkeypatch.setitem(hunt_session.ADAPTER_REGISTRY, "http-json-search", lambda _params: fake_adapter)
 
     # Expired grant fails closed

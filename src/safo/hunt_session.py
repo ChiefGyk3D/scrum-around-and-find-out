@@ -17,9 +17,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safo import hunt_evidence, hunt_ledger, hunt_policy, hunt_siem
+from safo import bounded, hunt_evidence, hunt_ledger, hunt_policy, hunt_siem, trust
 from safo import hunt_policy_fs as hfs
-from safo.errors import EXIT_UNKNOWN, SafoError
+from safo.errors import EXIT_UNKNOWN, ConfigError, SafoError
 from safo.hunt_siem_sanitize import Completeness, is_selective_predicate
 
 _GRANT_SCHEMA_VERSION = 1
@@ -46,6 +46,20 @@ _GRANT_KEYS = frozenset(
 )
 _ADAPTER_BINDING_KEYS = frozenset({"adapter_id", "endpoint_url", "credential_provider", "secret_name"})
 _QUOTA_KEYS = frozenset({"max_file_bytes", "max_staging_bytes", "max_files"})
+_PROFILE_REQ_KEYS = frozenset(
+    {
+        "schema_version",
+        "allowed_sources",
+        "allowed_templates",
+        "allowed_evidence_roots",
+        "max_ttl_seconds",
+        "max_queries",
+        "max_hits",
+        "max_window_seconds",
+    }
+)
+_PROFILE_OPT_KEYS = frozenset({"allowed_adapters", "endpoint_url", "credential_provider", "secret_name"})
+_MAX_PROFILE_BYTES = 65_536
 _CLAUSE_SPLIT_RE = re.compile(r"\s+(?:AND|OR)\s+", re.IGNORECASE)
 _CLAUSE_KV_RE = re.compile(
     r'^\s*\(*\s*([A-Za-z_][A-Za-z0-9_.-]{0,63})\s*(?:!=|:|=)\s*("[^"\\*?%]{1,256}"|[A-Za-z0-9_./:@+-]{1,128})\s*\)*\s*$'
@@ -69,6 +83,71 @@ class AdapterBinding:
     endpoint_url: str = ""
     credential_provider: str = ""
     secret_name: str = ""
+
+
+@dataclass(frozen=True)
+class OperatorProfile:
+    allowed_sources: frozenset[str]
+    allowed_templates: frozenset[str]
+    allowed_evidence_roots: frozenset[str]
+    max_ttl_seconds: int
+    max_queries: int
+    max_hits: int
+    max_window_seconds: int
+    allowed_adapters: frozenset[str]
+    endpoint_url: str = ""
+    credential_provider: str = ""
+    secret_name: str = ""
+
+
+def load_operator_profile(path: Path) -> OperatorProfile:
+    """Read and validate a trusted, owner-only operator hunt profile via safo.trust."""
+    try:
+        raw_bytes = trust.read_trusted_regular_file(path, limit=_MAX_PROFILE_BYTES)
+        raw = bounded.loads(raw_bytes, limit=_MAX_PROFILE_BYTES)
+    except (ConfigError, ValueError, UnicodeDecodeError) as exc:
+        raise HuntCliError("invalid or untrusted operator profile") from exc
+    if (
+        not isinstance(raw, dict)
+        or not _PROFILE_REQ_KEYS.issubset(raw)
+        or not set(raw).issubset(_PROFILE_REQ_KEYS | _PROFILE_OPT_KEYS)
+    ):
+        raise HuntCliError("invalid or untrusted operator profile")
+    if raw.get("schema_version") != _GRANT_SCHEMA_VERSION:
+        raise HuntCliError("invalid or untrusted operator profile")
+    try:
+        srcs, tmpls, roots = raw["allowed_sources"], raw["allowed_templates"], raw["allowed_evidence_roots"]
+        adapters = raw.get("allowed_adapters", ["http-json-search"])
+        for seq in (srcs, tmpls, roots, adapters):
+            if not isinstance(seq, list) or not all(isinstance(x, str) and x.strip() for x in seq):
+                raise ValueError("bad profile list")
+        if not srcs or not adapters:
+            raise ValueError("empty profile allowlist")
+        ttl, mq, mh, mw = raw["max_ttl_seconds"], raw["max_queries"], raw["max_hits"], raw["max_window_seconds"]
+        if not all(type(n) is int and n >= 1 for n in (ttl, mq, mh, mw)):
+            raise ValueError("bad profile bounds")
+        if ttl > hunt_policy.HARD_MAX_TTL_SECONDS or mw > hunt_policy.HARD_MAX_WINDOW_SECONDS:
+            raise ValueError("profile bounds exceed hard ceiling")
+        ep = raw.get("endpoint_url", "")
+        cp = raw.get("credential_provider", "")
+        sn = raw.get("secret_name", "")
+        if not all(isinstance(s, str) for s in (ep, cp, sn)):
+            raise ValueError("bad profile adapter binding")
+        return OperatorProfile(
+            frozenset(srcs),
+            frozenset(tmpls),
+            frozenset(roots),
+            ttl,
+            mq,
+            mh,
+            mw,
+            frozenset(adapters),
+            ep.strip(),
+            cp.strip(),
+            sn.strip(),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HuntCliError("invalid or untrusted operator profile") from exc
 
 
 @dataclass(frozen=True)
@@ -366,13 +445,19 @@ def collect_not_covered_gaps(grant: hunt_policy.HuntGrant, events: list[dict[str
     """Compute explicit NOT COVERED gaps from ledger history and declared hunt scope."""
     gaps: list[str] = []
     completed: set[str] = set()
+    latest_outcome: dict[str, str] = {}
     for ev in events:
         et, p = ev.get("event_type"), ev.get("payload", {})
         if et == "query_outcome" and isinstance(p, Mapping):
-            src, comp = str(p.get("source_alias", "")), str(p.get("completeness", ""))
+            src, comp, ref = (
+                str(p.get("source_alias", "")),
+                str(p.get("completeness", "")),
+                str(p.get("evidence_ref", "")),
+            )
+            latest_outcome[src] = comp
             if comp == "COMPLETE":
                 completed.add(src)
-            else:
+            elif not ref.startswith("intent-"):
                 gaps.append(f"source:{src}:incomplete:{comp}")
         elif et == "coverage_row" and isinstance(p, Mapping) and p.get("status") != "covered":
             gaps.append(f"technique:{p.get('technique_id')}:{p.get('status')}")
@@ -380,6 +465,9 @@ def collect_not_covered_gaps(grant: hunt_policy.HuntGrant, events: list[dict[str
             for gap in p.get("gaps", ()):
                 if isinstance(gap, str) and gap.strip():
                     gaps.append(f"log_source:{p.get('source_alias')}:{gap}")
+    for src, comp in sorted(latest_outcome.items()):
+        if comp != "COMPLETE":
+            gaps.append(f"source:{src}:incomplete:{comp}")
     for src in sorted(grant.scope.source_aliases):
         if src not in completed:
             gaps.append(f"source:{src}:unqueried")
@@ -519,6 +607,42 @@ def record_siem_page(
     except hunt_ledger.HuntLedgerError as exc:
         raise HuntCliError("failed to record query outcome in ledger") from exc
     return evidence_ref, comp, stmt, restricted_lines, int(ledger_rec["seq"])
+
+
+def record_query_intent(
+    ledger: hunt_ledger.HuntLedger,
+    stored: StoredGrant,
+    *,
+    source_alias: str,
+    template_id: str,
+    start_utc: int,
+    end_utc: int,
+    now_utc: int,
+    actor: str,
+    max_hits: int,
+    cost_cap: int,
+) -> str:
+    """Write a durable write-ahead query-intent audit record before contacting the SIEM adapter."""
+    op_id = new_operation_id("qintent")
+    intent: dict[str, Any] = {
+        "source_alias": source_alias,
+        "scope_alias": stored.scope_alias,
+        "template_version": template_id,
+        "completeness": "INCOMPLETE",
+        "evidence_ref": f"intent-{op_id}",
+        "outcome_statement": f"query intent dispatched: hits_cap={max_hits} cost_cap={cost_cap}",
+        "window_start_utc": start_utc,
+        "window_end_utc": end_utc,
+        "started_utc": now_utc,
+        "finished_utc": now_utc,
+        "rows_received": 0,
+        "exact_total": None,
+    }
+    try:
+        ledger.append("query_outcome", intent, actor, op_id, stored.grant.scope.profile_digest, now_utc)
+    except hunt_ledger.HuntLedgerError as exc:
+        raise HuntCliError("failed to record pre-dispatch query intent in ledger") from exc
+    return op_id
 
 
 def record_failed_query(

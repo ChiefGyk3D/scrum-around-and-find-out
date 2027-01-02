@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import secrets
+import sys
 import time
 from pathlib import Path
 
@@ -31,6 +32,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     start = sub.add_parser("start", help="start an opt-in, time-bounded, read-only threat hunt")
     _add_state_dir(start)
     start.add_argument("--opt-in", action="store_true", help="explicitly confirm opt-in read-only hunt authorization")
+    start.add_argument(
+        "--profile", default="", help="trusted operator-approved profile JSON (required non-interactively)"
+    )
     start.add_argument("--hypothesis", required=True, help="testable hypothesis statement")
     start.add_argument("--expected", required=True, help="expected observation")
     start.add_argument("--scope", required=True, help="opaque scope alias")
@@ -106,18 +110,45 @@ def _authenticated_caller(profile_digest: str) -> hunt_policy.CallerContext:
         raise HuntCliError("invalid caller identity") from exc
 
 
+def _is_human_tty(ctx: LocalContext) -> bool:
+    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+    try:
+        return stream is not None and bool(stream.isatty())
+    except (OSError, ValueError):
+        return False
+
+
 def _cmd_start(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> int:
     if not args.opt_in:
         raise HuntCliError("explicit --opt-in is required to start a hunt")
     now_utc = int(ctx.now.timestamp())
     sources, templates, roots = frozenset(args.source), frozenset(args.template), frozenset(args.evidence_root)
+    ep, cp, sn = args.endpoint_url.strip(), args.credential_provider.strip(), args.secret_name.strip()
+    if args.profile:
+        prof = hunt_session.load_operator_profile(Path(args.profile))
+        ep, cp, sn = ep or prof.endpoint_url, cp or prof.credential_provider, sn or prof.secret_name
+        profile_ok = (
+            sources <= prof.allowed_sources
+            and templates <= prof.allowed_templates
+            and roots <= prof.allowed_evidence_roots
+            and args.ttl <= prof.max_ttl_seconds
+            and args.max_queries <= prof.max_queries
+            and args.max_hits <= prof.max_hits
+            and args.max_window_seconds <= prof.max_window_seconds
+            and args.adapter in prof.allowed_adapters
+            and (not prof.endpoint_url or ep == prof.endpoint_url)
+            and (not prof.credential_provider or cp == prof.credential_provider)
+            and (not prof.secret_name or sn == prof.secret_name)
+        )
+        if not profile_ok:
+            raise HuntCliError("hunt start denied: parameters exceed operator profile")
+    elif not _is_human_tty(ctx):
+        raise HuntCliError("hunt start denied: non-interactive start requires a trusted --profile")
     try:
         limits = hunt_policy.BudgetLimits(
             max_queries=args.max_queries, max_query_hits=args.max_hits, max_window_seconds=args.max_window_seconds
         )
-        binding = hunt_session.AdapterBinding(
-            args.adapter, args.endpoint_url.strip(), args.credential_provider.strip(), args.secret_name.strip()
-        )
+        binding = hunt_session.AdapterBinding(args.adapter, ep, cp, sn)
         quota = hunt_evidence.EvidenceQuota(args.max_file_bytes, args.max_staging_bytes, args.max_files)
         digest = hunt_session.compute_profile_digest(
             scope_alias=args.scope,
@@ -236,6 +267,18 @@ def _cmd_query(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
             )
             rem_ttl = max(0.0, float(grant.expires_at - now_utc))
             deadline = time.monotonic() + min(float(args.max_elapsed), rem_ttl)
+            hunt_session.record_query_intent(
+                ledger,
+                stored,
+                source_alias=args.source,
+                template_id=args.template,
+                start_utc=args.start_utc,
+                end_utc=args.end_utc,
+                now_utc=now_utc,
+                actor=args.actor,
+                max_hits=args.max_hits,
+                cost_cap=args.cost,
+            )
             page = adapter.query(siem_query, deadline=deadline)
         except hunt_siem.SiemError as exc:
             hunt_session.record_failed_query(
