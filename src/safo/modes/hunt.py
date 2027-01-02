@@ -29,7 +29,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.description = __doc__
     sub = parser.add_subparsers(dest="action", required=True)
 
-    start = sub.add_parser("start", help="start an opt-in, time-bounded, read-only threat hunt")
+    start = sub.add_parser("start", help="start an opt-in, time-bounded, read-only threat hunt", allow_abbrev=False)
     _add_state_dir(start)
     start.add_argument("--opt-in", action="store_true", help="explicitly confirm opt-in read-only hunt authorization")
     start.add_argument(
@@ -58,7 +58,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     start.add_argument("--legal-hold", action="store_true")
     start.add_argument("--actor", default="operator")
 
-    query = sub.add_parser("query", help="execute a bounded read-only SIEM query under an active hunt grant")
+    query = sub.add_parser(
+        "query", help="execute a bounded read-only SIEM query under an active hunt grant", allow_abbrev=False
+    )
     _add_state_dir(query)
     query.add_argument("--hunt-id", required=True)
     query.add_argument("--source", required=True)
@@ -74,7 +76,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     query.add_argument("--cost", type=int, default=1)
     query.add_argument("--actor", default="operator")
 
-    preserve = sub.add_parser("preserve", help="copy-only TOCTOU-hardened evidence preservation with SHA-256 manifest")
+    preserve = sub.add_parser(
+        "preserve",
+        help="copy-only TOCTOU-hardened evidence preservation with SHA-256 manifest",
+        allow_abbrev=False,
+    )
     _add_state_dir(preserve)
     preserve.add_argument("--hunt-id", required=True)
     preserve.add_argument("--source-root", required=True)
@@ -85,11 +91,19 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     preserve.add_argument("--max-files", type=int, default=None)
     preserve.add_argument("--actor", default="operator")
 
-    status = sub.add_parser("status", help="verify ledger integrity and render safe hunt status and NOT COVERED gaps")
+    status = sub.add_parser(
+        "status",
+        help="verify ledger integrity and render safe hunt status and NOT COVERED gaps",
+        allow_abbrev=False,
+    )
     _add_state_dir(status)
     status.add_argument("--hunt-id", required=True)
 
-    close = sub.add_parser("close", help="revoke hunt grant, verify ledger chain, and append final shift handoff")
+    close = sub.add_parser(
+        "close",
+        help="revoke hunt grant, verify ledger chain, and append final shift handoff",
+        allow_abbrev=False,
+    )
     _add_state_dir(close)
     close.add_argument("--hunt-id", required=True)
     close.add_argument("--reason", default="hunt closed by operator")
@@ -136,9 +150,9 @@ def _cmd_start(ctx: LocalContext, args: argparse.Namespace, state_dir: Path) -> 
             and args.max_hits <= prof.max_hits
             and args.max_window_seconds <= prof.max_window_seconds
             and args.adapter in prof.allowed_adapters
-            and (not prof.endpoint_url or ep == prof.endpoint_url)
-            and (not prof.credential_provider or cp == prof.credential_provider)
-            and (not prof.secret_name or sn == prof.secret_name)
+            and ep == prof.endpoint_url
+            and cp == prof.credential_provider
+            and sn == prof.secret_name
         )
         if not profile_ok:
             raise HuntCliError("hunt start denied: parameters exceed operator profile")

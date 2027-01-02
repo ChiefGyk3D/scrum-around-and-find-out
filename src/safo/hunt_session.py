@@ -449,6 +449,8 @@ def collect_not_covered_gaps(grant: hunt_policy.HuntGrant, events: list[dict[str
     for ev in events:
         et, p = ev.get("event_type"), ev.get("payload", {})
         if et == "query_outcome" and isinstance(p, Mapping):
+            if p.get("template_version") == "evidence-preserve-v1":
+                continue
             src, comp, ref = (
                 str(p.get("source_alias", "")),
                 str(p.get("completeness", "")),

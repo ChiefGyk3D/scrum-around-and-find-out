@@ -513,6 +513,42 @@ def test_default_off_and_ordinary_cli_unchanged(tmp_path: Path, capsys: pytest.C
     assert code != 0 and "exceed operator profile" in err
     assert not state_dir.exists()
 
+    # Injecting endpoint_url or secret_name when profile leaves them empty fails closed
+    code, _, err = _run_hunt(
+        [
+            "hunt",
+            "start",
+            "--state-dir",
+            str(state_dir),
+            "--opt-in",
+            "--profile",
+            str(good_prof),
+            "--hypothesis",
+            "Attempt endpoint injection",
+            "--expected",
+            "Refusal",
+            "--scope",
+            "prod-auth-ro",
+            "--source",
+            "siem-auth",
+            "--endpoint-url",
+            "https://siem.example.org/search",
+            "--secret-name",
+            "injected-secret",
+            "--window-start",
+            str(BASE_TS - 300),
+            "--window-end",
+            str(BASE_TS),
+        ]
+    )
+    assert code != 0 and "exceed operator profile" in err
+    assert not state_dir.exists()
+
+    # Abbreviated flags (--opt instead of --opt-in) are rejected on hunt subparsers
+    with pytest.raises(SystemExit) as stop_abbr:
+        _run_hunt(["hunt", "start", "--opt"])
+    assert stop_abbr.value.code != 0
+
     # Status on nonexistent hunt fails closed and creates nothing
     code, _, _ = _run_hunt(["hunt", "status", "--state-dir", str(state_dir), "--hunt-id", "hunt-0000000000000000"])
     assert code != 0
@@ -900,6 +936,34 @@ def test_revert_proof_unapproved_root_expired_wildcard_and_tamper(
     ledger_path.write_text(ledger_path.read_text(encoding="utf-8").replace("prod-auth-ro", "tampered-ro"))
     code, _, err = _run_hunt(["hunt", "status", "--state-dir", str(state_dir), "--hunt-id", hunt_id])
     assert code != 0 and "ledger integrity check failed" in err
+
+    # Preserving evidence on a source does not mark it queried or clear NOT COVERED unqueried gap
+    pv_only_state = tmp_path / "preserve-only-state"
+    pv_file = approved_root / "preserve-only.log"
+    pv_file.write_text("2027-01-02T11:58:00Z host-a user-a sample\n", encoding="utf-8")
+    code, out, err = _start_hunt(pv_only_state, approved_root)
+    assert code == 0, err
+    pv_only_id = _parse_kv(out)["hunt_id"]
+    code, _, err = _run_hunt(
+        [
+            "hunt",
+            "preserve",
+            "--state-dir",
+            str(pv_only_state),
+            "--hunt-id",
+            pv_only_id,
+            "--source-root",
+            str(approved_root),
+            "--source-path",
+            str(pv_file),
+            "--source-alias",
+            "siem-auth",
+        ]
+    )
+    assert code == 0, err
+    code, out, err = _run_hunt(["hunt", "status", "--state-dir", str(pv_only_state), "--hunt-id", pv_only_id])
+    assert code == 0, err
+    assert "source:siem-auth:unqueried" in out
 
     # Emergency close revokes grant even when ledger is tampered
     code, _, err = _run_hunt(["hunt", "close", "--state-dir", str(state_dir), "--hunt-id", hunt_id])
